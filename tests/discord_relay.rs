@@ -1402,10 +1402,11 @@ fn questions_are_answered_by_the_owner_once() {
     assert!(hub.stop().success());
 }
 
-/// DISC-OUT req. 64, 70: confirmations and choice-only questions leave plain owner messages to
-/// normal intake. An explicit reply still answers the question without becoming another request.
+/// DISC-OUT req. 64, 70: a plain owner message that is no answer to the open confirmation or choice
+/// goes to normal intake, uncorrected. An explicit reply still answers the question without becoming
+/// another request.
 #[test]
-fn plain_owner_messages_do_not_answer_choice_questions() {
+fn plain_non_answers_to_choice_questions_reach_the_lead() {
     for mut dialog in [
         json!({"method": "confirm", "title": "Continue?"}),
         json!({"method": "select", "title": "Pick a color", "options": ["Red", "Blue"]}),
@@ -1441,6 +1442,13 @@ fn plain_owner_messages_do_not_answer_choice_questions() {
             inbox.contains(&plain_id),
             "plain owner request was consumed as an answer: {dialog}; inbox: {inbox}"
         );
+        assert!(
+            !fake
+                .creates()
+                .iter()
+                .any(|c| reference(c).as_deref() == Some(plain_id.as_str())),
+            "a plain non-answer is not corrected: {dialog}"
+        );
         assert_eq!(
             hub.json(&["lead", "status", "--json"])["session"]["dialogs"][0]["id"],
             "d1",
@@ -1462,13 +1470,32 @@ fn plain_owner_messages_do_not_answer_choice_questions() {
     }
 }
 
-/// Ask and single text/textarea forms still take an ordinary owner message as their answer.
+/// A plain owner message that parses as an answer still answers the only open question: free text
+/// for Ask and text forms, an option number or label for Confirm, Select and a select form.
 #[test]
-fn plain_owner_messages_still_answer_free_text_questions() {
-    for mut dialog in [
-        json!({"method": "ask", "questions": [{"id": "q1", "question": "Pick a color", "options": [{"label": "Red"}, {"label": "Blue"}]}]}),
-        json!({"method": "form", "html": "<form><label>Note <input type=\"text\" name=\"note\"></label></form>"}),
-        json!({"method": "form", "html": "<form><label>Note <textarea name=\"note\"></textarea></label></form>"}),
+fn plain_owner_messages_still_answer_questions() {
+    for (mut dialog, answer) in [
+        (
+            json!({"method": "ask", "questions": [{"id": "q1", "question": "Pick a color", "options": [{"label": "Red"}, {"label": "Blue"}]}]}),
+            "a custom answer",
+        ),
+        (
+            json!({"method": "form", "html": "<form><label>Note <input type=\"text\" name=\"note\"></label></form>"}),
+            "a custom answer",
+        ),
+        (
+            json!({"method": "form", "html": "<form><label>Note <textarea name=\"note\"></textarea></label></form>"}),
+            "a custom answer",
+        ),
+        (json!({"method": "confirm", "title": "Continue?"}), "yes"),
+        (
+            json!({"method": "select", "title": "Pick a color", "options": ["Red", "Blue"]}),
+            "2",
+        ),
+        (
+            json!({"method": "form", "html": "<form><label>Color <select name=\"color\"><option value=\"Red\">Red</option><option value=\"Blue\">Blue</option></select></label></form>"}),
+            "Red",
+        ),
     ] {
         let fake = FakeDiscord::start();
         let mut hub = relay_hub(&fake, &["ask"], "");
@@ -1481,13 +1508,13 @@ fn plain_owner_messages_still_answer_free_text_questions() {
         assert!(hub.cli(&["lead", "send", "ASK"]).status.success());
         let q = fake.wait(WAIT, |f| {
             f.bot_messages(CH).into_iter().find(|m| {
-                m["content"]
-                    .as_str()
-                    .is_some_and(|s| s.contains("Question from the lead"))
+                m["content"].as_str().is_some_and(|s| {
+                    s.contains("Question from the lead") || s.contains("asked by the lead")
+                })
             })
         });
         let plain = q["id"].as_str().unwrap().parse::<u64>().unwrap() + 1;
-        fake.say(FakeDiscord::message(CH, plain, OWNER, "a custom answer"));
+        fake.say(FakeDiscord::message(CH, plain, OWNER, answer));
         hub.until(WAIT, || {
             (hub.json(&["lead", "status", "--json"])["session"]["dialogs"] == json!([])
                 && queued(&hub, plain) == 0)
