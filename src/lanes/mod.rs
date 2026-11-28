@@ -444,7 +444,10 @@ impl<R: Runtime> Lanes<R> {
             .ok_or("the OMP executable was not found")?;
         (self.env.bridge_link)()?;
         let live = self.live_map().values().filter(|s| s.alive()).count();
-        let sessions = live + usize::from((self.env.lead_live)());
+        // The lead's slot is reserved while a lead is configured, running or not, so the cap never
+        // keeps the lead from starting or waking (plan §7); the lead's own start counts no lanes.
+        let lead = config.lead.is_some() || (self.env.lead_live)();
+        let sessions = live + usize::from(lead);
         if sessions >= usize::try_from(config.sessions.cap).unwrap_or(usize::MAX) {
             return Err(format!(
                 "the session cap of {} is reached",
