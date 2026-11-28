@@ -874,7 +874,7 @@ impl Session {
             return DeliverOutcome::NotReady(status, "the text is blank".into());
         }
         if d.text.len() > TEXT_MAX {
-            return DeliverOutcome::Refused("text over 256 KiB".into());
+            return DeliverOutcome::TooLarge("text over 256 KiB".into());
         }
         let timing_ok = match d.timing {
             Timing::Idle => status == Status::Idle,
@@ -923,7 +923,7 @@ impl Session {
                     .error
                     .unwrap_or_else(|| "OMP refused the input".into()),
             ),
-            Err(RpcError::TooLarge) => DeliverOutcome::Refused("over OMP's frame limit".into()),
+            Err(RpcError::TooLarge) => DeliverOutcome::TooLarge("over OMP's frame limit".into()),
             Err(e) if written.is_none() && matches!(e, RpcError::Closed) => {
                 DeliverOutcome::NotReady(Status::Error, format!("nothing was written: {e}"))
             }

@@ -918,7 +918,9 @@ impl Mailbox {
                 self.store.host(HostWrite::Rebind { id, handle }).await?;
                 Ok(Some(Note::Sent { written }))
             }
-            DeliverOutcome::NotReady(..) | DeliverOutcome::Refused(_) => Ok(None),
+            DeliverOutcome::NotReady(..)
+            | DeliverOutcome::Refused(_)
+            | DeliverOutcome::TooLarge(_) => Ok(None),
             DeliverOutcome::InDoubt(reason) => self.in_doubt(&d.id, reason).await.map(Some),
         }
     }
@@ -1041,6 +1043,14 @@ impl Mailbox {
         id: &str,
         outcome: DeliverOutcome,
     ) -> Result<Option<Note>, StoreError> {
+        // A row alone that is too large to write can never be delivered: it fails, not retries.
+        let alone = matches!(outcome, DeliverOutcome::TooLarge(_)) && {
+            let owned = id.to_string();
+            self.store
+                .read(move |r| Ok(r.inbox_rows_of(&owned)?.len()))
+                .await?
+                == 1
+        };
         match outcome {
             DeliverOutcome::Delivered { written, .. } => Ok(Some(Note::Sent { written })),
             DeliverOutcome::NotReady(_, why) => {
@@ -1048,28 +1058,18 @@ impl Mailbox {
                     .await?;
                 Ok(None)
             }
-            DeliverOutcome::Refused(reason) => {
+            DeliverOutcome::Refused(reason) | DeliverOutcome::TooLarge(reason) => {
                 crate::log::warn(
                     "delivery refused by the session",
                     &[("target", &self.target), ("reason", &reason)],
                 );
-                if matches!(
-                    reason.as_str(),
-                    "text over 256 KiB" | "over OMP's frame limit"
-                ) {
-                    let owned = id.to_string();
-                    let rows = self
-                        .store
-                        .read(move |r| Ok(r.inbox_rows_of(&owned)?.len()))
-                        .await?;
-                    if rows == 1 {
-                        self.resolve(id, "failed", Some(reason.clone())).await?;
-                        return Ok(Some(Note::Failed {
-                            delivery: id.to_string(),
-                            rows,
-                            reason,
-                        }));
-                    }
+                if alone {
+                    self.resolve(id, "failed", Some(reason.clone())).await?;
+                    return Ok(Some(Note::Failed {
+                        delivery: id.to_string(),
+                        rows: 1,
+                        reason,
+                    }));
                 }
                 self.resolve(id, "superseded", Some(reason)).await?;
                 Ok(None)
