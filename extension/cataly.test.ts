@@ -417,6 +417,41 @@ test.each(["lead", "lane"].flatMap(role => ["new", "fork", "session_branch"].fla
 	expect(pi.entries.some(e => e.customType === "cataly")).toBe(true);
 });
 
+test("a replayed continuation whose reply is lost again keeps reconnecting", async () => {
+	const pi = fakePi(), retries: (() => void)[] = [];
+	const recovered = Promise.withResolvers<void>();
+	let session = "s1", connections = 0;
+	const welcome = { role: "lead", tools: [{ name: "cataly_lead", parameters: { type: "object" } }] };
+	// The first switch and the second connection's replayed switch both lose their reply.
+	const connect: Deps["connect"] = async (_path, onLine, onClose) => {
+		const connection = ++connections;
+		return {
+			write(line) {
+				const msg = JSON.parse(line);
+				if (msg.method === "bridge.hello" || (msg.method === "bridge.switch" && connection > 2))
+					queueMicrotask(() => onLine(JSON.stringify({ id: msg.id, ok: { ...welcome, key: `key-${connection}` } })));
+				else if (msg.method === "bridge.switch") onClose();
+				if (connection > 2 && msg.method === "bridge.event" && msg.params.kind === "snapshot") recovered.resolve();
+			},
+			close: onClose,
+		};
+	};
+	const ctx = { ...ctxOf(pi), setTimeout: (fn: () => void) => { retries.push(fn); return 0; } };
+	ctx.sessionManager.getSessionId = () => session;
+	ctx.sessionManager.getSessionFile = () => `/s/${session}.jsonl`;
+	const b = bridge(pi, { env: { CATALY_LAUNCH: "token" }, connect, uid: () => 1 });
+	await pi.emit("session_start", {}, ctx);
+	session = "continued";
+	await pi.emit("session_switch", { reason: "new" }, ctx);
+	expect(retries.length).toBe(1);
+	retries.length = 0;
+	await b.connect(); // The scheduled retry, awaited to its end.
+	expect([connections, b.connecting, retries.length]).toEqual([2, false, 1]);
+	retries.shift()?.();
+	await recovered.promise;
+	expect([connections, b.role, b.key]).toEqual([3, "lead", "key-3"]);
+});
+
 test("events are buffered while disconnected, oldest dropped first", () => {
 	const pi = fakePi();
 	const b = bridge(pi, { env: {}, connect: fakeHub("lead", [], { n: 0 }), uid: () => 1 });

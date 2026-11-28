@@ -251,12 +251,12 @@ export class Bridge {
 		const change = this.switchTo;
 		if (change && continuing(change.reason)) {
 			answer = await this.request("bridge.switch", change, TOOL_MS);
-			if (this.switchTo !== change) return;
-			if (!answer) return this.wire?.close();
+			if (this.switchTo !== change) return void (this.connecting = false);
+			if (!answer) return void (this.wire?.close(), (this.connecting = false), this.retry());
 			this.switchTo = undefined;
 		}
 		this.apply(answer);
-		if (this.role === "none") return;
+		if (this.role === "none") return void (this.connecting = false);
 		owners.set(String(this.ctx.agent?.id), this.parent || this.session);
 		if (!this.wired) this.wire_up();
 		else this.resend();
