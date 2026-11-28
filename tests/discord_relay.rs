@@ -3367,6 +3367,58 @@ fn without_gateway_buttons_an_approval_is_denied_before_posting() {
     assert_eq!(fake.creates().len(), 1, "no approval card was posted");
 }
 
+/// Remote approvals end to end (plan §5 item 2): the card replies to the lead's request, the owner's
+/// press reaches OMP exactly once, and a second press on the closed card is refused.
+#[test]
+fn a_remote_approval_press_reaches_omp_once() {
+    let fake = FakeDiscord::start();
+    let mut hub = relay_hub(&fake, &["approve"], "remote_approvals = true\n");
+    hub.start();
+    ready(&hub);
+    let request = "800000000000000433";
+    fake.say(FakeDiscord::message(
+        CH,
+        800_000_000_000_000_433,
+        OWNER,
+        "please APPROVE this",
+    ));
+    let card = question(&fake);
+    let posted = fake
+        .creates()
+        .into_iter()
+        .find(|c| {
+            c.body["components"]
+                .as_array()
+                .is_some_and(|c| !c.is_empty())
+        })
+        .unwrap();
+    assert_eq!(posted.path, format!("/channels/{CH}/messages"));
+    assert_eq!(reference(&posted).as_deref(), Some(request));
+    let id = card["id"].as_str().unwrap().to_string();
+    fake.press(OWNER, CH, &id, &button(&card, 0));
+    // The press answers the dialog; the turn it held then ends and its answer replies to the request.
+    fake.wait(WAIT, |f| {
+        f.creates().into_iter().find(|c| {
+            reference(c).as_deref() == Some(request) && c.body["content"] == "picked cancelled"
+        })
+    });
+    let responses = || {
+        std::fs::read_to_string(hub.root.join("bin/omp-data/responses"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let approved =
+        json!({ "type": "extension_ui_response", "id": "approval-1", "value": "Approve Once" });
+    assert_eq!(responses(), vec![approved.clone()]);
+    fake.press(OWNER, CH, &id, &button(&card, 0));
+    let late = fake.wait(WAIT, |f| f.calls("POST", "/callback").into_iter().nth(1));
+    assert_eq!(late.body["type"], 4, "a second press is refused");
+    assert_eq!(responses(), vec![approved], "OMP got the approval once");
+    assert!(hub.stop().success());
+}
+
 /// A press on a question near Discord's size limit (1000 characters, four options of 200): the
 /// lead's event still names the whole chosen option, and the closed message still says which
 /// option the owner chose, its question cut short to make room.
