@@ -22,6 +22,8 @@ use crate::sys::now_ms;
 const TURN_END_WAIT: Duration = Duration::from_secs(15);
 /// How soon a tern hold asks again after OMP refused the pause "busy".
 const PAUSE_RETRY: Duration = Duration::from_millis(200);
+/// How often a lane's unconfirmed batch is checked against its session file.
+const CONFIRM_BEAT: Duration = Duration::from_secs(5);
 
 /// Goal states that count as stopped for a hold (LANE req. 44).
 const STOPPED: [GoalStatus; 4] = [
@@ -725,12 +727,7 @@ impl<R: Runtime> Lanes<R> {
             return "no thread".into();
         };
         let _one = self.closing.lock().await;
-        let others = self.env.store.read(|r| r.lanes(true)).await.map(|rows| {
-            rows.iter()
-                .filter(|r| r.thread.as_deref() == Some(thread.as_str()) && r.key != rec.key)
-                .count()
-        });
-        match others {
+        match self.others_open(rec, &thread).await {
             Ok(0) => match self
                 .env
                 .threads
@@ -749,6 +746,21 @@ impl<R: Runtime> Lanes<R> {
         }
     }
 
+    /// How many lanes other than `rec` are open on `thread` (closed lanes of any outcome do not
+    /// count). Callers hold `closing` while they act on the answer (LANE req. 42).
+    pub(super) async fn others_open(&self, rec: &Record, thread: &str) -> Result<usize, String> {
+        self.env
+            .store
+            .read(|r| r.lanes(true))
+            .await
+            .map(|rows| {
+                rows.iter()
+                    .filter(|r| r.thread.as_deref() == Some(thread) && r.key != rec.key)
+                    .count()
+            })
+            .map_err(|e| e.to_string())
+    }
+
     /// Whether OMP shows the session's lease free, on the lane's machine; `None` when unknown.
     pub(super) async fn lease_free(&self, worker: Option<&str>, id: &str) -> Option<bool> {
         if let Some(worker) = worker {
@@ -764,11 +776,34 @@ impl<R: Runtime> Lanes<R> {
     }
 
     /// Follows one lane session: lost on an exit not asked for (LANE req. 67), the held-lane turn
-    /// notice once per active stretch (LANE req. 47), inbox flushes at turn end, oversight wakes.
+    /// notice once per active stretch (LANE req. 47), inbox flushes at turn end and on a beat while
+    /// a written batch is unconfirmed, oversight wakes.
     pub(super) async fn watch(self: Arc<Self>, key: String, session: Arc<R::Session>) {
         let mut events = session.subscribe();
+        // A batch behind a busy turn waits past its turn end (PATCH-01 rule 10) with no event to
+        // come; the beat finds its entry, or its doubt, in time. It runs only while a batch is
+        // unconfirmed: a beat that finds none stops, and the session's next event arms it again
+        // (the first beat also covers a batch written before this watch began).
+        let mut beat = std::pin::pin!(tokio::time::sleep(CONFIRM_BEAT));
+        let mut armed = true;
         loop {
-            let event = match events.recv().await {
+            let got = tokio::select! {
+                got = events.recv() => got,
+                () = &mut beat, if armed => {
+                    armed = self.mailbox(&key).unconfirmed().await;
+                    if armed {
+                        self.flush_inbox(&key, &session, false).await;
+                        beat.as_mut().reset(tokio::time::Instant::now() + CONFIRM_BEAT);
+                    }
+                    continue;
+                }
+            };
+            if !armed {
+                armed = true;
+                beat.as_mut()
+                    .reset(tokio::time::Instant::now() + CONFIRM_BEAT);
+            }
+            let event = match got {
                 Ok((_, e)) => e,
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => return,

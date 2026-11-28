@@ -10,7 +10,7 @@ use super::Reads;
 
 /// Reminders per owed reply, shared by the 60 s wake and the stop gate (DESIGN 12.2 C8).
 pub(crate) const REMINDERS_MAX: i64 = 3;
-/// A note longer than this ends the log's notes (EVR req. 44 caps each at 1000).
+/// Maximum UTF-8 bytes of accepted notes, including separators (EVR req. 44).
 const NOTES_MAX: usize = 16 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -54,6 +54,7 @@ pub(crate) struct OtherRow {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct OwedOpen {
+    pub(crate) relay: String,
     pub(crate) room: String,
     pub(crate) message: String,
     pub(crate) admitted_ms: i64,
@@ -109,6 +110,13 @@ pub(crate) enum LeadWrite {
     },
     StreamSave {
         name: String,
+        spec: String,
+    },
+    /// A kept job's progress (restarts used, ended), written only to the row of the same start
+    /// (`run`): a job stopped meanwhile stays removed, one started again under its name is kept.
+    StreamProgress {
+        name: String,
+        run: String,
         spec: String,
     },
     StreamRemove {
@@ -189,7 +197,7 @@ pub(crate) fn write(tx: &Transaction<'_>, w: &LeadWrite, now: i64) -> rusqlite::
             )?,
             NOT_OPEN,
         ),
-        LeadWrite::RequestNote { id, text } => changed_or(note(tx, *id, text, now)?, NOT_OPEN),
+        LeadWrite::RequestNote { id, text } => note(tx, *id, text, now)?,
         LeadWrite::RequestClose { id, result } => changed_or(
             tx.execute(
                 "UPDATE requests SET result = ?2, closed_ms = ?3, updated_ms = ?3 \
@@ -226,6 +234,11 @@ pub(crate) fn write(tx: &Transaction<'_>, w: &LeadWrite, now: i64) -> rusqlite::
             "INSERT INTO stream_jobs (name, spec, created_ms) VALUES (?1, ?2, ?3) \
              ON CONFLICT (name) DO UPDATE SET spec = excluded.spec",
             params![name, spec, now],
+        )?),
+        LeadWrite::StreamProgress { name, run, spec } => LeadDone::Count(tx.execute(
+            "UPDATE stream_jobs SET spec = ?2 \
+             WHERE name = ?1 AND IFNULL(json_extract(spec, '$.run'), '') = ?3",
+            params![name, spec, run],
         )?),
         LeadWrite::StreamRemove { name } => {
             LeadDone::Count(tx.execute("DELETE FROM stream_jobs WHERE name = ?1", [name])?)
@@ -298,6 +311,7 @@ fn question_settle(
                 params![id, state, outcome, now],
             )?;
             if let Some(item) = request {
+                // A full or closed request log must not prevent settling its question.
                 note(tx, item, &format!("question {id} {state}: {outcome}"), now)?;
             }
             LeadDone::Done
@@ -305,12 +319,29 @@ fn question_settle(
     })
 }
 
-fn note(tx: &Transaction<'_>, id: i64, text: &str, now: i64) -> rusqlite::Result<usize> {
-    tx.execute(
-        "UPDATE requests SET notes = substr(CASE WHEN notes = '' THEN ?2 ELSE notes || char(10) || ?2 END, \
-         1, ?4), updated_ms = ?3 WHERE id = ?1 AND closed_ms IS NULL",
+fn note(tx: &Transaction<'_>, id: i64, text: &str, now: i64) -> rusqlite::Result<LeadDone> {
+    let n = tx.execute(
+        "UPDATE requests SET notes = CASE WHEN notes = '' THEN ?2 ELSE notes || char(10) || ?2 END, \
+         updated_ms = ?3 WHERE id = ?1 AND closed_ms IS NULL \
+         AND length(CAST(notes AS BLOB)) + length(CAST(?2 AS BLOB)) + (notes <> '') <= ?4",
         params![id, text, now, i64::try_from(NOTES_MAX).unwrap_or(i64::MAX)],
-    )
+    )?;
+    if n != 0 {
+        return Ok(LeadDone::Done);
+    }
+    let open: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM requests WHERE id = ?1 AND closed_ms IS NULL)",
+        [id],
+        |r| r.get(0),
+    )?;
+    Ok(LeadDone::Refused(
+        if open {
+            "request notes would exceed the 16 KiB limit; note not added"
+        } else {
+            NOT_OPEN
+        }
+        .into(),
+    ))
 }
 
 const REQUEST_COLUMNS: &str =
@@ -355,27 +386,28 @@ fn question_of(r: &Row<'_>) -> rusqlite::Result<QuestionRow> {
 }
 
 impl Reads {
-    /// Request-log items, newest first: open ones only, or the latest 200.
+    /// All open request-log items, newest first; including closed entries returns the latest 200.
     pub(crate) fn requests(&self, open_only: bool) -> rusqlite::Result<Vec<RequestRow>> {
-        let filter = if open_only {
-            "WHERE closed_ms IS NULL"
+        let (filter, limit) = if open_only {
+            ("WHERE closed_ms IS NULL", "")
         } else {
-            ""
+            ("", " LIMIT 200")
         };
         let sql =
-            format!("SELECT {REQUEST_COLUMNS} FROM requests {filter} ORDER BY id DESC LIMIT 200");
+            format!("SELECT {REQUEST_COLUMNS} FROM requests {filter} ORDER BY id DESC{limit}");
         let mut stmt = self.0.prepare(&sql)?;
         stmt.query_map([], request_of)?.collect()
     }
 
+    /// All open questions, newest first; including settled entries returns the latest 200.
     pub(crate) fn questions(&self, open_only: bool) -> rusqlite::Result<Vec<QuestionRow>> {
-        let filter = if open_only {
-            "WHERE state = 'open'"
+        let (filter, limit) = if open_only {
+            ("WHERE state = 'open'", "")
         } else {
-            ""
+            ("", " LIMIT 200")
         };
         let sql = format!(
-            "SELECT {QUESTION_COLUMNS} FROM questions {filter} ORDER BY created_ms DESC LIMIT 200"
+            "SELECT {QUESTION_COLUMNS} FROM questions {filter} ORDER BY created_ms DESC{limit}"
         );
         let mut stmt = self.0.prepare(&sql)?;
         stmt.query_map([], question_of)?.collect()
@@ -478,22 +510,23 @@ impl Reads {
             .optional()
     }
 
-    /// Owed replies still open, admitted since `since_ms`, oldest first.
-    pub(crate) fn owed_open(&self, relay: &str, since_ms: i64) -> rusqlite::Result<Vec<OwedOpen>> {
+    /// Owed replies still open on every relay, admitted since `since_ms`, oldest first.
+    pub(crate) fn owed_open(&self, since_ms: i64) -> rusqlite::Result<Vec<OwedOpen>> {
         let mut stmt = self.0.prepare(
-            "SELECT o.room, o.message, o.admitted_ms, o.text, o.reminders FROM owed_replies o WHERE o.relay = ?1 \
-             AND o.settled_ms IS NULL AND o.admitted_ms >= ?2 AND EXISTS (SELECT 1 FROM handoffs h \
+            "SELECT o.relay, o.room, o.message, o.admitted_ms, o.text, o.reminders FROM owed_replies o \
+             WHERE o.settled_ms IS NULL AND o.admitted_ms >= ?1 AND EXISTS (SELECT 1 FROM handoffs h \
              WHERE h.relay = o.relay AND h.room = o.room AND h.message = o.message \
              AND h.state IN ('handed', 'delivered') AND h.answer = 'waiting') \
              ORDER BY o.admitted_ms LIMIT 200",
         )?;
-        stmt.query_map(params![relay, since_ms], |r| {
+        stmt.query_map(params![since_ms], |r| {
             Ok(OwedOpen {
-                room: r.get(0)?,
-                message: r.get(1)?,
-                admitted_ms: r.get(2)?,
-                text: r.get(3)?,
-                reminders: r.get(4)?,
+                relay: r.get(0)?,
+                room: r.get(1)?,
+                message: r.get(2)?,
+                admitted_ms: r.get(3)?,
+                text: r.get(4)?,
+                reminders: r.get(5)?,
             })
         })?
         .collect()
@@ -504,6 +537,175 @@ impl Reads {
 mod tests {
     use super::*;
     use crate::store::tests::open_temp;
+
+    #[tokio::test]
+    async fn request_notes_refuse_overflow_without_losing_history() {
+        let (store, _h, _dir) = open_temp("request-notes-cap");
+        for (i, text) in ["x".repeat(1000), "é".repeat(500), "x\0".repeat(500)]
+            .into_iter()
+            .enumerate()
+        {
+            let LeadDone::Id(id) = store
+                .lead(LeadWrite::RequestAdd {
+                    title: "keep every accepted note".into(),
+                    source: format!("test:{i}"),
+                    thread: None,
+                })
+                .await
+                .unwrap()
+            else {
+                panic!("no id")
+            };
+            let mut kept = String::new();
+            for _ in 0..16 {
+                assert_eq!(
+                    store
+                        .lead(LeadWrite::RequestNote {
+                            id,
+                            text: text.clone(),
+                        })
+                        .await
+                        .unwrap(),
+                    LeadDone::Done
+                );
+                if !kept.is_empty() {
+                    kept.push('\n');
+                }
+                kept.push_str(&text);
+            }
+            let remaining = NOTES_MAX - kept.len() - 1;
+            for text in ["z".repeat(remaining + 1), "late".into()] {
+                let LeadDone::Refused(why) = store
+                    .lead(LeadWrite::RequestNote { id, text })
+                    .await
+                    .unwrap()
+                else {
+                    panic!("a note exceeding the cap was accepted")
+                };
+                assert!(why.contains("16 KiB") && why.contains("note not added"));
+                let rows = store.read(|r| r.requests(true)).await.unwrap();
+                assert_eq!(rows.iter().find(|r| r.id == id).unwrap().notes, kept);
+                if kept.len() < NOTES_MAX {
+                    let last = "z".repeat(remaining);
+                    assert_eq!(
+                        store
+                            .lead(LeadWrite::RequestNote {
+                                id,
+                                text: last.clone(),
+                            })
+                            .await
+                            .unwrap(),
+                        LeadDone::Done
+                    );
+                    kept.push('\n');
+                    kept.push_str(&last);
+                    assert_eq!(kept.len(), NOTES_MAX);
+                }
+            }
+            assert_eq!(
+                store
+                    .lead(LeadWrite::RequestClose {
+                        id,
+                        result: "done".into(),
+                    })
+                    .await
+                    .unwrap(),
+                LeadDone::Done
+            );
+            assert_eq!(
+                store
+                    .lead(LeadWrite::RequestNote {
+                        id,
+                        text: "late".into(),
+                    })
+                    .await
+                    .unwrap(),
+                LeadDone::Refused(NOT_OPEN.into())
+            );
+        }
+        assert_eq!(
+            store
+                .lead(LeadWrite::RequestNote {
+                    id: -1,
+                    text: "missing".into(),
+                })
+                .await
+                .unwrap(),
+            LeadDone::Refused(NOT_OPEN.into())
+        );
+    }
+
+    #[tokio::test]
+    async fn question_settlement_survives_full_request_notes() {
+        let (store, _h, _dir) = open_temp("question-notes-cap");
+        let LeadDone::Id(id) = store
+            .lead(LeadWrite::RequestAdd {
+                title: "keep the question answer".into(),
+                source: "test:question".into(),
+                thread: None,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("no id")
+        };
+        let mut kept = String::new();
+        while kept.len() < NOTES_MAX {
+            let separator = usize::from(!kept.is_empty());
+            let text = "x".repeat((NOTES_MAX - kept.len() - separator).min(1000));
+            assert_eq!(
+                store
+                    .lead(LeadWrite::RequestNote {
+                        id,
+                        text: text.clone(),
+                    })
+                    .await
+                    .unwrap(),
+                LeadDone::Done
+            );
+            if separator != 0 {
+                kept.push('\n');
+            }
+            kept.push_str(&text);
+        }
+        assert_eq!(
+            store
+                .lead(LeadWrite::QuestionAsk(Box::new(QuestionRow {
+                    id: "full-notes".into(),
+                    text: "Which?".into(),
+                    source: "test:question".into(),
+                    thread: None,
+                    options: vec!["a".into(), "b".into()],
+                    recommended: Some(1),
+                    lead_may: false,
+                    request: Some(id),
+                    room: None,
+                    message: None,
+                    state: "open".into(),
+                    outcome: None,
+                    created_ms: 0,
+                })))
+                .await
+                .unwrap(),
+            LeadDone::Done
+        );
+        assert_eq!(
+            store
+                .lead(LeadWrite::QuestionSettle {
+                    id: "full-notes".into(),
+                    state: "answered".into(),
+                    outcome: "owner chose b".into(),
+                })
+                .await
+                .unwrap(),
+            LeadDone::Done
+        );
+        let rows = store.read(|r| r.requests(true)).await.unwrap();
+        assert_eq!(rows[0].notes, kept);
+        let questions = store.read(|r| r.questions(false)).await.unwrap();
+        assert_eq!(questions[0].state, "answered");
+        assert_eq!(questions[0].outcome.as_deref(), Some("owner chose b"));
+    }
 
     #[tokio::test]
     async fn request_log_and_question_ledger() {

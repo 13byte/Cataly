@@ -35,7 +35,7 @@ The specs use neutral words. Cataly uses the words below, and only these, in cod
 | Inbox | The per-target queue of deliveries (one for the lead, one per lane key). | mailbox |
 | Receipt | The durable record that an outside effect happened (admission, post, thread, push). | receipt |
 | In doubt | An effect that may or may not have happened. Never repeated automatically except where 9.3 says. | in doubt, uncertain |
-| Fence | A session or room the hub refuses to send into until someone acts (model mismatch, in-doubt hand-off, misdelivery, repeated spend offers). | held, hold (of a session or conversation) |
+| Fence | A session or room the hub refuses to send into until someone acts (model mismatch, failed hand-off, misdelivery, repeated spend offers). | held, hold (of a session or conversation) |
 | Pause / resume | Stop and continue a lane's work while keeping its process. | hold / continue |
 | Park / abandon | Close a lane's process but keep files, with "may come back" or "given up" as outcome. | park / abandon |
 | Claim / objection | A lane says it is done; the lead may object within the window. | completion claim, objection |
@@ -486,10 +486,17 @@ relay destinations, or kept locally. Messenger posts never mention anyone and pa
   Request `{v, id, method, params}`; reply `{v, id, ok}` or `{v, id, err: {code, message}}`. Streams
   (`events.follow`, `session.follow`) send `{v, id, item}` lines until cancelled. A request runs to completion
   even if its caller disconnects; every mutating method takes an optional caller request ID for dedupe.
+  `events.since` pages fit the line limit with room for the reply envelope. Without `after` or
+  `since_ms`, they keep the newest selected events; with either cursor, they keep an oldest-first
+  prefix. Byte-limited replies include `more`, an `after` cursor for reading omitted events. In
+  latest mode it replays the selected range from its old end, possibly repeating newer events
+  already shown. The CLI prints this hint on stderr, leaving JSON event lines unchanged.
 - **Bridge link.** Same socket: `hello` (protocol version, OMP version, launch token, session ID and file, PID,
   cwd, agent kind, run mode) → role answer with guidance text, tools to show, model pin, shell-rules flag. Then
   events with per-connection sequence numbers, heartbeats every 15 s (45 s = closed), bounded buffering on the
-  bridge side (1,000 events or 1 MiB), snapshot on reconnect (EXT requirements 3-16).
+  bridge side (1,000 events or 1 MiB), snapshot on reconnect (EXT requirements 3-16). An unanswered first hello
+  retries with the same session and private random hello ID; the launch token stays bound to that identity until
+  a subsequent bridge request acknowledges the welcome, without extending the token's original lifetime.
 - **Versioning.** `v` is the control protocol major (starts at 1). Fields are only added within a major;
   unknown fields are ignored; unknown methods answer `unknown_method`. The bridge carries its own extension
   protocol version; a mismatch gets role `none` and an owner notice. The CLI and hub come from one binary, so
@@ -544,7 +551,9 @@ not establish a hard no-spend guarantee:
   `--max-cost` (WS-18); it is a session backstop, not a provider billing firewall.
 - Quota exhausted for good (a turn ends with a usage-limit error in `prompt_result`, meaning the chain is
   exhausted or absent) marks the session quota-blocked: no nudges, reminders or deliveries other than owner
-  requests; the lead is told once (OPC-58, OPC-64).
+  requests; the lead is told once (OPC-58, OPC-64). A completed turn ends the block. The lead's block
+  is kept in `meta` (`lead_quota_blocked`), so its next session after a sleep, a restart or a hub
+  restart starts blocked too.
 - Guidance text for the lead and lanes says: never redeem a reset, buy credits, enable overage or switch
   account, provider or model yourself; OMP's configured fallback may change the model for you; when it is
   exhausted, stop, save progress and report. This replaces the stricter "no switching" wording in LANE req. 13
@@ -576,15 +585,31 @@ path, including remote workers and shared MCP/LSP brokers. This credential isola
 - Hub notices in doubt are never resent; the lead is told once and may confirm or release (COORD-13).
   Lead-to-lane messages in doubt fence the lane's inbox until the lead releases it (EVR req. 62).
 - A message found in another session's file is "misdelivered": never resent, owner told once.
+- A delivery into a busy session (in a turn or a dialog) is not in doubt while it works: OMP writes a
+  follow-up's entry only when the running tool call is over. The 30 s for its entry run once the session is
+  idle, from the end of the turn it waited behind; a session busy for 6 h without it ends it in doubt
+  (PATCH-01 rule 10). The lead and each lane check an unconfirmed batch every 5 s; a lane only while one is
+  unconfirmed, re-armed by its session's next event. Each inbox takes one flush or delivery at a time, so two
+  never write the same rows; a lane's inbox lock is taken after its turn lock, never before.
+- An owner message a relay handed to the lead or a lane that ends in doubt never holds its room: it is never
+  handed again, its queue item is finished, nothing is posted in the room, and the room's next messages go on.
+  A lane batch in doubt still fences the lane as above. For the lead, and for a lane batch made only of relayed
+  owner messages, the lead hears of it from a notice stored before the queue item goes, under the batch's
+  once-only identity, so it is made once (the lead inbox's own in-doubt notice, or the lanes' notice of the
+  relayed messages). A lane batch that also carries other messages is told by the lanes' usual alert instead,
+  raised with the fence before the queue item goes, without that identity, so it may come more than once. A
+  failed hand-off still holds its room for the owner. Rooms an earlier version held for a hand-off in doubt lose
+  that hold when the hub starts; their messages are settled as above.
 - **Early wake (decision 15).** An owner request from a relay that goes to the lead alone is written before its
   records commit, under a delivery marker derived from its request ID; on Discord, whose Gateway never
   replays a message to a new session, a live message is also handed off while its arrival commits (the
   room's position stays below it until then, so a crash leaves it to the catch-up read). A message not read
   live in this hub run (restart, catch-up, a hand-off made again) is looked up in the current and previous
-  lead transcripts before any send: found means delivered; a transcript that cannot be searched holds the
-  room; with no lead running yet it waits. Written with a record that then fails to commit is in doubt, never
-  resent. Senders that cannot prove a request was not written before (Telegram and Slack redeliver live,
-  `cataly lead send` retries with the same request ID, lane messages, notes) commit first.
+  lead transcripts before any send: found means delivered; a transcript that cannot be searched makes it in
+  doubt (the lead gets its text once in a notice, never as a request); with no lead running yet it waits.
+  Written with a record that then fails to commit is in doubt, never resent. Senders that cannot prove a
+  request was not written before (Telegram and Slack redeliver live, `cataly lead send` retries with the same
+  request ID, lane messages, notes) commit first.
 - Remote approvals (off by default) deny on any doubt: a card that cannot be posted, an unacknowledged press,
   or a run that ended.
 
@@ -603,8 +628,8 @@ path. The values come from the specs; the main ones:
 | Telegram long poll / Slack calls | 25 s wait + 10 s / 15 s |
 | `gh` / git local / git push | 60 s (GitHub reads in done checks 120 s) / 60 s / 300 s |
 | Job commands / event commands | per job (default 30 s, max 1 day) / 30 s, 4 at a time |
-| Bridge: connect / report tool / job tool / shell veto / stop gate | 1 s / 10 s / 5 s / 2 s / 1 s |
-| Session file reads | header 64 KiB (1 MiB for reopen), in-doubt search last 8 MiB and 2 s, file ≤ 64 MiB |
+| Bridge: connect / report tool / job tool (`lane.review`) / shell veto / stop gate | 1 s / 10 s / 5 s (review limit + 4 GitHub reads + 1 min, about 40 min) / 2 s / 1 s |
+| Session file reads | header 64 KiB (1 MiB for reopen); replies start at retained request/search offsets or the last 8 MiB, searching the unread prefix within 2 s; a spent head-search budget holds only unresolved tags; delivery-marker search whole file within 10 s; file ≤ 64 MiB |
 | Release check / install downloads | 15 s, 1 MiB / connect 10 s, 120 s per asset, binary ≤ 128 MiB |
 
 ### 9.5 No panics

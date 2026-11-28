@@ -4,12 +4,13 @@
 //! its live source (Gateway, long poll, Socket Mode) and its start-up checks; one stalled relay never
 //! delays another, since each runs in its own task with its own queue (MSG req. 2).
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
-use tokio::sync::{Notify, broadcast, watch};
+use tokio::sync::{Notify, RwLock, broadcast, watch};
 
 use super::Relay;
 use super::pipeline::{Arrival, Pipeline, Step};
@@ -207,6 +208,8 @@ pub(crate) struct Round<R: Relay, T: Runtime> {
     turn_running: AtomicBool,
     /// A turn ended (no continuation) since the last turn start.
     turn_ended: AtomicBool,
+    /// Rooms awaiting history; None fences every room until the source lists them.
+    recovering: RwLock<Option<HashSet<String>>>,
 }
 
 impl<R: Relay, T: Runtime> Round<R, T> {
@@ -218,7 +221,23 @@ impl<R: Relay, T: Runtime> Round<R, T> {
             wake: Notify::new(),
             turn_running: AtomicBool::new(false),
             turn_ended: AtomicBool::new(false),
+            recovering: RwLock::new(Some(HashSet::new())),
         }
+    }
+
+    /// Changes the rooms whose hand-offs wait for catch-up, without blocking durable arrivals.
+    /// The write lock waits out any drain using an older queue snapshot.
+    pub(crate) async fn recovering(&self, rooms: Option<HashSet<String>>) {
+        *self.recovering.write().await = rooms;
+        self.wake.notify_one();
+    }
+
+    /// Releases one room after its history is durably queued.
+    pub(crate) async fn recovered(&self, room: &str) {
+        if let Some(rooms) = self.recovering.write().await.as_mut() {
+            rooms.remove(room);
+        }
+        self.wake.notify_one();
     }
 
     /// Queues an owner message durably (MSG req. 4): its position moves only after hand-off.
@@ -245,18 +264,25 @@ impl<R: Relay, T: Runtime> Round<R, T> {
     }
 
     /// Runs rounds until `source` ends, the config's `settings` change, or the owner or a shutdown
-    /// stops them.
-    pub(crate) async fn serve<S: PartialEq>(
+    /// stops them. `source` (the poller or socket) runs on a stop signal of its own that is raised,
+    /// and the task joined, before this returns: a restart never leaves the old source running
+    /// beside the next one with the settings it was started with.
+    pub(crate) async fn serve<S: PartialEq, F>(
         self: &Arc<Self>,
-        mut source: tokio::sync::oneshot::Receiver<Stop>,
+        source: impl FnOnce(watch::Receiver<bool>) -> F,
         mut config: watch::Receiver<Arc<Config>>,
         settings: impl Fn(&Config) -> S,
         kick: &Notify,
         mut shutdown: watch::Receiver<bool>,
-    ) -> Stop {
+    ) -> Stop
+    where
+        F: Future<Output = Stop> + Send + 'static,
+    {
+        let (halt, halted) = watch::channel(false);
+        let mut task = tokio::spawn(source(halted));
         let mut events = self.lead.follow();
         let current = settings(&config.borrow());
-        loop {
+        let end = loop {
             self.round().await;
             let tick = if self.busy().await { TICK } else { IDLE_TICK };
             tokio::select! {
@@ -267,15 +293,20 @@ impl<R: Relay, T: Runtime> Round<R, T> {
                     Err(broadcast::error::RecvError::Closed) => events = self.lead.follow(),
                 },
                 () = tokio::time::sleep(tick) => {}
-                end = &mut source => return end.unwrap_or(Stop::Shutdown),
+                end = &mut task => return end.unwrap_or(Stop::Shutdown),
                 _ = config.changed() => {
                     if settings(&config.borrow_and_update()) != current {
-                        return Stop::Again;
+                        break Stop::Again;
                     }
                 }
-                () = kick.notified() => return Stop::Again,
-                _ = shutdown.changed() => return Stop::Shutdown,
+                () = kick.notified() => break Stop::Again,
+                _ = shutdown.changed() => break Stop::Shutdown,
             }
+        };
+        let _ = halt.send(true);
+        match task.await {
+            Ok(failed @ (Stop::Fatal(_) | Stop::Retry(_))) if matches!(end, Stop::Again) => failed,
+            _ => end,
         }
     }
 
@@ -311,13 +342,26 @@ impl<R: Relay, T: Runtime> Round<R, T> {
 
     async fn round(self: &Arc<Self>) {
         let me = Arc::clone(self);
+        // Keep the fence through the queue snapshot and its drain: releasing a room must
+        // trigger a fresh snapshot, which includes the older messages just found by catch-up.
+        let recovering = self.recovering.read().await;
         let drained = self
             .pipeline
-            .drain(move |row| {
+            .drain(|row| {
                 let me = Arc::clone(&me);
-                async move { me.handle(&row).await }
+                let blocked = recovering
+                    .as_ref()
+                    .is_none_or(|rooms| rooms.contains(&row.room));
+                async move {
+                    if blocked {
+                        Ok(Step::Deferred)
+                    } else {
+                        me.handle(&row).await
+                    }
+                }
             })
             .await;
+        drop(recovering);
         if let Err(e) = drained {
             log::warn(
                 "relay queue not drained",

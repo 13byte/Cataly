@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use support::TestHub;
-use support::discord::{BOT, FakeDiscord, Gw};
+use support::discord::{BOT, FakeDiscord, GUILD, Gw};
 
 const OWNER: &str = "400000000000000001";
 const OTHER: &str = "400000000000000002";
@@ -61,7 +61,9 @@ fn ready(hub: &TestHub) {
 
 /// The lead's start recap (EVR req. 48), which its bridge's hello queued as a quiet note, goes out
 /// with an owner note from the command line, so the next owner message is alone in its wake: the
-/// early wake of decision 15 takes only a batch that carries nothing else.
+/// early wake of decision 15 takes only a batch that carries nothing else, into a lead that shows
+/// idle or working. The note's delivery is confirmed once its entry is in the transcript, before
+/// the readback after its turn shows the lead idle again, so that is waited for too.
 fn recap_delivered(hub: &TestHub) {
     hub.until(WAIT, || {
         (hub.json(&["lead", "status", "--json"])["notes"] == 1).then_some(())
@@ -74,7 +76,11 @@ fn recap_delivered(hub: &TestHub) {
     });
     hub.until(WAIT, || {
         let v = hub.json(&["lead", "status", "--json"]);
-        (v["notes"] == 0 && v["sent"] == 0 && v["in_doubt"] == 0).then_some(())
+        (v["notes"] == 0
+            && v["sent"] == 0
+            && v["in_doubt"] == 0
+            && v["session"]["status"] == "idle")
+            .then_some(())
     });
 }
 
@@ -255,6 +261,188 @@ fn busy_lead_answers_in_order() {
     assert_eq!(asked.len(), 2, "{asked:?}");
     assert!(asked[0].contains("> first") && asked[1].contains("> second"));
     assert!(hub.stop().success());
+}
+
+/// Discord hand-offs in the hub's store.
+fn handoffs(hub: &TestHub) -> i64 {
+    let db = rusqlite::Connection::open_with_flags(
+        hub.state().join("cataly.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    db.query_row(
+        "SELECT COUNT(*) FROM handoffs WHERE relay = 'discord'",
+        [],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+/// Moves both Discord hand-offs 31 minutes back, past the 30 min owed window, while the hub runs.
+fn age_handoffs(hub: &TestHub) {
+    let db = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
+    db.busy_timeout(Duration::from_secs(10)).unwrap();
+    // The hub's writer does not wait for the lock: hold it as briefly as possible.
+    db.execute_batch("PRAGMA synchronous=OFF").unwrap();
+    let aged = db
+        .execute(
+            "UPDATE handoffs SET created_ms = created_ms - 31 * 60 * 1000 WHERE relay = 'discord'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(aged, 2);
+}
+
+/// A request whose turn outlasts the 30 min owed window, and a request queued behind that turn,
+/// keep waiting while the lead works; each answer is posted once its turn ends (DISC-OUT req.
+/// 21-22). The hand-offs are aged in the store rather than waited out.
+#[test]
+fn answers_wait_for_a_turn_longer_than_the_owed_window() {
+    let fake = FakeDiscord::start();
+    let mut hub = relay_hub(&fake, &[], "");
+    hub.fixture("omp", "hold", Some("the long job"));
+    hub.fixture("omp", "hold-busy", Some(""));
+    hub.start();
+    ready(&hub);
+    let (long, queued) = ("800000000000000021", "800000000000000022");
+    fake.say(FakeDiscord::message(
+        CH,
+        800_000_000_000_000_021,
+        OWNER,
+        "the long job",
+    ));
+    // Its turn runs: the request is in the transcript with no answer yet (Pending).
+    let tag = format!("[discord {CH}/{long}]");
+    hub.until(WAIT, || {
+        requests(&hub)
+            .iter()
+            .any(|r| r.contains(&tag))
+            .then_some(())
+    });
+    fake.say(FakeDiscord::message(
+        CH,
+        800_000_000_000_000_022,
+        OWNER,
+        "then this",
+    ));
+    // Handed to the lead, it waits behind the turn, not in the transcript yet (NotFound).
+    hub.until(WAIT, || (handoffs(&hub) == 2).then_some(()));
+    assert_eq!(requests(&hub).len(), 1);
+    age_handoffs(&hub);
+    // Typing renews every 8 s while a request waits and the turn runs: the second renewal comes
+    // from a round that began after the hand-offs aged.
+    let typing = format!("/channels/{CH}/typing");
+    let typed = fake.calls("POST", &typing).len();
+    fake.wait(WAIT, |f| {
+        (f.calls("POST", &typing).len() >= typed + 2).then_some(())
+    });
+    assert_eq!(answer_state(&hub, long), "waiting");
+    assert_eq!(answer_state(&hub, queued), "waiting");
+    assert_eq!(requests(&hub).len(), 1);
+    hub.fixture("omp", "release", Some(""));
+    let creates = fake.wait_creates(2, WAIT);
+    assert_eq!(reference(&creates[0]).as_deref(), Some(long));
+    assert_eq!(reference(&creates[1]).as_deref(), Some(queued));
+    hub.until(WAIT, || {
+        (answer_state(&hub, long) == "posted" && answer_state(&hub, queued) == "posted")
+            .then_some(())
+    });
+    assert!(hub.stop().success());
+}
+
+/// An intake rebuild must recover recent lead work even when its first snapshot is idle, but
+/// must not give an old, untouched transcript a fresh window just because intake restarted.
+#[test]
+fn intake_restart_recovers_only_recent_lead_work() {
+    for recent in [true, false] {
+        let fake = FakeDiscord::start();
+        let mut hub = relay_hub(&fake, &[], "");
+        hub.start();
+        ready(&hub);
+        assert!(hub.stop().success());
+        // Install the aging rule with the hub stopped: only its own writer changes the hand-off.
+        // The release that restarts intake ages it after the original pipeline observed work.
+        {
+            let db = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
+            db.execute_batch(
+                "CREATE TRIGGER age_restarted_request AFTER UPDATE OF held ON positions
+                 WHEN NEW.relay = 'discord' AND NEW.held IS NULL
+                 BEGIN
+                   UPDATE handoffs SET created_ms = created_ms - 31 * 60 * 1000
+                   WHERE relay = NEW.relay AND room = NEW.room
+                     AND message = '800000000000000023' AND state = 'delivered';
+                 END;",
+            )
+            .unwrap();
+        }
+        hub.fixture("omp", "hold", Some("the interrupted wait"));
+        hub.fixture("omp", "hold-busy", Some(""));
+        hub.start();
+        ready(&hub);
+        hub.fixture("omp", "answer.json", Some(r#""the late answer""#));
+        fake.say(FakeDiscord::message(
+            CH,
+            800_000_000_000_000_023,
+            OWNER,
+            "the interrupted wait",
+        ));
+        hub.until(WAIT, || {
+            (handoffs(&hub) == 1 && queued(&hub, 800_000_000_000_000_023) == 0).then_some(())
+        });
+        // A renewal after confirmation proves an answer round observed the busy lead.
+        let typing = format!("/channels/{CH}/typing");
+        let typed = fake.calls("POST", &typing).len();
+        fake.wait(WAIT, |f| {
+            (f.calls("POST", &typing).len() > typed).then_some(())
+        });
+        let source = "800000000000000023";
+        assert_eq!(answer_state(&hub, source), "waiting");
+        // The fake clears streaming and emits session_settled to trigger an idle readback, but
+        // keeps the final answer held. With no turn running, the lead's last work is the session
+        // file's last write, which the restarted intake reads too.
+        hub.fixture("omp", "hold-idle", Some(""));
+        hub.until(WAIT, || {
+            (hub.json(&["lead", "status", "--json"])["session"]["status"] == "idle").then_some(())
+        });
+        let file = session_file(&hub);
+        let age = Duration::from_secs(if recent { 60 } else { 31 * 60 });
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(std::time::SystemTime::now() - age))
+            .unwrap();
+        let connections = fake.connections().len();
+        assert!(hub.cli(&["discord", "release", CH]).status.success());
+        fake.wait_connections(connections + 1, WAIT);
+        ready(&hub);
+        if recent {
+            // Allow two 3 s handling ticks after the rebuild before making the answer available.
+            std::thread::sleep(support::patience(Duration::from_secs(6)));
+            assert_eq!(answer_state(&hub, source), "waiting");
+        } else {
+            hub.until(WAIT, || {
+                (answer_state(&hub, source) == "abandoned").then_some(())
+            });
+        }
+        hub.fixture("omp", "release", Some(""));
+        if recent {
+            let creates = fake.wait_creates(1, WAIT);
+            assert_eq!(reference(&creates[0]).as_deref(), Some(source));
+            hub.until(WAIT, || {
+                (answer_state(&hub, source) == "posted").then_some(())
+            });
+        }
+        // End the held turn before stopping the hub, including the expired-answer case.
+        hub.until(WAIT, || {
+            (std::fs::read_to_string(&file)
+                .unwrap()
+                .contains("the late answer")
+                && hub.json(&["lead", "status", "--json"])["session"]["status"] == "idle")
+                .then_some(())
+        });
+        assert!(hub.stop().success());
+    }
 }
 
 /// Sends an owner message from which the owner has already started a thread (the thread takes the
@@ -815,14 +1003,9 @@ fn a_lane_thread_keeps_the_leads_answer_in_the_channel() {
     );
     // The owner follows up in the thread: the lane takes it, the lead does not. A thread that
     // appears while the hub runs is read from the hub's start on, so the message is made now.
-    let since_epoch = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis();
-    let now = u64::try_from(since_epoch).unwrap() - 1_420_070_400_000;
     fake.say(FakeDiscord::message(
         source,
-        (now << 22) + 1,
+        now_id(),
         OWNER,
         "follow-up for the lane",
     ));
@@ -835,6 +1018,198 @@ fn a_lane_thread_keeps_the_leads_answer_in_the_channel() {
             .then_some(())
     });
     assert_eq!(requests(&hub).len(), 1, "the lead got only the request");
+    assert!(hub.stop().success());
+}
+
+/// A Discord message ID made now.
+fn now_id() -> u64 {
+    let since_epoch = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
+    let now = u64::try_from(since_epoch).unwrap() - 1_420_070_400_000;
+    (now << 22) + 1
+}
+
+/// A request handed to a lane is the lane's: the lead's answer reading leaves it as it is however
+/// old it gets (retention prunes it), while the lead's own request in a turn longer than the 30 min
+/// owed window still waits and is answered.
+#[test]
+fn a_lane_hand_off_is_left_to_the_lane_while_the_lead_works() {
+    let fake = FakeDiscord::start();
+    let mut hub = relay_hub(&fake, &[], "");
+    let work = hub.root.join("work");
+    let config = std::fs::read_to_string(hub.config_path()).unwrap();
+    hub.write_config(&format!(
+        "{config}[lanes]\nmodel = \"fake/primary\"\ncwd = \"{}\"\n",
+        work.display()
+    ));
+    hub.fixture("omp", "hold", Some("the long job"));
+    hub.fixture("omp", "hold-busy", Some(""));
+    hub.start();
+    ready(&hub);
+    let thread = "800000000000000191";
+    fake.put(FakeDiscord::message(
+        CH,
+        800_000_000_000_000_191,
+        OWNER,
+        "start the work",
+    ));
+    fake.start_thread(CH, thread, support::discord::BOT);
+    let params = json!({
+        "key": "w-1",
+        "title": "Work w-1",
+        "brief": "Do the work.",
+        "checks": [{ "kind": "command", "argv": ["true"] }],
+        "thread": format!("discord:{thread}"),
+        "cwd": work,
+    });
+    let out = hub.cli(&["lane", "open", "--json", "--params", &params.to_string()]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // The lane's kickoff turn ends before the lead's long turn holds the fake.
+    let lanes = hub.json(&["lane", "list", "--json", "--params", "{\"all\":true}"]);
+    let file = lanes[0]["session_file"].as_str().unwrap().to_string();
+    hub.until(WAIT, || {
+        std::fs::read_to_string(&file)
+            .unwrap_or_default()
+            .contains("\"assistant\"")
+            .then_some(())
+    });
+    let long = "800000000000000192";
+    fake.say(FakeDiscord::message(
+        CH,
+        800_000_000_000_000_192,
+        OWNER,
+        "the long job",
+    ));
+    let tag = format!("[discord {CH}/{long}]");
+    hub.until(WAIT, || {
+        requests(&hub)
+            .iter()
+            .any(|r| r.contains(&tag))
+            .then_some(())
+    });
+    let lane = now_id();
+    fake.say(FakeDiscord::message(
+        thread,
+        lane,
+        OWNER,
+        "follow-up for the lane",
+    ));
+    hub.until(WAIT, || (handoffs(&hub) == 2).then_some(()));
+    age_handoffs(&hub);
+    // Typing renews every 8 s while the lead's request waits and its turn runs: the second renewal
+    // in the lead's channel comes from a round that began after the hand-offs aged.
+    let typing = format!("/channels/{CH}/typing");
+    let typed = fake.calls("POST", &typing).len();
+    fake.wait(WAIT, |f| {
+        (f.calls("POST", &typing).len() >= typed + 2).then_some(())
+    });
+    assert_eq!(answer_state(&hub, &lane.to_string()), "waiting");
+    assert_eq!(answer_state(&hub, long), "waiting");
+    // The lead's turn ends, so the hub stops promptly. The lane's input queued in the shared fake
+    // is dropped first: the lead's process would run it in its own transcript.
+    hub.fixture("omp", "queued", None);
+    hub.fixture("omp", "release", Some(""));
+    hub.until(WAIT, || {
+        (answer_state(&hub, long) == "posted").then_some(())
+    });
+    assert_eq!(answer_state(&hub, &lane.to_string()), "waiting");
+    assert!(hub.stop().success());
+}
+
+/// A thread message to a lane that ends in doubt holds nothing: it is never resent, nothing is
+/// posted in the thread, the lead hears it once with the room and message, and the thread's next
+/// message goes to the lane.
+#[test]
+fn a_lane_thread_goes_on_after_a_hand_off_in_doubt() {
+    let fake = FakeDiscord::start();
+    let mut hub = relay_hub(&fake, &[], "");
+    let work = hub.root.join("work");
+    let config = std::fs::read_to_string(hub.config_path()).unwrap();
+    hub.write_config(&format!(
+        "{config}[lanes]\nmodel = \"fake/primary\"\ncwd = \"{}\"\n",
+        work.display()
+    ));
+    hub.start();
+    ready(&hub);
+    let source = "800000000000000191";
+    let msg = FakeDiscord::message(CH, 800_000_000_000_000_191, OWNER, "start the work");
+    fake.put(msg.clone());
+    fake.start_thread(CH, source, support::discord::BOT);
+    let params = json!({
+        "key": "w-2",
+        "title": "Work w-2",
+        "brief": "Do the work.",
+        "checks": [{ "kind": "command", "argv": ["true"] }],
+        "thread": format!("discord:{source}"),
+        "cwd": work,
+    });
+    let out = hub.cli(&["lane", "open", "--json", "--params", &params.to_string()]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    fake.gw(Gw::Dispatch("MESSAGE_CREATE", msg));
+    settled(&hub);
+    let lanes = hub.json(&["lane", "list", "--json", "--params", "{\"all\":true}"]);
+    let file = lanes[0]["session_file"].as_str().unwrap().to_string();
+    let in_lane = |text: &str| {
+        std::fs::read_to_string(&file)
+            .unwrap_or_default()
+            .contains(text)
+    };
+    // A thread that appears while the hub runs is read from the hub's start on, so its messages
+    // are made now.
+    let lost = now_id();
+    let next = lost + 1;
+    hub.until(WAIT, || in_lane("Lane instructions").then_some(()));
+    // The lane's OMP takes the message and never writes its entry. Its batch is in doubt once 30 s
+    // have passed and the lane's inbox is next flushed: here by the thread's next message, which
+    // the unconfirmed one does not hold back.
+    hub.fixture("omp", "noentry", Some(""));
+    fake.say(FakeDiscord::message(source, lost, OWNER, "lost on the way"));
+    let envelope = format!("[discord {source}/{lost}] request from the owner");
+    hub.until(WAIT, || {
+        (prompts_with(&hub, &[&envelope]) == 1).then_some(())
+    });
+    std::thread::sleep(Duration::from_secs(31));
+    hub.fixture("omp", "noentry", None);
+    fake.say(FakeDiscord::message(source, next, OWNER, "the next one"));
+    hub.until(WAIT, || in_lane("the next one").then_some(()));
+    hub.until(WAIT, || {
+        (handoff_state(&hub, &lost.to_string()).as_deref() == Some("in_doubt")).then_some(())
+    });
+    assert_eq!(status(&hub)["counts"]["held"], 0);
+    assert!(!in_lane("lost on the way"));
+    // Never resent, and nothing posted in the thread about it.
+    assert_eq!(prompts_with(&hub, &[&envelope]), 1);
+    assert!(
+        !fake
+            .creates()
+            .iter()
+            .any(|c| reference(c) == Some(lost.to_string()))
+    );
+    let kinds = hub.event_kinds();
+    assert!(!kinds.iter().any(|k| k == "relay.held"), "{kinds:?}");
+    // The lead hears it once, by the relay's notice naming the room and message, not also by the
+    // lanes' alert.
+    let named = format!("{source}/{lost}");
+    hub.until(WAIT, || {
+        (prompts_with(&hub, &["[in-doubt delivery]", "for lane w-2", &named]) == 1).then_some(())
+    });
+    assert_eq!(prompts_with(&hub, &["[in-doubt delivery]", &named]), 1);
+    let alerts = hub
+        .events()
+        .into_iter()
+        .filter(|e| e["kind"] == "lane.alert" && e.to_string().contains("delivery in doubt"))
+        .count();
+    assert_eq!(alerts, 0, "{kinds:?}");
     assert!(hub.stop().success());
 }
 
@@ -1136,9 +1511,10 @@ fn crash_at_each_wake_point_delivers_once() {
 }
 
 /// Check 4: the prompt was written but never confirmed; with the OMP process gone the message is
-/// resent once into the resumed session; with it alive past 30 s the room is held and the owner told.
+/// resent once into the resumed session; with it alive past 30 s it is in doubt: never resent,
+/// the lead told once, nothing posted in the room, and the room's next message goes to the lead.
 #[test]
-fn unconfirmed_hand_offs_resend_once_or_hold_the_room() {
+fn unconfirmed_hand_offs_resend_once_or_go_on_in_doubt() {
     let fake = FakeDiscord::start();
     let mut hub = relay_hub(&fake, &[], "");
     hub.start();
@@ -1164,7 +1540,7 @@ fn unconfirmed_hand_offs_resend_once_or_hold_the_room() {
     );
     assert_eq!(requests(&hub).len(), 1, "resent once");
 
-    // The process stays alive and never writes the entry: in doubt after 30 s, room held.
+    // The process stays alive and never writes the entry: in doubt after 30 s.
     hub.fixture("omp", "noentry", Some(""));
     fake.say(FakeDiscord::message(
         CH,
@@ -1172,62 +1548,297 @@ fn unconfirmed_hand_offs_resend_once_or_hold_the_room() {
         OWNER,
         "lost in transit",
     ));
-    let s = hub.until(Duration::from_secs(70), || {
-        let s = status(&hub);
-        (s["counts"]["held"] == 1).then_some(s)
+    hub.until(Duration::from_secs(70), || {
+        (handoff_state(&hub, "800000000000000042").as_deref() == Some("in_doubt")).then_some(())
     });
-    assert!(
-        s["held"][0]["reason"]
-            .as_str()
-            .unwrap()
-            .contains("800000000000000042"),
-        "{s}"
-    );
-    let told = fake.wait(WAIT, |f| {
-        f.creates()
-            .into_iter()
-            .find(|c| reference(c).as_deref() == Some("800000000000000042"))
-    });
-    assert!(
-        told.body["content"]
-            .as_str()
-            .unwrap()
-            .contains(&format!("cataly discord release {CH}"))
-    );
-    hub.until(WAIT, || {
-        hub.event_kinds()
-            .iter()
-            .any(|k| k == "relay.held")
-            .then_some(())
-    });
-    // Nothing more from the held room goes to the lead.
+    // The room is not held and the in-doubt message left the queue, given up.
+    let s = status(&hub);
+    assert_eq!(s["counts"]["held"], 0, "{s}");
+    assert_eq!(queued(&hub, 800_000_000_000_000_042), 0);
+    // The room's next message goes to the lead and is answered.
+    hub.fixture("omp", "noentry", None);
     fake.say(FakeDiscord::message(
         CH,
         800_000_000_000_000_043,
         OWNER,
         "still there?",
     ));
-    std::thread::sleep(Duration::from_secs(2));
-    // The in-doubt message and the new one both wait in the arrival queue.
-    assert_eq!(status(&hub)["counts"]["queued"], 2);
-    assert!(
-        !requests(&hub)
-            .iter()
-            .any(|r| r.contains("800000000000000043"))
-    );
-    // The lead is told of the held room once (DESIGN 9.3, COORD-13), as a quiet note.
-    let inbox = hub.json(&["lead", "inbox", "--json"]).to_string();
-    assert_eq!(inbox.matches("[event relay.held]").count(), 1, "{inbox}");
-    assert!(hub.cli(&["discord", "release", CH]).status.success());
-    hub.fixture("omp", "noentry", None);
-    hub.until(WAIT, || (status(&hub)["counts"]["held"] == 0).then_some(()));
-    // The lead's batch written while the session still confirmed nothing (the in-doubt notice,
-    // with the quiet note) must end, confirmed or in doubt after 30 s, before the next one goes.
+    // The lead's batch written while the session still confirmed nothing (the in-doubt notice)
+    // must end, confirmed or in doubt after 30 s, before the next one goes.
     fake.wait(Duration::from_secs(70), |f| {
         f.creates()
             .into_iter()
             .find(|c| reference(c).as_deref() == Some("800000000000000043"))
     });
+    assert!(
+        requests(&hub)
+            .iter()
+            .any(|r| r.contains("800000000000000043"))
+    );
+    // Nothing was posted in the room about the message in doubt.
+    assert!(
+        !fake
+            .creates()
+            .iter()
+            .any(|c| reference(c).as_deref() == Some("800000000000000042")),
+        "nothing posted for the message in doubt"
+    );
+    assert!(!hub.event_kinds().iter().any(|k| k == "relay.held"));
+    // Never resent: the owner's envelope went to OMP once.
+    let envelope = format!("[discord {CH}/800000000000000042] request from the owner");
+    assert_eq!(prompts_with(&hub, &[&envelope]), 1);
+    // The lead was told once, by the in-doubt notice naming the room and message.
+    assert_eq!(
+        prompts_with(&hub, &["[in-doubt delivery]", "800000000000000042"]),
+        1
+    );
+    assert_eq!(status(&hub)["counts"]["held"], 0);
+    assert!(hub.stop().success());
+}
+
+/// The hand-off record state of one Discord message in the hub's store.
+fn handoff_state(hub: &TestHub, message: &str) -> Option<String> {
+    let db = rusqlite::Connection::open_with_flags(
+        hub.state().join("cataly.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .ok()?;
+    db.query_row(
+        "SELECT state FROM handoffs WHERE relay = 'discord' AND message = ?1",
+        [message],
+        |r| r.get(0),
+    )
+    .ok()
+}
+
+/// Prompt, follow-up and steer lines the fake OMP got (lead and lanes) that contain every part.
+fn prompts_with(hub: &TestHub, parts: &[&str]) -> usize {
+    std::fs::read_to_string(hub.root.join("bin/omp-data/prompts"))
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| parts.iter().all(|p| l.contains(p)))
+        .count()
+}
+
+/// A room an earlier version held for a hand-off in doubt is released when the hub starts: the
+/// message in doubt is never handed again, the lead gets one notice with its text, and the room's
+/// next message goes on.
+#[test]
+fn a_room_held_for_a_hand_off_in_doubt_is_released_at_start() {
+    let fake = FakeDiscord::start();
+    let mut hub = relay_hub(&fake, &[], "");
+    hub.start();
+    ready(&hub);
+    fake.say(FakeDiscord::message(
+        CH,
+        800_000_000_000_000_061,
+        OWNER,
+        "before",
+    ));
+    fake.wait_creates(1, WAIT);
+    hub.until(WAIT, || {
+        (status(&hub)["rooms"][0]["position"] == "800000000000000061").then_some(())
+    });
+    assert!(hub.stop().success());
+    // What an earlier version left: the room held for a queued hand-off in doubt.
+    let (doubt, seq) = ("800000000000000062", 800_000_000_000_000_062_i64);
+    {
+        let db = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
+        let raw =
+            FakeDiscord::message(CH, 800_000_000_000_000_062, OWNER, "stuck before").to_string();
+        db.execute(
+            "INSERT INTO arrival_queue (relay, room, message, seq, parent, position_at, raw, bytes, \
+             created_ms) VALUES ('discord', ?1, ?2, ?3, NULL, ?3 - 1, ?4, length(?4), 0)",
+            rusqlite::params![CH, doubt, seq, raw],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO handoffs (relay, room, message, seq, target, request_id, digest, state, \
+             answer, created_ms, updated_ms) VALUES ('discord', ?1, ?2, ?3, 'lead', ?4, 'd', \
+             'in_doubt', 'waiting', 0, 0)",
+            rusqlite::params![CH, doubt, seq, format!("discord:{CH}:{doubt}")],
+        )
+        .unwrap();
+        let held = db
+            .execute(
+                "UPDATE positions SET held = ?2 WHERE relay = 'discord' AND room = ?1",
+                rusqlite::params![
+                    CH,
+                    format!("message {doubt}: the lead may or may not have it")
+                ],
+            )
+            .unwrap();
+        assert_eq!(held, 1);
+    }
+    // Written while the hub was down: the start's catch-up read finds it behind the one in doubt.
+    fake.put(FakeDiscord::message(
+        CH,
+        800_000_000_000_000_063,
+        OWNER,
+        "after the update",
+    ));
+    hub.start();
+    fake.wait(WAIT, |f| {
+        f.creates()
+            .into_iter()
+            .find(|c| reference(c).as_deref() == Some("800000000000000063"))
+    });
+    let s = status(&hub);
+    assert_eq!(s["counts"]["held"], 0, "{s}");
+    assert_eq!(queued(&hub, 800_000_000_000_000_062), 0);
+    assert_eq!(handoff_state(&hub, doubt).as_deref(), Some("in_doubt"));
+    // Never handed again: it reached the lead only inside one in-doubt notice, with its text.
+    let envelope = format!("[discord {CH}/{doubt}] request from the owner");
+    assert_eq!(
+        prompts_with(&hub, &["[in-doubt delivery]", &envelope, "stuck before"]),
+        1
+    );
+    assert_eq!(prompts_with(&hub, &[&envelope]), 1);
+    assert!(
+        !fake
+            .creates()
+            .iter()
+            .any(|c| reference(c).as_deref() == Some(doubt))
+    );
+    assert!(hub.stop().success());
+}
+
+/// An owner message a catch-up read finds while the lead's transcript cannot be searched is in
+/// doubt: never handed again as a request, the lead told once with its text, nothing posted in the
+/// room, and the room's next message goes to the lead.
+#[test]
+fn an_unsearchable_transcript_leaves_the_message_in_doubt_and_the_room_open() {
+    let fake = FakeDiscord::start();
+    let mut hub = relay_hub(&fake, &[], "");
+    hub.start();
+    ready(&hub);
+    fake.say(FakeDiscord::message(
+        CH,
+        800_000_000_000_000_081,
+        OWNER,
+        "before",
+    ));
+    fake.wait_creates(1, WAIT);
+    hub.until(WAIT, || {
+        (status(&hub)["rooms"][0]["position"] == "800000000000000081").then_some(())
+    });
+    assert!(hub.stop().success());
+    // Written while the hub was down: the start's catch-up read finds it, not read live.
+    let doubt = "800000000000000082";
+    fake.put(FakeDiscord::message(
+        CH,
+        800_000_000_000_000_082,
+        OWNER,
+        "while away",
+    ));
+    hub.env.push((
+        "CATALY_FAULT".into(),
+        PathBuf::from("transcript_unsearchable"),
+    ));
+    hub.start();
+    hub.until(WAIT, || {
+        (handoff_state(&hub, doubt).as_deref() == Some("in_doubt")).then_some(())
+    });
+    assert_eq!(status(&hub)["counts"]["held"], 0);
+    fake.say(FakeDiscord::message(
+        CH,
+        800_000_000_000_000_083,
+        OWNER,
+        "after",
+    ));
+    fake.wait(WAIT, |f| {
+        f.creates()
+            .into_iter()
+            .find(|c| reference(c).as_deref() == Some("800000000000000083"))
+    });
+    // The lead was told once, with the message's text; that notice is the only place it went.
+    let envelope = format!("[discord {CH}/{doubt}] request from the owner");
+    assert_eq!(
+        prompts_with(&hub, &["[in-doubt delivery]", &envelope, "while away"]),
+        1
+    );
+    assert_eq!(prompts_with(&hub, &[&envelope]), 1);
+    assert!(
+        !fake
+            .creates()
+            .iter()
+            .any(|c| reference(c).as_deref() == Some(doubt))
+    );
+    assert!(!hub.event_kinds().iter().any(|k| k == "relay.held"));
+    assert!(hub.stop().success());
+}
+
+/// A stop between the lead's in-doubt notice and the queue item's finish neither hands the
+/// message again nor loses the notice: after the restart the message is only ever in the notice.
+#[test]
+fn a_stop_after_the_in_doubt_notice_never_hands_the_message_again() {
+    let fake = FakeDiscord::start();
+    let mut hub = relay_hub(&fake, &[], "");
+    hub.start();
+    ready(&hub);
+    fake.say(FakeDiscord::message(
+        CH,
+        800_000_000_000_000_091,
+        OWNER,
+        "before",
+    ));
+    fake.wait_creates(1, WAIT);
+    hub.until(WAIT, || {
+        (status(&hub)["rooms"][0]["position"] == "800000000000000091").then_some(())
+    });
+    assert!(hub.stop().success());
+    let doubt = "800000000000000092";
+    fake.put(FakeDiscord::message(
+        CH,
+        800_000_000_000_000_092,
+        OWNER,
+        "while away",
+    ));
+    hub.env.push((
+        "CATALY_FAULT".into(),
+        PathBuf::from("transcript_unsearchable_stop"),
+    ));
+    let pids_file = hub.root.join("bin/omp-data/pids");
+    let pids = || std::fs::read_to_string(&pids_file).unwrap_or_default();
+    let before = pids().lines().count();
+    hub.start();
+    let exit = hub.wait_exit(WAIT);
+    assert!(!exit.success(), "the fault point ended the hub");
+    // The lead's OMP of the stopped run lets go of its session before the restart.
+    for pid in pids().lines().skip(before) {
+        gone(&hub, pid.trim());
+    }
+    assert_eq!(handoff_state(&hub, doubt).as_deref(), Some("in_doubt"));
+    assert_eq!(
+        queued(&hub, 800_000_000_000_000_092),
+        1,
+        "stopped before the finish"
+    );
+    hub.env.clear();
+    hub.start();
+    ready(&hub);
+    assert_eq!(queued(&hub, 800_000_000_000_000_092), 0);
+    // Catch-up can advance past the bot's reply; the new owner message must be newer.
+    let after = now_id();
+    fake.say(FakeDiscord::message(CH, after, OWNER, "after"));
+    let after = after.to_string();
+    fake.wait(WAIT, |f| {
+        f.creates()
+            .into_iter()
+            .find(|c| reference(c).as_deref() == Some(after.as_str()))
+    });
+    // The lead got the notice; the message itself went nowhere else.
+    let envelope = format!("[discord {CH}/{doubt}] request from the owner");
+    let in_notice = prompts_with(&hub, &["[in-doubt delivery]", &envelope]);
+    assert!(in_notice >= 1);
+    assert_eq!(prompts_with(&hub, &[&envelope]), in_notice);
+    assert_eq!(status(&hub)["counts"]["held"], 0);
+    assert!(
+        !fake
+            .creates()
+            .iter()
+            .any(|c| reference(c).as_deref() == Some(doubt))
+    );
     assert!(hub.stop().success());
 }
 
@@ -1290,6 +1901,529 @@ fn gateway_faults_resume_and_catch_up() {
             .then_some(())
     });
     assert!(hub.stop().success());
+}
+
+/// DISC-IN req. 29: live ignored messages cannot move the cursor past an owner message the
+/// catch-up read has not returned yet, after either a fresh READY or a hub restart.
+#[test]
+fn live_passes_do_not_skip_owner_messages_during_catch_up() {
+    for restart in [false, true] {
+        let fake = FakeDiscord::start();
+        let mut hub = relay_hub(&fake, &[], "");
+        let baseline = 800_000_000_000_000_100;
+        fake.put(FakeDiscord::message(CH, baseline, OTHER, "already read"));
+        hub.start();
+        ready(&hub);
+        recap_delivered(&hub);
+        if restart {
+            assert!(hub.stop().success());
+        }
+        fake.put(FakeDiscord::message(
+            CH,
+            baseline + 1,
+            OWNER,
+            "missed while away",
+        ));
+        let path = format!("/channels/{CH}/messages");
+        let reads = fake.calls("GET", &path).len();
+        let release = fake.hold_history(CH);
+        if restart {
+            hub.start();
+        } else {
+            fake.gw(Gw::Op9(false));
+        }
+        fake.wait(WAIT, |f| {
+            (f.calls("GET", &path).len() > reads).then_some(())
+        });
+        assert_eq!(fake.connections(), ["identify", "identify"]);
+        fake.say(FakeDiscord::message(
+            CH,
+            baseline + 2,
+            OTHER,
+            "not the owner",
+        ));
+        let mut bot = FakeDiscord::message(CH, baseline + 3, BOT, "a bot notification");
+        bot["author"]["bot"] = json!(true);
+        fake.say(bot);
+        // Gateway dispatch is ordered: this queued owner message proves both passes finished
+        // while the earlier owner's history response was held. No timing sleep is needed.
+        fake.say(FakeDiscord::message(
+            CH,
+            baseline + 4,
+            OWNER,
+            "live after the passes",
+        ));
+        hub.until(WAIT, || (queued(&hub, baseline + 4) == 1).then_some(()));
+        let held_position = status(&hub)["rooms"][0]["position"].clone();
+        release.send(()).unwrap();
+        let live = (baseline + 4).to_string();
+        fake.wait(WAIT, |f| {
+            f.creates()
+                .iter()
+                .any(|c| reference(c).as_deref() == Some(live.as_str()))
+                .then_some(())
+        });
+        let asked = requests(&hub);
+        assert_eq!(
+            asked
+                .iter()
+                .filter(|t| t.contains("missed while away"))
+                .count(),
+            1,
+            "restart={restart}, cursor while REST waited={held_position}, requests={asked:?}"
+        );
+        assert_eq!(held_position, baseline.to_string());
+        assert_eq!(asked.len(), 2, "only the two owner messages reach the lead");
+        hub.until(WAIT, || {
+            let s = status(&hub);
+            (s["counts"]["owed_settled"] == 2 && s["counts"]["queued"] == 0).then_some(())
+        });
+        // Once this room is caught up, live passes advance normally again.
+        let after = 950_000_000_000_000_000;
+        fake.say(FakeDiscord::message(CH, after, OTHER, "after catch-up"));
+        let after_position = after.to_string();
+        hub.until(WAIT, || {
+            (status(&hub)["rooms"][0]["position"].as_str() == Some(after_position.as_str()))
+                .then_some(())
+        });
+        assert!(hub.stop().success());
+    }
+}
+
+/// A held item fills the real queue byte accounting without allocating a 256 MiB payload.
+fn full_arrival_queue(hub: &TestHub, room: &str, message: u64) -> rusqlite::Connection {
+    let db = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
+    db.execute(
+        "UPDATE positions SET held = 'capacity fixture' WHERE relay = 'discord' AND room = ?1",
+        [room],
+    )
+    .unwrap();
+    let raw = FakeDiscord::message(room, message, OWNER, "held elsewhere").to_string();
+    let seq = i64::try_from(message).unwrap();
+    db.execute(
+        "INSERT INTO arrival_queue (relay, room, message, seq, position_at, raw, bytes, created_ms) \
+         VALUES ('discord', ?1, ?2, ?3, 0, ?4, 256 * 1024 * 1024, 0)",
+        rusqlite::params![room, message.to_string(), seq, raw],
+    )
+    .unwrap();
+    db
+}
+
+/// DISC-IN req. 24, 29: overflow fences its room immediately, even when a failing thread listing
+/// prevents catch-up from reaching history. Once capacity returns, REST recovers the owner message.
+#[test]
+fn queue_overflow_fences_live_passes_until_catch_up_recovers() {
+    let fake = FakeDiscord::start();
+    let mut hub = relay_hub(&fake, &[], "");
+    let blocked = "700000000000000101";
+    fake.thread(blocked, CH);
+    let baseline = 800_000_000_000_000_100;
+    fake.put(FakeDiscord::message(CH, baseline, OTHER, "already read"));
+    hub.start();
+    ready(&hub);
+    recap_delivered(&hub);
+    // Another room's queued item cannot protect this room through the store's lower-ID check.
+    let db = full_arrival_queue(&hub, blocked, baseline + 100);
+    let threads = format!("/guilds/{GUILD}/threads/active");
+    fake.fail_reads(&threads, 503);
+    fake.say(FakeDiscord::message(
+        CH,
+        baseline + 1,
+        OWNER,
+        "rejected by the full queue",
+    ));
+    hub.until(WAIT, || {
+        status(&hub)["health"]["last_error"]
+            .as_str()
+            .is_some_and(|e| e.starts_with("catch-up read:"))
+            .then_some(())
+    });
+    assert_eq!(queued(&hub, baseline + 1), 0, "overflow was not queued");
+    fake.say(FakeDiscord::message(
+        CH,
+        baseline + 2,
+        OTHER,
+        "not the owner",
+    ));
+    let mut bot = FakeDiscord::message(CH, baseline + 3, BOT, "a bot notification");
+    bot["author"]["bot"] = json!(true);
+    fake.say(bot);
+    // This ordered Gateway event commits a position without needing any arrival-queue space.
+    let barrier = "700000000000000102";
+    fake.gw(Gw::Dispatch(
+        "THREAD_CREATE",
+        json!({"id": barrier, "parent_id": CH}),
+    ));
+    hub.until(WAIT, || {
+        db.query_row(
+            "SELECT EXISTS (SELECT 1 FROM positions WHERE relay = 'discord' AND room = ?1)",
+            [barrier],
+            |r| r.get::<_, bool>(0),
+        )
+        .unwrap()
+        .then_some(())
+    });
+    let held_position: i64 = db
+        .query_row(
+            "SELECT position FROM positions WHERE relay = 'discord' AND room = ?1",
+            [CH],
+            |r| r.get(0),
+        )
+        .unwrap();
+    db.execute(
+        "DELETE FROM arrival_queue WHERE relay = 'discord' AND room = ?1",
+        [blocked],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE positions SET held = NULL WHERE relay = 'discord' AND room = ?1",
+        [blocked],
+    )
+    .unwrap();
+    fake.allow_reads(&threads);
+    hub.until(WAIT, || {
+        db.query_row(
+            "SELECT NOT EXISTS (SELECT 1 FROM relay_flags WHERE relay = 'discord' AND flag = 'catch_up') \
+             AND NOT EXISTS (SELECT 1 FROM arrival_queue WHERE relay = 'discord')",
+            [],
+            |r| r.get::<_, bool>(0),
+        )
+        .unwrap()
+        .then_some(())
+    });
+    let asked = requests(&hub);
+    assert_eq!(
+        asked.len(),
+        1,
+        "cursor while discovery failed={held_position}, requests={asked:?}"
+    );
+    assert!(asked[0].contains("rejected by the full queue"));
+    assert_eq!(held_position, i64::try_from(baseline).unwrap());
+    let creates = fake.wait_creates(1, WAIT);
+    assert_eq!(reference(&creates[0]), Some((baseline + 1).to_string()));
+    settled(&hub);
+    assert!(hub.stop().success());
+}
+
+const CATCH_UP_THREAD: &str = "700000000000000201";
+const CAPACITY_ROOM: &str = "700000000000000202";
+const CATCH_UP_POSITION: u64 = 800_000_000_000_000_100;
+
+fn overflow_catch_up_hub() -> (FakeDiscord, TestHub, rusqlite::Connection) {
+    let fake = FakeDiscord::start();
+    let mut hub = relay_hub(&fake, &[], "");
+    fake.thread(CATCH_UP_THREAD, CH);
+    fake.thread(CAPACITY_ROOM, CH);
+    for room in [CH, CATCH_UP_THREAD] {
+        fake.put(FakeDiscord::message(
+            room,
+            CATCH_UP_POSITION,
+            OTHER,
+            "already read",
+        ));
+    }
+    hub.start();
+    ready(&hub);
+    recap_delivered(&hub);
+    let db = full_arrival_queue(&hub, CAPACITY_ROOM, CATCH_UP_POSITION + 100);
+    (fake, hub, db)
+}
+
+fn release_full_queue(db: &rusqlite::Connection) {
+    db.execute(
+        "DELETE FROM arrival_queue WHERE relay = 'discord' AND room = ?1",
+        [CAPACITY_ROOM],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE positions SET held = NULL WHERE relay = 'discord' AND room = ?1",
+        [CAPACITY_ROOM],
+    )
+    .unwrap();
+}
+
+fn catch_up_owed(db: &rusqlite::Connection) -> bool {
+    db.query_row(
+        "SELECT EXISTS (SELECT 1 FROM relay_flags WHERE relay = 'discord' AND flag = 'catch_up')",
+        [],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+fn catch_up_drained(hub: &TestHub, db: &rusqlite::Connection) {
+    hub.until(WAIT, || {
+        let empty: bool = db
+            .query_row(
+                "SELECT NOT EXISTS (SELECT 1 FROM arrival_queue WHERE relay = 'discord')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        (empty && !catch_up_owed(db)).then_some(())
+    });
+}
+
+fn overflow_gateway_barrier(hub: &TestHub, fake: &FakeDiscord, db: &rusqlite::Connection) {
+    let barrier = "700000000000000203";
+    fake.gw(Gw::Dispatch(
+        "THREAD_CREATE",
+        json!({"id": barrier, "parent_id": CH}),
+    ));
+    hub.until(WAIT, || {
+        db.query_row(
+            "SELECT EXISTS (SELECT 1 FROM positions WHERE relay = 'discord' AND room = ?1)",
+            [barrier],
+            |r| r.get::<_, bool>(0),
+        )
+        .unwrap()
+        .then_some(())
+    });
+}
+
+/// A full REST admission must stop before later passes, preserve the owed read, and recover a
+/// pending thread even when the next active-thread listing omits it.
+#[test]
+fn queue_overflow_during_history_keeps_catch_up_owed() {
+    let (fake, mut hub, db) = overflow_catch_up_hub();
+    let rooms = [CH, CATCH_UP_THREAD];
+    let paths = rooms.map(|room| format!("/channels/{room}/messages"));
+    let reads = paths.each_ref().map(|path| fake.calls("GET", path).len());
+    for (i, room) in rooms.iter().enumerate() {
+        let id = CATCH_UP_POSITION + 1 + u64::try_from(i).unwrap() * 2;
+        fake.put(FakeDiscord::message(
+            room,
+            id,
+            OWNER,
+            "recover from full history",
+        ));
+        fake.put(FakeDiscord::message(room, id + 1, OTHER, "later non-owner"));
+    }
+    let mut releases = rooms.map(|room| Some(fake.hold_history(room)));
+    fake.gw(Gw::Op7);
+    // Room iteration is intentionally unordered: gate whichever REST read starts first.
+    let first = fake.wait(WAIT, |f| {
+        (0..2).find(|&i| f.calls("GET", &paths[i]).len() > reads[i])
+    });
+    let second = 1 - first;
+    releases[first].take().unwrap().send(()).unwrap();
+    fake.wait(WAIT, |f| {
+        (f.calls("GET", &paths[second]).len() > reads[second]).then_some(())
+    });
+    let position: i64 = db
+        .query_row(
+            "SELECT position FROM positions WHERE relay = 'discord' AND room = ?1",
+            [rooms[first]],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        position,
+        i64::try_from(CATCH_UP_POSITION).unwrap(),
+        "REST passed an owner rejected by the full queue"
+    );
+    releases[second].take().unwrap().send(()).unwrap();
+    hub.until(WAIT, || {
+        (status(&hub)["health"]["last_error"] == "catch-up read: catch-up remains owed")
+            .then_some(())
+    });
+    assert!(catch_up_owed(&db));
+    assert_eq!(requests(&hub), Vec::<String>::new());
+    fake.hide_thread(CATCH_UP_THREAD);
+    release_full_queue(&db);
+    catch_up_drained(&hub, &db);
+    let asked = requests(&hub);
+    assert_eq!(
+        asked.len(),
+        2,
+        "both rejected owners must be recovered: {asked:?}"
+    );
+    for id in [CATCH_UP_POSITION + 1, CATCH_UP_POSITION + 3] {
+        let id = id.to_string();
+        assert_eq!(asked.iter().filter(|r| r.contains(&id)).count(), 1);
+    }
+    fake.wait_creates(2, WAIT);
+    assert!(hub.stop().success());
+}
+
+/// A live Full renews a fence both during that room's read and after it, while a second room's
+/// response is held. The pass must retry rather than clear the new recovery request.
+#[test]
+fn queue_overflow_during_multi_room_catch_up_is_retried() {
+    for during_read in [false, true] {
+        let (fake, mut hub, db) = overflow_catch_up_hub();
+        let rooms = [CH, CATCH_UP_THREAD];
+        let paths = rooms.map(|room| format!("/channels/{room}/messages"));
+        let reads = paths.each_ref().map(|path| fake.calls("GET", path).len());
+        let mut releases = rooms.map(|room| Some(fake.hold_history(room)));
+        fake.gw(Gw::Op7);
+        let first = fake.wait(WAIT, |f| {
+            (0..2).find(|&i| f.calls("GET", &paths[i]).len() > reads[i])
+        });
+        let second = 1 - first;
+        if !during_read {
+            releases[first].take().unwrap().send(()).unwrap();
+            fake.wait(WAIT, |f| {
+                (f.calls("GET", &paths[second]).len() > reads[second]).then_some(())
+            });
+        }
+        fake.say(FakeDiscord::message(
+            rooms[first],
+            CATCH_UP_POSITION + 1,
+            OWNER,
+            "overflow after history snapshot",
+        ));
+        fake.say(FakeDiscord::message(
+            rooms[first],
+            CATCH_UP_POSITION + 2,
+            OTHER,
+            "live pass behind overflow",
+        ));
+        overflow_gateway_barrier(&hub, &fake, &db);
+        assert_eq!(queued(&hub, CATCH_UP_POSITION + 1), 0);
+        let retry = fake.hold_history(rooms[first]);
+        if during_read {
+            releases[first].take().unwrap().send(()).unwrap();
+            fake.wait(WAIT, |f| {
+                (f.calls("GET", &paths[second]).len() > reads[second]).then_some(())
+            });
+        }
+        releases[second].take().unwrap().send(()).unwrap();
+        let retried = hub.until(WAIT, || {
+            if catch_up_owed(&db) {
+                (fake.calls("GET", &paths[first]).len() > reads[first] + 1).then_some(true)
+            } else {
+                Some(false)
+            }
+        });
+        assert!(
+            retried,
+            "catch-up erased the renewed fence: during_read={during_read}"
+        );
+        release_full_queue(&db);
+        retry.send(()).unwrap();
+        catch_up_drained(&hub, &db);
+        let asked = requests(&hub);
+        assert_eq!(asked.len(), 1, "during_read={during_read}: {asked:?}");
+        assert!(asked[0].contains("overflow after history snapshot"));
+        fake.wait_creates(1, WAIT);
+        settled(&hub);
+        assert!(hub.stop().success());
+    }
+}
+
+/// Rejects the owner both live and from history, then keeps further history attempts failing
+/// before they can recover it. The handling round can still drain other rooms during backoff.
+fn overflow_backoff(fake: &FakeDiscord, hub: &TestHub) -> String {
+    let path = format!("/channels/{CH}/messages");
+    let reads = fake.calls("GET", &path).len();
+    let release = fake.hold_history(CH);
+    fake.say(FakeDiscord::message(
+        CH,
+        CATCH_UP_POSITION + 1,
+        OWNER,
+        "first rejected during backoff",
+    ));
+    fake.wait(WAIT, |f| {
+        (f.calls("GET", &path).len() > reads).then_some(())
+    });
+    let threads = format!("/guilds/{GUILD}/threads/active");
+    fake.fail_reads(&threads, 503);
+    release.send(()).unwrap();
+    hub.until(WAIT, || {
+        (status(hub)["health"]["last_error"] == "catch-up read: catch-up remains owed")
+            .then_some(())
+    });
+    threads
+}
+
+/// Free capacity cannot let a newer live owner finish past an owner rejected earlier. Deferral
+/// also renews a history snapshot that was already taken, so the new owner is recovered too.
+#[test]
+fn queue_overflow_backoff_keeps_newer_live_owners_behind_history() {
+    for during_read in [false, true] {
+        let (fake, mut hub, db) = overflow_catch_up_hub();
+        let threads = overflow_backoff(&fake, &hub);
+        release_full_queue(&db);
+        let release = if during_read {
+            let path = format!("/channels/{CH}/messages");
+            let reads = fake.calls("GET", &path).len();
+            let release = fake.hold_history(CH);
+            fake.allow_reads(&threads);
+            fake.wait(WAIT, |f| {
+                (f.calls("GET", &path).len() > reads).then_some(())
+            });
+            Some(release)
+        } else {
+            None
+        };
+        fake.say(FakeDiscord::message(
+            CH,
+            CATCH_UP_POSITION + 3,
+            OWNER,
+            "newer owner while recovery is owed",
+        ));
+        if during_read {
+            overflow_gateway_barrier(&hub, &fake, &db);
+        } else {
+            // Its later hand-off proves the drain ran with free capacity and without needing
+            // this room's failed history read to succeed first.
+            fake.say(FakeDiscord::message(
+                CATCH_UP_THREAD,
+                CATCH_UP_POSITION + 4,
+                OWNER,
+                "other room still drains",
+            ));
+            let other = (CATCH_UP_POSITION + 4).to_string();
+            fake.wait(WAIT, |f| {
+                f.creates()
+                    .iter()
+                    .any(|c| reference(c).as_deref() == Some(other.as_str()))
+                    .then_some(())
+            });
+        }
+        let position: i64 = db
+            .query_row(
+                "SELECT position FROM positions WHERE relay = 'discord' AND room = ?1",
+                [CH],
+                |r| r.get(0),
+            )
+            .unwrap();
+        if let Some(release) = release {
+            release.send(()).unwrap();
+        } else {
+            fake.allow_reads(&threads);
+        }
+        catch_up_drained(&hub, &db);
+        let asked = requests(&hub);
+        let expected = if during_read { 2 } else { 3 };
+        assert_eq!(
+            asked.len(),
+            expected,
+            "during_read={during_read}, cursor during backoff={position}, requests={asked:?}"
+        );
+        for text in [
+            "first rejected during backoff",
+            "newer owner while recovery is owed",
+        ] {
+            assert_eq!(asked.iter().filter(|r| r.contains(text)).count(), 1);
+        }
+        let first = asked
+            .iter()
+            .position(|r| r.contains("first rejected during backoff"))
+            .unwrap();
+        let newer = asked
+            .iter()
+            .position(|r| r.contains("newer owner while recovery is owed"))
+            .unwrap();
+        assert!(
+            first < newer,
+            "same-room owners must be handed off oldest first"
+        );
+        assert_eq!(position, i64::try_from(CATCH_UP_POSITION).unwrap());
+        fake.wait_creates(expected, WAIT);
+        assert!(hub.stop().success());
+    }
 }
 
 /// Check 5: a resume URL that is not the test Gateway's is refused and the session identifies again.
@@ -1439,6 +2573,86 @@ fn a_local_approval_is_announced_once_in_the_request_room() {
         })
     });
     assert_eq!(fake.creates().into_iter().filter(is_notice).count(), 1);
+    assert!(hub.stop().success());
+}
+
+/// An approval answers the lead's own request: an owner message handed to a lane in its thread
+/// meanwhile is not the lead's, so the notice still replies to the lead's request.
+#[test]
+fn an_approval_replies_to_the_leads_request_not_a_lane_message() {
+    let fake = FakeDiscord::start();
+    let mut hub = relay_hub(&fake, &["approve"], "");
+    let work = hub.root.join("work");
+    let config = std::fs::read_to_string(hub.config_path()).unwrap();
+    hub.write_config(&format!(
+        "{config}[lanes]\nmodel = \"fake/primary\"\ncwd = \"{}\"\n",
+        work.display()
+    ));
+    // The lead's turn opens its approval only once released.
+    hub.fixture("omp", "hold", Some("APPROVE"));
+    hub.start();
+    ready(&hub);
+    let source = "800000000000000191";
+    fake.put(FakeDiscord::message(
+        CH,
+        800_000_000_000_000_191,
+        OWNER,
+        "lane work",
+    ));
+    fake.start_thread(CH, source, support::discord::BOT);
+    let params = json!({
+        "key": "w-1",
+        "title": "Work w-1",
+        "brief": "Do the work.",
+        "checks": [{ "kind": "command", "argv": ["true"] }],
+        "thread": format!("discord:{source}"),
+        "cwd": work,
+    });
+    let out = hub.cli(&["lane", "open", "--json", "--params", &params.to_string()]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // Request A goes to the lead, which holds its turn.
+    fake.say(FakeDiscord::message(
+        CH,
+        800_000_000_000_000_192,
+        OWNER,
+        "please APPROVE this",
+    ));
+    hub.until(WAIT, || (requests(&hub).len() == 1).then_some(()));
+    // Message B in the lane's thread is handed to the lane, after A.
+    let since_epoch = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
+    let now = u64::try_from(since_epoch).unwrap() - 1_420_070_400_000;
+    fake.say(FakeDiscord::message(
+        source,
+        (now << 22) + 1,
+        OWNER,
+        "follow-up for the lane",
+    ));
+    let lanes = hub.json(&["lane", "list", "--json", "--params", "{\"all\":true}"]);
+    let file = lanes[0]["session_file"].as_str().unwrap().to_string();
+    hub.until(WAIT, || {
+        std::fs::read_to_string(&file)
+            .unwrap_or_default()
+            .contains("follow-up for the lane")
+            .then_some(())
+    });
+    hub.fixture("omp", "release", Some(""));
+    let notice = fake.wait(WAIT, |f| {
+        f.creates().into_iter().find(|c| {
+            c.body["content"]
+                .as_str()
+                .is_some_and(|t| t.contains("Waiting on the machine"))
+        })
+    });
+    assert_eq!(notice.path, format!("/channels/{CH}/messages"));
+    assert_eq!(reference(&notice).as_deref(), Some("800000000000000192"));
+    assert_eq!(requests(&hub).len(), 1, "the lead got only its request");
     assert!(hub.stop().success());
 }
 
@@ -1899,6 +3113,63 @@ fn a_question_button_answers_the_recorded_question_once() {
     assert!(hub.stop().success());
 }
 
+/// Question text and labels are masked before posting or cutting, but an owner's press still
+/// records the original option. Closing the question must not put the secret back on Discord.
+#[test]
+fn a_recorded_question_masks_secrets_without_changing_its_answer() {
+    let fake = FakeDiscord::start();
+    let mut hub = relay_hub(&fake, &[], "");
+    hub.start();
+    ready(&hub);
+    let mut lead = ToolBridge::connect(&hub);
+    let body_token = format!("ghp_{}", "a".repeat(36));
+    let label_token = format!("ghp_{}", "b".repeat(36));
+    let prefix = "x".repeat(60);
+    let option = format!("{prefix} {label_token}");
+    let (id, message) = record_question(
+        &mut lead,
+        &json!({ "text": format!("Use {body_token}? token: 3"),
+            "options": [option, "no"], "recommended": 1 }),
+    );
+    let posted = fake
+        .bot_messages(CH)
+        .into_iter()
+        .find(|m| m["id"] == message.as_str())
+        .unwrap();
+    let content = posted["content"].as_str().unwrap();
+    assert!(content.contains(r"Use \[masked\]? token: 3"), "{content}");
+    assert!(
+        content.contains(&format!(r"1. {prefix} \[masked\]")),
+        "{content}"
+    );
+    let first = &posted["components"][0]["components"][0];
+    assert_eq!(first["label"], format!("1. {prefix} [masked]"));
+    assert_eq!(first["custom_id"], format!("cy:{id}:0"));
+    assert_eq!(first["style"], 1);
+
+    fake.press(OWNER, CH, &message, &button(&posted, 0));
+    assert_eq!(callback(&fake, 0).body["type"], 6);
+    let result = hub.until(WAIT, || {
+        let row = ledger(&hub, &id);
+        (row.0 == "answered").then_some(row)
+    });
+    assert!(
+        result
+            .1
+            .unwrap()
+            .ends_with(&format!(": option 1 ({option})"))
+    );
+    let edited = closed(&fake, &message);
+    let content = edited["content"].as_str().unwrap();
+    assert!(content.contains(r"Use \[masked\]? token: 3"), "{content}");
+    assert!(
+        content.ends_with(&format!(r"Answered by Master: 1. {prefix} \[masked\]")),
+        "{content}"
+    );
+    assert!(!content.contains("ghp"), "{content}");
+    assert!(hub.stop().success());
+}
+
 /// A recommended option is never chosen by itself, whatever the quiet time of OMP's questions. A
 /// reply naming an option answers the question and closes its buttons; a press after that is
 /// refused and records nothing.
@@ -2058,6 +3329,93 @@ fn without_gateway_buttons_a_question_is_text_only() {
         (l.0 != "open").then_some(l)
     });
     assert_eq!(state, "answered");
+    assert!(hub.stop().success());
+}
+
+/// DISC-OUT req. 83: approvals have no text-answer fallback. If an interactions endpoint URL
+/// diverts button presses away from the Gateway, deny before posting any approval card.
+#[test]
+fn without_gateway_buttons_an_approval_is_denied_before_posting() {
+    let fake = FakeDiscord::start();
+    fake.set_interactions_url("https://example.org/interactions");
+    let mut hub = relay_hub(&fake, &["approve"], "remote_approvals = true\n");
+    hub.start();
+    ready(&hub);
+    fake.say(FakeDiscord::message(
+        CH,
+        800_000_000_000_000_432,
+        OWNER,
+        "please APPROVE this",
+    ));
+    // The first linked post must be the completed turn, never an unanswerable approval card.
+    let answer = fake.wait(WAIT, |f| {
+        f.creates()
+            .into_iter()
+            .find(|c| reference(c).as_deref() == Some("800000000000000432"))
+    });
+    assert_eq!(answer.body["content"], "picked cancelled");
+    let responses = std::fs::read_to_string(hub.root.join("bin/omp-data/responses")).unwrap();
+    let responses: Vec<Value> = responses
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(
+        responses,
+        vec![json!({ "type": "extension_ui_response", "id": "approval-1", "value": "Deny" })]
+    );
+    assert!(hub.stop().success());
+    assert_eq!(fake.creates().len(), 1, "no approval card was posted");
+}
+
+/// Remote approvals end to end (plan §5 item 2): the card replies to the lead's request, the owner's
+/// press reaches OMP exactly once, and a second press on the closed card is refused.
+#[test]
+fn a_remote_approval_press_reaches_omp_once() {
+    let fake = FakeDiscord::start();
+    let mut hub = relay_hub(&fake, &["approve"], "remote_approvals = true\n");
+    hub.start();
+    ready(&hub);
+    let request = "800000000000000433";
+    fake.say(FakeDiscord::message(
+        CH,
+        800_000_000_000_000_433,
+        OWNER,
+        "please APPROVE this",
+    ));
+    let card = question(&fake);
+    let posted = fake
+        .creates()
+        .into_iter()
+        .find(|c| {
+            c.body["components"]
+                .as_array()
+                .is_some_and(|c| !c.is_empty())
+        })
+        .unwrap();
+    assert_eq!(posted.path, format!("/channels/{CH}/messages"));
+    assert_eq!(reference(&posted).as_deref(), Some(request));
+    let id = card["id"].as_str().unwrap().to_string();
+    fake.press(OWNER, CH, &id, &button(&card, 0));
+    // The press answers the dialog; the turn it held then ends and its answer replies to the request.
+    fake.wait(WAIT, |f| {
+        f.creates().into_iter().find(|c| {
+            reference(c).as_deref() == Some(request) && c.body["content"] == "picked cancelled"
+        })
+    });
+    let responses = || {
+        std::fs::read_to_string(hub.root.join("bin/omp-data/responses"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let approved =
+        json!({ "type": "extension_ui_response", "id": "approval-1", "value": "Approve Once" });
+    assert_eq!(responses(), vec![approved.clone()]);
+    fake.press(OWNER, CH, &id, &button(&card, 0));
+    let late = fake.wait(WAIT, |f| f.calls("POST", "/callback").into_iter().nth(1));
+    assert_eq!(late.body["type"], 4, "a second press is refused");
+    assert_eq!(responses(), vec![approved], "OMP got the approval once");
     assert!(hub.stop().success());
 }
 
@@ -2412,6 +3770,61 @@ fn contents(fake: &FakeDiscord, room: &str) -> Vec<String> {
         .iter()
         .map(|m| m["content"].as_str().unwrap_or_default().to_string())
         .collect()
+}
+
+/// OPC req. 66: the answer and a later turn are masked in the outbox, before any post or retry.
+/// Ordinary prose resembling a key/value pair is not a credential-shaped string.
+#[test]
+fn answers_and_later_turns_mask_secrets_in_the_outbox_and_retries() {
+    let fake = FakeDiscord::start();
+    let token = format!("ghp_{}", "aB12".repeat(9));
+    let answer = format!("the answer: {token}; token: 3");
+    let later = format!("the background result: {token}; token: 3");
+    let mut hub = background_hub(&fake, &answer, Some(&later));
+    hub.start();
+    ready(&hub);
+    // Refuse the first attempt of each turn, then accept its retry from the durable outbox.
+    fake.script_in(CH, &[400, 0, 400, 0]);
+    let source = "800000000000000406";
+    fake.say(FakeDiscord::message(
+        CH,
+        800_000_000_000_000_406,
+        OWNER,
+        "answer and report the background result",
+    ));
+    let creates = fake.wait_creates(4, WAIT);
+    hub.until(WAIT, || {
+        (answer_state(&hub, source) == "posted").then_some(())
+    });
+    assert!(hub.stop().success());
+
+    let answer = "the answer: [masked]; token: 3";
+    let later = "the background result: [masked]; token: 3";
+    assert_eq!(contents(&fake, CH), [answer, later]);
+    assert_eq!(creates.len(), 4);
+    for (create, expected) in creates.iter().zip([answer, answer, later, later]) {
+        assert_eq!(create.body["content"], expected);
+        assert!(!create.body.to_string().contains(&token));
+    }
+    assert_eq!(creates[0].body["nonce"], creates[1].body["nonce"]);
+    assert_eq!(creates[2].body["nonce"], creates[3].body["nonce"]);
+
+    let db = rusqlite::Connection::open_with_flags(
+        hub.state().join("cataly.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let parts: Vec<(i64, String)> = db
+        .prepare(
+            "SELECT turn, text FROM outbox_parts \
+             WHERE relay = 'discord' AND room = ?1 AND source = ?2 ORDER BY idx",
+        )
+        .unwrap()
+        .query_map([CH, source], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(parts, [(0, answer.into()), (1, later.into())]);
 }
 
 /// A turn a background job's result starts after the answer never replaces it: the answer is the
