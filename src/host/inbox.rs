@@ -38,8 +38,8 @@ const IN_DOUBT_PREFIX: &str = "in-doubt:";
 pub(crate) const QUOTA_PREFIX: &str = "quota-blocked:";
 /// Largest delivered text, including its envelope.
 const TEXT_MAX: usize = 256 * 1024;
-/// A single message's envelope without its sender. Both random and early-wake IDs are 16 hex digits.
-const SINGLE_ENVELOPE_LEN: usize = "[cataly:0000000000000000] from \n".len();
+/// A delivery ID as wide as every real one: random and early-wake IDs are 16 hex digits.
+const ID_WIDTH: &str = "0000000000000000";
 
 /// A message for a target's inbox.
 #[derive(Clone, Debug)]
@@ -156,61 +156,90 @@ pub(crate) fn wake_id(target: &str, request_id: &str) -> String {
         .collect()
 }
 
-fn clock(ms: i64) -> String {
-    jiff::Timestamp::from_millisecond(ms)
-        .map_or_else(|_| String::new(), |t| t.strftime("%H:%M UTC").to_string())
+/// An arrival time as `HH:MM UTC`, or nothing when out of range, written in place.
+struct Clock(i64);
+
+impl std::fmt::Display for Clock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match jiff::Timestamp::from_millisecond(self.0) {
+            Ok(t) => write!(f, "{}", t.strftime("%H:%M UTC")),
+            Err(_) => Ok(()),
+        }
+    }
+}
+
+/// Counts the bytes written to it: a text's length without building the text.
+struct Size(usize);
+
+impl std::fmt::Write for Size {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        self.0 += s.len();
+        Ok(())
+    }
 }
 
 /// One message as its text; several as one prompt that says how many arrived while the agent was
 /// busy, then each numbered with its sender, in arrival order (COORD req. 17). Each part is sender,
-/// arrival time and text.
-pub(crate) fn batch_text(delivery_id: &str, parts: &[(&str, i64, &str)]) -> String {
-    let head = marker(delivery_id);
+/// arrival time and text. The one builder of a batch's text: into a `String` to send, or into a
+/// [`Size`] to measure.
+fn write_batch(
+    out: &mut impl std::fmt::Write,
+    head: &str,
+    parts: &[(&str, i64, &str)],
+) -> std::fmt::Result {
     match parts {
-        [(sender, _, text)] => format!("{head} from {sender}\n{text}"),
+        [(sender, _, text)] => write!(out, "{head} from {sender}\n{text}"),
         many => {
-            let mut text = format!(
+            write!(
+                out,
                 "{head} {} messages arrived while you were busy:",
                 many.len()
-            );
+            )?;
             for (n, (sender, at_ms, body)) in many.iter().enumerate() {
-                let _ = write!(
-                    text,
+                write!(
+                    out,
                     "\n\n{}. from {sender} at {}:\n{body}",
                     n + 1,
-                    clock(*at_ms),
-                );
+                    Clock(*at_ms),
+                )?;
             }
-            text
+            Ok(())
         }
     }
 }
 
-/// The longest arrival-ordered prefix that fits, counting the envelope without copying bodies.
-/// An oversized first row from an older hub goes alone, so its size refusal can end it as failed.
+/// A batch's text (see [`write_batch`]).
+pub(crate) fn batch_text(delivery_id: &str, parts: &[(&str, i64, &str)]) -> String {
+    let mut text = String::new();
+    let _ = write_batch(&mut text, &marker(delivery_id), parts);
+    text
+}
+
+/// Whether the text of a batch under `head` fits the delivery limit.
+fn batch_fits(head: &str, parts: &[(&str, i64, &str)]) -> bool {
+    let mut size = Size(0);
+    let _ = write_batch(&mut size, head, parts);
+    size.0 <= TEXT_MAX
+}
+
+/// The longest arrival-ordered prefix that fits. An oversized first row from an older hub goes
+/// alone, so its size refusal can end it as failed.
 fn batch_prefix(delivery_id: &str, parts: &[(&str, i64, &str)]) -> usize {
-    let head = "[cataly:]".len() + delivery_id.len();
-    let mut numbered = 0;
-    for (n, (sender, at_ms, body)) in parts.iter().enumerate() {
-        let count = n + 1;
-        let digits = count.ilog10() as usize + 1;
-        let content = sender.len() + body.len();
-        let clock_len = if jiff::Timestamp::from_millisecond(*at_ms).is_ok() {
-            "00:00 UTC".len()
+    let head = marker(delivery_id);
+    let (mut fits, mut over) = (1, parts.len());
+    if batch_fits(&head, parts) {
+        return over;
+    }
+    // Every part lengthens the text: bisect for the last prefix that fits.
+    while over - fits > 1 {
+        let mid = fits + (over - fits) / 2;
+        if parts.get(..mid).is_some_and(|p| batch_fits(&head, p)) {
+            fits = mid;
         } else {
-            0
-        };
-        numbered += "\n\n. from  at :\n".len() + digits + content + clock_len;
-        let size = if count == 1 {
-            head + " from \n".len() + content
-        } else {
-            head + "  messages arrived while you were busy:".len() + digits + numbered
-        };
-        if size > TEXT_MAX {
-            return n.max(1);
+            over = mid;
         }
     }
-    parts.len()
+    fits
 }
 
 /// The first 60 characters, escaped, with an ellipsis when longer (COORD req. 21).
@@ -525,7 +554,7 @@ impl Mailbox {
         if req.text.trim().is_empty() {
             return Err("the text is blank".into());
         }
-        if req.text.len() + req.sender.len() + SINGLE_ENVELOPE_LEN > TEXT_MAX {
+        if !batch_fits(&marker(ID_WIDTH), &[(&req.sender, 0, &req.text)]) {
             return Err("the text and its envelope are over 256 KiB".into());
         }
         Ok(Admit {
@@ -1075,7 +1104,7 @@ pub(crate) fn in_doubt_notice(target: &str, rows: &[InboxRow], reason: &str) -> 
             text,
             "\n- from {} queued {}: {}",
             row.sender,
-            clock(row.created_ms),
+            Clock(row.created_ms),
             preview(&row.text)
         );
     }
