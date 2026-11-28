@@ -337,7 +337,9 @@ fn a_return_to_the_tern_lead_reattaches_its_port() {
         (status["phase"] == "live" && status["sent"] == 0 && status["waiting"] == 0).then_some(())
     });
 
-    // Keep the live lead in Tern; the destination lane has no terminal port of its own.
+    // Keep the live lead in Tern; the destination lane has no terminal port of its own. Its
+    // headless session confirms the kickoff, so no unconfirmed-start alert trails the owner's message.
+    hub.fixture("omp", "turns", Some(""));
     hub.write_config(&format!(
         "[omp]\npath = \"{}\"\n[sessions]\nruntime = \"headless\"\ntern = \"{}\"\n\
          [lead]\nmodel = \"fake/primary\"\ncwd = \"{}\"\n\
