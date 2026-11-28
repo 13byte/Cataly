@@ -20,6 +20,7 @@ use tokio::sync::Semaphore;
 use super::Lanes;
 use super::docs::{self, VERDICT};
 use crate::host::Runtime;
+use crate::jobs::owner::gh_list;
 use crate::log;
 use crate::omp::launch::write_overlay;
 use crate::omp::tools::{self, Role as ToolRole};
@@ -417,13 +418,20 @@ impl<R: Runtime> Lanes<R> {
         if !v.approve {
             return Err(format!("refused: the verdict at {head} rejects"));
         }
-        let runs =
-            super::checks::gh(&format!("repos/{repo}/commits/{head}/check-runs"), &cwd).await?;
-        let runs = runs
-            .get("check_runs")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
+        let incomplete = |why: String| format!("refused: incomplete checks from GitHub: {why}");
+        let dir = cwd.as_path();
+        let (runs, total) = gh_list(
+            &format!("repos/{repo}/commits/{head}/check-runs"),
+            Some("check_runs"),
+            None,
+            |p| async move { super::checks::gh(&p, dir).await },
+        )
+        .await
+        .map_err(incomplete)?;
+        let total = total.ok_or_else(|| incomplete("missing total_count".into()))?;
+        if runs.len() != total {
+            return Err(incomplete(format!("received {} of {total}", runs.len())));
+        }
         if runs.is_empty() {
             return Err("refused: GitHub reports no checks".into());
         }
