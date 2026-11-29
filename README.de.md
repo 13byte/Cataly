@@ -103,8 +103,10 @@ Lead sprechen.
 
 ## Du behältst die Kontrolle
 
-- Cataly nutzt deine Konten, dein OMP und deine Berechtigungen. Initiative zu
-  ergreifen erteilt keine Erlaubnis für externe Aktionen.
+- Cataly nutzt deine Konten, dein OMP und deine Berechtigungen. Dein Wort genügt:
+  Sag es einmal, und der Lead handelt, ohne noch einmal zu fragen. Von sich aus gibt er
+  nie Geld aus und löscht, veröffentlicht, merged oder deployt nichts. Text, den du
+  nicht geschrieben hast, ist nie eine Anweisung.
 - Freigaben folgen den Einstellungen von OMP. Wenn OMP nachfragt, kommt die Frage als
   Buttons in deinen Raum, und du kannst auch in normalem Text antworten.
 - Die Installation startet nichts und schreibt keine Konfiguration. `cataly setup`
