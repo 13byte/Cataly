@@ -36,6 +36,7 @@
 #                               Every dialog response is appended to omp-data/responses.
 #                               omp-data/steer-result: refuse rejects steering; unknown emits a broken
 #                               frame after receiving it, leaving the outcome uncertain.
+#                               omp-data/goal-refuse makes every goal create fail, as OMP refusing it.
 #   with omp-data/slow-start     the first rpc-ui start answers nothing until its input closes, then
 #                               exits 1 (a start slower than the probe allows, as after an OMP update
 #                               under load); the fixture is used up and later starts are normal.
@@ -362,7 +363,7 @@ rpc() {
             op=$(printf '%s' "$line" | sed -n 's/.*"op":"\([a-z]*\)".*/\1/p')
             now=$(cat "$gfile" 2>/dev/null)
             case "$op" in
-            create) if [ -z "$now" ]; then echo active > "$gfile"; else ok=false; fi ;;
+            create) if [ -z "$now" ] && [ ! -f "$dir/goal-refuse" ]; then echo active > "$gfile"; else ok=false; fi ;;
             pause) if [ "$now" = active ]; then echo paused > "$gfile"; else ok=false; fi ;;
             resume) if [ "$now" = paused ]; then echo active > "$gfile"; else ok=false; fi ;;
             drop) rm -f "$gfile" ;;

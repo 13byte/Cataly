@@ -61,8 +61,6 @@ const TURN_WAIT: Duration = Duration::from_secs(30);
 /// Transcript entries a read returns by default and at most (LANE req. 33).
 const READ_DEFAULT: usize = 20;
 const READ_MAX: usize = 40;
-/// Answers to a lane's dialog are refused above this size (LANE req. 34).
-const ANSWER_MAX: usize = 64 * 1024;
 /// Report text in the lead's wake line (EVR req. 17).
 const WAKE_TEXT: usize = 500;
 /// The kickoff line the lead gives a new thread, in characters.
@@ -1391,23 +1389,36 @@ impl<R: Runtime> Lanes<R> {
         format!("unconfirmed: {why}")
     }
 
-    /// Sets the lane's goal (HOST-19) and checks it reads back set in the same session; `Err` is
-    /// why not.
-    async fn set_goal(rec: &Record, session: &Arc<R::Session>) -> Result<(), String> {
+    /// Sets the lane's goal (HOST-19) and checks it reads back set in the same session. OMP refusing
+    /// the goal is a warning, and the lane runs without one (plan §7); `Err` only when the session
+    /// changed during the start.
+    async fn set_goal(&self, rec: &Record, session: &Arc<R::Session>) -> Result<(), String> {
         let goal = session.goal("create", Some(&record::objective(rec))).await;
-        let goal_ok = matches!(
-            goal.as_ref().map(|g| g.status),
-            Ok(crate::host::dialogs::GoalStatus::Active
-                | crate::host::dialogs::GoalStatus::Complete)
-        );
-        let same = session.alive()
-            && session.snapshot().session_id.as_deref() == rec.session_id.as_deref();
-        match goal {
-            _ if goal_ok && same => Ok(()),
-            Err(e) => Err(format!("goal not set: {e}")),
-            Ok(g) if !goal_ok => Err(format!("goal reads back {:?}", g.status)),
-            Ok(_) => Err("the session changed during the start".into()),
+        if !(session.alive()
+            && session.snapshot().session_id.as_deref() == rec.session_id.as_deref())
+        {
+            return Err("the session changed during the start".into());
         }
+        let refused = match goal {
+            Ok(g)
+                if matches!(
+                    g.status,
+                    crate::host::dialogs::GoalStatus::Active
+                        | crate::host::dialogs::GoalStatus::Complete
+                ) =>
+            {
+                return Ok(());
+            }
+            Ok(g) => format!("goal reads back {:?}", g.status),
+            Err(e) => format!("goal not set: {e}"),
+        };
+        self.alert(
+            &rec.key,
+            "goal not set",
+            &format!("{refused}; the lane runs without a goal"),
+            false,
+        );
+        Ok(())
     }
 
     /// Stores a message in the lane's inbox and waits until its entry is in the session file, it is
@@ -1693,9 +1704,6 @@ impl<R: Runtime> Lanes<R> {
 
     /// Answers the lane's pending dialog (LANE req. 34).
     async fn answer(&self, key: &str, dialog: &str, answer: &Value) -> Result<(), String> {
-        if answer.to_string().len() > ANSWER_MAX {
-            return Err("answers over 64 KiB are refused".into());
-        }
         let session = self.session(key).ok_or("the lane has no live session")?;
         let (rec, _) = self.load(key).await?;
         if !rec.open() || rec.intent.is_some() || session.snapshot().session_id != rec.session_id {

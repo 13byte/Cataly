@@ -198,7 +198,7 @@ impl<R: Runtime> Lanes<R> {
         // lane's goal comes before the kickoff; over rpc (headless) a goal set while idle starts a
         // turn of its own, so it follows the kickoff, whose turn is then running.
         let goal_first = rec.runtime == crate::config::session::RuntimeKind::Tern;
-        if goal_first && let Err(why) = Self::set_goal(rec, session).await {
+        if goal_first && let Err(why) = self.set_goal(rec, session).await {
             return self.unconfirmed(rec, rev, &why).await;
         }
         let kickoff = self.kickoff_text(rec).await;
@@ -225,7 +225,7 @@ impl<R: Runtime> Lanes<R> {
                 .await;
         }
         self.start_latency.record(began.elapsed());
-        if !goal_first && let Err(why) = Self::set_goal(rec, session).await {
+        if !goal_first && let Err(why) = self.set_goal(rec, session).await {
             return self.unconfirmed(rec, rev, &why).await;
         }
         rec.state = State::Running;

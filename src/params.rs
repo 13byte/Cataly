@@ -379,7 +379,7 @@ params! {
     /// Why, as a list.
     REASONS: "reasons", Type::Texts, "every reason for the objection", [Lead], false;
     /// The question's options.
-    OPTIONS: "options", Type::Texts, "1 to 9 options, one line each", [Lead], false;
+    OPTIONS: "options", Type::Texts, "0 to 9 options, one line each; none asks for a free answer", [Lead], false;
     /// The recommended option.
     RECOMMENDED: "recommended", Type::Int, "the recommended option, from 1", [Lead], false;
     /// The chosen option.

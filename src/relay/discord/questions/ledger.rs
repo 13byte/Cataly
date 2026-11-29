@@ -33,7 +33,11 @@ pub(crate) fn body(id: &str, text: &str, options: &[String], recommended: Option
         };
         let _ = write!(body, "\n{}. {}{mark}", n + 1, neutral(o));
     }
-    body.push_str("\nReply to this message with a number or your answer.");
+    body.push_str(if options.is_empty() {
+        "\nReply to this message with your answer."
+    } else {
+        "\nReply to this message with a number or your answer."
+    });
     body
 }
 
