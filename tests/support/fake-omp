@@ -323,10 +323,11 @@ rpc() {
         sh "$dir/child.run" < /dev/null > "$dir/child.out" 2>&1 &
     fi
     # omp-data/background-<id>: the session runs one turn by itself, as OMP does when a background
-    # job's result arrives: the async-result message, then a turn ending with the file's JSON string
-    # (else "background result read"), with no prompt and no prompt_result. The poller ends with
-    # this process: a killed process stays a zombie until the hub reaps it, and the hub reaps only
-    # after this poller lets go of stdout, so a zombie counts as gone.
+    # job's result arrives: the async-result message, then a turn ending 0.3 s later (a model's
+    # answer always takes a while) with the file's JSON string (else "background result read"),
+    # with no prompt and no prompt_result. The poller ends with this process: a killed process
+    # stays a zombie until the hub reaps it, and the hub reaps only after this poller lets go of
+    # stdout, so a zombie counts as gone.
     if [ -n "$file" ]; then
         (
             while s=$(ps -o stat= -p $$ 2>/dev/null) && case "$s" in *Z*) false ;; *) true ;; esac; do
@@ -336,6 +337,7 @@ rpc() {
                     [ -n "$said" ] || said='"background result read"'
                     printf '{"type":"custom_message","customType":"async-result","content":"Background job done.","display":true}\n' >> "$file"
                     echo '{"type":"agent_start"}'
+                    sleep 0.3
                     finish_quiet "$said"
                     echo '{"type":"session_settled"}'
                 fi

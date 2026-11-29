@@ -133,6 +133,24 @@ fn handed_to(hub: &TestHub, target: &str) -> i64 {
     .unwrap()
 }
 
+/// Whether the hub recorded the Discord message as handed to its target (confirmed in the session
+/// file), which can be a moment after the session file shows it.
+fn handed(hub: &TestHub, message: u64) -> bool {
+    let db = rusqlite::Connection::open_with_flags(
+        hub.state().join("cataly.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    db.query_row(
+        "SELECT COUNT(*) FROM handoffs WHERE relay = 'discord' AND message = ?1 \
+         AND state IN ('handed', 'delivered')",
+        [message.to_string()],
+        |r| r.get::<_, i64>(0),
+    )
+    .unwrap()
+        > 0
+}
+
 fn goal(hub: &TestHub, session: &Value) -> String {
     std::fs::read_to_string(data(hub).join(format!("goal-{}", session.as_str().unwrap())))
         .unwrap_or_default()
@@ -1602,7 +1620,6 @@ struct Cited {
 /// owner's three. Discord passes a bare forward by, so this one carries a file: it reaches the lead
 /// with no words of the owner's own.
 fn owner_says(fake: &FakeDiscord, hub: &TestHub, base: u64, text: &str) -> Cited {
-    let lead_file = hub.json(&["lead", "status", "--json"])["session"]["session_file"].clone();
     let stranger = "400000000000000077";
     let first = base.to_string();
     fake.say(FakeDiscord::message(CH, base, stranger, text));
@@ -1617,10 +1634,9 @@ fn owner_says(fake: &FakeDiscord, hub: &TestHub, base: u64, text: &str) -> Cited
     reply["referenced_message"] = FakeDiscord::message(CH, base, stranger, text);
     fake.say(reply);
     fake.say(FakeDiscord::message(CH, base + 3, OWNER, text));
+    // The owner-word check reads the hub's hand-off record, not the session file.
     hub.until(WAIT, || {
-        (1..=3)
-            .all(|n| holds(&lead_file, &format!("[discord {CH}/{}]", base + n)))
-            .then_some(())
+        (1..=3).all(|n| handed(hub, base + n)).then_some(())
     });
     let cite = |id: u64| format!("discord:{CH}/{id}");
     Cited {
