@@ -468,6 +468,8 @@ struct State {
     dialogs: Vec<Dialog>,
     ring: VecDeque<Entry>,
     turn_started_ms: Option<i64>,
+    /// When a readback last showed a turn over.
+    turn_ended_ms: Option<i64>,
     /// A turn completed since the last idle readback (HOST req. 25).
     turn_done: bool,
     quota_blocked: Option<String>,
@@ -671,6 +673,7 @@ impl Session {
             proc: AsyncMutex::new(Some(proc)),
             state: Mutex::new(State {
                 updated_ms: now,
+                quota_blocked: spec.quota_blocked.clone(),
                 ..State::default()
             }),
             snapshot: watch::channel(Arc::new(placeholder(&spec, now))).0,
@@ -874,7 +877,7 @@ impl Session {
             return DeliverOutcome::NotReady(status, "the text is blank".into());
         }
         if d.text.len() > TEXT_MAX {
-            return DeliverOutcome::Refused("text over 256 KiB".into());
+            return DeliverOutcome::TooLarge("text over 256 KiB".into());
         }
         let timing_ok = match d.timing {
             Timing::Idle => status == Status::Idle,
@@ -923,7 +926,7 @@ impl Session {
                     .error
                     .unwrap_or_else(|| "OMP refused the input".into()),
             ),
-            Err(RpcError::TooLarge) => DeliverOutcome::Refused("over OMP's frame limit".into()),
+            Err(RpcError::TooLarge) => DeliverOutcome::TooLarge("over OMP's frame limit".into()),
             Err(e) if written.is_none() && matches!(e, RpcError::Closed) => {
                 DeliverOutcome::NotReady(Status::Error, format!("nothing was written: {e}"))
             }
@@ -954,8 +957,9 @@ fn placeholder(spec: &StartSpec, now: i64) -> Snapshot {
         model: None,
         requested_model: spec.model.clone(),
         turn_started_ms: None,
+        turn_ended_ms: None,
         reason: None,
-        quota_blocked: None,
+        quota_blocked: spec.quota_blocked.clone(),
         dialogs: Vec::new(),
         recent: Vec::new(),
         view: 0,
@@ -1010,6 +1014,7 @@ impl Inner {
             model: latest.and_then(|s| s.model.clone()),
             requested_model: self.requested_model.clone(),
             turn_started_ms: st.turn_started_ms,
+            turn_ended_ms: st.turn_ended_ms,
             reason: st.fault.clone().or_else(|| st.held.clone()),
             quota_blocked: st.quota_blocked.clone(),
             dialogs: st.dialogs.clone(),
@@ -1114,8 +1119,8 @@ impl Inner {
             {
                 fault = Some("the transcript is missing after a completed turn".into());
             }
-            if state.idle() {
-                st.turn_started_ms = None;
+            if state.idle() && st.turn_started_ms.take().is_some() {
+                st.turn_ended_ms = Some(now_ms());
             }
             let previous = st.latest.as_ref().and_then(|s| s.model.clone());
             st.latest = Some(state);
@@ -2408,6 +2413,43 @@ mod tests {
         assert_eq!(record.how, "clean");
         assert_eq!(record.session_id, Some(id));
         assert!(!session.alive());
+    }
+
+    /// `Snapshot::in_turn` follows the turn OMP runs, not a status that is merely not idle: a goal
+    /// blocked by its budget with no turn running is none, an open dialog is one, a fault ends one.
+    #[tokio::test]
+    async fn only_a_running_turn_or_an_open_dialog_is_a_turn() {
+        let fake = Fake::start();
+        let session = started(&fake).await;
+        // A completed turn needs its transcript, else the readback faults the session.
+        std::fs::write(fake.file(), "{\"type\":\"session\"}\n").unwrap();
+        assert!(!session.snapshot().in_turn(), "idle");
+        fake.set(|s| s.streaming = true);
+        fake.push(json!({"type": "agent_start"}));
+        let running = fake
+            .wait_for(&session, |s| s.turn_started_ms.is_some())
+            .await;
+        assert!(running.in_turn(), "a turn runs: {running:?}");
+        fake.set(|s| {
+            s.streaming = false;
+            s.goal = Some("budget-limited");
+        });
+        fake.push(json!({"type": "agent_end", "isTerminal": true}));
+        let blocked = fake
+            .wait_for(&session, |s| {
+                s.status == Status::Blocked && s.turn_started_ms.is_none()
+            })
+            .await;
+        assert!(!blocked.in_turn(), "blocked by its budget, no turn runs");
+        fake.push(
+            json!({"type": "extension_ui_request", "id": "a1", "method": "select",
+            "title": "Run bash?", "options": ["Approve Once", "Deny"]}),
+        );
+        let asking = fake.wait_for(&session, |s| !s.dialogs.is_empty()).await;
+        assert!(asking.in_turn(), "a dialog waits for its answer");
+        fake.push(json!({"type": "rpc_frame_error"}));
+        let faulted = fake.wait_for(&session, |s| s.status == Status::Error).await;
+        assert!(!faulted.in_turn(), "a fault ends it");
     }
 
     /// A turn that ends on a model nobody asked for and OMP never reported as a fallback is

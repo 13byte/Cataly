@@ -9,7 +9,8 @@
 //! Resume rule (acceptance check 12): the lead resumes its last session (same ID and file) after a
 //! clean close; after an unclean stop with a free lease it resumes with a note; with a held lease it
 //! is reported and not started. A configured lead session ID must be resumed exactly. When its OMP
-//! exits by itself, the lead is restarted on the same session with bounded backoff. Startup
+//! exits by itself, the lead is restarted on the same session with bounded backoff. Exhausting
+//! the restart limit keeps a durable hold across hub restarts until an explicit lead start. Startup
 //! timeouts require verified cleanup and a free lease, with five retries inside one durable
 //! 300-second episode. A lead idle for `[lead] idle_sleep` is woken on the same session
 //! when a message needs it ([`sleep`]).
@@ -40,6 +41,7 @@ use crate::omp::transcript::{self, Folder};
 use crate::proto::LeadStart;
 use crate::store::Store;
 use crate::store::host::{HostWrite, SessionRow, SessionUpdate};
+use crate::store::lead::LeadWrite;
 use crate::sys::latency::Latency;
 use crate::sys::now_ms;
 
@@ -49,6 +51,9 @@ const CONFIRM_TICK: Duration = Duration::from_secs(5);
 const SWEEP: Duration = Duration::from_mins(5);
 /// How often an automatic start that is waiting looks again.
 const AUTOSTART_TICK: Duration = Duration::from_secs(30);
+/// The `meta` key keeping the lead's quota block (OPC-58) over its sleep, restarts and hub runs;
+/// empty while none holds.
+const QUOTA_KEY: &str = "lead_quota_blocked";
 /// Bound for a graceful stop at hub shutdown: end of input, 15 s, TERM, 5 s, KILL and 5 s to reap
 /// it, with 2 s for the state read before. The lead and every lane get all of it, so a slow exit
 /// keeps its TERM grace in full instead of being dropped, and so killed, before its KILL is due.
@@ -117,8 +122,9 @@ pub(crate) struct View {
 
 impl View {
     /// The target's ID and path, the startup phase with its elapsed time, the attempt count and
-    /// next retry, how the last attempt ended with its cleanup, and the last lease answer.
-    fn startup_lines(&self, now: i64) -> Vec<String> {
+    /// next retry, how the last attempt ended in plain words in the owner's `language`, and the
+    /// last lease answer.
+    fn startup_lines(&self, now: i64, language: crate::config::Language) -> Vec<String> {
         let ago = |ms: i64| (now - ms).max(0) / 1000;
         let until = |ms: i64| ((ms - now).max(0) + 999) / 1000;
         let attempts = 1 + super::startup::RETRY_DELAYS.len();
@@ -169,22 +175,16 @@ impl View {
                 .unwrap_or_default()
         };
         if let Some(f) = &self.attempt.failed {
-            let how = match (f.stage, f.outcome) {
-                (Some(stage), Some(outcome)) => format!(
-                    "{} {}",
-                    name(serde_json::to_value(stage)),
-                    name(serde_json::to_value(outcome))
-                ),
-                _ => "failed".into(),
-            };
-            let cleanup = f.cleanup.map_or_else(String::new, |c| {
-                format!("; cleanup {}", name(serde_json::to_value(c)))
+            // What happened, in plain words; its stage, outcome, cleanup and raw detail are in
+            // `cataly lead status --json`.
+            let (what, _) = f.cause.text(language);
+            let ago = ago(f.at_ms);
+            lines.push(match language {
+                crate::config::Language::Korean => format!("마지막 시도 ({ago}초 전): {what}"),
+                crate::config::Language::English => {
+                    format!("last attempt ({ago} s ago): {what}")
+                }
             });
-            lines.push(format!(
-                "last     {how} {} s ago{cleanup}: {}",
-                ago(f.at_ms),
-                f.detail
-            ));
         }
         if let Some(l) = &self.attempt.lease {
             lines.push(format!(
@@ -217,6 +217,9 @@ pub(crate) struct Failed {
     /// The process-ownership evidence of the attempt's cleanup.
     pub(crate) cleanup: Option<super::startup::Cleanup>,
     pub(crate) detail: String,
+    /// What the failure is about, as the owner reads it.
+    #[serde(skip)]
+    pub(crate) cause: notice::Cause,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -265,6 +268,8 @@ pub(crate) enum Plan {
         id: String,
         file: PathBuf,
         note: Option<String>,
+        /// The runtime it was started with: a resume stays on it (HOST req. 91).
+        runtime: RuntimeKind,
     },
     Refuse(String),
 }
@@ -278,6 +283,8 @@ struct Chosen {
     /// A resumed session's recorded working folder, else the default one.
     cwd: PathBuf,
     how: LeadStart,
+    /// A resume's recorded runtime; a fresh session takes the configured one.
+    runtime: Option<RuntimeKind>,
 }
 
 impl Chosen {
@@ -288,6 +295,7 @@ impl Chosen {
             note: None,
             cwd,
             how,
+            runtime: None,
         }
     }
 }
@@ -336,11 +344,19 @@ pub(crate) fn plan(
             "the transcript for lead {id} is missing or is not a regular file: {file}; retained, never replaced"
         ));
     }
+    let Some(runtime) = RuntimeKind::from_name(&row.runtime) else {
+        return Plan::Refuse(format!(
+            "lead session {id} was started on the runtime '{}', which this Cataly does not run; \
+             start a fresh lead with `cataly lead start --fresh`",
+            row.runtime
+        ));
+    };
     match lease {
         Lease::Free => Plan::Resume {
             id: id.clone(),
             file: PathBuf::from(file),
             note: unclean(row),
+            runtime,
         },
         Lease::Held => Plan::Refuse(format!(
             "lead session {id} is held by a running OMP; conversation retained"
@@ -358,6 +374,7 @@ fn lead_spec(
     cwd: PathBuf,
     target: Target,
     expected_id: Option<String>,
+    quota_blocked: Option<String>,
 ) -> StartSpec {
     StartSpec {
         handle,
@@ -371,29 +388,19 @@ fn lead_spec(
         max_cost: None,
         look_only: false,
         worker: None,
+        quota_blocked,
     }
 }
 
 /// Canonical binding path, including OMP's not-yet-created fresh transcript.
 fn binding_file(file: &Path, how: LeadStart) -> Result<PathBuf, String> {
-    // Stock OMP creates a fresh transcript on its first write, after reporting the binding.
-    // Resolve its existing parent, never create a substitute transcript or relax resume checks.
-    match std::fs::canonicalize(file) {
-        Ok(path) => Ok(path),
-        Err(error)
-            if error.kind() == std::io::ErrorKind::NotFound
-                && matches!(how, LeadStart::First | LeadStart::Asked) =>
-        {
-            let parent = file.parent().ok_or("binding transcript has no parent")?;
-            let name = file
-                .file_name()
-                .ok_or("binding transcript has no filename")?;
-            std::fs::canonicalize(parent)
-                .map(|parent| parent.join(name))
-                .map_err(|error| format!("binding transcript parent: {error}"))
-        }
-        Err(error) => Err(format!("binding transcript: {error}")),
-    }
+    // A fresh transcript may not exist before its first write; a resume must already exist.
+    let canonical = if matches!(how, LeadStart::First | LeadStart::Asked) {
+        crate::sys::fs::canonical_file(file)
+    } else {
+        std::fs::canonicalize(file)
+    };
+    canonical.map_err(|error| format!("binding transcript: {error}"))
 }
 
 /// The recovery of a lead row the hub left starting with no session ID. Every start journals its
@@ -443,6 +450,8 @@ const RESTART_FIRST: Duration = Duration::from_secs(1);
 const RESTART_MAX: Duration = Duration::from_secs(60);
 const RESTART_WINDOW: Duration = Duration::from_mins(10);
 const RESTART_LIMIT: usize = 5;
+/// The crash-limit hold in `meta`; empty only after an explicit owner start.
+const RESTART_HOLD_KEY: &str = "lead_restart_hold";
 
 #[derive(Default)]
 struct Restarts {
@@ -563,7 +572,7 @@ impl<R: Runtime> Lead<R> {
     }
 
     /// Why the lead may not be stopped now, if it may not.
-    pub(crate) fn busy(&self) -> Option<&'static str> {
+    pub(crate) fn busy(&self) -> Option<crate::host::Busy> {
         self.current().and_then(|s| s.snapshot().busy())
     }
 
@@ -646,6 +655,7 @@ impl<R: Runtime> Lead<R> {
             let mut waking = false;
             if self.env.omp.report().is_some() {
                 if !self.recovered.swap(true, Ordering::AcqRel) {
+                    let _one = self.starting.lock().await;
                     self.recover().await;
                     self.keep_asleep().await;
                 }
@@ -897,6 +907,7 @@ impl<R: Runtime> Lead<R> {
             .map_err(|e| e.to_string())?;
         *self.restarts() = Restarts::default();
         self.recovery().end("bound", None).await?;
+        self.keep_restart_hold("").await?;
         self.launch(fresh, true, None).await
     }
 
@@ -934,10 +945,13 @@ impl<R: Runtime> Lead<R> {
             note,
             cwd,
             how,
+            runtime,
         } = match again {
             Some((id, file)) => self.again(id, file, default).await?,
             None => self.target(&settings, fresh, owner, default).await?,
         };
+        self.overlay(&config)?;
+        // Last before the attempt: a refusal above never spends the recovery episode.
         if let Some(id) = &expected
             && let Err(reason) = self
                 .recovery()
@@ -947,11 +961,7 @@ impl<R: Runtime> Lead<R> {
             self.set_phase(Phase::Held, Some(reason.clone()));
             return Err(reason);
         }
-        self.overlay(&config)?;
-        let kind = match &expected {
-            Some(id) => self.stored_runtime(id).await?,
-            None => config.sessions.runtime,
-        };
+        let kind = runtime.unwrap_or(config.sessions.runtime);
         if kind != config.sessions.runtime {
             log::info(
                 "the lead resumes on the runtime it was started with",
@@ -961,9 +971,10 @@ impl<R: Runtime> Lead<R> {
                 ],
             );
         }
+        let quota = self.kept_quota().await?;
         let handle = super::random_hex(8);
         let runtime = (self.env.make)(&config, &exe, kind);
-        let spec = lead_spec(handle.clone(), &settings, cwd, target, expected);
+        let spec = lead_spec(handle.clone(), &settings, cwd, target, expected, quota);
         self.record_attempt(&spec, runtime.kind()).await?;
         self.set_phase(Phase::Starting, None);
         self.attempt().started_ms = Some(now_ms());
@@ -1098,7 +1109,12 @@ impl<R: Runtime> Lead<R> {
                 log::info("lead starts fresh", &[("reason", &reason)]);
                 Ok(Chosen::fresh(dir, default, how))
             }
-            Plan::Resume { id, file, note } => {
+            Plan::Resume {
+                id,
+                file,
+                note,
+                runtime,
+            } => {
                 let verified = transcript::verify_exact(
                     file.clone(),
                     dir.clone(),
@@ -1117,6 +1133,7 @@ impl<R: Runtime> Lead<R> {
                             note,
                             cwd: saved.cwd,
                             how: LeadStart::Resumed,
+                            runtime: Some(runtime),
                         });
                     }
                     Err(e) => e.to_string(),
@@ -1249,6 +1266,7 @@ impl<R: Runtime> Lead<R> {
         resume: Option<(String, PathBuf)>,
     ) -> String {
         let detail = e.to_string();
+        let cause = notice::Cause::of(&detail);
         self.attempt().failed = Some(match e {
             StartError::Startup {
                 stage,
@@ -1261,6 +1279,7 @@ impl<R: Runtime> Lead<R> {
                 outcome: Some(*outcome),
                 cleanup: Some(*cleanup),
                 detail: detail.clone(),
+                cause,
             },
             StartError::Refused(why) => Failed {
                 at_ms: now_ms(),
@@ -1268,6 +1287,7 @@ impl<R: Runtime> Lead<R> {
                 outcome: None,
                 cleanup: None,
                 detail: why.clone(),
+                cause,
             },
         });
         self.update(SessionUpdate {
@@ -1340,33 +1360,20 @@ impl<R: Runtime> Lead<R> {
         }
     }
 
-    /// The runtime the lead session `id` was started with: a resume stays on it whatever the
-    /// config says now (HOST req. 91). Uses the same record as resume target selection.
-    async fn stored_runtime(&self, id: &str) -> Result<RuntimeKind, String> {
-        let last = self
-            .resolve(Some(id.to_string()))
-            .await?
-            .row
-            .ok_or_else(|| format!("no proven binding of lead session {id} to resume"))?;
-        RuntimeKind::from_name(&last.runtime).ok_or_else(|| {
-            format!(
-                "lead session {id} was started on the runtime '{}', which this Cataly does not run; \
-                 start a fresh lead with `cataly lead start --fresh`",
-                last.runtime
-            )
-        })
-    }
-
     async fn resolve(
         &self,
         pin: Option<String>,
     ) -> Result<crate::store::host::anchor::Selection, String> {
-        let mut selected = self
+        let (mut selected, restart_hold) = self
             .env
             .store
-            .read(move |r| r.lead_target(pin.as_deref()))
+            .read(move |r| Ok((r.lead_target(pin.as_deref())?, r.meta(RESTART_HOLD_KEY)?)))
             .await
             .map_err(|e| e.to_string())?;
+        if let Some(reason) = restart_hold.filter(|reason| !reason.is_empty()) {
+            selected.hold = Some(reason);
+            return Ok(selected);
+        }
         if selected.provenance.as_deref()
             == Some("two exact get_state identities and accepted model")
             && let Some(row) = &selected.row
@@ -1490,10 +1497,23 @@ impl<R: Runtime> Lead<R> {
         }
     }
 
+    /// Persist before publishing the crash-limit hold; only `start` writes an empty value.
+    async fn keep_restart_hold(&self, reason: &str) -> Result<(), String> {
+        self.env
+            .store
+            .lead(crate::store::lead::LeadWrite::Meta {
+                key: RESTART_HOLD_KEY.into(),
+                value: reason.into(),
+            })
+            .await
+            .map(|_| ())
+            .map_err(|e| format!("lead restart hold: {e}"))
+    }
+
     /// After the child exited by itself (`exit` is its status), or a restart failed: plans the next
     /// restart, or past the limit holds the lead for the owner (DESIGN 2.2). Every exit is an event
     /// (HOST req. 70); the owner is alerted at the first exit of a series and at the hold.
-    fn exited(&self, session: (String, PathBuf), why: &str, exit: Option<&str>) {
+    async fn exited(&self, session: (String, PathBuf), why: &str, exit: Option<&str>) {
         let planned = self.restarts().plan(Instant::now(), session);
         let next = match planned {
             Some((delay, _)) => format!("restarting in {} s", delay.as_secs()),
@@ -1515,6 +1535,9 @@ impl<R: Runtime> Lead<R> {
             self.set_phase(Phase::Stopped, Some(reason));
             self.wake.notify_one();
         } else {
+            if let Err(error) = self.keep_restart_hold(&reason).await {
+                log::warn("lead restart hold not recorded", &[("error", &error)]);
+            }
             self.set_phase(Phase::Held, Some(reason.clone()));
             self.emit(
                 Emit::new(EventKind::SessionFenced, Severity::Warning, true, "lead")
@@ -1544,9 +1567,35 @@ impl<R: Runtime> Lead<R> {
         }
     }
 
-    /// A turn ended with the quota exhausted: the owner is alerted and the lead told once (OPC-58,
-    /// OPC-64).
+    /// Keeps the lead's quota block, or its end (`None`), for the lead's next process: a sleep, a
+    /// restart or a new hub run starts it blocked until a turn completes (OPC-58).
+    async fn keep_quota(&self, message: Option<&str>) {
+        let value = match message {
+            Some("") => "usage limit reached",
+            Some(message) => message,
+            None => "",
+        };
+        let write = LeadWrite::Meta {
+            key: QUOTA_KEY.into(),
+            value: value.into(),
+        };
+        if let Err(e) = self.env.store.lead(write).await {
+            log::warn("lead quota block not recorded", &[("error", &e)]);
+        }
+    }
+
+    /// The quota block an earlier process left: the next session starts with it, until a turn
+    /// completes.
+    async fn kept_quota(&self) -> Result<Option<String>, String> {
+        let kept = self.env.store.read(|r| r.meta(QUOTA_KEY)).await;
+        kept.map(|q| q.filter(|message| !message.is_empty()))
+            .map_err(|e| format!("lead quota block: {e}"))
+    }
+
+    /// A turn ended with the quota exhausted: the block is kept, the owner is alerted and the lead
+    /// told once (OPC-58, OPC-64).
     async fn quota_blocked(&self, handle: &str, message: &str) {
+        self.keep_quota(Some(message)).await;
         self.emit(
             Emit::new(EventKind::QuotaBlocked, Severity::Warning, true, "lead")
                 .with("role", "lead")
@@ -1577,6 +1626,9 @@ impl<R: Runtime> Lead<R> {
         mut states: watch::Receiver<Arc<Snapshot>>,
     ) {
         let mut states_open = true;
+        // Whether a kept quota block is in force: one this session started with, or its own.
+        let mut quota = states.borrow().quota_blocked.is_some();
+        let mut rechecks = inbox::Rechecks::default();
         loop {
             let received = tokio::select! {
                 received = events.recv() => received,
@@ -1593,6 +1645,11 @@ impl<R: Runtime> Lead<R> {
                     }
                     continue;
                 }
+                // The batch a user-message event announced, checked again shortly after it.
+                () = rechecks.due() => {
+                    self.wake.notify_one();
+                    continue;
+                }
             };
             let event = match received {
                 Ok((_, event)) => event,
@@ -1603,10 +1660,18 @@ impl<R: Runtime> Lead<R> {
                 Err(broadcast::error::RecvError::Closed) => return,
             };
             self.forward(&event);
+            rechecks.follow(&event);
             match event {
+                SessionEvent::Settled { status, .. } => {
+                    // A completed turn ends the block in the session, so in the store too.
+                    if quota && status == "completed" {
+                        quota = false;
+                        self.keep_quota(None).await;
+                    }
+                    self.wake.notify_one();
+                }
                 SessionEvent::TurnEnded { .. }
                 | SessionEvent::Quiet
-                | SessionEvent::Settled { .. }
                 | SessionEvent::LinkRestored
                 | SessionEvent::Message { .. } => self.wake.notify_one(),
                 SessionEvent::Fallback { from, to, reason } => self.emit(
@@ -1634,6 +1699,7 @@ impl<R: Runtime> Lead<R> {
                         .with("count", count),
                 ),
                 SessionEvent::QuotaBlocked { message } => {
+                    quota = true;
                     self.quota_blocked(&handle, &message).await;
                 }
                 SessionEvent::Fault { reason } => {
@@ -1667,7 +1733,9 @@ impl<R: Runtime> Lead<R> {
     /// The watched session ended: its record and phase, and a restart when its OMP exited by itself.
     /// A sleep records its own stop, and nothing restarts.
     async fn ended(&self, handle: &str, identity: (String, PathBuf), record: &super::StopRecord) {
-        if self.sleeps(handle) {
+        // The exit must not reapply a hold after the owner has explicitly started the lead.
+        let _one = self.starting.lock().await;
+        if self.sleeps(handle) || self.current().is_none_or(|s| s.snapshot().handle != handle) {
             return;
         }
         self.update(SessionUpdate {
@@ -1693,7 +1761,8 @@ impl<R: Runtime> Lead<R> {
                 identity,
                 &format!("its OMP exited by itself ({exit})"),
                 Some(exit),
-            );
+            )
+            .await;
         }
     }
 
@@ -1833,6 +1902,12 @@ impl<R: Runtime> Lead<R> {
         Ok(self.mailbox.receipt(request.request_id, id).await)
     }
 
+    /// Has the lead's loop deliver what its inbox holds now, as after a message stored for it
+    /// elsewhere.
+    pub(crate) fn nudge(&self) {
+        self.wake.notify_one();
+    }
+
     /// When the lead last read a turn start of its session.
     pub(crate) fn turn_started(&self) -> Option<Instant> {
         *self
@@ -1865,16 +1940,16 @@ impl<R: Runtime> Lead<R> {
             .map_err(|e| e.to_string())?;
         Ok(match found {
             None => None,
-            Some(crate::store::host::StoredReceipt { inbox_id: None }) => Some(Receipt {
+            Some(crate::store::host::StoredReceipt { inbox_id: None, .. }) => Some(Receipt {
                 request_id: Some(request_id.into()),
                 inbox_id: None,
                 state: inbox::ReceiptState::Duplicate,
                 delivery_id: None,
                 reason: None,
             }),
-            Some(crate::store::host::StoredReceipt { inbox_id: Some(id) }) => {
-                Some(self.mailbox.receipt(Some(request_id.into()), id).await)
-            }
+            Some(crate::store::host::StoredReceipt {
+                inbox_id: Some(id), ..
+            }) => Some(self.mailbox.receipt(Some(request_id.into()), id).await),
         })
     }
 
@@ -1892,6 +1967,13 @@ impl<R: Runtime> Lead<R> {
             .and_then(|s| s.snapshot().session_file.clone());
         if current.is_none() && self.asleep().is_none() {
             return Ok(None);
+        }
+        // Debug builds only: the test of a transcript that cannot be searched.
+        #[cfg(debug_assertions)]
+        if crate::sys::fault::named("transcript_unsearchable")
+            || crate::sys::fault::named("transcript_unsearchable_stop")
+        {
+            return Err("fault point transcript_unsearchable".into());
         }
         let earlier = self
             .env
@@ -2006,7 +2088,7 @@ impl<R: Runtime> Lead<R> {
             notice,
             startup: Vec::new(),
         };
-        view.startup = view.startup_lines(now_ms());
+        view.startup = view.startup_lines(now_ms(), language);
         view
     }
 
@@ -2175,6 +2257,53 @@ impl<R: Runtime> Lead<R> {
 mod tests {
     use super::*;
 
+    /// Plain `cataly lead status` says how the last attempt ended in the owner's language, with
+    /// the same plain cause as the hold texts; the raw detail stays in `--json`.
+    #[test]
+    fn the_last_attempt_line_is_plain_in_the_owner_language() {
+        let detail = "startup Ready Rejected: bad protocol (cleanup: LocalReaped)".to_string();
+        let view = View {
+            phase: Phase::Held,
+            reason: None,
+            session: None,
+            waiting: 0,
+            notes: 0,
+            sent: 0,
+            in_doubt: 0,
+            asleep: None,
+            anchor: None,
+            recovery: None,
+            attempt: Attempt {
+                started_ms: None,
+                failed: Some(Failed {
+                    at_ms: 1_000,
+                    stage: Some(crate::host::startup::StartupStage::Ready),
+                    outcome: Some(crate::host::startup::StartupOutcome::Rejected),
+                    cleanup: Some(crate::host::startup::Cleanup::LocalReaped),
+                    cause: notice::Cause::of(&detail),
+                    detail,
+                }),
+                lease: None,
+            },
+            recovering: false,
+            notice: None,
+            startup: Vec::new(),
+        };
+        assert_eq!(
+            view.startup_lines(31_000, crate::config::Language::Korean),
+            ["마지막 시도 (30초 전): lead를 시작했지만 준비되기 전에 멈췄어요."]
+        );
+        assert_eq!(
+            view.startup_lines(31_000, crate::config::Language::English),
+            ["last attempt (30 s ago): The lead was started but stopped before it was ready."]
+        );
+        let json = serde_json::to_value(&view).unwrap();
+        assert_eq!(
+            json["attempt"]["failed"]["detail"],
+            "startup Ready Rejected: bad protocol (cleanup: LocalReaped)"
+        );
+    }
+
     fn row(state: &str, how: Option<&str>, file: Option<&Path>) -> SessionRow {
         SessionRow {
             handle: "h".into(),
@@ -2211,6 +2340,7 @@ mod tests {
             id: "s1".into(),
             file: file.clone(),
             note: note.map(Into::into),
+            runtime: RuntimeKind::Headless,
         };
         assert!(matches!(
             plan(None, None, false, Lease::Free),
@@ -2261,6 +2391,14 @@ mod tests {
         assert!(matches!(
             plan(Some(&gone), Some("s1"), false, Lease::Free),
             Plan::Refuse(_)
+        ));
+        let old = SessionRow {
+            runtime: "old".into(),
+            ..clean.clone()
+        };
+        assert!(matches!(
+            plan(Some(&old), None, false, Lease::Free),
+            Plan::Refuse(r) if r.contains("runtime 'old'")
         ));
     }
 

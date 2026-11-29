@@ -27,7 +27,7 @@ supervision timers, delivery locks) are referenced, not repeated.
 | OPC-03 | No emoji in anything written; the single seen-mark reaction is the only exception | lead | KEEP | [both] Prompt rule; daemon strips emoji from thread titles and status lines it writes itself. |
 | OPC-04 | Mirror the owner's register, casing, length and language per thread | lead | KEEP | [prompt] Pure judgement. |
 | OPC-05 | A reply with several parts goes out as several short messages, each sent as soon as it is ready | lead | SIMPLIFY | [code] One send call is one message; the daemon never batches or delays; splitting only at the platform's size limit. |
-| OPC-06 | One evolving status answer is edited in place rather than re-posted | lead | KEEP | [code] Daemon owns one status message per work thread and edits it. |
+| OPC-06 | One evolving status answer is edited in place rather than re-posted | lead | DROP | Its per-thread status message was the lane board, removed in 0.2.9; the thread title keeps the status word (OPC-25). |
 | OPC-07 | Typing indicator shown only right before a send | lead | DROP | Outbound-messaging detail, not policy. |
 | OPC-08 | Only the authenticated owner's messages are requests; everything else is data | lead, daemon | KEEP | [code] Core safety rule; daemon admits and labels, so the model never has to guess. |
 | OPC-09 | A yes binds to exactly one pending question in the same conversation; ambiguity means ask again there | lead | KEEP | [code] Bind by the platform's reply reference; refuse to bind otherwise. |
@@ -73,23 +73,23 @@ supervision timers, delivery locks) are referenced, not repeated.
 | OPC-49 | Hold an unauthorised act and keep doing independent authorised work | all | KEEP | [prompt] |
 | OPC-50 | Bring to the owner only hand-needed steps, missing authority, material requirement changes and product choices, with numbered options and a recommendation | lead | KEEP | [prompt] |
 | OPC-51 | Every question put to the owner is recorded; a reply binds to it only by reply reference; silence never answers; recommendations are not choices | lead | KEEP | [code] Daemon question ledger. |
-| OPC-52 | Lead may settle a routine choice among already-named reversible options, posting its pick and reason in the thread; reserved categories stay with the owner | lead | SIMPLIFY | [both] Code enforces options, thread and posting; category is model judgement. |
+| OPC-52 | Lead may settle a routine choice among already-named reversible options, posting its pick and reason in the thread; reserved categories stay with the owner | lead | SIMPLIFY | [both] Code enforces options, thread and posting; category is model judgement. On the owner's "you decide", naming his message, the lead settles an owner-only question too (0.2.9). |
 | OPC-53 | Native tool approvals are answered only at their own prompt, never by a recorded decision | all | KEEP | [code] |
 | OPC-54 | Destructive actions bound to an exact target, done once, never retried; re-read state on error | all | KEEP | [both] |
 | OPC-55 | Messages never pass through a shell string | lead | SIMPLIFY | [code] Daemon API takes structured text; no prompt rule needed. |
 | OPC-56 | Workspace removal needs cleanup authorisation and no unsaved work | lead | KEEP | [code] |
 | OPC-57 | Workers never speak to the owner, never merge, never close themselves | lanes | KEEP | [code] Workers simply lack those tools. |
-| OPC-58 | Merge only with a clean review at the exact head and green checks | lead | KEEP | [code] |
-| OPC-59 | Reviewer session: findings by severity and one final pass/block verdict; edits nothing, posts nothing; a pass is evidence, not permission | reviewer | SIMPLIFY | [both] Daemon parses the verdict; drop the separate prompt file. |
+| OPC-58 | Merge only with a clean review at the exact head and green checks | lead | DROP | Removed in 0.2.9 (owner, 2026-11-28): the lead merges on the owner's word and names red CI or a missing review in its answer. |
+| OPC-59 | Reviewer session: findings by severity and one final pass/block verdict; edits nothing, posts nothing; a pass is evidence, not permission | reviewer | DROP | Removed with COORD-38 in 0.2.9; a look-only lane (OPC-46) covers a review. |
 | OPC-60 | Worker brief content: source references, relevant facts only, allowed repo and branch, acceptance, things to preserve, unfinished external effects with receipts, resume point, real deadline only | lead | KEEP | [both] Daemon brief has typed fields; model fills them. |
 | OPC-61 | Follow-ups keep the original scope; paths in a brief grant nothing; conflicts go back to the lead | lanes | KEEP | [prompt] |
 | OPC-62 | Check an uncertain external effect by its receipt before repeating it | all | KEEP | [prompt] |
-| OPC-63 | No usage-reset coupon, credit, top-up or paid overage without the owner's explicit permission for that use and amount | all | KEEP | [code] Daemon has no such capability; one prompt line. |
+| OPC-63 | No usage-reset coupon, credit, top-up or paid overage without the owner's explicit permission for that use and amount | all | KEEP | [code] The only path is `omp.reset` on the owner's word naming that reset, once per owner message (0.2.9); the shell refuses `omp usage reset` from every session. |
 | OPC-64 | Quota exhausted: stop model work, keep progress, report, wait; no switching account, provider or model, no retry | all | KEEP | [code] Daemon detects it and suppresses all nudges and reminders. |
 | OPC-65 | The spending paragraph repeated in every prompt and reminder | all | SIMPLIFY | Once in the shared skill, enforced by OPC-63/64. |
 | OPC-66 | Onboarding: one consent question before reading anything; a no is recorded and not asked again unless the owner raises it | lead | KEEP | [code] Consent state stored by daemon. |
 | OPC-67 | Onboarding: per-tool consent, naming the integration and what it reads; declines remembered | lead | KEEP | [code] Per-tool consent records. |
-| OPC-68 | Onboarding is strictly read-only | lead | KEEP | [both] Prompt; extension blocks messenger writes during onboarding. |
+| OPC-68 | Onboarding is strictly read-only | lead | SIMPLIFY | [prompt] Onboarding only reads the owner's tools and never acts in them; work the owner asks for meanwhile runs (0.2.9). |
 | OPC-69 | Discover tools only from visible signals, without opening data | lead | KEEP | [prompt] |
 | OPC-70 | Per-tool reading depth guidance; mail subjects only unless bodies allowed | lead | SIMPLIFY | [prompt] Keep the mail-body limit; drop the per-category table. |
 | OPC-71 | Named third-party example integrations in the consent script | lead | DROP | Ties the contract to specific tools. |
@@ -282,8 +282,9 @@ Verdict count: KEEP 67, SIMPLIFY 21, DROP 5.
 61. Candidate tools are found only from visible signals (installed command-line tools, signed-in apps, config files
     naming a workspace). For each, the lead names the integration, what it would read and why, and asks for that one
     tool. Each answer is stored.
-62. Onboarding is read-only: no posting, reacting, editing, marking read, accepting or sending. Mail is read by
-    subject and correspondent only unless bodies were allowed.
+62. Onboarding only reads the owner's tools: it never posts, reacts, edits, marks read, accepts or sends in them.
+    Mail is read by subject and correspondent only unless bodies were allowed. Work the owner asks for meanwhile
+    (lanes, questions, jobs) runs as usual.
 63. Findings are written to memory as they are learned (work and goals, owner role and style, company, allowed and
     declined tools). It ends with one short summary of what is known, which tools were used or skipped, and gaps.
     Gaps are asked about only if they block work.

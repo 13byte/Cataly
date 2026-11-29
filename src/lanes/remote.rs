@@ -132,6 +132,7 @@ impl<R: Runtime> Lanes<R> {
         &self,
         config: &Config,
         worker: &str,
+        owner: bool,
     ) -> Result<PathBuf, String> {
         let exe = self
             .env
@@ -144,12 +145,12 @@ impl<R: Runtime> Lanes<R> {
             .ok_or_else(|| format!("no worker named {worker}"))?;
         let live = self.live_map().values().filter(|s| s.alive()).count();
         let max = usize::try_from(config.lanes.max).unwrap_or(usize::MAX);
-        if max > 0 && live >= max {
+        if !owner && max > 0 && live >= max {
             return Err(format!("{live} live lanes reach the maximum of {max}"));
         }
         let link = self.worker_up(worker).await?;
         let used = link.lanes.load(std::sync::atomic::Ordering::Acquire);
-        if used >= usize::try_from(settings.lanes).unwrap_or(usize::MAX) {
+        if !owner && used >= usize::try_from(settings.lanes).unwrap_or(usize::MAX) {
             return Err(format!(
                 "{worker} runs {used} lane(s), its maximum of {}",
                 settings.lanes

@@ -363,6 +363,512 @@ fn slack_threads_allowlist_acks_and_uploads() {
     assert!(hub.stop().success());
 }
 
+/// A long answer to a mention at the top of a channel, and the lead's later turn, all go into the
+/// request's thread: no part reaches the channel top level.
+#[test]
+fn a_long_slack_answer_and_its_later_turn_stay_in_the_request_thread() {
+    long_answer_in_thread(0);
+}
+
+/// A rate limit beyond the client's retry budget on the first part keeps the answer in the
+/// request's thread once Slack takes posts again.
+#[test]
+fn a_rate_limited_slack_answer_stays_in_the_request_thread() {
+    long_answer_in_thread(1);
+}
+
+/// A long answer and a later turn to a top-level mention, the first `limited` posts answered 429.
+fn long_answer_in_thread(limited: u32) {
+    let slack = FakeSlack::start();
+    slack.limit_posts(limited);
+    let mut hub = relay_hub(None, Some(&slack), "");
+    let long = "word ".repeat(1800);
+    hub.fixture("omp", "answer.json", Some(&json!(long).to_string()));
+    hub.fixture("omp", "followup", Some("\"the backup finished\""));
+    hub.start();
+    ready(&hub, &["slack"]);
+    lead_idle(&hub);
+    let root = slack.say(
+        GEN,
+        fake_slack::OWNER,
+        &format!("<@{}> back up, then answer at length", fake_slack::ACCOUNT),
+        None,
+    );
+    slack.wait(WAIT, |f| {
+        f.calls("chat.postMessage")
+            .into_iter()
+            .any(|s| s.body["text"] == "the backup finished")
+            .then_some(())
+    });
+    hub.until(WAIT, || {
+        let s = status(&hub, "slack");
+        (s["counts"]["owed_settled"] == 1 && s["counts"]["answers_waiting"] == 0).then_some(())
+    });
+    let posts: Vec<Value> = slack
+        .calls("chat.postMessage")
+        .into_iter()
+        .filter(|s| s.body["channel"] == GEN)
+        .map(|s| s.body)
+        .collect();
+    assert!(
+        posts.len() >= 4,
+        "three or more parts and the later turn: {posts:?}"
+    );
+    assert_eq!(posts.last().unwrap()["text"], "the backup finished");
+    for post in &posts {
+        assert_eq!(post["thread_ts"], root.as_str(), "{post}");
+    }
+    assert!(hub.stop().success());
+}
+
+fn slack_message_stored(hub: &TestHub, ts: &str) -> bool {
+    let db = rusqlite::Connection::open_with_flags(
+        hub.state().join("cataly.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    db.query_row(
+        "SELECT EXISTS (SELECT 1 FROM arrival_queue \
+         WHERE relay = 'slack' AND room = ?1 AND message = ?2 UNION ALL \
+         SELECT 1 FROM handoffs WHERE relay = 'slack' AND room = ?1 AND message = ?2)",
+        [GEN, ts],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+/// Uses a later policy-dropped envelope as a socket barrier: once it is acknowledged, an earlier
+/// failed admission must already have finished. No negative assertion depends on a sleep.
+fn slack_retries_unadmitted(setup: &str, recover: &str, newer_first: bool) {
+    let slack = FakeSlack::start();
+    let mut hub = relay_hub(None, Some(&slack), "");
+    hub.start();
+    ready(&hub, &["slack"]);
+    assert!(hub.stop().success());
+    let db = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
+    db.execute_batch(setup).unwrap();
+    drop(db);
+    hub.start();
+    // A queued fixture intentionally makes `healthy` false; wait for the live socket instead.
+    hub.until(WAIT, || {
+        let slack = status(&hub, "slack");
+        let lead = hub.json(&["lead", "status", "--json"]);
+        (slack["health"]["state"] == "connected"
+            && slack["health"]["caught_up"] == true
+            && lead["phase"] == "live")
+            .then_some(())
+    });
+
+    // A top-level channel mention has no remembered thread or DM history to recover it.
+    let ts = slack.ts();
+    let event = json!({"type": "message", "channel": GEN, "channel_type": "channel",
+        "user": fake_slack::OWNER, "text": format!("<@{}> keep this request", fake_slack::ACCOUNT),
+        "ts": ts});
+    let failed = slack.push(event.clone());
+    let dropped = slack.push(json!({"type": "reaction_added"}));
+    let acks = slack.wait(WAIT, |f| {
+        let acks = f.acks();
+        acks.iter().any(|(id, _)| id == &dropped).then_some(acks)
+    });
+    assert!(
+        !acks.iter().any(|(id, _)| id == &failed),
+        "unadmitted envelope {failed} was acknowledged: {acks:?}"
+    );
+    assert_eq!(
+        requests(&hub, &format!("[slack {GEN}/{ts}]")),
+        Vec::<String>::new()
+    );
+
+    assert!(hub.stop().success());
+    let db = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
+    db.execute_batch(recover).unwrap();
+    drop(db);
+    hub.start();
+    ready(&hub, &["slack"]);
+
+    if newer_first {
+        let newer = slack.say(
+            GEN,
+            fake_slack::OWNER,
+            &format!("<@{}> a newer request", fake_slack::ACCOUNT),
+            None,
+        );
+        slack.wait(WAIT, |f| slack_posts_in(f, GEN, &newer).pop());
+        // B's hand-off moves the cursor beyond A. A is still eligible for redelivery, even
+        // after the restart above discarded all volatile knowledge of its failed admission.
+        let position = newer.replace('.', "");
+        hub.until(WAIT, || {
+            let s = status(&hub, "slack");
+            s["rooms"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["room"] == GEN && r["position"] == position)
+                .then_some(())
+        });
+    }
+
+    // Slack can redeliver the same message after recovery; a subsequent duplicate is safe to ack.
+    let retried = slack.push(event.clone());
+    slack.wait(WAIT, |f| {
+        f.acks().iter().any(|(id, _)| id == &retried).then_some(())
+    });
+    assert!(
+        slack_message_stored(&hub, &ts),
+        "redelivered message {ts} was acked without a durable record"
+    );
+    slack.wait(WAIT, |f| slack_posts_in(f, GEN, &ts).pop());
+    let duplicate = slack.push(event);
+    slack.wait(WAIT, |f| {
+        f.acks()
+            .iter()
+            .any(|(id, _)| id == &duplicate)
+            .then_some(())
+    });
+    assert_eq!(requests(&hub, &format!("[slack {GEN}/{ts}]")).len(), 1);
+    assert!(hub.stop().success());
+}
+
+#[test]
+fn slack_does_not_ack_a_failed_arrival_write() {
+    slack_retries_unadmitted(
+        "CREATE TRIGGER fail_slack_arrival BEFORE INSERT ON arrival_queue \
+         WHEN NEW.relay = 'slack' AND NEW.room = 'C0GEN' \
+         BEGIN SELECT RAISE(FAIL, 'test admission failure'); END;",
+        "DROP TRIGGER fail_slack_arrival;",
+        false,
+    );
+}
+
+#[test]
+fn slack_redelivers_an_older_unadmitted_message_after_a_newer_one() {
+    slack_retries_unadmitted(
+        "CREATE TRIGGER fail_slack_arrival BEFORE INSERT ON arrival_queue \
+         WHEN NEW.relay = 'slack' AND NEW.room = 'C0GEN' \
+         BEGIN SELECT RAISE(FAIL, 'test admission failure'); END;",
+        "DROP TRIGGER fail_slack_arrival;",
+        true,
+    );
+}
+
+#[test]
+fn slack_does_not_ack_a_full_arrival_queue() {
+    slack_retries_unadmitted(
+        // The byte count fills the queue without allocating 256 MiB. A held room keeps the
+        // fixture queued while the live message tries to enter a different room.
+        "INSERT INTO positions (relay, room, position, held, updated_ms) \
+         VALUES ('slack', 'D0FULL', 0, 'test queue full', 0); \
+         INSERT INTO arrival_queue \
+         (relay, room, message, seq, position_at, raw, bytes, created_ms) \
+         VALUES ('slack', 'D0FULL', '1.000001', 1000001, 0, '{}', 268435456, 0);",
+        "DELETE FROM arrival_queue WHERE relay = 'slack' AND room = 'D0FULL'; \
+         DELETE FROM positions WHERE relay = 'slack' AND room = 'D0FULL';",
+        false,
+    );
+}
+
+fn slack_redelivery_after_release(state: &str) {
+    let slack = FakeSlack::start();
+    let mut hub = relay_hub(None, Some(&slack), "");
+    hub.start();
+    ready(&hub, &["slack"]);
+    let ts = slack.ts();
+    let event = json!({"type": "message", "channel": GEN, "channel_type": "channel",
+        "user": fake_slack::OWNER, "text": format!("<@{}> original request", fake_slack::ACCOUNT),
+        "ts": ts});
+    slack.push(event.clone());
+    slack.wait(WAIT, |f| slack_posts_in(f, GEN, &ts).pop());
+    ready(&hub, &["slack"]);
+    assert!(hub.stop().success());
+
+    // Keep a real hand-off's identity and digest, but seed the terminal state and held queue
+    // left by an unsuccessful hand-off. The owner gives it up through the real release command.
+    let seq: i64 = ts.replace('.', "").parse().unwrap();
+    let raw = event.to_string();
+    let db = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
+    db.execute(
+        "UPDATE handoffs SET state = ?1 WHERE relay = 'slack' AND room = ?2 AND message = ?3",
+        [state, GEN, ts.as_str()],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE positions SET held = 'test hand-off' WHERE relay = 'slack' AND room = ?1",
+        [GEN],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO arrival_queue \
+         (relay, room, message, seq, position_at, raw, bytes, created_ms) \
+         VALUES ('slack', ?1, ?2, ?3, ?3 - 1, ?4, ?5, 0)",
+        rusqlite::params![GEN, ts, seq, raw, i64::try_from(raw.len()).unwrap()],
+    )
+    .unwrap();
+    drop(db);
+    hub.start();
+    hub.until(WAIT, || {
+        let s = status(&hub, "slack");
+        (s["health"]["state"] == "connected" && s["counts"]["held"] == 1).then_some(())
+    });
+    assert_eq!(status(&hub, "slack")["counts"]["queued"], 1);
+    assert!(hub.cli(&["slack", "release", GEN]).status.success());
+    // In-doubt hand-offs stay queued until the relay records their notice and finishes them.
+    hub.until(WAIT, || {
+        (status(&hub, "slack")["counts"]["queued"] == 0).then_some(())
+    });
+    assert!(hub.stop().success());
+    hub.start();
+    ready(&hub, &["slack"]);
+
+    let redelivered = slack.push(event);
+    slack.wait(WAIT, |f| {
+        f.acks()
+            .iter()
+            .any(|(id, _)| id == &redelivered)
+            .then_some(())
+    });
+    // The ack follows the arrival transaction, so no sleep is needed to check its queue effect.
+    let s = status(&hub, "slack");
+    assert_eq!(s["counts"]["queued"], 0, "{state} redelivery requeued: {s}");
+    assert_eq!(
+        s["counts"]["held"], 0,
+        "{state} redelivery held the room: {s}"
+    );
+    let newer = slack.say(
+        GEN,
+        fake_slack::OWNER,
+        &format!("<@{}> the next request", fake_slack::ACCOUNT),
+        None,
+    );
+    slack.wait(WAIT, |f| slack_posts_in(f, GEN, &newer).pop());
+    assert_eq!(requests(&hub, &format!("[slack {GEN}/{ts}]")).len(), 1);
+    assert!(hub.stop().success());
+}
+
+#[test]
+fn slack_does_not_requeue_a_released_in_doubt_handoff() {
+    slack_redelivery_after_release("in_doubt");
+}
+
+#[test]
+fn slack_does_not_requeue_a_released_failed_handoff() {
+    slack_redelivery_after_release("failed");
+}
+
+/// A held history response must not occupy the socket's three-second ack window. Live
+/// messages commit immediately, but only rooms still catching up wait to reach the lead.
+#[test]
+fn slack_acks_during_catch_up_without_overtaking_history() {
+    let slack = FakeSlack::start();
+    let mut hub = relay_hub(None, Some(&slack), "");
+    hub.start();
+    ready(&hub, &["slack"]);
+    let seed = slack.say(DM, fake_slack::OWNER, "catch-up seed", None);
+    slack.wait(WAIT, |f| slack_posts_in(f, DM, &seed).pop());
+    lead_idle(&hub);
+    // The seed's queue row goes only after its hand-off finishes, which follows the posted answer.
+    hub.until(WAIT, || {
+        (status(&hub, "slack")["counts"]["queued"] == 0).then_some(())
+    });
+    assert!(hub.stop().success());
+
+    // This message exists only in history when the next connection opens.
+    let missed = slack.say(DM, fake_slack::OWNER, "catch-up older", None);
+    let reads = slack.calls("conversations.history").len();
+    let release_history = slack.hold_history();
+    hub.start();
+    slack.wait(WAIT, |f| {
+        (f.calls("conversations.history").len() > reads).then_some(())
+    });
+    let live = slack.ts();
+    let envelope = slack.push(json!({"type": "message", "channel": DM,
+        "user": fake_slack::OWNER, "ts": live, "text": "catch-up live"}));
+    let ack = slack.wait(WAIT, |f| {
+        f.acks().into_iter().find(|(id, _)| id == &envelope)
+    });
+    assert!(ack.1 < Duration::from_secs(3), "late catch-up ack: {ack:?}");
+    // The socket can acknowledge before the restarted lead has bound its transcript.
+    hub.until(WAIT, || {
+        (hub.json(&["lead", "status", "--json"])["phase"] == "live").then_some(())
+    });
+    assert_eq!(
+        requests(&hub, &format!("[slack {DM}/{live}]")),
+        Vec::<String>::new()
+    );
+    assert_eq!(status(&hub, "slack")["counts"]["queued"], 1);
+
+    // An unrelated room need not wait for the slow room's history.
+    let other = slack.say("D0OTHER", fake_slack::OWNER, "independent room", None);
+    slack.wait(WAIT, |f| slack_posts_in(f, "D0OTHER", &other).pop());
+    assert_eq!(
+        requests(&hub, &format!("[slack {DM}/{live}]")),
+        Vec::<String>::new()
+    );
+
+    release_history.send(true).unwrap();
+    hub.until(WAIT, || {
+        (requests(&hub, &format!("[slack {DM}/{live}]")).len() == 1).then_some(())
+    });
+    let delivered = requests(&hub, &format!("[slack {DM}/"));
+    let ids: Vec<_> = delivered
+        .iter()
+        .filter_map(|text| {
+            [&seed, &missed, &live]
+                .into_iter()
+                .find(|ts| text.contains(&format!("[slack {DM}/{ts}]")))
+        })
+        .collect();
+    assert_eq!(ids, [&seed, &missed, &live], "{delivered:?}");
+    assert!(hub.stop().success());
+}
+
+/// A permanently unreadable C-channel thread must not fence the DMs read after it. Its
+/// durable hold survives a restart without retrying that room or handing off its live messages.
+#[test]
+fn slack_catch_up_holds_an_unreadable_thread_and_recovers_later_dms() {
+    let slack = FakeSlack::start();
+    let mut hub = relay_hub(None, Some(&slack), "");
+    hub.start();
+    ready(&hub, &["slack"]);
+    let root = slack.say(
+        GEN,
+        fake_slack::OWNER,
+        &format!("<@{}> remember this thread", fake_slack::ACCOUNT),
+        None,
+    );
+    slack.wait(WAIT, |f| slack_posts_in(f, GEN, &root).pop());
+    let seed = slack.say(DM, fake_slack::OWNER, "remember this DM", None);
+    slack.wait(WAIT, |f| slack_posts_in(f, DM, &seed).pop());
+    lead_idle(&hub);
+    hub.until(WAIT, || {
+        (status(&hub, "slack")["counts"]["queued"] == 0).then_some(())
+    });
+    assert!(hub.stop().success());
+
+    let missed = slack.say(DM, fake_slack::OWNER, "DM while disconnected", None);
+    slack.fail_reads(GEN, "thread_not_found", None);
+    hub.start();
+    slack.wait(WAIT, |f| slack_posts_in(f, DM, &missed).pop());
+    hub.until(WAIT, || {
+        let s = status(&hub, "slack");
+        (s["health"]["caught_up"] == true && s["counts"]["held"] == 1).then_some(())
+    });
+    let reads: Vec<_> = slack
+        .seen()
+        .into_iter()
+        .filter(|s| {
+            matches!(
+                s.method.as_str(),
+                "conversations.replies" | "conversations.history"
+            )
+        })
+        .collect();
+    assert_eq!(reads[0].method, "conversations.replies");
+    assert!(
+        reads[0].query.contains(&format!("channel={GEN}")),
+        "{reads:?}"
+    );
+    assert_eq!(requests(&hub, &format!("[slack {DM}/{missed}]")).len(), 1);
+
+    let blocked = slack.say(GEN, fake_slack::OWNER, "held thread reply", Some(&root));
+    let live = slack.say(DM, fake_slack::OWNER, "DM still live", None);
+    slack.wait(WAIT, |f| slack_posts_in(f, DM, &live).pop());
+    assert_eq!(
+        requests(&hub, &format!("[slack {GEN}:{root}/{blocked}]")),
+        Vec::<String>::new()
+    );
+    // Only the held reply stays queued once the answered DM's hand-off finishes.
+    hub.until(WAIT, || {
+        (status(&hub, "slack")["counts"]["queued"] == 1).then_some(())
+    });
+    assert!(hub.stop().success());
+
+    let failed_reads = slack
+        .calls("conversations.replies")
+        .iter()
+        .filter(|s| s.query.contains(&format!("channel={GEN}")))
+        .count();
+    let next = slack.say(DM, fake_slack::OWNER, "DM across another restart", None);
+    hub.start();
+    slack.wait(WAIT, |f| slack_posts_in(f, DM, &next).pop());
+    assert_eq!(
+        slack
+            .calls("conversations.replies")
+            .iter()
+            .filter(|s| s.query.contains(&format!("channel={GEN}")))
+            .count(),
+        failed_reads
+    );
+    assert_eq!(status(&hub, "slack")["counts"]["held"], 1);
+    hub.until(WAIT, || {
+        (status(&hub, "slack")["counts"]["queued"] == 1).then_some(())
+    });
+    assert_eq!(
+        requests(&hub, &format!("[slack {GEN}:{root}/{blocked}]")),
+        Vec::<String>::new()
+    );
+    assert!(hub.stop().success());
+}
+
+/// A transient Slack error reconnects while retaining the live queue and its older cursor.
+#[test]
+fn slack_catch_up_reconnects_after_a_transient_failure() {
+    let slack = FakeSlack::start();
+    let mut hub = relay_hub(None, Some(&slack), "");
+    hub.start();
+    ready(&hub, &["slack"]);
+    let seed = slack.say(DM, fake_slack::OWNER, "transient catch-up seed", None);
+    slack.wait(WAIT, |f| slack_posts_in(f, DM, &seed).pop());
+    lead_idle(&hub);
+    hub.until(WAIT, || {
+        (status(&hub, "slack")["counts"]["queued"] == 0).then_some(())
+    });
+    assert!(hub.stop().success());
+
+    let missed = slack.say(DM, fake_slack::OWNER, "older DM in history", None);
+    let connections = slack.connections();
+    let reads = slack.calls("conversations.history").len();
+    slack.fail_reads(DM, "ratelimited", Some(1));
+    let release_history = slack.hold_history();
+    hub.start();
+    slack.wait(WAIT, |f| {
+        (f.calls("conversations.history").len() > reads).then_some(())
+    });
+    let live = slack.ts();
+    let envelope = slack.push(json!({"type": "message", "channel": DM,
+        "user": fake_slack::OWNER, "ts": live, "text": "live DM during failed catch-up"}));
+    let ack = slack.wait(WAIT, |f| {
+        f.acks().into_iter().find(|(id, _)| id == &envelope)
+    });
+    assert!(ack.1 < Duration::from_secs(3), "late catch-up ack: {ack:?}");
+    assert_eq!(status(&hub, "slack")["counts"]["queued"], 1);
+    release_history.send(true).unwrap();
+
+    slack.wait(WAIT, |f| {
+        (f.connections() >= connections + 2 && f.calls("conversations.history").len() >= reads + 2)
+            .then_some(())
+    });
+    let history = slack.calls("conversations.history");
+    assert_eq!(history[reads].query, history[reads + 1].query);
+    hub.until(WAIT, || {
+        (hub.json(&["lead", "status", "--json"])["phase"] == "live").then_some(())
+    });
+    hub.until(WAIT, || {
+        (requests(&hub, &format!("[slack {DM}/{live}]")).len() == 1).then_some(())
+    });
+    let delivered = requests(&hub, &format!("[slack {DM}/"));
+    assert_eq!(delivered.len(), 3, "{delivered:?}");
+    assert!(
+        delivered[1].contains(&format!("[slack {DM}/{missed}]")),
+        "{delivered:?}"
+    );
+    assert!(
+        delivered[2].contains(&format!("[slack {DM}/{live}]")),
+        "{delivered:?}"
+    );
+    assert_eq!(status(&hub, "slack")["counts"]["held"], 0);
+    assert!(hub.stop().success());
+}
+
 /// Check 1, start-up: a webhook or a non-bot identity keeps intake off and nothing is polled.
 #[test]
 fn telegram_refuses_a_webhook_and_a_non_bot() {
@@ -458,6 +964,148 @@ fn telegram_long_rate_limit_is_waited_out() {
     assert!(hub.stop().success());
 }
 
+/// Check 1: a restart of intake (here `telegram reset`) stops the old poller before the next one
+/// polls, so the bot never has two long polls open at once.
+#[test]
+fn a_restarted_telegram_intake_keeps_one_poller() {
+    let tg = FakeTelegram::start();
+    let mut hub = relay_hub(Some(&tg), None, "");
+    hub.start();
+    ready(&hub, &["telegram"]);
+    tg.wait(WAIT, |f| (!f.calls("getUpdates").is_empty()).then_some(()));
+    assert!(hub.cli(&["telegram", "reset"]).status.success());
+    tg.wait(WAIT, |f| {
+        let again = f.calls("getMe").get(1)?.at;
+        f.calls("getUpdates")
+            .iter()
+            .any(|p| p.at > again)
+            .then_some(())
+    });
+    ready(&hub, &["telegram"]);
+    assert_eq!(tg.peak_polling(), 1);
+    tg.push(
+        "message",
+        FakeTelegram::message(21, FakeTelegram::dm(), 7, "after the restart"),
+    );
+    tg.wait(WAIT, |f| tg_replies_to(f, 21).pop());
+    assert_eq!(tg.peak_polling(), 1);
+    assert!(hub.stop().success());
+}
+
+/// A failed arrival must stop the batch, not acknowledge it or any later update to Telegram.
+fn telegram_retries_unsaved_updates(full: bool) {
+    let tg = FakeTelegram::start();
+    let mut hub = relay_hub(Some(&tg), None, "");
+    // Create the store, then set up the failure before any update can be polled.
+    hub.start();
+    assert!(hub.stop().success());
+    let db = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
+    db.busy_timeout(WAIT).unwrap();
+    if full {
+        // Account for a full queue without allocating 256 MiB; a held room cannot drain it.
+        // The full admission sets catch_up after checking the size. Free the fixture in that
+        // same hub-writer transaction, so this attempt still fails but the retry can succeed.
+        db.execute_batch(
+            "INSERT INTO positions (relay, room, position, held, updated_ms) \
+             VALUES ('telegram', 'full', 0, 'test', 0); \
+             INSERT INTO arrival_queue \
+             (relay, room, message, seq, position_at, raw, bytes, created_ms) \
+             VALUES ('telegram', 'full', '1', 1, 0, '{}', 268435456, 0); \
+             CREATE TRIGGER free_telegram_queue AFTER INSERT ON relay_flags \
+             WHEN NEW.relay = 'telegram' AND NEW.flag = 'catch_up' \
+             BEGIN DELETE FROM arrival_queue WHERE relay = 'telegram' AND room = 'full'; END;",
+        )
+        .unwrap();
+    } else {
+        // Only arrival writes fail: the broken poller can still save its advanced offset.
+        // The preceding policy drop starts a 30 s failure window, shorter than the 60 s retry.
+        // Leave the trigger installed; no outside writer is needed to recover.
+        db.execute_batch(
+            "CREATE TRIGGER fail_telegram_arrival BEFORE INSERT ON arrival_queue \
+             WHEN NEW.relay = 'telegram' AND NEW.message = '12' \
+             AND CAST(strftime('%s', 'now') AS INTEGER) * 1000 < \
+                 (SELECT updated_ms + 30000 FROM relay_state WHERE relay = 'telegram') \
+             BEGIN SELECT RAISE(ABORT, 'test arrival write failure'); END;",
+        )
+        .unwrap();
+    }
+    // The hub owns all writes while running; enforce read-only assertions on this connection.
+    db.execute_batch("PRAGMA query_only=ON;").unwrap();
+    tg.push(
+        "message",
+        FakeTelegram::message(11, FakeTelegram::dm(), 8, "not the owner"),
+    );
+    let failed = tg.push(
+        "message",
+        FakeTelegram::message(12, FakeTelegram::dm(), 7, "retry this request"),
+    );
+    let later = tg.push(
+        "message",
+        FakeTelegram::message(13, FakeTelegram::dm(), 7, "keep this request behind it"),
+    );
+    let before = tg.calls("getUpdates").len();
+    hub.start();
+    let health = hub.until(WAIT, || {
+        let health = status(&hub, "telegram");
+        (health["health"]["state"] == "unhealthy" || tg.calls("getUpdates").len() >= before + 2)
+            .then_some(health)
+    });
+    let state: String = db
+        .query_row(
+            "SELECT doc FROM relay_state WHERE relay = 'telegram'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let state: Value = serde_json::from_str(&state).unwrap();
+    assert_eq!(
+        state["offset"], failed,
+        "only the policy drop may advance the offset"
+    );
+    assert_eq!(health["health"]["state"], "unhealthy");
+    let admitted: i64 = db
+        .query_row(
+            "SELECT (SELECT COUNT(*) FROM arrival_queue WHERE relay = 'telegram' AND room = '7') \
+             + (SELECT COUNT(*) FROM handoffs WHERE relay = 'telegram' AND room = '7')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        admitted, 0,
+        "neither the failed update nor the rest of the batch was queued"
+    );
+    assert_eq!(state["guard"].as_array().unwrap().len(), 0);
+
+    // Allow ample scheduling headroom beyond the poller's 60 s save retry.
+    let polls = tg.wait(Duration::from_secs(180), |f| {
+        let polls = f.calls("getUpdates");
+        (polls.len() >= before + 2).then_some(polls)
+    });
+    assert_eq!(polls[before + 1].body["offset"], failed);
+    assert!(polls[before + 1].at.duration_since(polls[before].at) >= Duration::from_secs(60));
+    tg.wait(WAIT, |f| tg_replies_to(f, 12).pop());
+    tg.wait(WAIT, |f| tg_replies_to(f, 13).pop());
+    tg.wait(WAIT, |f| {
+        f.calls("getUpdates")
+            .into_iter()
+            .find(|p| p.body["offset"] == later + 1)
+    });
+    assert_eq!(requests(&hub, "[telegram 7/12]").len(), 1);
+    assert_eq!(requests(&hub, "[telegram 7/13]").len(), 1);
+    assert!(hub.stop().success());
+}
+
+#[test]
+fn telegram_retries_unsaved_updates_when_queue_is_full() {
+    telegram_retries_unsaved_updates(true);
+}
+
+#[test]
+fn telegram_retries_unsaved_updates_after_store_error() {
+    telegram_retries_unsaved_updates(false);
+}
+
 /// Check 1: the offset survives a restart and a replayed update is not handed off again.
 #[test]
 fn telegram_offset_and_replay_guard_hold_across_restarts() {
@@ -493,15 +1141,15 @@ fn telegram_offset_and_replay_guard_hold_across_restarts() {
 }
 
 /// Check 2: live-location edits are dropped, topic and General are told apart, and sends outside
-/// the owner's DM and the configured group and topic are refused before any request. Job and board
-/// posts reach Telegram and Slack destinations.
+/// the owner's DM and the configured group and topic are refused before any request. Job posts
+/// reach Telegram and Slack destinations.
 #[test]
 fn telegram_scope_topics_and_destinations() {
     let tg = FakeTelegram::start();
     let slack = FakeSlack::start();
     let extra = format!(
         "[destinations.tgok]\nkind = \"telegram\"\nchat = \"7\"\n[destinations.tgbad]\nkind = \"telegram\"\nchat = \"999\"\n\
-         [destinations.sl]\nkind = \"slack\"\nchannel = \"{team}/{GEN}\"\n{}[coord]\nboard = [\"telegram:-100/5\", \"slack:{team}/{GEN}\"]\n",
+         [destinations.sl]\nkind = \"slack\"\nchannel = \"{team}/{GEN}\"\n{}",
         support::probe(
             "say",
             r#"["printf", "%s", "job says hi"]"#,
@@ -531,19 +1179,6 @@ fn telegram_scope_topics_and_destinations() {
                     .contains("job says hi")
         })
     });
-    // The board posts in the configured topic and the Slack channel.
-    tg.wait(WAIT, |f| {
-        f.calls("sendMessage").into_iter().find(|s| {
-            s.body["chat_id"] == -100
-                && s.body["message_thread_id"] == 5
-                && s.body["text"].as_str().unwrap_or("").contains("lane(s)")
-        })
-    });
-    slack.wait(WAIT, |f| {
-        f.calls("chat.postMessage").into_iter().find(|s| {
-            s.body["channel"] == GEN && s.body["text"].as_str().unwrap_or("").contains("lane(s)")
-        })
-    });
     let mut live = FakeTelegram::message(31, FakeTelegram::dm(), 7, "");
     live.as_object_mut().unwrap().remove("text");
     live["location"] = json!({"latitude": 1.0, "longitude": 2.0, "live_period": 60});
@@ -571,6 +1206,45 @@ fn telegram_scope_topics_and_destinations() {
             .iter()
             .all(|s| s.body["chat_id"] != 999)
     );
+    assert!(hub.stop().success());
+}
+
+/// Telegram and Slack are built in and off unless configured (plan §4): with their sections but no
+/// owner, both report `off` and the hub makes no Bot API or Slack call; naming the owners and
+/// reloading the config turns both on without a restart.
+#[test]
+fn relays_without_an_owner_stay_off_until_a_reload_names_one() {
+    let tg = FakeTelegram::start();
+    let slack = FakeSlack::start();
+    let mut hub = relay_hub(Some(&tg), Some(&slack), "");
+    let on = std::fs::read_to_string(hub.config_path()).unwrap();
+    let off: String = on
+        .split_inclusive('\n')
+        .filter(|l| !l.starts_with("owner = "))
+        .collect();
+    assert_ne!(off, on);
+    hub.write_config(&off);
+    hub.start();
+    for relay in ["telegram", "slack"] {
+        let health = hub.until(WAIT, || {
+            let h = status(&hub, relay)["health"].clone();
+            (h["state"] == "off").then_some(h)
+        });
+        assert_eq!(
+            health["reason"],
+            format!("set [{relay}] owner to start intake")
+        );
+    }
+    lead_idle(&hub);
+    assert!(tg.seen().is_empty(), "no Telegram call: {:?}", tg.seen());
+    assert!(slack.seen().is_empty(), "no Slack call: {:?}", slack.seen());
+    assert_eq!(slack.connections(), 0);
+
+    hub.write_config(&on);
+    assert!(hub.cli(&["config", "reload"]).status.success());
+    ready(&hub, &["telegram", "slack"]);
+    assert!(!tg.calls("getMe").is_empty());
+    assert!(slack.connections() > 0);
     assert!(hub.stop().success());
 }
 

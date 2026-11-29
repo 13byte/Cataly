@@ -2,9 +2,11 @@
 //! this hands it to the lead through the lead's inbox (owner messages, `owner: true`, the relay
 //! message ID as request ID), adds the seen mark in parallel (DESIGN 12.2 C9), records the owed
 //! reply, finishes the queue item in one transaction once the session file confirms the hand-off
-//! (DISC-IN req. 49), holds the room when the hand-off is in doubt and tells the owner (DESIGN 9.3),
-//! and posts the lead's final answer as a linked reply in parts from a durable outbox (DISC-OUT req.
-//! 20-29, DESIGN 12.2 A16).
+//! (DISC-IN req. 49), gives up a hand-off still in doubt after the inbox's one resend while the room
+//! goes on (the lead hears of it once), holds the room when the hand-off failed and tells the owner
+//! (DESIGN 9.3), and posts the lead's final answer as a linked reply in parts from a durable outbox
+//! (DISC-OUT req. 20-29, DESIGN 12.2 A16). Answers and later turns have credential-shaped strings
+//! masked before splitting and storage, so retries use the same safe parts (OPC req. 66).
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
@@ -19,9 +21,9 @@ use tokio::sync::{Notify, watch};
 use super::context::{self, Context};
 use super::{Inbound, PartOutcome, Relay};
 use crate::config::Config;
-use crate::host::inbox::{self, Message, ReceiptState};
+use crate::host::inbox::{self, Message, Receipt, ReceiptState};
 use crate::host::lead::{Events, Lead};
-use crate::host::{Runtime, SessionEvent, Status};
+use crate::host::{Runtime, SessionEvent, Snapshot, Status};
 use crate::jobs::event::{Emit, EventKind, Severity};
 use crate::log;
 use crate::omp::transcript::{self, Reply};
@@ -30,7 +32,7 @@ use crate::store::relay::{
     Arrived, HandoffRow, OWED_WINDOW_MS, PartRow, QueueRow, RelayDone, RelayWrite, done_mark,
 };
 use crate::sys::latency::Latency;
-use crate::sys::now_ms;
+use crate::sys::{now_ms, secrets};
 
 /// Delivered text over this size goes to a private file (DISC-IN req. 45).
 const SPILL_BYTES: usize = 64 * 1024;
@@ -43,11 +45,11 @@ const LOOKUP_TRIES: usize = 3;
 /// Where a hand-off stands after a step.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Step {
-    /// Confirmed in the session file and finished.
+    /// Finished: confirmed in the session file, or still in doubt after its one resend and given up.
     Done,
     /// In the lead's inbox or written; not confirmed yet.
     Waiting,
-    /// In doubt, failed or conflicting: the room is held.
+    /// Failed or conflicting: the room is held.
     Held(String),
     /// Not handed yet and to be tried again next round; later messages of its room wait behind it.
     Deferred,
@@ -267,6 +269,8 @@ pub(crate) struct Pipeline<R: Relay, T: Runtime> {
     lookups: Mutex<HashMap<String, Lookup>>,
     /// The newest answered request's later turns.
     later: Mutex<LaterTurns>,
+    /// Request positions retained only while their answer or later turns are being read.
+    reply_offsets: Arc<Mutex<transcript::ReplyOffsets>>,
     /// A failed seen mark is logged once per run (MSG-04).
     seen_failed: AtomicBool,
     /// A failed done mark is logged once per run (MSG-04).
@@ -308,6 +312,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
             targets: Mutex::default(),
             lookups: Mutex::default(),
             later: Mutex::default(),
+            reply_offsets: Arc::default(),
             seen_failed: AtomicBool::new(false),
             done_failed: AtomicBool::new(false),
             marking: Mutex::default(),
@@ -376,6 +381,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
         });
         let write = RelayWrite::Arrive {
             relay: R::NAME.into(),
+            position_dedupe: R::POSITION_DEDUPE,
             room,
             message,
             seq,
@@ -779,19 +785,22 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
     ) -> Result<Step, String> {
         let digest = inbox::digest("relay", &inbound.stable);
         if let Some(h) = found {
+            // Never handed again, whatever its content now.
+            if h.state == "in_doubt" {
+                return self.given_up(row, inbound, h).await;
+            }
             if h.digest != digest {
                 // The same message with other content: never resent silently (DISC-IN req. 51).
                 return self
                     .hold(
                         &row.room,
                         &row.message,
-                        "failed",
                         "the message changed since its hand-off",
                     )
                     .await;
             }
-            if matches!(h.state.as_str(), "in_doubt" | "failed") {
-                return Ok(Step::Held("an earlier hand-off is in doubt".into()));
+            if h.state == "failed" {
+                return Ok(Step::Held("an earlier hand-off failed".into()));
             }
         }
         let mut text = self.spill(inbound, self.text_for(inbound).await);
@@ -817,7 +826,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
                 }
                 None
             }
-            Err(why) => return self.hold(&row.room, &row.message, "failed", &why).await,
+            Err(why) => return self.hold(&row.room, &row.message, &why).await,
         };
         let handed = RelayWrite::Handed {
             relay: R::NAME.into(),
@@ -841,11 +850,8 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
                 request_id: Some(request_id),
             };
             return match self.lanes.hand_off(&key, message).await {
-                Ok(r) => {
-                    self.apply(&row.room, &row.message, r.state, r.reason.as_deref())
-                        .await
-                }
-                Err(refused) => self.hold(&row.room, &row.message, "failed", &refused).await,
+                Ok(r) => self.apply(row, &r, &key).await,
+                Err(refused) => self.hold(&row.room, &row.message, &refused).await,
             };
         }
         self.lead_hand_off(row, handed, text, request_id, read_at)
@@ -886,6 +892,53 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
         }
     }
 
+    /// A queued message whose hand-off is in doubt is never handed again. It is still queued after
+    /// a stop between the lead's notice and the finish (`lead_hand_off`), or in a room an earlier
+    /// version held for it: the lead's notice is made, once by its identity, and the item goes.
+    async fn given_up(
+        &self,
+        row: &QueueRow,
+        inbound: &Inbound,
+        h: &HandoffRow,
+    ) -> Result<Step, String> {
+        let receipt = if h.target == inbox::LEAD {
+            self.lead.receipt(&h.request_id).await?
+        } else {
+            self.lanes.receipt(&h.target, &h.request_id).await
+        };
+        match receipt {
+            // Confirmed or released meanwhile: its target has it, or gets it again.
+            Some(r)
+                if matches!(
+                    r.state,
+                    ReceiptState::Delivered
+                        | ReceiptState::Duplicate
+                        | ReceiptState::Waiting
+                        | ReceiptState::Sent
+                ) => {}
+            // The inbox found its batch in doubt: that batch's notice.
+            Some(Receipt {
+                state: ReceiptState::InDoubt,
+                delivery_id: Some(delivery),
+                reason,
+                ..
+            }) => {
+                let why = reason.as_deref().unwrap_or("its batch was not confirmed");
+                self.inbox_notice(row, &h.target, &delivery, why).await?;
+            }
+            // No inbox entry tells of it (the lead's transcript could not be searched): the
+            // relay's notice, with its text.
+            _ if h.target == inbox::LEAD => {
+                let text = self.spill(inbound, self.text_for(inbound).await);
+                let why = "an earlier attempt could not confirm it";
+                self.tell_lead(&row.room, &row.message, why, &text).await?;
+            }
+            _ => {}
+        }
+        self.finish(&row.room, &row.message, None).await?;
+        Ok(Step::Done)
+    }
+
     /// The lead's part of a hand-off. Decision 15: the lead's wake can be written before any record
     /// of it lands, so a message not read live in this run (a restart, a catch-up, a hand-off made
     /// again) may already be in the lead's transcript, and the transcript decides before any send.
@@ -901,8 +954,29 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
         if read_at.is_none() {
             match self.lead.written_earlier(&request_id).await {
                 Err(e) => {
+                    // No inbox entry tells the lead of this one: the relay does. The hand-off reads
+                    // in doubt before the notice and its queue item goes after it, so a stop in
+                    // between neither hands it again nor loses the notice (see `hand_off`). The
+                    // seen mark shows the owner it was read.
                     let why = format!("the lead's transcript could not be searched ({e})");
-                    return self.hold(&row.room, &row.message, "in_doubt", &why).await;
+                    self.store.relay(handed).await.map_err(|e| e.to_string())?;
+                    self.mark_seen(&row.room, &row.message);
+                    self.store
+                        .relay(RelayWrite::Doubt {
+                            relay: R::NAME.into(),
+                            room: row.room.clone(),
+                            message: row.message.clone(),
+                            state: "in_doubt".into(),
+                            reason: None,
+                        })
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    self.tell_lead(&row.room, &row.message, &why, &text).await?;
+                    // Debug builds only: the crash test of a stop between the notice and the
+                    // finish.
+                    #[cfg(debug_assertions)]
+                    crate::sys::fault::point("transcript_unsearchable_stop");
+                    return self.doubt(&row.room, &row.message, &why).await;
                 }
                 Ok(None) => return Ok(Step::Deferred),
                 Ok(Some(true)) => {
@@ -952,7 +1026,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
         let receipt = match receipt {
             Ok(r) => r,
             Err(refused) => {
-                return self.hold(&row.room, &row.message, "failed", &refused).await;
+                return self.hold(&row.room, &row.message, &refused).await;
             }
         };
         if idle
@@ -965,13 +1039,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
             // before this wake was set.
             self.settle_wake(&mut wake);
         }
-        self.apply(
-            &row.room,
-            &row.message,
-            receipt.state,
-            receipt.reason.as_deref(),
-        )
-        .await
+        self.apply(row, &receipt, inbox::LEAD).await
     }
 
     /// Reads a hand-off's receipt again; a hand-off the inbox never got is made again.
@@ -987,64 +1055,170 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
             self.lanes.receipt(&h.target, &h.request_id).await
         };
         match receipt {
-            Some(r) => {
-                self.apply(&row.room, &row.message, r.state, r.reason.as_deref())
-                    .await
-            }
+            Some(r) => self.apply(row, &r, &h.target).await,
             None => self.hand_off(row, inbound, None, Some(h)).await,
         }
     }
 
-    async fn apply(
-        &self,
-        room: &str,
-        message: &str,
-        state: ReceiptState,
-        reason: Option<&str>,
-    ) -> Result<Step, String> {
-        match state {
+    /// Acts on the receipt of a hand-off to `target`, the lead or a lane key.
+    async fn apply(&self, row: &QueueRow, r: &Receipt, target: &str) -> Result<Step, String> {
+        let (room, message) = (row.room.as_str(), row.message.as_str());
+        match r.state {
             ReceiptState::Delivered | ReceiptState::Duplicate => {
                 self.finish(room, message, Some("delivered")).await?;
                 Ok(Step::Done)
             }
             ReceiptState::Waiting | ReceiptState::Sent => Ok(Step::Waiting),
             ReceiptState::InDoubt => {
-                self.hold(
-                    room,
-                    message,
-                    "in_doubt",
-                    reason.unwrap_or("the lead may or may not have it"),
-                )
-                .await
+                let reason = r.reason.as_deref().unwrap_or("its batch was not confirmed");
+                if let Some(delivery) = &r.delivery_id {
+                    self.inbox_notice(row, target, delivery, reason).await?;
+                }
+                self.doubt(room, message, reason).await
             }
             ReceiptState::Failed => {
-                self.hold(
-                    room,
-                    message,
-                    "failed",
-                    reason.unwrap_or("the hand-off failed"),
-                )
-                .await
+                let reason = r.reason.as_deref().unwrap_or("the hand-off failed");
+                self.hold(room, message, reason).await
             }
         }
     }
 
-    /// Holds the room and tells the owner once, in the room and as an urgent event (DESIGN 9.3).
-    async fn hold(
+    /// The lead's one notice of the batch `delivery` to `target` in doubt, stored before the queue
+    /// item goes, so a stop in between cannot lose it. It is the notice the lead's inbox, or for a
+    /// lane the lanes (after their fence), make just after the doubt commits, under the same
+    /// identity, so it is made once. For a lane the lanes' own handling is made sure of first.
+    async fn inbox_notice(
+        &self,
+        row: &QueueRow,
+        target: &str,
+        delivery: &str,
+        reason: &str,
+    ) -> Result<(), String> {
+        let identity = inbox::in_doubt_identity(delivery);
+        let (id, known_id) = (delivery.to_string(), identity.clone());
+        let (rows, state, known) = self
+            .store
+            .read(move |r| {
+                Ok((
+                    r.inbox_rows_of(&id)?,
+                    r.delivery_state(&id)?,
+                    r.identity_known(inbox::LEAD, &known_id)?,
+                ))
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        // Found in the file of the session now current (PATCH-01 rule 9): its target has it, and
+        // nothing is to be released or resent.
+        if state.as_deref() == Some("misdelivered") {
+            return Ok(());
+        }
+        if target != inbox::LEAD {
+            // A stop, or a caller that dropped what its flush found, may have left the lanes'
+            // handling undone: the fence, then the lead told (the notice below, or for any other
+            // batch the lanes' alert). Done already when the fence names the batch or its notice
+            // exists (the lead may have released the fence since).
+            let relayed = !rows.is_empty() && rows.iter().all(inbox::relayed);
+            if !known {
+                let (d, r) = (delivery.to_string(), reason.to_string());
+                self.lanes.relay_doubt(target, d, rows.clone(), r).await;
+            }
+            // A batch that mixes relayed messages with other lane input is the lanes' to report:
+            // `relay_doubt` above fences the lane and raises its "delivery in doubt" alert, which
+            // has the lead read the lane and release it; a notice from here would only repeat it.
+            if !relayed {
+                return Ok(());
+            }
+        }
+        let text = if rows.is_empty() {
+            // Written, but the batch's records were not stored: only the tag names it.
+            let mut text = format!(
+                "[in-doubt delivery] The owner's message {} may or may not have reached {target} \
+                 ({reason}). It is not resent; later messages from room {} still come on.",
+                Self::tag(&row.room, &row.message),
+                row.room
+            );
+            if target == inbox::LEAD {
+                text.push_str(inbox::NO_REPLY);
+            }
+            text
+        } else if target == inbox::LEAD {
+            inbox::in_doubt_notice(inbox::LEAD, &rows, reason)
+        } else {
+            inbox::lane_in_doubt_notice(target, &rows, reason)
+        };
+        let note = Message {
+            sender: inbox::HUB_SENDER.into(),
+            text,
+            urgent: true,
+            owner: false,
+            identity: Some(identity),
+            request_id: None,
+        };
+        self.lead
+            .deliver(note)
+            .await
+            .map(drop)
+            .map_err(|e| format!("the in-doubt notice was not stored: {e}"))
+    }
+
+    /// A hand-off still in doubt after the inbox's one resend (or one it could not resend) is given
+    /// up, and the room goes on: its next messages are handed on as usual. Nothing is posted in the
+    /// room; the lead hears of it once.
+    async fn doubt(&self, room: &str, message: &str, reason: &str) -> Result<Step, String> {
+        self.finish(room, message, Some("in_doubt")).await?;
+        log::warn(
+            "relay hand-off in doubt; not sent again",
+            &[
+                ("relay", &R::NAME),
+                ("room", &room),
+                ("message", &message),
+                ("reason", &reason),
+            ],
+        );
+        Ok(Step::Done)
+    }
+
+    /// The lead's one notice of an owner message in doubt that no inbox found in doubt, with the
+    /// `text` it would have received, which is kept nowhere else.
+    async fn tell_lead(
         &self,
         room: &str,
         message: &str,
-        state: &str,
         reason: &str,
-    ) -> Result<Step, String> {
+        text: &str,
+    ) -> Result<(), String> {
+        let note = Message {
+            sender: inbox::HUB_SENDER.into(),
+            text: format!(
+                "[in-doubt delivery] The owner's message {} may or may not have reached you \
+                 ({reason}). It is not handed to you again as a request; later messages from room \
+                 {room} still come to you.{} It read:\n{text}",
+                Self::tag(room, message),
+                inbox::NO_REPLY
+            ),
+            urgent: true,
+            owner: false,
+            identity: Some(inbox::in_doubt_identity(&Self::request_id(room, message))),
+            request_id: None,
+        };
+        self.lead
+            .deliver(note)
+            .await
+            .map(drop)
+            .map_err(|e| format!("the in-doubt notice was not stored: {e}"))
+    }
+
+    /// Holds the room after a failed hand-off and tells the owner once, in the room and as an
+    /// urgent event (DESIGN 9.3).
+    async fn hold(&self, room: &str, message: &str, reason: &str) -> Result<Step, String> {
         let why = format!("message {message}: {reason}");
         self.store
             .relay(RelayWrite::Doubt {
                 relay: R::NAME.into(),
                 room: room.into(),
                 message: message.into(),
-                state: state.into(),
-                reason: why.clone(),
+                state: "failed".into(),
+                reason: Some(why.clone()),
             })
             .await
             .map_err(|e| e.to_string())?;
@@ -1059,8 +1233,8 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
                 .with("reason", &why),
         );
         let note = format!(
-            "This message may not have reached the lead ({reason}). Nothing more from this room goes \
-             to the lead until you release it with `cataly {} release {room}`.",
+            "This message was not handed on ({reason}). Nothing more from this room goes to the \
+             lead until you release it with `cataly {} release {room}`.",
             R::NAME
         );
         let nonce = self.relay.nonce(room, message, 9_999);
@@ -1138,6 +1312,10 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
             .map_err(|e| e.to_string())?
             .filter(|h| self.later().ended.as_deref() != Some(h.message.as_str()));
         if open.is_empty() && newest.is_none() {
+            *self
+                .reply_offsets
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = transcript::ReplyOffsets::default();
             return Ok(());
         }
         let waiting: Vec<&HandoffRow> = open
@@ -1151,8 +1329,10 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
         {
             let settled = turn_over || snap.status == Status::Idle;
             let file = PathBuf::from(file);
+            let metadata = std::fs::metadata(&file).ok();
+            let worked = last_work(&snap, settled, metadata.as_ref());
             // The newest answered request's later turns: read again only when something changed.
-            let length = std::fs::metadata(&file).map(|m| m.len()).ok();
+            let length = metadata.map(|m| m.len());
             let later = newest.filter(|h| {
                 let seen = &self.later().read;
                 !matches!((seen, length), (Some((m, f, l, s)), Some(length))
@@ -1165,13 +1345,18 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
                     .chain(later.as_ref())
                     .map(|h| Self::tag(&h.room, &h.message))
                     .collect();
-                let mut replies =
-                    transcript::read_replies(file.clone(), tags, Self::prefix(), settled)
-                        .await
-                        .map_err(|e| e.to_string())?;
+                let mut replies = transcript::read_replies(
+                    file.clone(),
+                    tags,
+                    Self::prefix(),
+                    settled,
+                    Arc::clone(&self.reply_offsets),
+                )
+                .await
+                .map_err(|e| e.to_string())?;
                 let later_reply = later.as_ref().and_then(|_| replies.pop());
                 for (h, reply) in waiting.iter().zip(replies) {
-                    self.settle_reply(h, reply).await?;
+                    self.settle_reply(h, reply, worked).await?;
                 }
                 if let (Some(h), Some(reply)) = (later, later_reply) {
                     self.later_turns(&h, reply).await?;
@@ -1181,7 +1366,11 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
                 }
             }
         }
-        // One delivery at a time, in request order (DISC-OUT req. 28).
+        self.post_answers().await
+    }
+
+    /// Posts the answers being posted, one delivery at a time in request order (DISC-OUT req. 28).
+    async fn post_answers(self: &Arc<Self>) -> Result<(), String> {
         let posting = self
             .store
             .read(|r| r.answers_open(R::NAME))
@@ -1205,7 +1394,18 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
         Ok(())
     }
 
-    async fn settle_reply(&self, h: &HandoffRow, reply: Reply) -> Result<(), String> {
+    /// Stores what one read found for `h`, a request to the lead. With no answer it stops waiting
+    /// only once both its hand-off and the lead's last work (`worked`) are older than the owed
+    /// window: while a turn runs, an unfinished turn (`Pending`) and a request still queued behind
+    /// it (`NotFound`) keep waiting, and a request queued behind it keeps the window after the turn
+    /// ends to reach the transcript. The next input entering the transcript ends the wait sooner
+    /// (DISC-OUT req. 21-22).
+    async fn settle_reply(
+        &self,
+        h: &HandoffRow,
+        reply: Reply,
+        worked: Option<i64>,
+    ) -> Result<(), String> {
         let answer = |answer: &str| RelayWrite::Answer {
             relay: R::NAME.into(),
             room: h.room.clone(),
@@ -1213,7 +1413,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
             answer: answer.into(),
         };
         match reply {
-            Reply::Answer { text, more, .. } => match self.relay.parts(&text) {
+            Reply::Answer { text, more, .. } => match self.relay.parts(&secrets::mask(&text)) {
                 Ok(parts) => {
                     self.remember(&h.room, &format!("{}:answer", h.message), "lead", &text)
                         .await;
@@ -1250,8 +1450,12 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
                     .await
                     .map_err(|e| e.to_string())?;
             }
+            // With the lead idle that long, `Pending` is a turn that ended without an answer and
+            // `NotFound` a request that never reached this transcript (another session file, or
+            // outside the part read): neither waits on work still running.
             Reply::NotFound | Reply::Pending => {
-                if now_ms() - h.created_ms > OWED_WINDOW_MS {
+                let since = worked.map_or(h.created_ms, |w| w.max(h.created_ms));
+                if now_ms() - since > OWED_WINDOW_MS {
                     self.store
                         .relay(answer("abandoned"))
                         .await
@@ -1267,14 +1471,16 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
     }
 
     /// Follows the newest answered request: its later turns not stored yet are stored, until an
-    /// input ends them or the request leaves the session file.
+    /// input ends them or the request leaves the session file. A turn still running after the
+    /// answer (`Pending`: its final message not written yet) ends nothing.
     async fn later_turns(&self, h: &HandoffRow, reply: Reply) -> Result<(), String> {
         let ended = match reply {
             Reply::Answer { more, open, .. } => {
                 self.store_later(h, &more).await?;
                 !open
             }
-            Reply::NotFound | Reply::Pending | Reply::Abandoned => true,
+            Reply::Pending => false,
+            Reply::NotFound | Reply::Abandoned => true,
         };
         if ended {
             self.later().ended = Some(h.message.clone());
@@ -1302,7 +1508,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
         let mut start = last.idx + 1;
         let done = usize::try_from(done).unwrap_or(usize::MAX);
         for (turn, text) in (1..).zip(more).skip(done) {
-            let split = match self.relay.parts(text) {
+            let split = match self.relay.parts(&secrets::mask(text)) {
                 Ok(split) => split,
                 Err(why) => {
                     let mut later = self.later();
@@ -1568,7 +1774,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
                 }
                 // Nothing was created there and nothing is in doubt: the first part goes as the
                 // linked reply in the request's room after all, with the same nonce.
-                PartOutcome::Rejected(why) if bound && part.idx == 0 => {
+                PartOutcome::Rejected(why) if bound && part.idx == 0 && R::REFUSED_FALLBACK => {
                     log::warn(
                         "answer room refused the answer; replying in the request's room",
                         &[("message", &h.message), ("reason", &why)],
@@ -1717,6 +1923,18 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
         }
         Ok(true)
     }
+}
+
+/// When the lead last worked (ms): now while its turn runs or waits on a dialog, else the last
+/// write to its session file, which ended its last turn. Nothing is kept, so a restart neither
+/// loses the time nor gives an untouched transcript a fresh window.
+fn last_work(snap: &Snapshot, settled: bool, file: Option<&std::fs::Metadata>) -> Option<i64> {
+    if !settled && snap.in_turn() {
+        return Some(now_ms());
+    }
+    file.and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .and_then(|t| i64::try_from(t.as_millis()).ok())
 }
 
 /// Keeps only the sources still being posted: a delivery that finished or was given up leaves no

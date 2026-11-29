@@ -22,6 +22,8 @@ use crate::sys::now_ms;
 const TURN_END_WAIT: Duration = Duration::from_secs(15);
 /// How soon a tern hold asks again after OMP refused the pause "busy".
 const PAUSE_RETRY: Duration = Duration::from_millis(200);
+/// How often a lane's unconfirmed batch is checked against its session file.
+const CONFIRM_BEAT: Duration = Duration::from_secs(5);
 
 /// Goal states that count as stopped for a hold (LANE req. 44).
 const STOPPED: [GoalStatus; 4] = [
@@ -380,11 +382,17 @@ impl<R: Runtime> Lanes<R> {
         })
     }
 
-    /// A completion claim (LANE req. 53-54).
+    /// A completion claim (LANE req. 53-54). Local paths in the evidence are masked as in a thread
+    /// post, not refused (plan §7).
     pub(super) async fn claim(&self, key: &str, evidence: &str) -> Result<String, String> {
-        if evidence.chars().count() > 4000 || evidence.contains("/home/") {
-            return Err("claim evidence is report IDs and shareable receipts, at most 4000 characters, no local paths".into());
+        if evidence.chars().count() > 4000 {
+            return Err(
+                "claim evidence is report IDs and shareable receipts, at most 4000 characters"
+                    .into(),
+            );
         }
+        let home = std::env::var("HOME").ok();
+        let evidence = super::evidence::thread_text(evidence, home.as_deref());
         let _turn = self.turn(key).await?;
         let (mut rec, rev) = self.load(key).await?;
         if !matches!(rec.state, State::Running | State::Rejected) || rec.intent.is_some() {
@@ -395,7 +403,7 @@ impl<R: Runtime> Lanes<R> {
         let close_at = now.saturating_add(window);
         rec.claim = Some(Claim {
             at_ms: now,
-            evidence: evidence.to_string(),
+            evidence: evidence.clone(),
             close_at_ms: close_at,
         });
         rec.objection.clear();
@@ -557,6 +565,7 @@ impl<R: Runtime> Lanes<R> {
         key: &str,
         note: &str,
         lesson: Option<&str>,
+        owner: Option<crate::hub::owner::Word>,
     ) -> Result<String, String> {
         self.starts.cancel(key);
         self.starts.wait(Some(key)).await;
@@ -570,6 +579,22 @@ impl<R: Runtime> Lanes<R> {
             State::Running | State::Rejected | State::Claimed | State::Held
         ) {
             return Err(format!("a {} lane cannot be closed", rec.state.name()));
+        }
+        if let Some(word) = owner {
+            crate::hub::owner::once(&self.env.store, &word, &format!("lane.close:{key}")).await?;
+            let note = format!("{note}; owner {}: {}", word.tag(), word.text);
+            return self
+                .commit_close(
+                    rec,
+                    rev,
+                    &note,
+                    vec![
+                        "closed on the owner's word; unsent work and completion checks waived"
+                            .into(),
+                    ],
+                    lesson.map(str::to_string),
+                )
+                .await;
         }
         match self.close_checks(&rec).await {
             Ok(lines) => {
@@ -725,12 +750,7 @@ impl<R: Runtime> Lanes<R> {
             return "no thread".into();
         };
         let _one = self.closing.lock().await;
-        let others = self.env.store.read(|r| r.lanes(true)).await.map(|rows| {
-            rows.iter()
-                .filter(|r| r.thread.as_deref() == Some(thread.as_str()) && r.key != rec.key)
-                .count()
-        });
-        match others {
+        match self.others_open(rec, &thread).await {
             Ok(0) => match self
                 .env
                 .threads
@@ -749,6 +769,21 @@ impl<R: Runtime> Lanes<R> {
         }
     }
 
+    /// How many lanes other than `rec` are open on `thread` (closed lanes of any outcome do not
+    /// count). Callers hold `closing` while they act on the answer (LANE req. 42).
+    pub(super) async fn others_open(&self, rec: &Record, thread: &str) -> Result<usize, String> {
+        self.env
+            .store
+            .read(|r| r.lanes(true))
+            .await
+            .map(|rows| {
+                rows.iter()
+                    .filter(|r| r.thread.as_deref() == Some(thread) && r.key != rec.key)
+                    .count()
+            })
+            .map_err(|e| e.to_string())
+    }
+
     /// Whether OMP shows the session's lease free, on the lane's machine; `None` when unknown.
     pub(super) async fn lease_free(&self, worker: Option<&str>, id: &str) -> Option<bool> {
         if let Some(worker) = worker {
@@ -764,15 +799,47 @@ impl<R: Runtime> Lanes<R> {
     }
 
     /// Follows one lane session: lost on an exit not asked for (LANE req. 67), the held-lane turn
-    /// notice once per active stretch (LANE req. 47), inbox flushes at turn end, oversight wakes.
+    /// notice once per active stretch (LANE req. 47), inbox flushes at turn end, shortly after a user
+    /// message and on a beat while a written batch is unconfirmed, oversight wakes.
     pub(super) async fn watch(self: Arc<Self>, key: String, session: Arc<R::Session>) {
         let mut events = session.subscribe();
+        // A batch behind a busy turn waits past its turn end (PATCH-01 rule 10) with no event to
+        // come; the beat finds its entry, or its doubt, in time. It runs only while a batch is
+        // unconfirmed: a beat that finds none stops, and the session's next event arms it again
+        // (the first beat also covers a batch written before this watch began).
+        let mut beat = std::pin::pin!(tokio::time::sleep(CONFIRM_BEAT));
+        let mut armed = true;
+        let mut rechecks = crate::host::inbox::Rechecks::default();
         loop {
-            let event = match events.recv().await {
+            let got = tokio::select! {
+                got = events.recv() => got,
+                () = &mut beat, if armed => {
+                    armed = self.mailbox(&key).unconfirmed().await;
+                    if armed {
+                        self.flush_inbox(&key, &session, false).await;
+                        beat.as_mut().reset(tokio::time::Instant::now() + CONFIRM_BEAT);
+                    }
+                    continue;
+                }
+                // The batch a user-message event announced, checked again shortly after it.
+                () = rechecks.due() => {
+                    if self.mailbox(&key).unconfirmed().await {
+                        self.flush_inbox(&key, &session, false).await;
+                    }
+                    continue;
+                }
+            };
+            if !armed {
+                armed = true;
+                beat.as_mut()
+                    .reset(tokio::time::Instant::now() + CONFIRM_BEAT);
+            }
+            let event = match got {
                 Ok((_, e)) => e,
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
             };
+            rechecks.follow(&event);
             match event {
                 SessionEvent::TurnStarted => {
                     let now = now_ms();

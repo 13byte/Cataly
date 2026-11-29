@@ -3,13 +3,7 @@
 
 use super::{Hiding, Role, SettingValue, Tool};
 
-const ALL: &[Role] = &[
-    Role::Lead,
-    Role::Lane,
-    Role::Subagent,
-    Role::Reviewer,
-    Role::LookOnly,
-];
+const ALL: &[Role] = &[Role::Lead, Role::Lane, Role::Subagent, Role::LookOnly];
 const LANES: &[Role] = &[Role::Lane, Role::Subagent, Role::LookOnly];
 
 macro_rules! off {
@@ -117,6 +111,7 @@ pub(crate) const STOCK: &[Tool] = &[
     tool!("ask", "owner questions", off!("ask.enabled")),
     tool!("web_search", "research", off!("web_search.enabled")),
     tool!("github", "optional repository work", off!("github.enabled")),
+    tool!("gitlab", "optional repository work", off!("gitlab.enabled")),
     tool!(
         "checkpoint",
         "optional session recovery",
@@ -176,7 +171,7 @@ pub(crate) const STOCK: &[Tool] = &[
         offered_in: LANES,
         ..tool!(
             "goal",
-            "lanes continue goals; lead and reviewer hold none",
+            "lanes continue goals; the lead holds none",
             off!("goal.enabled")
         )
     },

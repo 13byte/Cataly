@@ -36,7 +36,10 @@ env:
 jobs:
   # The release targets this run covers: every target, or with a manual dispatch the Linux or the
   # macOS ones. `patience` stretches the tests' waits (CATALY_TEST_PATIENCE) on the slower macOS
-  # runners; what a test checks is the same everywhere.
+  # runners; what a test checks is the same everywhere. `max_voice_bytes`, `max_bytes` and
+  # `max_idle_kb` are the release binary sizes (with and without voice) and the idle hub's resident
+  # memory the build job allows: about 2 % (sizes) and 8 % (memory, over the higher of two runs) above the 0.2.9 figures CI
+  # printed. A change that lowers a figure lowers its limit in the same pull request.
   targets:
     name: targets
     runs-on: ubuntu-latest
@@ -52,10 +55,10 @@ jobs:
         run: |
           set -euo pipefail
           all='[
-            {"target": "linux-x64", "family": "linux", "os": "ubuntu-latest", "patience": 1, "format": "ELF 64-bit LSB.*x86-64"},
-            {"target": "linux-arm64", "family": "linux", "os": "ubuntu-24.04-arm", "patience": 1, "format": "ELF 64-bit LSB.*ARM aarch64"},
-            {"target": "darwin-arm64", "family": "macos", "os": "macos-latest", "patience": 3, "format": "Mach-O 64-bit.*arm64"},
-            {"target": "darwin-x64", "family": "macos", "os": "macos-15-intel", "patience": 3, "format": "Mach-O 64-bit.*x86_64"}
+            {"target": "linux-x64", "family": "linux", "os": "ubuntu-latest", "patience": 1, "format": "ELF 64-bit LSB.*x86-64", "max_voice_bytes": 26610000, "max_bytes": 17340000, "max_idle_kb": 17720},
+            {"target": "linux-arm64", "family": "linux", "os": "ubuntu-24.04-arm", "patience": 1, "format": "ELF 64-bit LSB.*ARM aarch64", "max_voice_bytes": 22150000, "max_bytes": 15070000, "max_idle_kb": 15900},
+            {"target": "darwin-arm64", "family": "macos", "os": "macos-latest", "patience": 3, "format": "Mach-O 64-bit.*arm64", "max_voice_bytes": 21640000, "max_bytes": 14520000, "max_idle_kb": 11300},
+            {"target": "darwin-x64", "family": "macos", "os": "macos-15-intel", "patience": 3, "format": "Mach-O 64-bit.*x86_64", "max_voice_bytes": 25110000, "max_bytes": 16200000, "max_idle_kb": 7930}
           ]'
           matrix=$(echo "$all" | jq -c --arg os "$OS" '{include: map(select($os == "all" or .family == $os))}')
           echo "$matrix"
@@ -114,7 +117,9 @@ jobs:
       - name: Binary size (voice)
         shell: bash
         run: |
-          echo "release binary bytes with voice: $(wc -c < target/release/cataly | tr -d ' ')"
+          n=$(wc -c < target/release/cataly | tr -d ' ')
+          echo "release binary bytes with voice: $n (limit ${{ matrix.max_voice_bytes }})"
+          [ "$n" -le ${{ matrix.max_voice_bytes }} ] || { echo "::error::the voice binary grew past its limit"; exit 1; }
       - name: Release build
         run: cargo build --locked --release
       - name: Binary size and idle memory
@@ -122,7 +127,9 @@ jobs:
         run: |
           set -euo pipefail
           B="$PWD/target/release/cataly"
-          echo "release binary bytes: $(wc -c < "$B" | tr -d ' ')"
+          n=$(wc -c < "$B" | tr -d ' ')
+          echo "release binary bytes: $n (limit ${{ matrix.max_bytes }})"
+          [ "$n" -le ${{ matrix.max_bytes }} ] || { echo "::error::the binary grew past its limit"; exit 1; }
           R=$(mktemp -d /tmp/cy.XXXXXX)
           mkdir -p "$R/home" "$R/config/cataly" "$R/state" "$R/run"
           : > "$R/config/cataly/config.toml"
@@ -132,9 +139,11 @@ jobs:
           P=$!
           for _ in $(seq 500); do "$B" status > /dev/null 2>&1 && break; sleep 0.02; done
           sleep 10
-          echo "hub idle resident memory kB: $(ps -o rss= -p "$P" | tr -d ' ')"
+          kb=$(ps -o rss= -p "$P" | tr -d ' ')
+          echo "hub idle resident memory kB: $kb (limit ${{ matrix.max_idle_kb }})"
           kill -TERM "$P"
           wait "$P"
+          [ "$kb" -le ${{ matrix.max_idle_kb }} ] || { echo "::error::the idle hub's memory grew past its limit"; exit 1; }
 
   deny:
     name: cargo deny

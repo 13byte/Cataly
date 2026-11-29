@@ -72,6 +72,8 @@ pub(crate) struct Config {
     pub(crate) transcribe: voice::TranscribeSettings,
     /// `[workers.<name>]`: machines that run lanes for this hub.
     pub(crate) workers: BTreeMap<String, workers::WorkerSettings>,
+    /// Settings of removed features still in the file, by path: accepted and ignored.
+    pub(crate) retired: Vec<String>,
 }
 
 impl Default for Config {
@@ -105,6 +107,7 @@ impl Default for Config {
             jobs: BTreeMap::new(),
             voice: voice::VoiceConfig::default(),
             transcribe: voice::TranscribeSettings::default(),
+            retired: Vec::new(),
             workers: BTreeMap::new(),
         }
     }
@@ -130,11 +133,16 @@ pub(crate) enum Language {
 pub(crate) struct SetupSettings {
     /// Off once the owner turned the home backup off; a plain re-run then leaves it off.
     pub(crate) backup: bool,
+    /// Off once the owner turned the user service off; a plain re-run then leaves it off.
+    pub(crate) service: bool,
 }
 
 impl Default for SetupSettings {
     fn default() -> Self {
-        Self { backup: true }
+        Self {
+            backup: true,
+            service: true,
+        }
     }
 }
 
@@ -222,6 +230,11 @@ pub(crate) fn obsolete_notice(path: &str) -> String {
         "{path} no longer does anything and can be deleted; the hub removes the line at start \
          when it can write the file"
     )
+}
+
+/// What `cataly config check` says about a setting of a removed feature at `path`.
+pub(crate) fn retired_notice(path: &str) -> String {
+    format!("{path} belongs to a removed feature: it is ignored and can be deleted")
 }
 
 impl Config {
@@ -473,6 +486,7 @@ pub(crate) fn parse(text: &str) -> Result<Config, Vec<ConfigError>> {
     }
     if let Some(mut setup) = root.table(&mut errors, "setup") {
         config.setup.backup = setup.bool(&mut errors, "backup").unwrap_or(true);
+        config.setup.service = setup.bool(&mut errors, "service").unwrap_or(true);
         setup.finish(&mut errors);
     }
     sections(&mut errors, &mut root, &mut config);
@@ -698,8 +712,8 @@ fn sections(errors: &mut Vec<ConfigError>, root: &mut Section<'_>, config: &mut 
         &mut config.lead,
         &mut config.fallback,
     );
-    lanes::parse(errors, root, &mut config.lanes);
-    coord::parse(errors, root, &mut config.coord);
+    lanes::parse(errors, root, &mut config.lanes, &mut config.retired);
+    coord::parse(errors, root, &mut config.coord, &mut config.retired);
     relays::parse(
         errors,
         root,
@@ -1080,6 +1094,13 @@ impl<'a> Section<'a> {
         let (k, v) = self.table.get_key_value(key)?;
         self.used.push(k.as_str());
         Some(v)
+    }
+
+    /// A setting of a removed feature: accepted whatever it holds, ignored, its path noted.
+    fn retired(&mut self, key: &str, out: &mut Vec<String>) {
+        if self.get(key).is_some() {
+            out.push(self.child(key));
+        }
     }
 
     /// Every entry, all counted as used.

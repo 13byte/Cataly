@@ -148,6 +148,19 @@ impl Room {
         jobs: &[JobView],
         lang: Language,
     ) -> Option<i64> {
+        self.pass(now, panel, events, jobs, lang, false).await
+    }
+
+    /// A pass; `force` as after the owner's 🔄.
+    async fn pass(
+        &self,
+        now: i64,
+        panel: Panel,
+        events: Vec<EventRecord>,
+        jobs: &[JobView],
+        lang: Language,
+        force: bool,
+    ) -> Option<i64> {
         let turn = Turn {
             store: &self.store,
             board: &self.fake,
@@ -162,8 +175,83 @@ impl Room {
         let extra = Extra {
             host: "부하 172%".into(),
         };
-        turn.run(panel, events, jobs, &extra, false).await
+        turn.run(panel, events, jobs, &extra, force).await
     }
+
+    /// The panel's board record version: one per stored change.
+    async fn version(&self) -> i64 {
+        docs::get::<Post>(&self.store, BOARD, "ops:100000000000000012")
+            .await
+            .unwrap()
+            .map_or(0, |(_, v)| v)
+    }
+}
+
+/// The panel with every moving number shifted by pass `i`: load, free memory and disk, a usage
+/// share and its reset time.
+fn drifting(i: i64) -> Panel {
+    let mut p = render::tests::sample();
+    let f = f64::from(i32::try_from(i).unwrap());
+    p.host.load = Some(38.0 + f64::from(i32::try_from(i % 7).unwrap()) * 5.0);
+    p.host.memory_free = Some(62.0 - f / 8.0);
+    p.host.disk_free_gb = Some(210.4 - f / 2.0);
+    let usage = &mut p.limits.as_mut().unwrap()[0];
+    usage.percent = Some(40.0 + f / 4.0);
+    usage.reset_ms = Some(START + HOUR_MS + i * 1000);
+    p
+}
+
+/// A panel pass every 30 s for an hour (R2): numbers that move on their own edit the panel once a
+/// quarter hour, while a count that changes is shown within the minute.
+#[tokio::test]
+async fn moving_numbers_edit_the_panel_once_a_quarter_hour() {
+    let room = Room::new("ops-quiet");
+    let ko = Language::Korean;
+    let mut edits_at = Vec::new();
+    for i in 0..120 {
+        let now = START + i * MIN / 2;
+        let mut p = drifting(i);
+        if i >= 40 {
+            p.people.running = 3;
+        }
+        let before = room.fake.count("edit");
+        room.at(now, p, Vec::new(), &[], ko).await;
+        if room.fake.count("edit") > before {
+            edits_at.push((now - START) / MIN);
+        }
+    }
+    let versions = room.version().await;
+    eprintln!("board versions in the hour: {versions}, edits at minutes {edits_at:?}");
+    assert_eq!(room.fake.count("create"), 1);
+    assert_eq!(edits_at, [15, 20, 35, 50], "the count change at minute 20");
+    // Created (pending, then posted) and four edits.
+    assert_eq!(versions, 6);
+    let last = room.fake.calls().last().unwrap().1.clone();
+    assert!(last.contains("실행 3"), "{last}");
+    assert!(last.contains("160 GB"), "the numbers of minute 50: {last}");
+}
+
+/// 🔄 shows numbers that alone would wait for the quarter hour, still at most once a minute.
+#[tokio::test]
+async fn refresh_shows_moving_numbers_within_the_minute() {
+    let room = Room::new("ops-refresh");
+    let ko = Language::Korean;
+    room.at(START, drifting(0), Vec::new(), &[], ko).await;
+    let due = room.at(START + MIN, drifting(2), Vec::new(), &[], ko).await;
+    assert_eq!(due, Some(START + 15 * MIN), "numbers alone wait");
+    assert_eq!(room.fake.count("edit"), 0);
+    room.pass(START + MIN, drifting(2), Vec::new(), &[], ko, true)
+        .await;
+    assert_eq!(room.fake.count("edit"), 1);
+    let due = room
+        .pass(START + MIN + 1000, drifting(3), Vec::new(), &[], ko, true)
+        .await;
+    assert_eq!(
+        due,
+        Some(START + 2 * MIN),
+        "a refresh within the minute waits"
+    );
+    assert_eq!(room.fake.count("edit"), 1);
 }
 
 fn panel_with(load: f64, state: HostState) -> Panel {

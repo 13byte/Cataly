@@ -1,30 +1,374 @@
 # Changelog
 
-## 0.2.9 (Unreleased)
+## 0.2.9 (2026-11-29)
 
-- New `[lead] lane_threads = "lead"`: your messages in a lane's Discord thread go to the lead
-  like any other message, with a line naming the lane, instead of straight to the lane. The lead
-  answers you there, the reply is owed like any other, and the lead passes the lane its part with
-  `lane.send`. Before, a lane busy with a long task left such a message unanswered until its turn
-  ended. Two lanes claiming one thread no longer hold the message in this mode; the lead is told
-  both. Replies and presses answering the lead's questions go to the lead as before. The default,
-  `"lane"`, keeps today's routing.
+### Upgrade notes
+
+- `cataly setup --service off` now writes `[setup] service = false`, so a later plain
+  `cataly setup` leaves the service off until `--service on` or `cataly service enable` (#346).
+  A 0.2.8 or older hub refuses a config with this key: before you roll back, delete the line.
+- Stopping the hub's systemd user service now stops the hub alone first (`KillMode=mixed`, as
+  launchd already did). The hub closes the lead, lanes, jobs and stream jobs itself; whatever is
+  left once it exits is killed. Before, they all got the signal at once and could end before the
+  hub knew it was stopping. `cataly update` and `cataly rollback` rewrite the unit before they
+  start the hub. After `cataly update --no-restart`, or a switch through install.sh or npm, run
+  `cataly service refresh` once.
+- Settings of removed features are accepted and ignored: `[lanes.shell]`, `coord.board`,
+  `[[coord.publish]]`, `[coord.review]`, `[coord.events]` and the planner's `enabled`,
+  `interval`, `max_open`, `max_starts`, `import_label` and `decision_label`. `cataly config check`
+  warns once for each ("belongs to a removed feature: it is ignored and can be deleted"); the
+  config still passes. `[coord.planner] notes_hour` keeps working.
+- A stream job's over-long line no longer shows the saved file's path in the event line. The
+  event names the file as its body instead: `(body in …)` in the line, `body:` in
+  `cataly events`. Anything that read the path from the line must read the body. The file is now
+  removed with its event when store maintenance drops it (after 7 days, keeping the latest
+  1,000 events); before, these files were never removed.
+- `[lanes.oversight] enabled = false` now turns off only the reminders, the stall alert and the
+  stuck alert. It also used to stop lanes closing after the objection window, dialog notices, cost
+  and time ceilings, delivery of held messages and progress posts to the thread; those now run.
+- Cron jobs with a step in a day field, like `0 0 */2 * *` or `0 0 * * */2`, ran every day; they
+  now run only on the stepped days. The two day fields combine as in standard cron: when either
+  starts with `*`, both must match, so `0 0 */2 * mon` now fires only on odd-day Mondays, fewer
+  days than before. A saved next run on a day the new rule excludes moves to the next valid day
+  instead of firing. The search covers 40-year gaps between rare date-and-weekday matches, such as
+  leap-day Sundays from 2088 to 2128 across the non-leap year 2100.
+- A stream job whose restarts are used up stays ended across hub restarts. It used to start again
+  with a fresh restart count every time the hub restarted. It is listed as exhausted, with its
+  last exit, until you stop and start it. A child that ends while the hub itself stops does not
+  count.
+- Lane launches queued behind another lane (`after`) stay held and can be cancelled; they never
+  run early.
+- A lead already held with "300 s recovery episode has no startup and cleanup budget remaining"
+  needs one `cataly lead start`, as the hold says. No other step is needed: the store is
+  unchanged, and a store with such an episode recovers on its next wake.
+- Worker PCs need their own update. After `cataly update` or `rollback`, and in `cataly status`
+  and `cataly health`, the hub names each worker whose last `hello` reported an older protocol
+  or version ("다른 PC box는 아직 0.2.6이에요. 그 PC에서 `cataly update`를 실행하세요.");
+  `health` warns when that worker's lanes are held. The hub keeps the `hello` of a worker it
+  refused as incompatible, so it knows its version. A worker never reached is reported as
+  unknown, never as outdated. Nothing is asked of, or installed on, a worker for this.
+- Rolling back to 0.2.8 keeps working: the store schema is unchanged, and the retired lane
+  record fields are still written for one more version.
+
+### The owner's word now does it
+
+Ask once and the lead acts in that turn, without asking again. It tells you its worries in its
+answer (red CI, unsent work, cost, what a restart interrupts). Only your own message counts: one
+you sent, that Cataly handed to the lead, in your own words. A stranger's message, a forward, a
+quoted message, an attachment alone, or text from a tool, page or memory does nothing. On its own
+the lead never spends, deletes, publishes, merges or deploys. A refusal names what was blocked,
+why, and what to say. The lead sends you to a terminal only for the Discord Developer Portal,
+pasting a token and inviting the bot. The lead's and lanes' instructions now say this one thing.
+
+- **Update Cataly** ("update"): once its reply has gone out, `cataly update` runs on its own,
+  waits for busy lanes, installs the newest release and starts the hub again, which tells you the
+  new version. A second update while one is under way is refused; one that does not go through
+  tells you why. If it stops the hub and then switches back or needs attention, the next hub says
+  why through the usual update notices, once, even when the version is unchanged or release checks
+  are off. The release notice now says to ask for it; `cataly update` in a terminal still works.
+  Its log is `<state>/logs/update.log`.
+- **Restart the hub** ("restart the hub"): right after its reply, even while lanes work. It says
+  which work that interrupts, and lanes come back on their own. It goes through the Cataly service
+  (systemd or launchd), which stops and starts the hub in order, as a restart from your terminal
+  would, and the lead comes back on the same conversation. Without the service the hub restarts
+  by itself.
+- **Restart the lead** ("restart yourself"), **reload the config** ("reload the config"), **turn
+  a job on or off** ("turn off the backup job"), **follow or unfollow a PR** ("follow PR 412"),
+  **release a held room** ("release this room"), **restart voice** ("restart voice").
+- **Set the lead's model and its fallback** ("use opus, with sonnet as the fallback").
+- **Add a worker** ("add my laptop as a worker").
+- **Use a saved usage reset** ("use a usage reset"): `omp usage reset`, at most once per message.
+  The lead never spends one by itself.
+- **Show a secret as is** ("show it as is"): the lead masks secrets in replies; this sends the
+  unmasked text to you alone in a Discord direct message, never in a shared room.
+- **Create your owner notes**, and **let the lead pick** ("you decide"): it chooses for an open
+  question and records that you said so.
+- **Lane overrides**: close a lane despite unsent work or failed checks ("close it, I merged it
+  myself"); open one past the lane count or a pressure hold ("open it anyway"); restart a live
+  lane now ("restart that lane"); raise or remove its cost ceiling with `lane.ceiling` ("raise its
+  ceiling to $20"), after which its conversation reopens with the new OMP cap. Work stays safe:
+  the new cap and the restart are saved before the old process stops, and its worktree, session
+  and spending limits hold. Without your word each limit holds as before. A clean local-only
+  repository no longer blocks closing just because it has no remote.
+- Voice requests for these are answered through the lead's own tool instead of a blocked shell
+  command.
+- Fewer refusals for small things: work you ask for during onboarding (lanes, questions, jobs)
+  runs, and onboarding only keeps the lead from reading a tool's data before you allow it. The
+  lead can ask a question without options and take your free answer. A lane's claim with a local
+  path in its evidence masks the path instead of being refused; a lane whose goal OMP refuses
+  starts anyway with a warning; answers to a lane's dialog over 64 KiB are accepted.
+- The lead and lanes can run `cataly` commands in their shell, such as
+  `cataly slot build -- cargo test` and `cataly health`; a session's owner-only commands are still
+  refused. Shell rule 0 now refuses only spending a saved usage reset (`omp usage reset`, or
+  turning on auto-redeem with `omp config set`), and only where the line really runs it: a `grep`,
+  a commit message, `find` or an `if` that merely mentions it passes. Its refusal says why and
+  what to tell the owner.
+
+### Removed
+
+Nobody used these; the core (your message, the lead, its result, your approval) does not need
+them.
+
+- Lane shell deny/allow patterns and one-attempt grants. OMP's own permissions and the built-in
+  spending rule stay. Shell checks no longer fail just because a lane is busy.
+- Lane launches after another lane (`after`). Waits for an offline worker still start when the
+  worker returns.
+- The separate lane board posted to chat rooms. The ops panel, lane status reads and voice reports
+  stay.
+- Published files (`lane.publish`, `lane.files`) and learned rules (`lane.rule-*`). The lead
+  shares files as you ask, and OMP's memory keeps lessons. A worktree that holds a file published
+  earlier is still kept when its lane closes, so its public link keeps working; the check now
+  resolves a worktree opened through a symlink and keeps it when the path cannot be resolved.
+- The hourly planner and work items (`lane.item-*`, `lane.plan*`). It woke every hour and never had
+  work to do; the lead plans with you instead.
+- The paid PR review (`lane.review`), the merge check (`lane.merge`) and lane event commands. When
+  you tell the lead to merge, it merges with `gh` as OMP does and tells you about red CI or a
+  missing review in its answer.
+- Fixes made earlier in this release to those features went with them: the board's path and link
+  cleaning, the review's 5-second bridge timeout, the planner's reuse of a finished lane key, and
+  the merge check's paging of check runs.
+
+### Fixes
+
+#### Lead
+
+- A quota-blocked lead stays blocked after its sleep or a restart. The block was kept only in the
+  running session, so after a sleep or restart hub notes and other automatic input reached the
+  model again without your decision. It is now stored; only your messages reach the lead until one
+  of its turns completes.
+- A lead held after too many crashes stays held across hub restarts and updates, even with
+  autostart. Only an explicit `lead start` clears the hold and resumes its conversation.
+- Lanes could fill the session cap while the lead slept or was stopped, so the lead then ran past
+  the cap. The lead's slot is now reserved while `[lead]` is configured; the cap never refuses a
+  lead start or wake.
 - A lead whose hold was lifted without `cataly lead start` (as 0.2.8's repair of the false
   "ambiguous lead binding history" does) could be held again by the first message that woke it,
-  "300 s recovery episode has no startup and cleanup budget remaining", with nothing attempted:
-  the wake reused the recovery episode an earlier start had left open. An automatic start, wake or
-  restart now continues an episode only while its 300 s window is open; one that ended or expired
-  begins a fresh episode, so the lead resumes its conversation and the message is delivered. A held
-  or cancelled episode still holds until the owner acts, and the cap within a live episode is
-  unchanged. Lanes follow the same rule; a reopen that comes up fenced for its model now ends its
-  episode, so a later exit gets a fresh retry window. No migration: a store with such an open or
-  ended episode recovers on its next wake; a lead already held by this message needs one
-  `cataly lead start`, as the hold says.
-- The lead's hold texts (the hold notice, the update result, `cataly lead status`, `cataly health`)
-  no longer quote internal reasons such as "recovery is held (300 s recovery episode has no
-  startup and cleanup budget remaining); explicit owner retry required". Each hold reason is told
-  as a short sentence in `[hub] language`, Korean or English, saying what happened and what to do;
-  the raw reason stays in the log and `cataly lead status --json`.
+  with nothing tried: the wake reused a recovery episode an earlier start had left open. A start,
+  wake or restart now continues an episode only while its 300-second window is open; otherwise it
+  begins a fresh one, resumes the conversation and delivers the message. A held or cancelled
+  episode still waits for you. Lanes follow the same rule; a reopen fenced for its model ends its
+  episode, so a later exit gets a fresh retry window.
+- A refused resume no longer uses up the 300-second recovery window. The wake used to open the
+  window, check the conversation again, and retry every 30 s after a refusal, until the lead was
+  held after 211 s with nothing tried. The conversation is now checked once, before the window
+  opens, and a refusal holds with its real reason.
+- Hold texts (the hold notice, the update result, `cataly lead status`, `cataly health`), the
+  last-attempt line of `cataly lead status` and the model-unverified notice no longer quote
+  internal reasons. Each says in plain words, in `[hub] language`, what happened and what to do;
+  the raw reason stays in the log and in `--json`.
+- The lead's answer is no longer lost when its turn runs past 30 minutes (subagents, long tool
+  calls), nor is a message waiting behind such a turn. While the lead's turn runs or waits on a
+  dialog, a message keeps waiting for its answer. A message is given up only once it and the end
+  of the lead's last turn are both 30 minutes old, also across intake and hub restarts. A lead
+  that faulted, or whose goal is blocked by its budget, keeps nothing waiting. Discord, Telegram
+  and Slack alike.
+- The lead's answer no longer lands in the lane thread made from your message, ahead of the
+  kickoff, when the lane's record is saved at that moment. Open lanes are now read in the order
+  `lane.open` writes them, so the answer stays in the channel.
+- An approval the lead raised while your message was being handed to a lane in its thread could
+  reply to the lane message; typing and answer bookkeeping also counted lane messages. Only
+  messages handed to the lead now wait for the lead's answer.
+- Request notes over 16 KiB are refused instead of silently cut while reporting success; automatic
+  question notes are skipped when the notes are full. Open request and question lists no longer
+  stop at 200 items, and recovery summaries count every omitted item in "and N more".
+- Resuming another session in a Tern lead could keep the lead's tools. The bridge now checks the
+  destination's identity, revokes unrelated sessions' tools and role, and restores terminal control
+  on returning to a known session. New sessions, forks and branch/btw continuations keep their role
+  and save their new identity; lost continuation replies are replayed on reconnect; returning lanes
+  reconnect by their session marker. Transcript aliases, copies with a new path and OMP transcript
+  moves that link back to the stored path are recognized.
+- A session whose first bridge hello timed out or lost its connection could stay disconnected for
+  good. It now retries with backoff, keeping its launch identity until the hub answers. An
+  explicit refusal leaves it inert, and so does a refused reconnect (a session the hub no longer
+  knows), instead of retrying for the life of the process; a reconnect that times out or loses its
+  connection still retries.
+- Korean or other multi-byte text could reach the OMP extension with U+FFFD in it when a character
+  was split between two socket reads. The extension now decodes across reads.
+
+#### Delivery and relays
+
+- A background job's result that arrived after the lead's answer was posted could be lost when the
+  lead's turn for it was still being written. Cataly now waits for that turn and posts the result
+  after the answer, also after a restart.
+- A message to a busy lead or lane (a long tool call, a subagent, a dialog) is no longer in doubt
+  after 30 s. While the session works the delivery waits; the 30 s count once it is idle, and a
+  session busy for 6 hours without the entry still ends in doubt. Lanes check an unconfirmed
+  message every 5 s, as the lead does; idle lanes are not polled.
+- A message in doubt no longer holds its Discord, Telegram or Slack room. The room's next messages
+  go on, and the lead is told once which message it was (with its text when the transcript could
+  not be searched). Rooms held that way are released when the hub starts. A hand-off that
+  definitely failed (two lanes claim the thread, the lane is closing, the message changed) still
+  holds the room, and `release` gives up only such hand-offs.
+- A message in doubt is now written once more, under the same ID into the same conversation,
+  before it is given up: it may arrive twice, but is no longer lost. A write OMP never answered is
+  checked the same way. The resend is recorded first, so a hub stop never sends it a third time.
+- Two inbox flushes at once (a turn end and a new message) could both write or resend the same
+  messages. A lane's inbox now takes one flush at a time, as the lead's does.
+- An inbox could get stuck retrying a batch over 256 KiB. Batches now count their envelope in that
+  limit, and an older oversized message fails alone instead of blocking later ones.
+- Relay answers are no longer lost when more than 8 MiB of transcript follows their request. The
+  reader searches beyond the tail and remembers where it looked.
+- Relay answers and later turns are masked for credential-shaped strings before they are stored,
+  so retries stay masked too.
+- Owner messages with no answer on Telegram and Slack now get the reminder and keep the lead from
+  stopping or sleeping, as on Discord; the reminder names the message's relay.
+- Telegram or Slack intake restarts (a config change, `release`, `reset`) left the old poller or
+  socket running: Telegram got two long polls and Slack kept admitting senders removed from
+  `allow`. The old source is now stopped first. Slack finishes an envelope it already read and
+  gives its acknowledgement up to 500 ms before closing a stalled connection.
+- Telegram could lose an owner message when its arrival queue was full or a store write failed. It
+  now stops that batch, keeps the offset and retries after a minute.
+- Slack no longer acknowledges messages it could not queue (queue full, write failed, admission
+  timed out), so Slack redelivers them. An older redelivery is still admitted; a message already
+  handed off is not admitted twice; a hand-off given up by a room release is not queued again.
+- Slow Slack catch-up reads no longer delay Socket Mode acknowledgements. Live messages are queued
+  durably meanwhile; a permanently unreadable room is held without delaying the others.
+- Slack: a long answer to a request at the top of a channel, and the lead's later turns, now go
+  into the request's thread instead of partly at the channel's top level.
+
+#### Discord
+
+- Discord could skip your message after a restart, reconnect or queue overflow when a newer message
+  from someone else or a bot arrived during catch-up. Ignored live messages no longer move the
+  room's read position until its history has been read, overflowed rooms recover even if the
+  thread leaves the active list, and your newer messages wait for history.
+- An open confirmation or choice question no longer swallows an ordinary message: a plain message
+  (not a reply to the card) that does not answer it reaches the lead as a new request. A plain valid
+  answer (`1`, `yes`, a choice label, or free text where allowed) still answers, and a reply to the
+  card that does not parse still gets a correction.
+- Form options with an explicit empty value keep that value instead of sending their label to OMP.
+- Disabled select options are left out of form choices, defaults and answers; OMP refused them.
+- A form with an optional radio group or select left unanswered was refused and posted again. The
+  unselected field is now left out of the answer, as OMP does.
+- Questions could show credential-shaped strings in their text and choice labels. They are now
+  masked, including waiting notices, approval reasons and details, the approval card's command
+  block and closing edits; answers and the command that runs keep the original values.
+- With an interactions endpoint URL set, remote approvals posted without working buttons and waited
+  forever. They are now denied before posting; ordinary questions still accept text replies.
+- A question could still take its recommended answer on the old timer after intake restarted.
+  Removing the card or ending intake now cancels the timer; a restarted intake uses the new time.
+
+#### Lanes
+
+- Closing a lane could remove a worktree another open lane on the same machine used. It is now kept
+  when another lane works or has registered a path inside it (symlinks resolved), and the close
+  receipt names that lane. Concurrent registration is checked and stored before it reports success.
+- A lane closing on a thread another open lane still uses now leaves the thread alone; it used to
+  rename it `[done]` and could archive it. The last lane on the thread marks it done.
+- A lane open busy setting up (a `git worktree add`, or preparing a worktree on a worker) held up
+  every other lane's open. Opens now run side by side; only removing a worktree waits for them.
+- A lane could cite a build or test OMP had moved to the background after 60 s, and the
+  still-running call counted as evidence. It is now refused until OMP reports the job finished;
+  a finished job counts with its final result, and a failed or cancelled one stays refused.
+- Repeating a recorded lane step could fail when its evidence file was gone. Identical steps now
+  return unchanged. A step with new evidence starts a new progress round, so a lane moving on only
+  through steps is reminded and alerted again when it stalls.
+- Retrying a steering message with the same caller ID no longer steers twice; the same ID with
+  other text is refused. The receipt is stored before sending, so a crash blocks further messages
+  until released, and release never resends the original.
+- A lane's pull-request policy check could pass after reading only the first 100 commits or files.
+  It now reads every page within one 120-second deadline, refuses incomplete lists, and refuses
+  pull requests with over 3,000 files or over 250 commits (GitHub lists only the first 250).
+- A slot waiter started without `--timeout` waits until granted or cancelled. It gave up after an
+  hour with no change in its queue place, so a heavy job held for over an hour failed every
+  command queued behind it.
+- A slot request granted while the hub was still writing its queue place now runs at once instead
+  of waiting for some other slot event or its timeout. A request for a free slot could hit this.
+- macOS: free memory and load are read from the kernel instead of running `sysctl`, which could
+  miss its two-second limit on a busy Mac and hold lane starts.
+
+#### Jobs
+
+- Stream jobs: output without line ends (a `\r` progress bar, binary data) no longer grows the
+  hub's memory. Past 64 KiB the line goes to its private file as it arrives (at most its first
+  4 MiB), synced before the event reports it saved. CRLF endings do not count and are not saved.
+- A backup interrupted after committing could leave that commit local forever. An unchanged tick
+  now pushes commits missing from the configured backup remote and branch, without needing a
+  branch upstream; a missing remote-tracking ref also triggers a push, and a repository with no
+  commit is left alone.
+- Cron and one-shot command jobs could run 60 s or more late after waiting for a command slot.
+  They now recheck the time after the wait and count the run as skipped; a skipped one-shot stays
+  consumed and on hold. Manual dry runs still wait and run fully.
+- More than 256 job-event destinations at once could leave the rest waiting for another event. The
+  router now drains every page, keeping its concurrency limit, and a restart keeps queued ones.
+- Large event bodies could make `events` fail with "bad reply". Pages now fit the control-socket
+  limit, keep the newest events, and print an `--after` cursor for the rest.
+- Owner regular expressions and stream filters accept common patterns such as `\d+`, `\w` and
+  `(?i)secret`; the reduced regex build rejected them.
+- Each owner-job tick saves its events, state and next run time in one commit. A crash before it
+  rechecks the job; a crash after it keeps the saved next run time.
+- GitHub checks no longer fetch a PR again when it was closed and still is in this check's list.
+  Reopened PRs and open PRs outside the list are still checked.
+
+#### Workers
+
+- Adding a worker at an IPv6 address no longer fails when saving its config; the brackets are kept
+  for validation and SSH.
+- Removing a worker keeps the SSH host-key pin while another worker uses the same host and port
+  (any letter case); the last one's removal drops every case variant. Enrolling replaces case
+  variants instead of adding duplicates.
+- Cancelling a worker request no longer keeps its SSH connection busy forever. A cancelled lane
+  start closes its unclaimed OMP channel, even one that arrives later.
+- A worker lane's report or step with `files` read them on the hub: a file only on the worker was
+  missing, and a hub file at the same path was recorded instead. They are now read on the worker
+  (at most 8 MiB each).
+
+#### Voice
+
+- Switching voice to a Discord channel created while the hub runs no longer fails with "not a guild
+  voice channel"; the channel cache follows creations, updates and deletions.
+- Voice setup no longer rejects a channel whose overwrites grant Connect or Speak when the bot's
+  roles lack them; it checks the effective channel permissions first.
+- `cataly update` or `rollback` during a call failed after 60 s while the call wound down (up to
+  90 s). The update now waits for the call's bound plus a margin and says so once ("음성 통화를
+  정리하는 중이에요 (최대 90초)"); past the bound it holds with nothing changed and says why.
+
+#### Setup and install
+
+- Setup can update settings under a table header with a trailing comment, such as `[lead] # main`,
+  without adding a duplicate table; the header and comment are kept.
+- `cataly setup` no longer resets a `[destinations.cataly-ops]` you pointed elsewhere to
+  `#cataly-ops`, and no longer creates that channel when the destination is set.
+- The user service keeps absolute `XDG_CONFIG_HOME`, `XDG_STATE_HOME` and `XDG_DATA_HOME` from the
+  shell when enabled or refreshed, and OMP child processes follow them. The Linux unit carries
+  `XDG_CONFIG_HOME`, but the shell and the systemd user manager must agree on it to find the unit.
+  Service commands refuse non-UTF-8 XDG homes rather than silently using defaults.
+- `cataly update` and `cataly rollback` speak `[hub] language`: the result, the held,
+  switched-back and needs-attention outcomes (`보류:`, `되돌림:`, `확인 필요:`), the busy wait naming
+  the busy session, and every refusal you act on. Developer errors stay as said, inside those
+  sentences. Their `--help` follows `[hub] language` when a config is readable; other help stays
+  English.
+- OMP 19.3.0 added a `gitlab` tool that Cataly did not know, so Cataly's checks against the newest
+  OMP failed. It is now known as an optional tool like `github`: off unless you turn it on in OMP.
+
+### Performance
+
+Measured on Linux x64 (16 cores); figures and commands in `docs/measurements.md`.
+
+- Smaller binaries, built with whole-program optimization (fat LTO) and the regular-expression
+  engine without its optional speed-ups: default 17,589,624 → 16,918,648 bytes (−3.8 %), voice
+  27,550,456 → 25,938,808 bytes (−5.8 %), stripped, Linux x64. Patterns match as before; a
+  stream filter takes a few microseconds a line instead of tens of nanoseconds (0.4 % of one core
+  at 1,000 lines a second).
+- A message to a busy lead or lane is confirmed 0.1–0.7 s after OMP shows it, instead of at the end
+  of the turn: with 4-second turns, p50 3,532 ms → 124–133 ms. The hub looks again 100, 300 and
+  700 ms after OMP announces the message, and a second message no longer waits behind the first.
+- The database gives back WAL disk space after a checkpoint, keeping at most 1 MiB: retained WAL
+  5.8 MB → 1.0 MB. Commit durability (`synchronous=FULL`) is unchanged.
+- Voice stays on but no longer wakes its audio loop every 20 ms while waiting for a call: idle
+  context switches 109 → 52 a second. Call audio and the end-of-call summary keep their timing.
+- GitHub checks: 7 → 1 `gh` calls per tick with six closed PRs.
+- Owner jobs: 17 → 8 store commits over eight ticks.
+- The ops panel no longer edits its Discord message every minute for moving numbers (load, free
+  memory or disk, a usage share): 59 → 4 edits an hour. A real change (a state, a reason, the
+  colour, a count, a job, a recent event) or 🔄 still updates it within a minute; moving numbers
+  catch up at least every 15 minutes.
+- A `cataly config reload` (or SIGHUP) that sets up or moves the ops room posts the panel at once
+  instead of within 30 s; other panel changes from a reload show right away too.
+- CI now fails when a release binary (with or without voice) or the idle hub's memory grows past
+  its limit for the platform; it used to print the figures only. New tests keep Telegram and Slack
+  off, with no calls, until their owner is set, and keep a real 0.2.6 config passing
+  `cataly config check`.
 
 ## 0.2.8 (2026-11-28)
 

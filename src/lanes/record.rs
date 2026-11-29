@@ -146,7 +146,7 @@ pub(crate) struct Record {
     pub(crate) intent: Option<Intent>,
     pub(crate) receipt: Vec<String>,
     pub(crate) lost: Option<String>,
-    /// Shell rules snapshot taken at open: deny patterns and this lane's allow patterns.
+    /// Retired shell fields, still written for one version so 0.2.8 rollback can read the record.
     pub(crate) deny: Vec<String>,
     pub(crate) allow: Vec<String>,
     pub(crate) grants: Vec<Grant>,
@@ -217,8 +217,6 @@ pub(crate) struct OpenInput {
     pub(crate) request_id: Option<String>,
     pub(crate) worktree: Option<Worktree>,
     pub(crate) priority: Option<u8>,
-    /// Predecessor lanes: the open is queued until they closed completed (LANE req. 22).
-    pub(crate) after: Vec<String>,
     /// A queued launch expires after this many hours (LANE req. 23).
     pub(crate) expires_hours: Option<f64>,
     /// A configured worker to run the lane on (docs/design/workers.md 2.6).
@@ -251,6 +249,8 @@ pub(crate) struct Validated {
     pub(crate) priority: u8,
     pub(crate) warnings: Vec<String>,
     pub(crate) worker: Option<String>,
+    /// Authenticated for this attempt; never serialized into a lane record.
+    pub(super) owner_word: Option<crate::hub::owner::Word>,
 }
 
 /// LANE req. 3.
@@ -327,7 +327,7 @@ pub(crate) fn origin_ok(origin: &str) -> bool {
 }
 
 /// LANE req. 6 and WS req. 24: a number of at least 0, `"off"`, or absent (the configured default).
-fn ceilings(
+pub(super) fn ceilings(
     input: Option<&Value>,
     defaults: &crate::config::lanes::Ceilings,
 ) -> Result<Ceilings, String> {
@@ -368,6 +368,19 @@ fn priority(given: Option<u8>) -> Result<u8, String> {
         Ok(p)
     } else {
         Err("priority must be 1 to 9".into())
+    }
+}
+
+fn thread(given: Option<&str>) -> Result<Option<String>, String> {
+    match given.map(str::trim) {
+        None | Some("") => Ok(None),
+        Some(t)
+            if t.strip_prefix("discord:")
+                .is_some_and(|id| digits(id, 17, 20)) =>
+        {
+            Ok(Some(t.to_string()))
+        }
+        Some(_) => Err("thread must be discord:<thread id>".into()),
     }
 }
 
@@ -433,18 +446,7 @@ pub(crate) fn validate(input: &OpenInput, settings: &LaneSettings) -> Result<Val
     if !cwd.is_dir() {
         return Err(format!("{} is not a directory", cwd.display()));
     }
-    let thread = match input.thread.as_deref().map(str::trim) {
-        None | Some("") => None,
-        Some(t) => {
-            let ok = t
-                .strip_prefix("discord:")
-                .is_some_and(|id| digits(id, 17, 20));
-            if !ok {
-                return Err("thread must be discord:<thread id>".into());
-            }
-            Some(t.to_string())
-        }
-    };
+    let thread = thread(input.thread.as_deref())?;
     if let Some(w) = &input.worktree
         && (!Path::new(&w.path).is_absolute()
             || w.branch.trim().is_empty()
@@ -472,6 +474,7 @@ pub(crate) fn validate(input: &OpenInput, settings: &LaneSettings) -> Result<Val
         priority,
         warnings,
         worker: named(input.worker.as_deref()),
+        owner_word: None,
     })
 }
 
@@ -491,7 +494,7 @@ pub(crate) fn digest(input: &OpenInput) -> String {
         input.ceilings,
         input.worktree,
         input.priority,
-        input.after,
+        [], // Preserve pre-0.2.9 request digests for opens without predecessors.
     ]);
     // Added last and only when set, so digests of earlier local opens stay the same.
     if let (Some(worker), Some(list)) = (&input.worker, doc.as_array_mut()) {
@@ -512,11 +515,11 @@ fn ceiling_text(c: &Ceilings) -> String {
     )
 }
 
-/// The lane's kickoff: the learned rules, the owner's brief, then the fixed instruction block (LANE
-/// req. 12-13, OPC-60, OPC-93; EVR req. 47) and the steps already recorded (EVR req. 33).
-pub(crate) fn kickoff(rec: &Record, rules: &str, steps: &[(String, String)]) -> String {
+/// The lane's kickoff: the owner's brief, then the fixed instruction block (LANE req. 12-13,
+/// OPC-60, OPC-93) and the steps already recorded (EVR req. 33).
+pub(crate) fn kickoff(rec: &Record, steps: &[(String, String)]) -> String {
     let mut text = format!(
-        "[lane {}] {}\n\n{rules}{}\n\n",
+        "[lane {}] {}\n\n{}\n\n",
         rec.key,
         rec.title,
         rec.brief.trim()
