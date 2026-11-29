@@ -373,7 +373,7 @@ pub(crate) async fn run<T: Runtime>(
             );
             async move {
                 shared.set(|h| h.owner = config.discord.owner.map(|o| o.to_string()));
-                match Intake::start(&shared, &env, &config).await {
+                match Intake::start(&shared, &env, &config, &stop).await {
                     Ok(intake) => intake.serve(stop, rx).await,
                     Err(stop) => stop,
                 }
@@ -446,6 +446,7 @@ impl<T: Runtime> Intake<T> {
         shared: &Arc<Shared>,
         env: &Arc<Env<T>>,
         config: &Config,
+        stop: &watch::Receiver<bool>,
     ) -> Result<Arc<Self>, Stop> {
         let settings = config.discord.clone();
         let owner = settings
@@ -492,6 +493,7 @@ impl<T: Runtime> Intake<T> {
                 spill_dir: env.spill_dir.clone(),
                 events: Arc::clone(&env.events),
                 config: env.config.clone(),
+                stop: stop.clone(),
             },
             shared.wake_latency.clone(),
         ));
@@ -765,7 +767,10 @@ impl<T: Runtime> Intake<T> {
         loop {
             self.round().await;
             let tick = if self.busy().await { TICK } else { IDLE_TICK };
+            // The stop first: a wake-up ready beside it starts no new round.
             tokio::select! {
+                biased;
+                _ = shutdown.changed() => return Stop::Shutdown,
                 () = self.wake.notified() => {}
                 () = self.shared.answer_wake.notified() => {}
                 event = events.recv() => match event {
@@ -791,7 +796,6 @@ impl<T: Runtime> Intake<T> {
                     }
                 }
                 () = self.shared.kick.notified() => return Stop::Again,
-                _ = shutdown.changed() => return Stop::Shutdown,
             }
         }
     }

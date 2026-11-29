@@ -1014,6 +1014,53 @@ fn a_thread_gone_before_a_restart_moves_the_rest_as_a_reply() {
     }
 }
 
+/// A stop while an answer is being posted lets the part under way finish and starts no other post:
+/// neither the next part nor a round for the wake-ups waiting beside the stop, so the exit cuts no
+/// try and leaves nothing in doubt. The rest goes after the restart.
+#[test]
+fn a_stop_mid_answer_starts_no_new_post() {
+    let fake = FakeDiscord::start();
+    let mut hub = relay_hub(&fake, &[], "");
+    hub.fixture(
+        "omp",
+        "answer.json",
+        Some(&json!("word ".repeat(600)).to_string()),
+    );
+    hub.start();
+    ready(&hub);
+    let creates = format!("/channels/{CH}/messages");
+    // The first part's answer waits until the hub is stopping; the lead's turn end and the
+    // round's own tick wake it meanwhile.
+    let release = fake.hold_create(CH);
+    fake.say(FakeDiscord::message(
+        CH,
+        800_000_000_000_000_201,
+        OWNER,
+        "stop mid answer",
+    ));
+    fake.wait(WAIT, |f| {
+        (!f.calls("POST", &creates).is_empty()).then_some(())
+    });
+    hub.signal("-TERM");
+    let log = hub.state().join("logs/hub.log");
+    hub.until(WAIT, || {
+        std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .contains("hub stopping")
+            .then_some(())
+    });
+    release.send(()).unwrap();
+    assert!(hub.wait_exit(Duration::from_secs(20)).success());
+    assert_eq!(
+        fake.calls("POST", &creates).len(),
+        1,
+        "no post starts after the hub is stopping"
+    );
+    hub.start();
+    fake.wait(WAIT, |f| (f.bot_messages(CH).len() == 2).then_some(()));
+    assert!(hub.stop().success());
+}
+
 /// A lane-owned thread keeps the lead's pointer in the channel; later thread messages go to the lane.
 #[test]
 fn a_lane_thread_keeps_the_leads_answer_in_the_channel() {

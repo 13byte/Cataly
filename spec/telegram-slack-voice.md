@@ -134,7 +134,9 @@ Totals: KEEP 36, SIMPLIFY 12, MERGE 3, DROP 11 (62 capabilities).
    optionally a reply target, an edit target or a file. Only the daemon performs sends.
 8. MSG-05 Each send ends as exactly one of: confirmed (all created message IDs), rejected (nothing
    created), uncertain (may exist). A multi-part send stops at the first failure and reports the
-   IDs already confirmed. Uncertain sends are never repeated automatically.
+   IDs already confirmed. Uncertain sends are never repeated automatically. Once the hub is
+   stopping, no new part is tried: a send under way may finish, and the rest waits for the next
+   start.
 9. MSG-06 Deadlines: 15 s per ordinary request; long polls get their wait plus 10 s; file transfers
    and model summaries 60 s.
 10. MSG-06 Reads (including named read-only methods sent as POST) retry up to 5 attempts on 429,

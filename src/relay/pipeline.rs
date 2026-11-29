@@ -275,6 +275,8 @@ pub(crate) struct Pipeline<R: Relay, T: Runtime> {
     live: Mutex<LiveMessages>,
     /// Frame read time of a wake still waiting for its turn to start.
     wake: Mutex<Option<Instant>>,
+    /// The hub's stop: once raised, no new try of a part starts.
+    stop: watch::Receiver<bool>,
     /// Relay frame read to OMP `agent_start` (DESIGN 2.3, wake end to end).
     pub(crate) wake_latency: Latency,
 }
@@ -287,6 +289,7 @@ pub(crate) struct Parts<T: Runtime> {
     pub(crate) spill_dir: PathBuf,
     pub(crate) events: Events,
     pub(crate) config: watch::Receiver<Arc<Config>>,
+    pub(crate) stop: watch::Receiver<bool>,
 }
 
 impl<R: Relay, T: Runtime> Pipeline<R, T> {
@@ -312,6 +315,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
             live: Mutex::default(),
             wake: Mutex::new(None),
             wake_latency,
+            stop: parts.stop,
         }
     }
 
@@ -2052,6 +2056,11 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
             return Ok(PartOutcome::Uncertain("earlier attempt is in doubt".into()));
         }
         loop {
+            // A try the exit would cut leaves its part in doubt for no reason; one under way
+            // finishes, and the rest waits for the next start.
+            if *self.stop.borrow() {
+                return Ok(PartOutcome::Rejected("the hub is stopping".into()));
+            }
             let moved = target.room.is_none() && target.moved_from.is_some();
             if moved && !target.noted {
                 self.post_moved_note(h, source, target).await;

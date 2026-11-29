@@ -686,7 +686,7 @@ async fn start<T: Runtime>(
     });
     let pipeline = Arc::new(Pipeline::new(
         relay,
-        env.parts(),
+        env.parts(&shutdown),
         shared.wake_latency.clone(),
     ));
     let round = Arc::new(Round::new(

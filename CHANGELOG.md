@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Stopping the hub no longer starts new Discord, Telegram or Slack posts. A post already under
+  way finishes, and the rest of an answer goes out after the next start, instead of being cut off
+  by the exit and left "may already be posted".
+
 ## 0.2.9 (2026-11-29)
 
 ### Upgrade notes

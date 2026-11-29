@@ -365,7 +365,10 @@ impl<R: Relay, T: Runtime> Round<R, T> {
         let end = loop {
             self.round(shared).await;
             let tick = if self.busy().await { TICK } else { IDLE_TICK };
+            // The stop first: a wake-up ready beside it starts no new round.
             tokio::select! {
+                biased;
+                _ = shutdown.changed() => break Stop::Shutdown,
                 () = self.wake.notified() => {}
                 () = shared.answer_wake.notified() => {}
                 event = events.recv() => match event {
@@ -381,7 +384,6 @@ impl<R: Relay, T: Runtime> Round<R, T> {
                     }
                 }
                 () = shared.kick.notified() => break Stop::Again,
-                _ = shutdown.changed() => break Stop::Shutdown,
             }
         };
         let _ = halt.send(true);
@@ -505,7 +507,7 @@ pub(crate) struct Env<T: Runtime> {
 }
 
 impl<T: Runtime> Env<T> {
-    pub(crate) fn parts(&self) -> super::pipeline::Parts<T> {
+    pub(crate) fn parts(&self, stop: &watch::Receiver<bool>) -> super::pipeline::Parts<T> {
         super::pipeline::Parts {
             store: self.store.clone(),
             lead: Arc::clone(&self.lead),
@@ -513,6 +515,7 @@ impl<T: Runtime> Env<T> {
             spill_dir: self.spill_dir.clone(),
             events: Arc::clone(&self.events),
             config: self.config.clone(),
+            stop: stop.clone(),
         }
     }
 }

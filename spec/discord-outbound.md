@@ -220,7 +220,9 @@ Totals: KEEP 12, SIMPLIFY 8, MERGE 4, DROP 4.
     uncertain parts stay in doubt. Nothing is posted unlinked.
 27. Any other failure leaves the part pending. The daemon retries pending parts on its next service
     tick (at most every 3 s) with the same nonce, under the backoff of rule 8, and logs a stuck
-    delivery once per request, not on every tick.
+    delivery once per request, not on every tick. Once the hub is stopping, no new delivery round
+    and no new try of a part starts: a try under way may finish, and the rest waits for the next
+    start.
 28. At most one delivery is in progress per session; parts of different requests go in request order.
 29. A completed outbox entry is the reply receipt: request (channel and message), ordered remote IDs,
     time. Report linking (another spec) reads it from here. Keep receipts at least 7 days.
