@@ -712,6 +712,7 @@ checked on crates.io on 2026-11-25.
 | regex | MIT OR Apache-2.0 | A linear-time engine for owner-supplied patterns: shell rules, stream filters, secret patterns, spend phrases |
 | unicode-width, unicode-segmentation | MIT OR Apache-2.0 | Unicode tables for display width and grapheme-safe cuts (DISC-OUT req. 43, COORD req. 64) |
 | rustix (fs, process) | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | Safe `statvfs`, `getrusage` and `kill(SIGTERM)` to own children without `unsafe` |
+| sysctl (macOS only) | MIT | Safe in-process reads of host memory, memory level and load average, so admission never waits on a spawned `sysctl`; brings byteorder, enum-as-inner and heck |
 | base64 | MIT OR Apache-2.0 | Strict decoding for rpc v2 chunks and avatar data URIs; adds no weight because reqwest already depends on it. If reqwest goes, a 60-line in-house decoder replaces it. |
 
 | Crate (`cataly-voice` only) | Licence | What it saves |
@@ -737,8 +738,7 @@ Removed from the first draft and written in-house instead: **lexopt** (the CLI g
 whose value is the next word verbatim", COORD-53, about 150 lines), **tracing / tracing-subscriber** (a `log`
 module writing JSON lines with level and key-values to stderr or a file; the hub has no span tree to justify
 them), **thiserror** (hand-written `Display` for a few error enums), **sha2 / getrandom / ed25519-dalek**
-(supplied by ring), **sysctl** (macOS memory level read with a bounded `sysctl -n kern.memorystatus_level`
-subprocess), **tempfile** (a test helper making unique directories under the target folder), **songbird**
+(supplied by ring), **tempfile** (a test helper making unique directories under the target folder), **songbird**
 (too large; the Discord voice protocol pieces are written in
 `cataly-voice` on tokio, ring, davey and audiopus). The hub lock uses `std::fs::File::try_lock` (stable since
 Rust 1.89.0). Cron parsing, the HTML form reader (DISC-OUT req. 60) and sd_notify (`std` Unix datagram) are
