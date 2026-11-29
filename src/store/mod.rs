@@ -230,6 +230,10 @@ pub(crate) struct Apply {
     /// Replaces the run's recorded outcome (a probe success that fired).
     pub(crate) outcome: Option<String>,
     pub(crate) memory: Vec<MemoryWrite>,
+    /// Events and their delivery rows, committed with this state before live fan-out.
+    pub(crate) events: Vec<NewEvent>,
+    /// An owner tick's next due time; absent for a manual run.
+    pub(crate) next_due: Option<(String, i64)>,
     /// Runs whose output files were deleted.
     pub(crate) outputs_dropped: Vec<i64>,
 }
@@ -293,7 +297,7 @@ impl Store {
         )?;
         conn.execute_batch(&format!(
             "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; \
-             PRAGMA busy_timeout=0; PRAGMA cache_size=-{CACHE_KIB};"
+             PRAGMA journal_size_limit=1048576; PRAGMA busy_timeout=0; PRAGMA cache_size=-{CACHE_KIB};"
         ))?;
         schema::migrate(&mut conn, backup_dir)?;
         let commit_latency = Latency::default();
@@ -343,7 +347,11 @@ impl Store {
         &self,
         events: Vec<NewEvent>,
     ) -> Result<Vec<EventRecord>, StoreError> {
-        self.call(|r| Request::AppendEvents(events, r)).await
+        self.commit(Apply {
+            events,
+            ..Apply::default()
+        })
+        .await
     }
 
     pub(crate) async fn register_job(&self, reg: JobRegistration) -> Result<JobRow, StoreError> {
@@ -371,6 +379,10 @@ impl Store {
     }
 
     pub(crate) async fn apply(&self, apply: Apply) -> Result<(), StoreError> {
+        self.commit(apply).await.map(drop)
+    }
+
+    pub(crate) async fn commit(&self, apply: Apply) -> Result<Vec<EventRecord>, StoreError> {
         self.call(|r| Request::Apply(apply, r)).await
     }
 
@@ -553,6 +565,18 @@ pub(crate) mod tests {
             std::fs::metadata(dir.join("cataly.db")).unwrap().mode() & 0o777,
             0o600
         );
+        // Cross the automatic-checkpoint threshold, then reuse the checkpointed WAL. It may
+        // grow for a transaction, but should not retain that high-water allocation afterward.
+        let mut large = event("wal-size", "run.done", &[]);
+        large.text = "x".repeat(5 * 1024 * 1024);
+        store.append_events(vec![large]).await.unwrap();
+        store
+            .append_events(vec![event("wal-reuse", "run.done", &[])])
+            .await
+            .unwrap();
+        let wal = std::fs::metadata(dir.join("cataly.db-wal")).unwrap().len();
+        eprintln!("checkpointed WAL bytes: {wal}");
+        assert!(wal <= 1024 * 1024, "retained WAL: {wal}");
     }
 
     #[tokio::test]

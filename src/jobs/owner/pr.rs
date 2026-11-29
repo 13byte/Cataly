@@ -297,12 +297,16 @@ pub(super) async fn follow_one(
     own: &Own,
     pr: &str,
     announce: bool,
+    listed_closed: bool,
 ) -> Result<(), String> {
     let cursor: Option<Cursor> = t
         .memory
         .get(pr, CURSOR)
         .and_then(|v| serde_json::from_str(v).ok());
-    if cursor.as_ref().is_some_and(|c| c.state == "merged") {
+    if cursor
+        .as_ref()
+        .is_some_and(|c| c.state == "merged" || (listed_closed && c.state == "closed"))
+    {
         return Ok(());
     }
     let (repo, number) = pr.split_once('#').ok_or("bad PR reference")?;
@@ -504,10 +508,12 @@ pub(super) async fn follow_all(
     gh: &str,
     own: &Own,
     announce: bool,
+    listed_closed: impl Fn(&str) -> bool,
 ) -> Result<(), String> {
     let login = own_login(t, gh, own).await?;
     for (pr, _) in t.memory.with_condition(FOLLOW) {
-        let Err(reason) = follow_one(t, gh, &login, own, &pr, announce).await else {
+        let closed = listed_closed(&pr);
+        let Err(reason) = follow_one(t, gh, &login, own, &pr, announce, closed).await else {
             t.memory.clear(&pr, FAILURES);
             continue;
         };
@@ -531,7 +537,7 @@ pub(super) async fn follow_all(
 }
 
 pub(super) async fn tick(t: &mut Tick<'_>, p: &Pr) -> Result<(), String> {
-    follow_all(t, &p.gh, &p.own, true).await
+    follow_all(t, &p.gh, &p.own, true, |_| false).await
 }
 
 #[cfg(test)]

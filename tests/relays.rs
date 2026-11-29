@@ -1209,6 +1209,45 @@ fn telegram_scope_topics_and_destinations() {
     assert!(hub.stop().success());
 }
 
+/// Telegram and Slack are built in and off unless configured (plan §4): with their sections but no
+/// owner, both report `off` and the hub makes no Bot API or Slack call; naming the owners and
+/// reloading the config turns both on without a restart.
+#[test]
+fn relays_without_an_owner_stay_off_until_a_reload_names_one() {
+    let tg = FakeTelegram::start();
+    let slack = FakeSlack::start();
+    let mut hub = relay_hub(Some(&tg), Some(&slack), "");
+    let on = std::fs::read_to_string(hub.config_path()).unwrap();
+    let off: String = on
+        .split_inclusive('\n')
+        .filter(|l| !l.starts_with("owner = "))
+        .collect();
+    assert_ne!(off, on);
+    hub.write_config(&off);
+    hub.start();
+    for relay in ["telegram", "slack"] {
+        let health = hub.until(WAIT, || {
+            let h = status(&hub, relay)["health"].clone();
+            (h["state"] == "off").then_some(h)
+        });
+        assert_eq!(
+            health["reason"],
+            format!("set [{relay}] owner to start intake")
+        );
+    }
+    lead_idle(&hub);
+    assert!(tg.seen().is_empty(), "no Telegram call: {:?}", tg.seen());
+    assert!(slack.seen().is_empty(), "no Slack call: {:?}", slack.seen());
+    assert_eq!(slack.connections(), 0);
+
+    hub.write_config(&on);
+    assert!(hub.cli(&["config", "reload"]).status.success());
+    ready(&hub, &["telegram", "slack"]);
+    assert!(!tg.calls("getMe").is_empty());
+    assert!(slack.connections() > 0);
+    assert!(hub.stop().success());
+}
+
 /// Check 4: a stalled relay never delays another relay's intake.
 #[test]
 fn a_hung_relay_never_delays_another() {

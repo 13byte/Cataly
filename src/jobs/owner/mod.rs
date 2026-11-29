@@ -235,6 +235,7 @@ pub(crate) async fn tick(
     job: &Arc<Job>,
     owner: &Owner,
     dry: bool,
+    scheduled_ms: Option<i64>,
 ) -> Result<Vec<EventRecord>, JobsError> {
     let (name, d) = (job.name.clone(), dry);
     let rows = ctx.store.read(move |r| r.memory(&name, d)).await?;
@@ -301,13 +302,33 @@ pub(crate) async fn tick(
         .into_iter()
         .map(|e| build(&job.name, e, &job.templates, dry, &job.destinations, at))
         .collect();
-    let records = ctx.stream.append(events).await?;
-    ctx.store
+    // A reload may have changed the interval while the tick ran. Use the current job, as
+    // the scheduler does for command jobs; removed or no-longer-periodic jobs need no update.
+    let next_due = scheduled_ms.and_then(|scheduled| {
+        ctx.config()
+            .jobs
+            .get(&job.name)
+            .and_then(|current| current.trigger.every())
+            .map(|every| {
+                (
+                    job.name.clone(),
+                    super::schedule::probe_next(scheduled, at, every),
+                )
+            })
+    });
+    #[cfg(test)]
+    crate::sys::fault::point("before_owner_commit");
+    let records = ctx
+        .stream
         .apply(Apply {
+            events,
+            next_due,
             memory: memory.into_writes(),
             ..Apply::default()
         })
         .await?;
+    #[cfg(test)]
+    crate::sys::fault::point("after_owner_commit");
     Ok(records)
 }
 
@@ -335,7 +356,7 @@ pub(crate) mod tests {
         let Work::Owner(owner) = &job.work else {
             panic!("not an owner job");
         };
-        tick(ctx, &job, owner, false)
+        tick(ctx, &job, owner, false, None)
             .await
             .unwrap()
             .into_iter()
