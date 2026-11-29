@@ -847,6 +847,27 @@ impl Rest {
         }
     }
 
+    /// Deletes a bot message; a 404 (the message is gone) counts as deleted.
+    pub(crate) async fn delete(
+        &self,
+        channel: Snowflake,
+        message: Snowflake,
+    ) -> Result<(), RestError> {
+        match self
+            .call(
+                "DELETE channels/messages",
+                Method::DELETE,
+                &format!("/channels/{channel}/messages/{message}"),
+                None,
+                Kind::Idempotent,
+            )
+            .await
+        {
+            Err(e) if e.status == Some(404) => Ok(()),
+            other => other.map(drop),
+        }
+    }
+
     /// The typing indicator (about 10 s on Discord's side).
     pub(crate) async fn typing(&self, channel: Snowflake) -> Result<(), RestError> {
         self.call(
@@ -921,19 +942,7 @@ impl Rest {
         &self,
         channel: Snowflake,
         message: Snowflake,
-        body: Value,
-    ) -> Result<(), RestError> {
-        self.edit_with(channel, message, body, &[]).await
-    }
-
-    /// [`Rest::edit`] with files attached (`multipart/form-data`): they replace the message's
-    /// attachments, and a component or embed shows one with `attachment://<name>`.
-    pub(crate) async fn edit_with(
-        &self,
-        channel: Snowflake,
-        message: Snowflake,
         mut body: Value,
-        files: &[Upload<'_>],
     ) -> Result<(), RestError> {
         if body
             .get("content")
@@ -948,13 +957,8 @@ impl Rest {
             });
         }
         put(&mut body, "allowed_mentions", json!({ "parse": [] }));
-        let body = if files.is_empty() {
-            Body::Json(body)
-        } else {
-            form(&body, files)
-        };
         let v = self
-            .call_with(
+            .call(
                 "PATCH channels/messages",
                 Method::PATCH,
                 &format!("/channels/{channel}/messages/{message}"),

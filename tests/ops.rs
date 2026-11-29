@@ -13,9 +13,9 @@ mod support;
 
 use std::time::Duration;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use support::TestHub;
-use support::discord::{FakeDiscord, Seen};
+use support::discord::{BOT, FakeDiscord, Seen};
 
 const OWNER: &str = "400000000000000001";
 const OTHER: &str = "400000000000000002";
@@ -224,4 +224,49 @@ fn a_reload_that_moves_the_room_posts_the_panel_at_once() {
             .find(|c| c.path == format!("/channels/{MOVED}/messages"))
     });
     assert!(hub.stop().success());
+}
+
+/// The embed panel of a Cataly before 0.2.9 is deleted, with its record, once the Components V2
+/// panel is up: a rolled-back hub then posts its own panel instead of editing the V2 one.
+#[test]
+fn the_embed_panel_of_an_older_hub_is_deleted() {
+    const OLD: &str = "700000000000000077";
+    let fake = FakeDiscord::start();
+    let mut hub = hub(&fake, "ko");
+    hub.start();
+    panel(&fake);
+    assert!(hub.stop().success());
+    fake.put(FakeDiscord::message(OPS, 700_000_000_000_000_077, BOT, ""));
+    let db = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
+    let old = format!("ops:{OPS}");
+    let doc = json!({
+        "message": OLD, "state": null, "body": "{\"embeds\":[]}", "at_ms": 1, "attempts": 1
+    });
+    db.execute(
+        "INSERT INTO coord (kind,id,version,at_ms,doc) VALUES ('board',?1,1,1,?2)",
+        [&old, &doc.to_string()],
+    )
+    .unwrap();
+    hub.start();
+    fake.wait(WAIT, |f| {
+        f.calls("DELETE", &format!("/messages/{OLD}")).pop()
+    });
+    assert!(fake.bot_messages(OPS).iter().all(|m| m["id"] != OLD));
+    // The old record goes with it.
+    let left = || -> i64 {
+        db.query_row(
+            "SELECT count(*) FROM coord WHERE kind = 'board' AND id = ?1",
+            [&old],
+            |row| row.get(0),
+        )
+        .unwrap()
+    };
+    fake.wait(WAIT, |_| (left() == 0).then_some(()));
+    assert!(hub.stop().success());
+    let panels = fake
+        .creates()
+        .into_iter()
+        .filter(|c| c.body["flags"] == COMPONENTS_V2)
+        .count();
+    assert_eq!(panels, 1, "the V2 panel is kept, not posted again");
 }

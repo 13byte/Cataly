@@ -4,7 +4,7 @@
 //! panel is the board post rule applied to a Components V2 message (created once with its banner,
 //! pinned when the bot may, edited in place at most once a minute when something it shows changed
 //! and at most once a quarter hour when only its moving numbers did, never recreated after an
-//! uncertain create; a panel an older Cataly posted as an embed becomes V2 on its next edit).
+//! uncertain create). A panel an older Cataly posted as an embed is deleted once this one is up.
 //! Alerts are separate small embeds for what is worth a ping:
 //! the host over the alert level for five minutes, a usage level reached, a job failing twice in a
 //! row, a refused backup, GitHub news and new mail. An alert whose condition clears is edited to
@@ -70,8 +70,6 @@ pub(crate) struct Ops {
     trouble: Mutex<Option<String>>,
     /// Whether the panel is pinned, for this hub run.
     pin: Mutex<PinTrack>,
-    /// The panel message known to be a Components V2 message, for this hub run.
-    v2: Mutex<Option<Snowflake>>,
 }
 
 impl Ops {
@@ -266,7 +264,7 @@ impl<B: Board + ?Sized> Turn<'_, B> {
         }
         panel.recent.clone_from(&state.recent);
         panel.muted_until_ms = muted;
-        let key = format!("ops:{}", self.channel);
+        let key = panel_key(self.channel);
         let message = self.message(&key).await;
         if let Some(m) = &message {
             panel.pin_refused = self.keep_pin(m).await;
@@ -284,12 +282,38 @@ impl<B: Board + ?Sized> Turn<'_, B> {
             force,
         )
         .await;
-        if message.is_none()
-            && let Some(m) = self.message(&key).await
-        {
-            self.keep_pin(&m).await;
+        let posted = message.is_some()
+            || match self.message(&key).await {
+                Some(m) => {
+                    self.keep_pin(&m).await;
+                    true
+                }
+                None => false,
+            };
+        if posted {
+            self.retire_embed_panel().await;
         }
         due
+    }
+
+    /// Deletes the panel a Cataly before 0.2.9 posted as an embed, and its board record, once the
+    /// Components V2 panel is up. Discord never turns a V2 message back into an embed, so the old
+    /// panel keeps its own record (destination `ops:<channel id>`): a rolled-back hub finds none
+    /// and posts its panel again instead of editing the V2 one forever in vain.
+    async fn retire_embed_panel(&self) {
+        let key = format!("ops:{}", self.channel);
+        let Ok(Some((old, _))) = docs::get::<Post>(self.store, BOARD, &key).await else {
+            return;
+        };
+        if let Some(m) = &old.message
+            && let Err(e) = self.board.board_delete(self.channel, m).await
+        {
+            log::warn("old ops panel not deleted", &[("error", &e)]);
+            return;
+        }
+        if let Err(e) = docs::delete(self.store, BOARD, &key).await {
+            log::warn("old ops panel record not removed", &[("error", &e)]);
+        }
     }
 
     /// The panel's message, once created.
@@ -394,6 +418,18 @@ impl<B: Board + ?Sized> Board for NoPin<'_, B> {
     ) -> BoxFut<'a, Result<(), String>> {
         self.0.board_edit(channel, message, text)
     }
+    fn board_delete<'a>(
+        &'a self,
+        channel: &'a str,
+        message: &'a str,
+    ) -> BoxFut<'a, Result<(), String>> {
+        self.0.board_delete(channel, message)
+    }
+}
+
+/// The board destination of the panel in `channel`.
+fn panel_key(channel: impl std::fmt::Display) -> String {
+    format!("panel:{channel}")
 }
 
 impl<B: Board + ?Sized> Turn<'_, B> {
@@ -555,74 +591,27 @@ async fn muted_until(store: &Store, now: i64) -> Option<i64> {
 }
 
 /// The ops room's messenger on Discord: the panel (Components V2) and the alerts (embeds), the
-/// images uploaded with a create, and again when a panel posted as an embed by an older Cataly
-/// becomes a Components V2 message.
-struct Messages<'a> {
+/// images uploaded with a create.
+struct Messages {
     rest: Arc<Rest>,
     /// The update time put on the panel.
     now: i64,
-    /// The panel message known to be a Components V2 message, for this hub run.
-    v2: &'a Mutex<Option<Snowflake>>,
 }
 
-impl Messages<'_> {
+impl Messages {
     fn body(&self, text: &str) -> Result<Value, String> {
         let mut body: Value =
             serde_json::from_str(text).map_err(|e| format!("not a message body: {e}"))?;
         render::stamp(&mut body, self.now);
         Ok(body)
     }
-
-    /// Whether `message` is a Components V2 message: known for this hub run, or read from Discord
-    /// once. `false` when Discord cannot tell.
-    async fn is_v2(&self, channel: Snowflake, message: Snowflake) -> bool {
-        if *self.v2.lock().unwrap_or_else(PoisonError::into_inner) == Some(message) {
-            return true;
-        }
-        let flags = match self.rest.message(channel, message).await {
-            Ok(m) => m.get("flags").and_then(Value::as_u64).unwrap_or(0),
-            Err(_) => return false,
-        };
-        let v2 = flags & render::COMPONENTS_V2 != 0;
-        if v2 {
-            self.v2_known(message);
-        }
-        v2
-    }
-
-    fn v2_known(&self, message: Snowflake) {
-        *self.v2.lock().unwrap_or_else(PoisonError::into_inner) = Some(message);
-    }
-}
-
-/// The images a message body shows, to upload with it.
-fn uploads(text: &str) -> Vec<Upload<'static>> {
-    [
-        (render::BANNER, render::BANNER_BYTES),
-        (render::THUMB, render::THUMB_BYTES),
-    ]
-    .into_iter()
-    .filter(|(name, _)| text.contains(&format!("attachment://{name}")))
-    .map(|(name, bytes)| Upload {
-        name,
-        mime: "image/jpeg",
-        bytes,
-    })
-    .collect()
-}
-
-/// Whether a message body is a Components V2 message.
-fn wants_v2(body: &Value) -> bool {
-    body.get("flags")
-        .and_then(Value::as_u64)
-        .is_some_and(|f| f & render::COMPONENTS_V2 != 0)
 }
 
 fn channel_id(text: &str) -> Result<Snowflake, String> {
     Snowflake::parse(text).ok_or_else(|| format!("'{text}' is not a Discord ID"))
 }
 
-impl Board for Messages<'_> {
+impl Board for Messages {
     fn board_create<'a>(
         &'a self,
         channel: &'a str,
@@ -633,20 +622,29 @@ impl Board for Messages<'_> {
             let channel = channel_id(channel).map_err(|e| (false, e))?;
             let mut body = self.body(text).map_err(|e| (false, e))?;
             render::set(&mut body, "nonce", json!(nonce(&format!("ops:{seed}"), 0)));
-            let v2 = wants_v2(&body);
+            let mut files = Vec::new();
+            for (name, bytes) in [
+                (render::BANNER, render::BANNER_BYTES),
+                (render::THUMB, render::THUMB_BYTES),
+            ] {
+                if text.contains(&format!("attachment://{name}")) {
+                    files.push(Upload {
+                        name,
+                        mime: "image/jpeg",
+                        bytes,
+                    });
+                }
+            }
             let created = self
                 .rest
-                .create_with(channel, body, &uploads(text))
+                .create_with(channel, body, &files)
                 .await
                 .map_err(|e| (e.uncertain, e.why))?;
-            let id = created
+            created
                 .get("id")
                 .and_then(Value::as_str)
-                .ok_or((true, "no message ID".to_string()))?;
-            if v2 && let Some(m) = Snowflake::parse(id) {
-                self.v2_known(m);
-            }
-            Ok(id.to_string())
+                .map(str::to_string)
+                .ok_or((true, "no message ID".to_string()))
         })
     }
 
@@ -658,25 +656,22 @@ impl Board for Messages<'_> {
     ) -> BoxFut<'a, Result<(), String>> {
         Box::pin(async move {
             let (channel, message) = (channel_id(channel)?, channel_id(message)?);
-            let mut body = self.body(text)?;
-            if !wants_v2(&body) || self.is_v2(channel, message).await {
-                // Without `attachments` the edit keeps the uploaded images.
-                return self
-                    .rest
-                    .edit(channel, message, body)
-                    .await
-                    .map_err(|e| e.why);
-            }
-            // A panel posted as an embed becomes Components V2: content and embeds are emptied,
-            // and the images, which went with the embed, are uploaded again.
-            render::set(&mut body, "content", Value::Null);
-            render::set(&mut body, "embeds", json!([]));
+            // Without `attachments` the edit keeps the uploaded images.
             self.rest
-                .edit_with(channel, message, body, &uploads(text))
+                .edit(channel, message, self.body(text)?)
                 .await
-                .map_err(|e| e.why)?;
-            self.v2_known(message);
-            Ok(())
+                .map_err(|e| e.why)
+        })
+    }
+
+    fn board_delete<'a>(
+        &'a self,
+        channel: &'a str,
+        message: &'a str,
+    ) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(async move {
+            let (channel, message) = (channel_id(channel)?, channel_id(message)?);
+            self.rest.delete(channel, message).await.map_err(|e| e.why)
         })
     }
 
@@ -770,11 +765,7 @@ async fn pass(ctx: &Arc<Ctx>) {
         }
     };
     let (panel, extra) = gather(ctx, &config, &jobs).await;
-    let board = Messages {
-        rest,
-        now,
-        v2: &ctx.ops.v2,
-    };
+    let board = Messages { rest, now };
     let channel = channel.to_string();
     let turn = Turn {
         store: &ctx.store,
@@ -949,7 +940,7 @@ impl Jobs {
         };
         match action {
             render::REFRESH => {
-                let key = format!("ops:{channel}");
+                let key = panel_key(channel);
                 let at = docs::get::<Post>(&ctx.store, BOARD, &key)
                     .await
                     .ok()

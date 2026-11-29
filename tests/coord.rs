@@ -351,7 +351,7 @@ fn board_found_recovers_the_ops_panel_without_recreating_it() {
     start(&mut hub);
     assert!(hub.stop().success());
     let db = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
-    let destination = "ops:600000000000000101";
+    let destination = "panel:600000000000000101";
     let doc = json!({
         "message": null, "state": "doubt", "body": "earlier panel", "at_ms": 1,
         "attempts": 1

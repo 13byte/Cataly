@@ -929,6 +929,7 @@ fn respond(
             start_thread(&mut s, id, &parts, body)
         }
         ("PATCH", ["channels", id, "messages", mid]) => edit_message(&mut s, id, mid, body),
+        ("DELETE", ["channels", id, "messages", mid]) => delete_message(&mut s, id, mid),
         (
             "PUT",
             ["channels", _, "messages", _, "reactions", _, "@me"]
@@ -1050,6 +1051,17 @@ fn v2_invalid(m: &Value) -> bool {
     let content = m["content"].as_str().is_some_and(|c| !c.is_empty());
     let embeds = m["embeds"].as_array().is_some_and(|e| !e.is_empty());
     flags & COMPONENTS_V2 != 0 && (content || embeds)
+}
+
+/// A message deletion; an unknown message is a 404 (Unknown Message), as on Discord.
+fn delete_message(s: &mut State, id: &str, mid: &str) -> Response<Full<Bytes>> {
+    let list = s.history.entry(id.to_string()).or_default();
+    let before = list.len();
+    list.retain(|m| m["id"] != mid);
+    if list.len() == before {
+        return reply(404, &json!({"message": "Unknown Message", "code": 10008}));
+    }
+    reply(204, &Value::Null)
 }
 
 /// A message edit: its content, components, embeds and attachments. The Components V2 flag can be

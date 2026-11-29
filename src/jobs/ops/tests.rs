@@ -11,6 +11,8 @@ struct Fake {
     refuse: Mutex<u32>,
     /// What Discord shows as pinned.
     shown: Mutex<Option<bool>>,
+    /// Deletes to refuse.
+    delete_fails: Mutex<bool>,
 }
 
 impl Fake {
@@ -52,6 +54,18 @@ impl Board for Fake {
             .unwrap()
             .push((format!("edit {m}"), text.into()));
         Box::pin(async { Ok(()) })
+    }
+    fn board_delete<'a>(&'a self, _c: &'a str, m: &'a str) -> BoxFut<'a, Result<(), String>> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push((format!("delete {m}"), String::new()));
+        let result = if *self.delete_fails.lock().unwrap() {
+            Err("503 Service Unavailable".to_string())
+        } else {
+            Ok(())
+        };
+        Box::pin(async move { result })
     }
     fn board_pin<'a>(&'a self, _c: &'a str, m: &'a str) -> BoxFut<'a, Result<(), (bool, String)>> {
         self.calls
@@ -180,7 +194,7 @@ impl Room {
 
     /// The panel's board record version: one per stored change.
     async fn version(&self) -> i64 {
-        docs::get::<Post>(&self.store, BOARD, "ops:100000000000000012")
+        docs::get::<Post>(&self.store, BOARD, "panel:100000000000000012")
             .await
             .unwrap()
             .map_or(0, |(_, v)| v)
@@ -633,138 +647,49 @@ async fn job_failing_twice_alerts_once_and_resolves() {
     assert!(panel.is_some_and(|(_, t)| t.contains("🔋 Usage")));
 }
 
-/// One request to the HTTP stand-in: method, path, content type and body.
-type Request = (String, String, String, Vec<u8>);
-
-/// A Discord stand-in over HTTP for [`Messages`]: a read of a message answers with `flags`, an edit
-/// with the edited message; every request is recorded.
-async fn discord(flags: u64) -> (Arc<Rest>, Arc<Mutex<Vec<Request>>>) {
-    use http_body_util::{BodyExt as _, Full};
-    use hyper::body::{Bytes, Incoming};
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let seen = Arc::new(Mutex::new(Vec::new()));
-    let log = Arc::clone(&seen);
-    tokio::spawn(async move {
-        while let Ok((stream, _)) = listener.accept().await {
-            let log = Arc::clone(&log);
-            let service = hyper::service::service_fn(move |req: hyper::Request<Incoming>| {
-                let log = Arc::clone(&log);
-                async move {
-                    let (method, path) = (req.method().to_string(), req.uri().path().to_string());
-                    let kind = req
-                        .headers()
-                        .get("content-type")
-                        .and_then(|v| v.to_str().ok())
-                        .unwrap_or_default()
-                        .to_string();
-                    let body = req.into_body().collect().await?.to_bytes().to_vec();
-                    log.lock().unwrap().push((method, path.clone(), kind, body));
-                    let id = path.rsplit('/').next().unwrap_or_default();
-                    let reply = json!({ "id": id, "channel_id": "600", "flags": flags });
-                    Ok::<_, hyper::Error>(hyper::Response::new(Full::new(Bytes::from(
-                        reply.to_string(),
-                    ))))
-                }
-            });
-            tokio::spawn(
-                hyper::server::conn::http1::Builder::new()
-                    .serve_connection(hyper_util::rt::TokioIo::new(stream), service),
-            );
-        }
-    });
-    let base = crate::relay::http::Base::parse(&format!("http://127.0.0.1:{port}")).unwrap();
-    (Arc::new(Rest::new(base, "token", None).unwrap()), seen)
-}
-
-/// A panel posted as an embed by an older Cataly becomes Components V2 on its first edit: content
-/// and embeds emptied, the banner uploaded again. Later edits, and edits of a message already V2,
-/// are plain; alerts stay embeds.
+/// A panel an older Cataly posted as an embed is deleted with its record once the V2 panel is up,
+/// so a rolled-back hub posts its own panel instead of editing the V2 one, which Discord refuses.
+/// A failed delete keeps the record for the next pass.
 #[tokio::test]
-async fn an_embed_panel_becomes_components_v2_in_place() {
-    let panel = render::panel(&render::tests::sample(), Language::Korean, "x").to_string();
-    let (rest, seen) = discord(0).await;
-    let v2 = Mutex::new(None);
-    let messages = Messages {
-        rest,
-        now: START,
-        v2: &v2,
+async fn the_embed_panel_is_deleted_once_the_v2_panel_is_up() {
+    let room = Room::new("ops-retire");
+    let ko = Language::Korean;
+    let old = "ops:100000000000000012";
+    let embed = Post {
+        message: Some("700000000000000099".into()),
+        body: r#"{"embeds":[]}"#.into(),
+        at_ms: START - MIN,
+        ..Post::default()
     };
-    messages.board_edit("600", "700", &panel).await.unwrap();
-    let calls = seen.lock().unwrap().clone();
-    let shape: Vec<(&str, &str)> = calls
-        .iter()
-        .map(|(m, p, _, _)| (m.as_str(), p.as_str()))
-        .collect();
+    docs::put(&room.store, BOARD, old, &embed, None)
+        .await
+        .unwrap();
+    *room.fake.delete_fails.lock().unwrap() = true;
+    let ready = || panel_with(40.0, HostState::Ready);
+    room.at(START, ready(), Vec::new(), &[], ko).await;
+    let calls: Vec<String> = room.fake.calls().into_iter().map(|(c, _)| c).collect();
     assert_eq!(
-        shape,
+        calls,
         [
-            ("GET", "/channels/600/messages/700"),
-            ("PATCH", "/channels/600/messages/700")
+            "create 700000000000000001",
+            "pin 700000000000000001",
+            "delete 700000000000000099"
         ]
     );
-    let (_, _, kind, body) = &calls[1];
-    assert!(kind.starts_with("multipart/form-data"), "{kind}");
-    let body = String::from_utf8_lossy(body);
-    assert!(body.contains("filename=\"panel-banner.jpg\""));
-    assert!(!body.contains("panel-thumb.jpg"));
-    let payload = body
-        .lines()
-        .find(|l| l.starts_with('{'))
-        .map(|l| serde_json::from_str::<Value>(l).unwrap())
-        .unwrap();
-    assert_eq!(payload["flags"], render::COMPONENTS_V2);
-    assert_eq!(payload["content"], Value::Null);
-    assert_eq!(payload["embeds"], json!([]));
-    assert_eq!(payload["attachments"][0]["filename"], "panel-banner.jpg");
+    let kept = docs::get::<Post>(&room.store, BOARD, old).await.unwrap();
+    assert_eq!(kept.map(|(p, _)| p), Some(embed), "kept while undeleted");
+    *room.fake.delete_fails.lock().unwrap() = false;
+    room.at(START + MIN, ready(), Vec::new(), &[], ko).await;
+    assert_eq!(room.fake.count("delete 700000000000000099"), 2);
     assert!(
-        payload["components"][0]["components"][1]["content"]
-            .as_str()
+        docs::get::<Post>(&room.store, BOARD, old)
+            .await
             .unwrap()
-            .starts_with("-# Cataly 상황판 · 🕒 갱신 <t:1800000000:R>\n"),
-        "stamped: {payload}"
+            .is_none()
     );
-    assert_eq!(*v2.lock().unwrap(), Snowflake::parse("700"));
-    // Known V2 now: the next edit is one plain JSON request.
-    messages.board_edit("600", "700", &panel).await.unwrap();
-    let calls = seen.lock().unwrap().clone();
-    assert_eq!(calls.len(), 3);
-    let (method, _, kind, body) = &calls[2];
-    assert_eq!(
-        (method.as_str(), kind.as_str()),
-        ("PATCH", "application/json")
-    );
-    let body: Value = serde_json::from_slice(body).unwrap();
-    assert!(body.get("embeds").is_none() && body.get("attachments").is_none());
-    // An alert edit is never read first.
-    let alert = render::alert("t", "d", 0, Level::Watch, Language::Korean).to_string();
-    messages.board_edit("600", "701", &alert).await.unwrap();
-    assert_eq!(seen.lock().unwrap().len(), 4);
-
-    // A message Discord reports as V2 (posted by this version before a restart): plain edits.
-    let (rest, seen) = discord(render::COMPONENTS_V2).await;
-    let v2 = Mutex::new(None);
-    let messages = Messages {
-        rest,
-        now: START,
-        v2: &v2,
-    };
-    messages.board_edit("600", "700", &panel).await.unwrap();
-    messages.board_edit("600", "700", &panel).await.unwrap();
-    let calls = seen.lock().unwrap().clone();
-    let shape: Vec<(&str, &str)> = calls
-        .iter()
-        .map(|(m, _, k, _)| (m.as_str(), k.as_str()))
-        .collect();
-    assert_eq!(
-        shape,
-        [
-            ("GET", ""),
-            ("PATCH", "application/json"),
-            ("PATCH", "application/json")
-        ],
-        "read once per hub run"
-    );
+    room.at(START + 2 * MIN, ready(), Vec::new(), &[], ko).await;
+    assert_eq!(room.fake.count("delete"), 2, "nothing left to delete");
+    assert_eq!(room.fake.count("create"), 1);
 }
 
 /// The shapes stock OMP 19.2.1 printed on the owner's machine (account fields left out): every
