@@ -1386,7 +1386,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
     pub(crate) async fn lead_answers(self: &Arc<Self>, shared: &super::intake::Shared) {
         for a in shared.take_answers() {
             let outcome = self
-                .lead_answer(&a.room, &a.message, &a.text, a.to.as_deref(), a.in_place)
+                .lead_answer(&a.room, &a.message, &a.text, a.to.as_deref())
                 .await;
             // The lead stopped waiting (its call timed out): the outcome is only logged.
             if let Err(Err(why) | Ok(why)) = a.done.send(outcome) {
@@ -1407,7 +1407,6 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
         message: &str,
         text: &str,
         to: Option<&str>,
-        in_place: bool,
     ) -> Result<String, String> {
         let tag = Self::tag(room, message);
         // A message in doubt may have reached the lead, which was told of it: it may answer.
@@ -1486,8 +1485,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
                 "the answer to {tag} is still being posted: call again for a follow-up once it is out"
             ));
         }
-        self.follow_up(h, &first, &parts, text, named, in_place)
-            .await
+        self.follow_up(h, &first, &parts, text, named).await
     }
 
     /// `Err` when a repeated answer names a room other than the one it `went` to.
@@ -1576,7 +1574,6 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
         parts: &[String],
         text: &str,
         named: Option<&str>,
-        in_place: bool,
     ) -> Result<String, String> {
         let tag = Self::tag(&h.room, &h.message);
         let digest = ring::digest::digest(&ring::digest::SHA256, text.as_bytes());
@@ -1598,26 +1595,6 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
                 format!("where the answer to {tag} went cannot be read now ({why}): try again, or name the room")
             })?,
         };
-        // Read-only onboarding lets only the reply in place through: the request's room or the
-        // thread started from it, wherever an earlier answer went.
-        if in_place
-            && let Some(dest) = &dest
-            && Some(dest)
-                != self
-                    .answer_room(&h.room, &h.message)
-                    .await
-                    .map_err(|why| {
-                        format!(
-                            "where an answer to {tag} goes cannot be read now ({why}): try again"
-                        )
-                    })?
-                    .as_ref()
-        {
-            return Err(format!(
-                "this follow-up to {tag} would go to {dest}, which onboarding (read-only) refuses: \
-                 only the request's room or its thread take answers while it runs"
-            ));
-        }
         if stored.is_empty() {
             let parts = parts
                 .iter()

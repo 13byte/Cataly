@@ -155,11 +155,8 @@ Totals: KEEP 12, SIMPLIFY 8, MERGE 4, DROP 4.
     message never counts as an answer for the stop gate. Once a request has an answer stored this
     way it no longer waits for one, so an approval card later in the same run finds no request to
     answer (it is refused, as one in a run no request started) and typing stops for it. On Slack,
-    which never moves a refused post to the request's room, `answer` takes no other room. While
-    onboarding runs (read-only) an
-    answer in place, as the reply to the owner's message, still goes out (it carries onboarding's
-    questions); one that would go to another room, named now or inherited from an earlier answer,
-    is refused. The request text the lead receives says, on a line of its own, that its final
+    which never moves a refused post to the request's room, `answer` takes no other room. Onboarding
+    holds no answer back. The request text the lead receives says, on a line of its own, that its final
     message is not posted and names the request for the call; the lead's guidance says only such a
     request is answered this way. The operation is also available with the default `"final"`; an
     answer posted with it replaces the automatic one. It works for Discord, Telegram and Slack

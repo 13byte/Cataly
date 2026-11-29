@@ -4950,10 +4950,10 @@ fn turn_text_of_tool_requests_stays_unposted_after_a_reload_to_final() {
     assert!(hub.stop().success());
 }
 
-/// While onboarding runs (read-only) the lead still answers the owner in place: that is how its
-/// consent and tool questions reach the owner with answers = "tool". Posting elsewhere is refused.
+/// Onboarding holds no answer back (0.2.9: it only keeps the lead from reading a tool's data): an
+/// answer the lead names another room for goes there, and its follow-up after it.
 #[test]
-fn onboarding_lets_answers_in_place_through_and_nothing_else() {
+fn onboarding_holds_no_answer_back() {
     const ROOM: &str = "600000000000000078";
     let fake = FakeDiscord::start();
     let mut hub = tool_hub(&fake, &[]);
@@ -4968,31 +4968,13 @@ fn onboarding_lets_answers_in_place_through_and_nothing_else() {
     let (said, error) = lead.tool(&json!({
         "op": "answer", "message": message, "text": "May I look at your tools?", "room": ROOM
     }));
-    assert!(
-        error && said.contains("refused while onboarding runs"),
-        "{said}"
-    );
-    assert!(fake.creates().is_empty());
-    let (said, error) = lead.tool(&json!({
-        "op": "answer", "message": message, "text": "May I look at your tools?"
-    }));
     assert!(!error && said.contains("posted as its reply"), "{said}");
-    let posted = fake.bot_messages(CH);
-    assert_eq!(posted.len(), 1, "{posted:?}");
-    assert_eq!(
-        posted[0]["message_reference"]["message_id"],
-        source.as_str()
-    );
-    assert!(
-        fake.bot_messages(ROOM).is_empty(),
-        "nothing in the other room"
-    );
-    let (said, error) = lead
-        .tool(&json!({ "op": "question.ask", "text": "x", "source": message, "options": ["a"] }));
-    assert!(
-        error && said.contains("refused while onboarding runs"),
-        "{said}"
-    );
+    let (said, error) = lead.tool(&json!({ "op": "answer", "message": message, "text": "more" }));
+    assert!(!error && said.contains("follow-up"), "{said}");
+    let posted = fake.bot_messages(ROOM);
+    assert_eq!(posted.len(), 2, "{posted:?}");
+    assert_eq!(posted[1]["content"], "more");
+    assert!(fake.bot_messages(CH).is_empty(), "nothing in the channel");
     assert!(hub.stop().success());
 }
 
@@ -5084,35 +5066,5 @@ fn an_answer_moved_from_its_named_room_resumes_in_the_channel_after_a_restart() 
         fake.bot_messages(ROOM).is_empty(),
         "nothing in the named room"
     );
-    assert!(hub.stop().success());
-}
-
-/// A follow-up during onboarding may not inherit another room from an answer posted there before
-/// onboarding started: read-only onboarding lets only the reply in place through.
-#[test]
-fn onboarding_refuses_a_follow_up_that_would_go_to_another_room() {
-    const ROOM: &str = "600000000000000080";
-    let fake = FakeDiscord::start();
-    let mut hub = tool_hub(&fake, &[]);
-    fake.channel(ROOM, 0, None);
-    hub.start();
-    ready(&hub);
-    let source = ask_tool_lead(&hub, &fake, 800_000_000_000_000_381, "before onboarding");
-    let message = format!("discord:{CH}/{source}");
-    let (mut lead, _) = LeadBridge::connect(&hub);
-    let (said, error) = lead.tool(&json!({
-        "op": "answer", "message": message, "text": "elsewhere", "room": ROOM
-    }));
-    assert!(!error && said.contains("posted as its reply"), "{said}");
-    let (said, error) = lead.tool(&json!({ "op": "onboarding.start" }));
-    assert!(!error, "{said}");
-    let (said, error) = lead.tool(&json!({ "op": "answer", "message": message, "text": "more" }));
-    assert!(error && said.contains("onboarding"), "{said}");
-    assert_eq!(
-        fake.bot_messages(ROOM).len(),
-        1,
-        "nothing more in the other room"
-    );
-    assert!(fake.bot_messages(CH).is_empty(), "nothing in the channel");
     assert!(hub.stop().success());
 }

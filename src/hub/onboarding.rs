@@ -39,13 +39,6 @@ async fn save(hub: &Hub, memory: Memory) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
-/// Whether onboarding runs; an unreadable record counts as running (fail closed).
-pub(crate) async fn running(hub: &Hub) -> bool {
-    load(hub)
-        .await
-        .map_or(true, |m| m.get(PHASE, "value") == Some("running"))
-}
-
 /// The first-run line for the recap: what the lead does about onboarding now.
 pub(crate) async fn recap_line(hub: &Hub) -> String {
     let Ok(memory) = load(hub).await else {
