@@ -293,6 +293,11 @@ them.
 
 #### Lanes
 
+- A lane thread made from your message in a watched thread asked Discord for a thread inside a
+  thread, which Discord refuses. The new thread now sits beside it in the thread's watched parent:
+  a forum or media channel gets a post whose first message is the title, an announcement channel
+  an announcement thread, and a forum that requires a tag on every post is refused before anything
+  is sent.
 - Closing a lane could remove a worktree another open lane on the same machine used. It is now kept
   when another lane works or has registered a path inside it (symlinks resolved), and the close
   receipt names that lane. Concurrent registration is checked and stored before it reports success.
