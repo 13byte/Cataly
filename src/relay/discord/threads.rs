@@ -256,78 +256,31 @@ impl Threads for DiscordThreads {
         Box::pin(self.create_now(room, message, title))
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
+    use crate::relay::http::tests::canned;
 
-    type Seen = Arc<Mutex<Vec<(String, String, Value)>>>;
-
-    /// A loopback Discord answering `GET`/`POST` by path suffix and recording every request.
-    async fn discord(
-        routes: Vec<(&'static str, &'static str, Value)>,
-    ) -> (super::super::Base, Seen) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let seen: Seen = Arc::default();
-        let log = Arc::clone(&seen);
-        tokio::spawn(async move {
-            loop {
-                let (mut s, _) = listener.accept().await.unwrap();
-                let mut buf = Vec::new();
-                let mut chunk = [0u8; 8192];
-                let (head, body) = loop {
-                    let n = s.read(&mut chunk).await.unwrap_or(0);
-                    buf.extend_from_slice(&chunk[..n]);
-                    let text = String::from_utf8_lossy(&buf).to_string();
-                    if let Some(end) = text.find("\r\n\r\n") {
-                        let head = text[..end].to_string();
-                        let len = head
-                            .lines()
-                            .find_map(|l| {
-                                let (k, v) = l.split_once(':')?;
-                                k.eq_ignore_ascii_case("content-length")
-                                    .then(|| v.trim().parse::<usize>().ok())?
-                            })
-                            .unwrap_or(0);
-                        if buf.len() >= end + 4 + len || n == 0 {
-                            break (head, buf[end + 4..].to_vec());
-                        }
-                    } else if n == 0 {
-                        break (text, Vec::new());
-                    }
-                };
-                let mut first = head.split(' ');
-                let (method, path) = (
-                    first.next().unwrap_or("").to_string(),
-                    first.next().unwrap_or("").to_string(),
-                );
-                let body = serde_json::from_slice(&body).unwrap_or(Value::Null);
-                log.lock()
-                    .unwrap()
-                    .push((method.clone(), path.clone(), body));
-                let answer = routes
-                    .iter()
-                    .find(|(m, p, _)| *m == method && path.ends_with(p))
-                    .map(|(_, _, v)| v.to_string());
-                let raw = match answer {
-                    Some(v) => format!(
+    /// A loopback Discord answering each request in turn with `answers` (JSON, 200); returns the
+    /// outcome and each request as its request line and JSON body.
+    async fn create(
+        channels: &[&str],
+        answers: &[Value],
+    ) -> (Result<String, (bool, String)>, Vec<(String, Value)>) {
+        let (base, seen) = canned(
+            answers
+                .iter()
+                .map(|v| {
+                    let v = v.to_string();
+                    format!(
                         "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{v}",
                         v.len()
-                    ),
-                    None => "HTTP/1.1 404 No\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}"
-                        .to_string(),
-                };
-                let _ = s.write_all(raw.as_bytes()).await;
-            }
-        });
-        let base = super::super::Base::parse(&format!("http://127.0.0.1:{port}/api")).unwrap();
-        (base, seen)
-    }
-
-    fn threads(base: super::super::Base, channels: &[&str]) -> DiscordThreads {
+                    )
+                })
+                .collect(),
+        )
+        .await;
         let mut config = Config::default();
         config.discord.owner = Snowflake::parse("2");
         config.discord.channels = channels
@@ -336,98 +289,95 @@ mod tests {
             .collect();
         config.lanes.thread_member = false;
         let (_tx, rx) = watch::channel(Arc::new(config));
-        DiscordThreads {
+        let threads = DiscordThreads {
             config: rx,
             rest: Arc::new(move |_: &Config| Ok(Arc::new(Rest::new(base.clone(), "t", None)?))),
-        }
+        };
+        let made = threads.create_now("30", "40", "T").await;
+        let seen = seen.lock().unwrap();
+        let seen = seen.iter().map(|raw| {
+            let (head, body) = raw.split_once("\r\n\r\n").unwrap_or((raw, ""));
+            let line = head.lines().next().unwrap_or("").to_string();
+            (line, serde_json::from_str(body).unwrap_or(Value::Null))
+        });
+        (made, seen.collect())
     }
 
-    const OWNER_MSG: &str = r#"{"id":"40","author":{"id":"2"}}"#;
+    fn owner_message() -> Value {
+        json!({ "id": "40", "author": { "id": "2" } })
+    }
 
     #[tokio::test]
     async fn a_lane_thread_from_a_listed_thread_sits_beside_it() {
-        let owner: Value = serde_json::from_str(OWNER_MSG).unwrap();
-        let (base, seen) = discord(vec![
-            (
-                "GET",
-                "/channels/30",
+        let (made, seen) = create(
+            &["10", "30"],
+            &[
                 json!({ "id": "30", "type": 11, "parent_id": "10" }),
-            ),
-            ("GET", "/channels/10", json!({ "id": "10", "type": 0 })),
-            ("GET", "/channels/30/messages/40", owner),
-            (
-                "POST",
-                "/channels/10/threads",
+                json!({ "id": "10", "type": 0 }),
+                owner_message(),
                 json!({ "id": "50", "parent_id": "10" }),
-            ),
-        ])
+            ],
+        )
         .await;
-        let made = threads(base, &["10", "30"])
-            .create_now("30", "40", "T")
-            .await;
         assert_eq!(made, Ok("50".to_string()));
-        let seen = seen.lock().unwrap();
-        assert!(
-            seen.iter()
-                .all(|(_, p, _)| !p.contains("/messages/40/threads")),
-            "no nested thread"
-        );
-        let post = seen.iter().find(|(m, _, _)| m == "POST").unwrap();
-        assert_eq!(post.2["type"], 11);
+        let (line, body) = &seen[3];
+        assert!(line.starts_with("POST /api/channels/10/threads "), "{line}");
+        assert_eq!(body["type"], 11);
+    }
+
+    #[tokio::test]
+    async fn a_lane_thread_in_an_announcement_channel_is_an_announcement_thread() {
+        let (made, seen) = create(
+            &["10"],
+            &[
+                json!({ "id": "30", "type": 10, "parent_id": "10" }),
+                json!({ "id": "10", "type": 5 }),
+                owner_message(),
+                json!({ "id": "50", "parent_id": "10" }),
+            ],
+        )
+        .await;
+        assert_eq!(made, Ok("50".to_string()));
+        let (line, body) = &seen[3];
+        assert!(line.starts_with("POST /api/channels/10/threads "), "{line}");
+        assert_eq!(body["type"], 10);
     }
 
     #[tokio::test]
     async fn a_lane_thread_in_a_forum_is_a_post_with_a_starter_message() {
-        let owner: Value = serde_json::from_str(OWNER_MSG).unwrap();
-        let (base, seen) = discord(vec![
-            (
-                "GET",
-                "/channels/30",
+        let (made, seen) = create(
+            &["15"],
+            &[
                 json!({ "id": "30", "type": 11, "parent_id": "15" }),
-            ),
-            (
-                "GET",
-                "/channels/15",
                 json!({ "id": "15", "type": 15, "flags": 0 }),
-            ),
-            ("GET", "/channels/30/messages/40", owner),
-            (
-                "POST",
-                "/channels/15/threads",
+                owner_message(),
                 json!({ "id": "50", "parent_id": "15" }),
-            ),
-        ])
+            ],
+        )
         .await;
-        let made = threads(base, &["15"]).create_now("30", "40", "T").await;
         assert_eq!(made, Ok("50".to_string()));
-        let seen = seen.lock().unwrap();
-        let post = seen.iter().find(|(m, _, _)| m == "POST").unwrap();
-        assert_eq!(post.2["message"]["content"], "T");
-        assert_eq!(post.2["message"]["allowed_mentions"]["parse"], json!([]));
-        assert!(post.2.get("type").is_none());
+        let (line, body) = &seen[3];
+        assert!(line.starts_with("POST /api/channels/15/threads "), "{line}");
+        assert_eq!(body["message"]["content"], "T");
+        assert_eq!(body["message"]["allowed_mentions"]["parse"], json!([]));
+        assert!(body.get("type").is_none());
     }
 
     #[tokio::test]
     async fn a_forum_that_requires_tags_is_refused_before_any_write() {
-        let (base, seen) = discord(vec![
-            (
-                "GET",
-                "/channels/30",
+        let (made, seen) = create(
+            &["15"],
+            &[
                 json!({ "id": "30", "type": 11, "parent_id": "15" }),
-            ),
-            (
-                "GET",
-                "/channels/15",
                 json!({ "id": "15", "type": 15, "flags": 16 }),
-            ),
-        ])
+            ],
+        )
         .await;
-        let made = threads(base, &["15"]).create_now("30", "40", "T").await;
         assert!(
             matches!(&made, Err((false, why)) if why.contains("tag")),
             "{made:?}"
         );
-        assert!(seen.lock().unwrap().iter().all(|(m, _, _)| m == "GET"));
+        assert!(seen.iter().all(|(line, _)| line.starts_with("GET ")));
     }
 
     #[test]
