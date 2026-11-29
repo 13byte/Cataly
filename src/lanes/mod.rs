@@ -226,14 +226,20 @@ impl<R: Runtime> Lanes<R> {
         (self.env.events)(emit);
     }
 
+    /// A lane alert reaches the lead and the owner's home room. With `[lanes] owner_alerts` off,
+    /// only an urgent one (a hold, a ceiling, a dialog waiting, a delivery in doubt, a stall) still
+    /// posts there, so the owner learns of a held lane even while no lead runs; the rest reach him
+    /// through the lead. The setting changes only where an alert goes, not its wording.
     fn alert(&self, key: &str, what: &str, detail: &str, urgent: bool) {
-        self.emit(
-            Emit::new(EventKind::LaneAlert, Severity::Warning, urgent, key)
-                .for_owner()
-                .with("lane", key)
-                .with("what", what)
-                .with("detail", detail),
-        );
+        let emit = Emit::new(EventKind::LaneAlert, Severity::Warning, urgent, key)
+            .with("lane", key)
+            .with("what", what)
+            .with("detail", detail);
+        self.emit(if urgent || self.cfg().lanes.owner_alerts {
+            emit.for_owner()
+        } else {
+            emit.for_owner_via_lead()
+        });
     }
 
     /// The lane's turn: actions on one lane run one at a time (LANE req. 31).
@@ -433,7 +439,7 @@ impl<R: Runtime> Lanes<R> {
         );
     }
 
-    /// Reports a newly uncertain delivery after its fence has been stored, and alerts the owner.
+    /// Reports a newly uncertain delivery after its fence has been stored, and raises a lane alert.
     fn alert_doubt(&self, key: &str, count: usize, reason: &str) {
         self.doubt_event(key, count, reason);
         self.alert(

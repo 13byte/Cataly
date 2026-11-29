@@ -11,6 +11,8 @@
   you roll back, delete the line.
 - `[lead] answers` is new (#407). A 0.2.8 or older hub refuses a config with this key: before you
   roll back, delete the line.
+- New setting `[lanes] owner_alerts`. A 0.2.8 or older hub refuses a config with this key: before
+  you roll back, delete the line.
 - Stopping the hub's systemd user service now stops the hub alone first (`KillMode=mixed`, as
   launchd already did). The hub closes the lead, lanes, jobs and stream jobs itself; whatever is
   left once it exits is killed. Before, they all got the signal at once and could end before the
@@ -128,6 +130,9 @@ pasting a token and inviting the bot. The lead's and lanes' instructions now say
   Telegram and Slack (on Slack only where your message is). Known limit: an approval the lead's
   run asks for after it has answered your message goes to an earlier message still unanswered, or
   is refused when there is none.
+- `[lanes] owner_alerts` (default `true`) chooses whether every lane alert also posts to your home
+  room. With `false` only urgent ones do (held starts and turns, reached ceilings, waiting dialogs,
+  deliveries in doubt, stalls); the rest reach only the lead, which decides what to pass on.
 
 ### Removed
 

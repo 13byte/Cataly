@@ -495,6 +495,7 @@ Defaults for lanes (worker sessions the lead opens) and the rules they run under
 | `post_kinds` | list of strings | all five | `progress`, `stuck`, `waiting`, `stopped`, `finished` | Report kinds posted to the lane's thread automatically. |
 | `post_raw` | boolean | `true` | | Post the lane's own report text (else only summaries). |
 | `thread_member` | boolean | `true` | | Add you to lane threads the hub creates. |
+| `owner_alerts` | boolean | `true` | | Post every lane alert to your home room as well as to the lead. With `false` only urgent ones still post there (a held start or turn, a reached ceiling, a dialog waiting, a delivery in doubt, a stall or stuck lane), so you learn of a held lane even while no lead runs; the rest (a goal OMP refused, a report or kickoff not posted, a lane restored and the like) reach only the lead, which decides what to pass on. To silence stall and stuck alerts too, use `[lanes.oversight] enabled = false`. Lane recaps still come to you. |
 | `identities.<owner/name>` | string | none | an email address | The commit identity the policy check expects in that repository. |
 
 A lane that was running comes back on its own conversation after a hub restart, an update or
