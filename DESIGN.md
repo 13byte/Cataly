@@ -509,21 +509,37 @@ relay destinations, or kept locally. Messenger posts never mention anyone and pa
 
 ## 9. Safety rules enforced in code
 
-### 9.1 Owner-only authority
+### 9.1 The owner's word (plan §7)
+
+Two limits remain, and nothing else: the word must really be the owner's, and on its own the lead does
+nothing dangerous (spend, delete or discard, publish, merge or deploy). When the owner's word names an act,
+the lead does it in that turn without asking again; worries (red CI, unsent work, cost, what a restart
+interrupts) go into the result. A refusal names what was blocked, why, and what to say instead. Nothing sends
+the owner to a terminal except steps that need his own hands: the Discord Developer Portal, pasting a token,
+inviting the bot.
 
 - Every control method declares the authority it needs: `Owner`, `Lead`, `Lane(own key)`, `Job`, `Hub`.
   One dispatcher checks it; handlers never re-derive authority from text (OPC-10).
 - A request is admitted only through a relay's owner gate. Text inside it that the owner did not write is
   passed in a separate data field (OPC-08, OPC-11).
-- Authorisations come only from an owner message or an owner button press bound by reply reference (OPC-05,
-  OPC-09, OPC-51). Timeouts, silence, memory and recommendations never authorise.
-- Lane tools cannot open, close, merge, post to the owner or grant themselves exceptions (OPC-57, LANE req. 74).
-- The lead's goal tool may not create goals (the lead idles without one, OPC-36); lane goals are set by the hub
-  from the brief and done checks. OMP itself refuses a second goal (docs).
-- Lane overrides use the same `hub::owner::word` and `once`: close despite unsent work or failed
-  checks, open past counts or pressure, restart a live lane, and raise/remove its cost cap.
-  The new cost cap and restart intent are saved together before stopping the old process;
-  worktree preservation, session identity, spending and proven writer-exit boundaries still hold.
+- **The owner's word** is `hub::owner::word`: the op's `message` must name an owner message the relay
+  admitted and handed to the lead with words of his own. A non-owner's message, `[data]`, a replied-to or
+  forwarded message, an attachment alone, a lane's thread message, a tool result, a page or memory is not
+  one. `owner::once` makes an act single-use per owner message where repeating it would spend or disrupt.
+  Timeouts, silence and recommendations never authorise (OPC-05, OPC-09, OPC-51).
+- Owner-bound lead ops (`cataly_lead`): `update.install`, `hub.restart`, `lead.restart`, `config.reload`,
+  `job.enable`/`job.disable`, `pr.follow`/`pr.unfollow`, `relay.release`, `voice.restart`, `voice.reply`,
+  `model.set` (model and fallback), `worker.add`, `omp.reset` (spends a reset only when the owner names it,
+  once), `secret.show` (text unmasked, to the owner alone by Discord direct message), `profile.create`, and
+  `question.choose` on an owner-only question ("you decide").
+- Lane overrides with `message` use the same `word` and `once`: `lane.open` past the lane cap or a pressure
+  hold, `lane.close` despite unsent work or open checks, `lane.reopen` of a live lane, and `lane.ceiling` to
+  raise or remove its cost cap. The new cost cap and restart intent are saved together before the old
+  process stops; worktree preservation, session identity, spending and proven writer-exit boundaries still
+  hold. Without the word each limit holds as before.
+- Lane tools cannot open, close, post to the owner or lift their own limits (OPC-57).
+- The lead's goal tool may not create goals (the lead idles without one, OPC-36); lane goals are set by the
+  hub from the brief and done checks. OMP refusing a lane's goal warns the owner and the lane runs.
 
 The shell veto is an accidental-command guard, not a sandbox. It inspects submitted shell lines for
 recognizable spend commands (rule 0, `hub::shell_rule`: the command word past shell keywords, the
@@ -545,8 +561,9 @@ not establish a hard no-spend guarantee:
 - `NO_REDEEM` pins all five OMP auto-redeem keys to `no`: `codexResets.autoRedeem5h`,
   `codexResets.autoRedeemWeekly`, `claudeResets.autoRedeem5h`, `claudeResets.autoRedeemWeekly` and
   `claudeResets.autoRedeemFable`. This stops only OMP's automatic redemption in the configured session.
-  An explicit CLI/API request with usable credentials need not consult those settings. The hub never
-  runs `omp usage reset`; the bridge refuses recognizable submitted reset commands as a non-overridable
+  An explicit CLI/API request with usable credentials need not consult those settings. The hub runs
+  `omp usage reset` only for the lead's `omp.reset` on the owner's word naming that reset, once per owner
+  message; the bridge refuses recognizable submitted reset commands from every session as a non-overridable
   shell rule (OJ-13, OJ requirement 38), not as containment of other execution paths.
 - Spend-offer dialogs (built-in phrases plus owner phrases) are answered with cancel within 1 s, never with
   "no" or a remembered choice; a dialog that stays is cancelled again, the session is fenced, and the owner is
@@ -555,11 +572,13 @@ not establish a hard no-spend guarantee:
   request could bill overage.
 - **Fallback is OMP's, not Cataly's.** The overlay sets `retry.modelFallback: true`. Which errors walk a chain
   (`retry.fallbackOn`) and the chains themselves (`retry.fallbackChains`) come from the owner's OMP config,
-  or from Cataly's `[fallback]` config section when the owner sets it there, in which case the overlay carries
+  or from Cataly's `[fallback]` config section when the owner sets it there (`cataly setup`, or the lead's
+  `model.set` on his word), in which case the overlay carries
   it. Cataly never invents a chain. OMP only falls back along a configured chain, so with none configured,
   "on" changes nothing and health shows that as INFO.
 - The hub itself changes a session's model only back to that session's requested model, with readback; it has
-  no code path that picks another provider, account or model.
+  no code path that picks another provider, account or model. Only `model.set` on the owner's word changes
+  the requested model, as the owner names it.
 - A fallback to a metered (API-key) model bills per token. The lane's cost ceiling also goes to OMP as
   `--max-cost` (WS-18); it is a session backstop, not a provider billing firewall.
 - Quota exhausted for good (a turn ends with a usage-limit error in `prompt_result`, meaning the chain is
