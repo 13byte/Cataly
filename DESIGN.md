@@ -441,9 +441,12 @@ relay destinations, or kept locally. Messenger posts never mention anyone and pa
 
 - **Single writer.** One dedicated thread owns the only read-write connection. Every mutation is a typed
   command sent to it; it batches commands that arrive together into one transaction. Reads use a small pool
-  of read-only connections (WAL readers never block the writer).
-- **Durability.** `journal_mode=WAL`, `synchronous=FULL`, `foreign_keys=ON`, `busy_timeout=0` (no other writer
-  exists). FULL costs one fsync per commit. The owner's wake does not wait for it: decision 15 writes an owner
+  of read-only connections (WAL readers do not wait for the writer).
+- **Durability.** `journal_mode=WAL`, `synchronous=FULL`, `foreign_keys=ON`. No other writer exists, but SQLite
+  lets another connection hold the write lock for a moment: a reader that caught the WAL index mid-update
+  re-reads it under that lock, and a checkpoint or the owner's `sqlite3` takes it too. So the writer has
+  `busy_timeout=5000`; a lock held longer fails the write, and the hub exits (2.2). FULL costs one fsync per
+  commit. The owner's wake does not wait for it: decision 15 writes an owner
   request to the lead while its arrival, delivery and hand-off records commit, and recovery reads the lead's
   transcript before any resend (9.3). Weaker durability stays ruled out.
   `journal_size_limit=1048576` trims the reusable WAL to 1 MiB after a checkpoint; it is not a cap

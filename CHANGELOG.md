@@ -5,6 +5,9 @@
 - Stopping the hub no longer starts new Discord, Telegram or Slack posts. A post already under
   way finishes, and the rest of an answer goes out after the next start, instead of being cut off
   by the exit and left "may already be posted".
+- The hub no longer stops with "store: database is locked" when something else touches its
+  database for a moment: its own readers, a checkpoint, or you reading it with `sqlite3`. It
+  waits up to 5 seconds for the lock, as SQLite expects; a lock held longer still stops it.
 
 ## 0.2.9 (2026-11-29)
 

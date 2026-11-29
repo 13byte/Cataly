@@ -30,6 +30,10 @@ use writer::Request;
 const READERS: usize = 2;
 /// Page cache per connection, in KiB (DESIGN 7.2: 2 MiB).
 const CACHE_KIB: i64 = 2048;
+/// How long the writer waits for the write lock while another connection holds it for a moment
+/// (a reader re-reading a WAL index it caught mid-update, a checkpoint, the owner's `sqlite3`).
+/// A lock held longer fails the write, and the hub exits.
+const WRITE_WAIT_MS: u32 = 5000;
 
 /// A store operation failed.
 #[derive(Debug, Clone)]
@@ -297,7 +301,8 @@ impl Store {
         )?;
         conn.execute_batch(&format!(
             "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; \
-             PRAGMA journal_size_limit=1048576; PRAGMA busy_timeout=0; PRAGMA cache_size=-{CACHE_KIB};"
+             PRAGMA journal_size_limit=1048576; PRAGMA busy_timeout={WRITE_WAIT_MS}; \
+             PRAGMA cache_size=-{CACHE_KIB};"
         ))?;
         schema::migrate(&mut conn, backup_dir)?;
         let commit_latency = Latency::default();
@@ -620,6 +625,62 @@ pub(crate) mod tests {
     async fn writer_ends_when_handles_drop() {
         let (store, handle, _dir) = open_temp("store-drop");
         drop(store);
+        assert!(
+            tokio::task::spawn_blocking(move || handle.join())
+                .await
+                .unwrap()
+                .unwrap()
+                .is_ok()
+        );
+    }
+
+    /// Another connection may hold the write lock for a moment while the hub runs: here a FULL
+    /// checkpoint, opened and closed beside the hub, holds it while it waits for a reader pinned
+    /// on an older snapshot. The writer waits it out; failing would end the hub.
+    #[tokio::test]
+    async fn writer_waits_out_a_checkpoint_beside_it() {
+        use std::time::Duration;
+        let (store, handle, dir) = open_temp("store-busy");
+        let db = dir.join("cataly.db");
+        store
+            .append_events(vec![event("before", "run.done", &[])])
+            .await
+            .unwrap();
+        let pin = Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        pin.execute_batch("BEGIN").unwrap();
+        let _: i64 = pin
+            .query_row("SELECT count(*) FROM events", [], |r| r.get(0))
+            .unwrap();
+        store
+            .append_events(vec![event("after", "run.done", &[])])
+            .await
+            .unwrap();
+        let probe = Connection::open(&db).unwrap();
+        probe.busy_timeout(Duration::ZERO).unwrap();
+        let checkpoint = std::thread::spawn(move || {
+            let conn = Connection::open(&db).unwrap();
+            conn.busy_timeout(Duration::from_secs(1)).unwrap();
+            conn.query_row("PRAGMA wal_checkpoint(FULL)", [], |r| r.get::<_, i64>(0))
+                .unwrap()
+        });
+        // Writes from here on find the write lock held until the checkpoint gives up.
+        while probe.execute_batch("BEGIN IMMEDIATE; ROLLBACK;").is_ok() {
+            assert!(
+                !checkpoint.is_finished(),
+                "the checkpoint never held the lock"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        store
+            .append_events(vec![event("during", "run.done", &[])])
+            .await
+            .unwrap();
+        assert_eq!(
+            checkpoint.join().unwrap(),
+            1,
+            "the pinned reader kept it waiting"
+        );
+        drop((pin, store));
         assert!(
             tokio::task::spawn_blocking(move || handle.join())
                 .await
