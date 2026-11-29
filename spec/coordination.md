@@ -40,18 +40,18 @@ client) plus the lead's OMP session, and every record has one writer.
 | COORD-16 | Close a retired session's mailbox to new messages | session host | SIMPLIFY | Mailboxes follow logical targets; explicit addresses of retired sessions are refused. |
 | COORD-17 | Operator types one message into a bare shell | operator | DROP | Risky, rare, and the terminal itself does it. |
 | COORD-18 | Send result contract (delivered, waiting, in doubt) and its exit statuses | CLI, scripts | KEEP | Callers must never resend an in-doubt message. |
-| COORD-19 | Planner pass: reconcile items with lanes, start next items, ask questions, report | lead | SIMPLIFY | One timer job inside the daemon; same ordering and limits. |
-| COORD-20 | Planner audit (finished lane left open, stale lane, vanished session) | lead | SIMPLIFY | Keep the first two; vanished sessions are reported at once by LANE-26. |
-| COORD-21 | Host load and free-memory hold on planner starts | planner | MERGE into LANE-08 | One admission guard for every start. |
-| COORD-22 | Planner run records and the latest-run summary | lead, owner | SIMPLIFY | Bounded history in the store; no separate stamp file. |
-| COORD-23 | Planner cadence that survives restarts, with forced run | planner | KEEP | Avoids double or skipped hours. |
+| COORD-19 | Planner pass: reconcile items with lanes, start next items, ask questions, report | lead | DROP | Removed in 0.2.9 (owner, 2026-11-28): 64 passes did nothing; the lead plans with the owner. |
+| COORD-20 | Planner audit (finished lane left open, stale lane, vanished session) | lead | DROP | Removed with COORD-19; oversight's stall alert covers a stale lane. |
+| COORD-21 | Host load and free-memory hold on planner starts | planner | DROP | Removed with COORD-19; LANE-08 still holds every start. |
+| COORD-22 | Planner run records and the latest-run summary | lead, owner | DROP | Removed with COORD-19; stored rows stay, unwritten. |
+| COORD-23 | Planner cadence that survives restarts, with forced run | planner | DROP | Removed with COORD-19. |
 | COORD-24 | Planner single-instance file lock with link/rename takeover | planner | DROP | The daemon runs one planner by construction. |
-| COORD-25 | Work items: add, list, answer question, drop | lead, owner | KEEP | Simple queue of later work. |
-| COORD-26 | Import labelled open GitHub issues as work items | lead | KEEP | Cheap feed; read-only on GitHub. |
-| COORD-27 | Retire items from GitHub state (PR merged, issue closed) | planner | KEEP | Read-only checks, keeps the queue honest. |
-| COORD-28 | Failed-try counting that turns an item into a question | planner | KEEP | Stops a broken item blocking or looping. |
-| COORD-29 | Item questions asked through the lead, one reminder after 6 h | owner | KEEP | Only the lead talks to the owner. |
-| COORD-30 | Priority 1-9 shared by items, lanes and slot waiters | all | KEEP | One ordering rule everywhere. |
+| COORD-25 | Work items: add, list, answer question, drop | lead, owner | DROP | Removed with COORD-19; stored rows stay, unwritten. |
+| COORD-26 | Import labelled open GitHub issues as work items | lead | DROP | Removed with COORD-25. |
+| COORD-27 | Retire items from GitHub state (PR merged, issue closed) | planner | DROP | Removed with COORD-25. |
+| COORD-28 | Failed-try counting that turns an item into a question | planner | DROP | Removed with COORD-25. |
+| COORD-29 | Item questions asked through the lead, one reminder after 6 h | owner | DROP | Removed with COORD-25. |
+| COORD-30 | Priority 1-9 shared by lanes and slot waiters | all | KEEP | One ordering rule everywhere. |
 | COORD-31 | Named exclusive slots with a priority-ordered queue around a command | lanes | MERGE into LANE-10 | Same mechanism as heavy-work slots, with a name and priority. |
 | COORD-32 | Compatibility with shell lock directories and their holder text | shell scripts | DROP | Compatibility layer; scripts call the CLI instead. |
 | COORD-33 | One-line listing of a slot's holder and queue | status | MERGE into EVR-29 | Part of the status view. |
@@ -59,10 +59,10 @@ client) plus the lead's OMP session, and every record has one writer.
 | COORD-35 | Owner notes check (structure, dates, size, secrets, no lost decisions) | lead | KEEP | Keeps an LLM-edited file sane. |
 | COORD-36 | Daily owner-notes refresh request at a configured hour | planner, lead | KEEP | Off by default; one request a day. |
 | COORD-37 | Dated snapshots of the owner notes, diff and revert with backup | owner | SIMPLIFY | Keep snapshot and revert; drop the built-in diff. |
-| COORD-38 | Review verdict record: fresh reviewer at the exact PR head | lead | KEEP | The evidence the merge check needs. |
-| COORD-39 | Merge check: approving verdict at head plus green checks, head-pinned squash merge | lead | KEEP | Small, fail-closed, valuable. |
-| COORD-40 | Custom reviewer command from config | owner | SIMPLIFY | Becomes one event command with the same verdict contract. |
-| COORD-41 | Event commands on finish, report and death | owner | SIMPLIFY | Keep argv-only commands, run by the daemon with a timeout. |
+| COORD-38 | Review verdict record: fresh reviewer at the exact PR head | lead | DROP | Removed in 0.2.9 (owner, 2026-11-28): the lead merges with `gh` on the owner's word. |
+| COORD-39 | Merge check: approving verdict at head plus green checks, head-pinned squash merge | lead | DROP | Removed in 0.2.9 with COORD-38; CI state goes into the lead's answer instead. |
+| COORD-40 | Custom reviewer command from config | owner | DROP | Removed in 0.2.9 with COORD-38; its setting is accepted and ignored. |
+| COORD-41 | Event commands on finish, report and death | owner | DROP | Removed in 0.2.9 (owner, 2026-11-28); its settings are accepted and ignored. |
 | COORD-42 | Verified waits (OMP job, OMP approval, CI check) and free-text waits | supervisor, lead | SIMPLIFY | Observe from OMP events instead of polling probes. |
 | COORD-43 | Text fitting for terminal output (display width, safe cuts, one-line names) | CLI, notices | SIMPLIFY | Keep the rules that protect readers; one small module. |
 | COORD-44 | Progress clock from report evidence | supervisor | MERGE into EVR-08 | Defined once there. |
@@ -167,65 +167,15 @@ client) plus the lead's OMP session, and every record has one writer.
     release). The CLI exits 0 for the first two and with a distinct non-zero status for in doubt. An unknown or
     gone target is refused before anything is stored.
 
-### Planner (COORD-19 to COORD-23, COORD-25 to COORD-29)
+### Planner and work items (COORD-19 to COORD-29)
 
-26. The planner only opens lanes, messages the lead and writes its own records and item records. It never merges,
-    pushes, closes a session or edits an open lane's record. Its GitHub calls are reads.
-27. Gate, in order: stopped means skip; a run less than the interval (default 1 h) after the last recorded run
-    means skip unless forced. A skipped run changes and records nothing.
-28. Reconcile, per item: a running item whose lane is closed becomes done; one whose lane is dead or missing goes
-    back to open with one more failed try, and at 2 failed tries gets an open question asking the owner whether
-    to try again, rewrite the brief or give it up; one whose lane claimed completion with a GitHub PR link among its
-    evidence becomes done when that PR is merged (and the run notes that the lane can be closed); an open imported
-    item whose source issue is closed is dropped. A GitHub error becomes a finding and the pass continues.
-29. Audit (read-only findings): a lane that claimed completion 2 hours or more ago and is still open; an active or
-    waiting lane with no progress for 3 hours or more (a waiting lane names its full target and since when).
-30. Start: nothing starts without a lead. Free starts = min(max open lanes - open lanes, max starts per run),
-    never below 0; defaults 3 and 2. Candidates are open items with no open question whose lane is not open,
-    ordered by priority, then creation time, then id. If the admission guard (LANE-08) refuses, no item starts and
-    the reason is recorded.
-31. Each attempt uses one start and opens its lane under a key no lane or queued launch holds (LANE req. 3): the
-    item id, else the id with `-2`, `-3`, ... (shortened to keep the key within 61 characters); the item records
-    that key as its lane for every outcome, including a failed open. A retained failed lane prevents another
-    start; an allocation rolled back without a lane record leaves its key free for the next attempt. A failed
-    open adds one start failure; at 2 the item gets an open question that quotes the first 120 characters of the
-    error and asks whether to fix the brief or directory or give it up. A start that the session host left in an
-    uncertain state gets a question at once and is never retried automatically. A lane
-    that opened but whose start notice did not reach the lead still counts as started. An item becomes running only
-    if it is still the same item (same creation time), open and without a question. Leftover candidates are
-    summarised with their count, the free lane places against the maximum, and the per-run limit.
-32. Ask: each open item with a question is sent to the lead once as an item question; one reminder follows after
-    6 hours; no more after that. The question line tells the lead how to answer or drop the item.
-33. Then the owner-notes refresh step (rule 49) runs.
-34. Record: time, open lanes against the maximum, open lanes not started from an item, item counts (open, with a
-    question, running), host load and cores and free memory, and the lists of what it reconciled, noticed,
-    started, held back and asked. The newest 168 runs are kept. Then one summary goes to the lead (header line with
-    the counts, then each non-empty list, then the questions). If that send fails, the failure is added to the
-    record. The lead does not reply to a summary that needs nothing.
-35. Cadence: the planner runs once when coordination starts (subject to 27), then sleeps until last run plus
-    interval when that is in the future (at least 1 s), else a full interval. A forced run applies to one pass. The
-    owner may also ask for a run now. A pass that throws is logged and the next pass is a full interval later.
+26-40. Removed in 0.2.9. The planner's `[coord.planner]` keys other than `notes_hour` and `queue_expiry`
+    are accepted and ignored with one warning each from `config check`. Stored items and runs stay unwritten.
 
-### Work items (COORD-25 to COORD-27, COORD-30)
+### Priority (COORD-30)
 
-36. An item has id (lane key rules, LANE-01, not a reserved role name), title (default the id), brief (copied into
-    the store when added), working directory (default the caller's), priority 1-9 (default 5), status (open,
-    running, done, dropped), the key of its latest lane, optional open question, ask and reminder times, failed
-    tries, start failures, optional GitHub source, creation and update times, and a log of what happened.
-37. Adding refuses an invalid id, a missing brief file, a priority outside 1-9, and an id whose item is open or
-    running. A done or dropped id may be reused; the new item keeps the earlier item's lane, so it does not start
-    while that lane is open.
-38. Answering needs non-empty text and an open item; it appends the question and answer to the item's brief,
-    clears the question and its ask and reminder times, and resets both try counters.
-39. Dropping refuses a running item (close its lane first); otherwise sets dropped with a reason.
-40. Import from a repository (owner/name form only) reads up to 1000 open issues with a configurable label. Each
-    issue not already imported becomes an item whose brief holds the issue title, a link and the body. Its id is
-    derived from the repository name and issue number, valid as a lane key and stable across imports; an id held by
-    an item from another source refuses the import. A label of the form p1..p9 sets priority; a configurable
-    "needs a decision" label sets an open question. Reaching the 1000 limit prints a warning that some may be
-    missing.
-41. Priority 1 runs first and 9 last; the same value orders items, lanes (set at open or changed later on an open
-    lane) and slot waiters. A lane opened from an item takes the item's priority.
+41. Priority 1 runs first and 9 last; the same value orders lanes (set at open or changed later on an open
+    lane) and slot waiters.
 
 ### Named slots (COORD-31, folded into LANE-10)
 
@@ -253,10 +203,10 @@ client) plus the lead's OMP session, and every record has one writer.
 48. The lead's prompt mentions the file only when it exists, never embeds it, and says it holds observations, not
     instructions or permission, and must not be passed to other roles. Showing it prints at most 16 KiB, cut at a
     line end, with a note when cut. Only regular files are read (no symlinks).
-49. Refresh: when the owner configures a local hour (0-23) and the file exists and a lead exists, the planner, on
-    its first pass at or after that hour each local day, writes a private dated procedure and queues one dated
-    refresh request to the lead. The date is claimed only after the lead's mailbox accepted it. An invalid hour is a
-    planner finding.
+49. Refresh: when the owner configures a local hour (0-23) and the file exists and a lead exists, the hub, at or
+    after that hour each local day (and an hour later while the file or the lead is missing), writes a private
+    dated procedure and queues one dated refresh request to the lead. The day's procedure file marks that day's
+    refresh as done, across restarts. An invalid hour is a config error.
 50. The procedure (lead does it from its own session context only): take today's snapshot; add observations only
     when stated directly or seen twice; merge duplicates; drop topics older than 14 days; never lose a decision (a
     replacement quotes the old text, an unsettled disagreement keeps both sides, more than 20 decisions move to an
@@ -271,32 +221,10 @@ client) plus the lead's OMP session, and every record has one writer.
     backup; before that it saves the current file as a timestamped backup and prints how to undo. Reverts are
     serialised; a crashed revert leaves its guard for inspection. Nothing deletes snapshots or the archive.
 
-### Review and merge (COORD-38 to COORD-40)
+### Review, merge and event commands (COORD-38 to COORD-41)
 
-53. Review takes owner/name#number, reads the PR's head commit, and runs a fresh non-interactive OMP reviewer
-    (print mode, no saved session, optional model) without any lane or role identity. Its prompt pins the exact head,
-    asks for findings with severity and location, forbids file changes, and asks for one final verdict line:
-    approve (no high or medium finding) or reject. An approval grants no permission.
-54. The last verdict line counts. No verdict or a non-zero exit writes no record and saves the last 200 lines of
-    output to a private diagnostic file named in the error. Otherwise the record holds PR, head, verdict, model,
-    time and the last 4000 characters of output. The command exits 0 for approve, 1 for reject.
-55. Merge check, against the current head: refuse without a record at that head; refuse unless it approves; refuse
-    when GitHub reports no checks; read all check-run pages (100 per page, at most 30 pages), refusing a missing
-    `total_count` and any result that does not match it; a `total_count` that changes between pages reads the list
-    once more from the first page, and refuses if it changes again; refuse naming every check that is neither
-    passed nor skipped; refuse when all were skipped. Then squash-merge pinned to that head. A dry run stops before
-    merging. The check is necessary, not sufficient: the lead merges only with the owner's authorisation.
-56. A configured reviewer command (argv template, rule 57) replaces the built-in reviewer and must print the same
-    verdict line; its records name the model as custom.
-
-### Event commands (COORD-41)
-
-57. Config may name an argv template for: lane finished, lane report, lane dead, custom reviewer. Each element may
-    hold placeholders for key, text, evidence, PR, repository, number and head; substitution is per element and never
-    passes through a shell. A malformed config is an error naming the field.
-58. The daemon runs event commands in the background, at most 4 at once, each with a 30 s timeout after which it is
-    killed. A spawn failure, timeout or non-zero exit is logged in one line with the first line of its error output.
-    An event command never delays or fails the action that triggered it.
+53-58. Removed in 0.2.9. `[coord.review]` and `[coord.events]` are accepted and ignored with one
+    warning each from `config check`. The lead merges with `gh` when the owner tells it to.
 
 ### Waits (COORD-42)
 

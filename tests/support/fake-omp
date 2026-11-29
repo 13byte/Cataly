@@ -20,10 +20,11 @@
 #                               omp-data/followup (a JSON string) adds a background result after the
 #                               answer and a second turn ending with that text;
 #                               with omp-data/hold (a text) a message containing that text waits for
-#                               omp-data/release before its answer (with omp-data/hold-busy that
-#                               turn shows streaming and queues later input, as slow does);
-#                               omp-data/hold-idle is consumed by a held turn to clear streaming and
-#                               emit session_settled without releasing its delayed final answer;
+#                               omp-data/release before its answer, and its session reports streaming
+#                               meanwhile (with omp-data/hold-busy that turn also queues later input,
+#                               as slow does); omp-data/hold-idle is consumed by a held turn to clear
+#                               streaming and emit session_settled without releasing its delayed final
+#                               answer;
 #                               omp-data/noentry answers the prompt and writes nothing; with omp-data/ask
 #                               a message containing ASK opens the HTML `form` dialog stock OMP's ask
 #                               tool sends, and the turn ends when it is answered: "picked <choice>";
@@ -171,15 +172,21 @@ turn() {
     answer='"ok"'
     [ -f "$dir/answer.json" ] && answer=$(cat "$dir/answer.json")
     if [ -n "$held" ]; then
+        touch "$dir/held-$id"
         (
-            while [ -d "$dir" ] && [ ! -f "$dir/release" ]; do
+            # Like the background-result poller below, a held turn ends with its session.
+            while [ -d "$dir" ] && [ ! -f "$dir/release" ] &&
+                s=$(ps -o stat= -p $$ 2>/dev/null) &&
+                case "$s" in *Z*) false ;; *) true ;; esac; do
                 if [ -f "$dir/hold-idle" ]; then
-                    rm -f "$dir/hold-idle" "$dir/busy"
+                    rm -f "$dir/hold-idle" "$dir/busy" "$dir/held-$id"
                     echo '{"type":"session_settled"}'
                 fi
                 sleep 0.1
             done
             [ -f "$dir/release" ] || exit 0
+            # Stock OMP stops streaming before it emits agent_end.
+            rm -f "$dir/held-$id"
             if [ -f "$dir/hold-busy" ]; then
                 busy_end "$answer" "$2"
             else
@@ -289,6 +296,7 @@ rpc() {
         id=probe-session
         file=
     fi
+    rm -f "$dir/held-$id"
     echo $$ >> "$dir/pids"
     printf '%s\n' "$*" >> "$dir/argv"
     if [ -n "$file" ]; then
@@ -345,6 +353,7 @@ rpc() {
         get_state)
             streaming=false
             [ -f "$dir/busy" ] && streaming=true
+            [ -f "$dir/held-$id" ] && streaming=true
             goal=null
             [ -s "$gfile" ] && goal=$(printf '{"goal":{"status":"%s","objective":"o"}}' "$(cat "$gfile")")
             current=$state

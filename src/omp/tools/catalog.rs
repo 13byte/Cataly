@@ -3,13 +3,7 @@
 
 use super::{Hiding, Role, SettingValue, Tool};
 
-const ALL: &[Role] = &[
-    Role::Lead,
-    Role::Lane,
-    Role::Subagent,
-    Role::Reviewer,
-    Role::LookOnly,
-];
+const ALL: &[Role] = &[Role::Lead, Role::Lane, Role::Subagent, Role::LookOnly];
 const LANES: &[Role] = &[Role::Lane, Role::Subagent, Role::LookOnly];
 
 macro_rules! off {
@@ -176,7 +170,7 @@ pub(crate) const STOCK: &[Tool] = &[
         offered_in: LANES,
         ..tool!(
             "goal",
-            "lanes continue goals; lead and reviewer hold none",
+            "lanes continue goals; the lead holds none",
             off!("goal.enabled")
         )
     },

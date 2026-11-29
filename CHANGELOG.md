@@ -2,6 +2,33 @@
 
 ## 0.2.9 (Unreleased)
 
+- Your word now closes a lane despite unsent work or failed checks ("I merged it myself" counts),
+  opens past count and pressure holds, and restarts a live lane now. You can raise or remove its
+  cost ceiling with `lane.ceiling`; its conversation reopens with the new OMP cap. No second ask:
+  only your own admitted message authorizes this, never a forward or quoted data. Work stays safe.
+  A clean local-only repository no longer blocks closing because it has no remote.
+- Removed: lane-specific shell deny/allow patterns and one-attempt grants. OMP's own permissions
+  and the built-in spending rule stay. Shell checks no longer fail just because a lane is busy.
+  `[lanes.shell]` is accepted and ignored; old lane record fields stay written for rollback.
+- Removed: predecessor-based lane launches (`after`). Worker-offline waits still start when the
+  worker returns. Already queued predecessor launches stay held and can be cancelled, never run early.
+- Removed: the separate lane board posted to chat rooms. The ops panel, lane status reads and
+  voice reports stay. `coord.board` is accepted and ignored, with a warning from `config check`.
+- Removed: published files (`lane.publish`, `lane.files`) and learned rules (`lane.rule-*`). Nobody
+  used them; the lead shares files as you ask, and OMP's memory keeps lessons. A worktree that holds
+  a file published earlier is still kept when its lane closes, so its public link keeps working.
+  `[[coord.publish]]` is still accepted and ignored; `cataly config check` warns once.
+- Removed: the hourly planner and work items (`lane.item-*`, `lane.plan*`). It woke every hour and
+  never had work to do; the lead plans with you instead. The daily owner-notes refresh at
+  `[coord.planner] notes_hour` keeps working on its own. The planner's other settings are still
+  accepted and ignored; `cataly config check` warns once for each.
+- Removed: the paid PR review (`lane.review`), the merge check (`lane.merge`) and lane event
+  commands. When you tell the lead to merge, it merges with `gh` as OMP does and tells you about
+  red CI or a missing review in its answer. `[coord.review]` and `[coord.events]` are still
+  accepted and ignored; `cataly config check` warns once for each.
+- Turning `[lanes.oversight] enabled` off also stopped lanes from closing after the objection
+  window, dialog notices, cost and time ceilings, delivery of held messages and progress posts to
+  the thread. The switch now turns off only the reminders, the stall alert and the stuck alert.
 - The lead's owner-only actions now check that the owner really asked. The message the lead
   names must be one the owner sent and Cataly handed to the lead, written in the owner's own
   words: a stranger's message, a forward, a quoted message or text from a tool, page or memory

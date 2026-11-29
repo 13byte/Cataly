@@ -650,10 +650,7 @@ fn sessions(
     {
         let (slots, stop) = (Arc::clone(&lanes.slots), shutdown.clone());
         supervisor.spawn("slots", move || Arc::clone(&slots).run(stop.clone()));
-        let (lanes, stop) = (Arc::clone(&lanes), shutdown.clone());
-        supervisor.spawn("planner", move || {
-            Arc::clone(&lanes).plan_loop(stop.clone())
-        });
+        notes_task(paths, config, &events, &lead, supervisor, shutdown);
     }
     #[cfg(feature = "voice")]
     let (voice, tap) = voice_task(
@@ -796,6 +793,35 @@ fn runtime(
     })
 }
 
+/// The daily owner-notes refresh under its supervised task (COORD req. 49).
+fn notes_task(
+    paths: &Paths,
+    config: &watch::Receiver<Arc<Config>>,
+    events: &Events,
+    lead: &Arc<Lead<Hosted>>,
+    supervisor: &Supervisor,
+    shutdown: &watch::Receiver<bool>,
+) {
+    let (state, config, events, stop) = (
+        paths.state_dir.clone(),
+        config.clone(),
+        Arc::clone(events),
+        shutdown.clone(),
+    );
+    let lead = Arc::clone(lead);
+    let lead_live: Arc<dyn Fn() -> bool + Send + Sync> =
+        Arc::new(move || lead.snapshot().is_some());
+    supervisor.spawn("notes", move || {
+        crate::jobs::notes::refresh(
+            crate::jobs::notes::Notes::new(&state),
+            config.clone(),
+            Arc::clone(&lead_live),
+            Arc::clone(&events),
+            stop.clone(),
+        )
+    });
+}
+
 /// The lanes (milestone 3a) with their oversight task.
 #[allow(clippy::too_many_arguments)]
 fn lanes(
@@ -823,11 +849,6 @@ fn lanes(
         threads: Arc::new(crate::relay::discord::threads::DiscordThreads {
             config: config.clone(),
             rest: Arc::new(move |config: &Config| rest.ctx().discord(config)),
-        }),
-        boards: Arc::new(crate::relay::boards::ChatBoards {
-            config: config.clone(),
-            config_file: paths.config_file.clone(),
-            store: store.clone(),
         }),
     })
 }

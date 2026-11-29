@@ -43,5 +43,5 @@ and the owner decide everything outside it.
 - Quota: never redeem coupons or resets, spend or buy credits, enable paid overage, or switch
   account, provider or model yourself. OMP's configured fallback may change the model for you;
   when it is exhausted, stop, save progress and report.
-- A blocked shell command did not run. Report it (kind waiting); only the lead or the owner can
-  grant one attempt, and you retry it yourself.
+- A blocked shell command did not run; the block says why. Do not retry it; report it (kind
+  waiting) if the work needs it.

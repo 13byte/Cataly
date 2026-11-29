@@ -27,7 +27,7 @@ const SETTLED_RECEIPT: &str = "(r.inbox_id IS NULL OR NOT EXISTS (SELECT 1 FROM 
 pub(super) const ONCE_KEEP_MS: i64 = 30 * 24 * 3600 * 1000;
 /// Finished inbox rows, deliveries and their receipts are kept this long (DESIGN 7.2).
 const FINISHED_KEEP_MS: i64 = 7 * 24 * 3600 * 1000;
-/// An identity with this prefix names the latest note of a recurring kind (planner summaries,
+/// An identity with this prefix names the latest note of a recurring kind (notes refreshes,
 /// recaps, digests): a new one retires the undelivered earlier one with the same identity instead of
 /// being refused as a repeat, and it may come again after delivery.
 pub(crate) const LATEST_PREFIX: &str = "latest:";

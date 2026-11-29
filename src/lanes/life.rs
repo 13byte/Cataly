@@ -565,6 +565,7 @@ impl<R: Runtime> Lanes<R> {
         key: &str,
         note: &str,
         lesson: Option<&str>,
+        owner: Option<crate::hub::owner::Word>,
     ) -> Result<String, String> {
         self.starts.cancel(key);
         self.starts.wait(Some(key)).await;
@@ -578,6 +579,22 @@ impl<R: Runtime> Lanes<R> {
             State::Running | State::Rejected | State::Claimed | State::Held
         ) {
             return Err(format!("a {} lane cannot be closed", rec.state.name()));
+        }
+        if let Some(word) = owner {
+            crate::hub::owner::once(&self.env.store, &word, &format!("lane.close:{key}")).await?;
+            let note = format!("{note}; owner {}: {}", word.tag(), word.text);
+            return self
+                .commit_close(
+                    rec,
+                    rev,
+                    &note,
+                    vec![
+                        "closed on the owner's word; unsent work and completion checks waived"
+                            .into(),
+                    ],
+                    lesson.map(str::to_string),
+                )
+                .await;
         }
         match self.close_checks(&rec).await {
             Ok(lines) => {

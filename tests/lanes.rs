@@ -1090,14 +1090,25 @@ fn park_and_reopen_on_the_exact_session() {
     hub.stop();
 }
 
-/// Check 7: shell rules through the bridge link: blocks name rule numbers and a digest only; a
-/// one-attempt grant is used up by the next identical command.
+/// Retired per-lane rules no longer veto commands; rule 0, bridge identity and model guards stay.
 #[test]
-fn shell_rules_block_and_grants_are_one_attempt() {
+fn shell_keeps_rule_zero_without_lane_grants() {
     let (mut hub, _) = lane_hub("");
     start(&mut hub);
     open(&hub, "s-1", &json!({}));
     let rec = record(&hub, "s-1");
+    let stored: String = recovery::db(&hub)
+        .query_row("SELECT record FROM lanes WHERE key = 's-1'", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    let stored: Value = serde_json::from_str(&stored).unwrap();
+    for field in ["deny", "allow", "grants", "last_block", "ceilings", "watch"] {
+        assert!(
+            stored.get(field).is_some(),
+            "rollback field {field}: {stored}"
+        );
+    }
     let (mut b, answer) = hello(&hub, &rec);
     assert_eq!(answer["shell"], true);
     let shell = |b: &mut Bridge, command: &str| {
@@ -1107,13 +1118,8 @@ fn shell_rules_block_and_grants_are_one_attempt() {
         )
     };
     assert_eq!(shell(&mut b, "ls -la")["allow"], true);
-    let blocked = shell(&mut b, "git push origin main");
-    assert_eq!(blocked["allow"], false);
-    let reason = blocked["reason"].as_str().unwrap();
-    assert!(
-        reason.contains("rule 1") && reason.contains("sha256") && !reason.contains("origin main"),
-        "{reason}"
-    );
+    assert_eq!(shell(&mut b, "git push origin main")["allow"], true);
+    assert_eq!(shell(&mut b, "rm -rf scratch")["allow"], true);
     // The lane's own tool named in bash is refused with a pointer to the direct call (DESIGN 12.2
     // A13); the tool name by path is judged by the rules as usual.
     let report = "cataly_lane report --kind progress --text 'ready' 2>&1 | head -5";
@@ -1122,34 +1128,19 @@ fn shell_rules_block_and_grants_are_one_attempt() {
         let pointer = "\"allow\":false,\"reason\":\"No command ran: cataly_lane is a tool";
         assert!(refused.contains(pointer), "{refused}");
     }
-    let by_path = shell(&mut b, "/tmp/cataly_lane report --text 'git push'").to_string();
-    assert!(by_path.contains("rule 1"), "{by_path}");
+    assert_eq!(
+        shell(&mut b, "/tmp/cataly_lane report --text 'git push'")["allow"],
+        true
+    );
     assert_eq!(shell(&mut b, "omp usage reset")["allow"], false);
     assert!(
         lane(
             &hub,
             "grant",
-            &json!({ "key": "s-1", "rule": 0, "reason": "x" })
+            &json!({"key": "s-1", "rule": 1, "reason": "approved"})
         )
-        .is_err(),
-        "rule 0 is never granted"
-    );
-    shell(&mut b, "git push origin main");
-    lane(
-        &hub,
-        "grant",
-        &json!({ "key": "s-1", "rule": 1, "reason": "owner approved the push" }),
-    )
-    .unwrap();
-    assert_eq!(
-        shell(&mut b, "git push origin main")["allow"],
-        true,
-        "the grant allows one attempt"
-    );
-    assert_eq!(
-        shell(&mut b, "git push origin main")["allow"],
-        false,
-        "and is used up"
+        .unwrap_err()
+        .contains("unknown lane op")
     );
     assert_eq!(
         b.call("bridge.shell", json!({ "tool": "bash", "command": 7 }))["allow"],
@@ -1254,6 +1245,58 @@ fn oversight_reminds_alerts_once_and_holds_at_the_ceiling() {
     assert_eq!(held["held_by"], "oversight");
     assert!(held["reason"].as_str().unwrap().contains("ceiling reached"));
     assert_eq!(goal(&hub, &r2["session_id"]), "paused");
+    hub.stop();
+}
+
+/// With oversight switched off only the reminders and the alerts stop: an unopposed claim still
+/// closes after its window and a reached ceiling still holds the lane.
+#[test]
+fn oversight_off_still_closes_claims_and_holds_at_the_ceiling() {
+    let (mut hub, _) = lane_hub(
+        "[lanes.oversight]\nenabled = false\nfirst_reminder = \"1s\"\nsecond_reminder = \"2s\"\nstall = \"3s\"\nsweep = \"1s\"\n",
+    );
+    start(&mut hub);
+    let opened = Instant::now();
+    open(&hub, "f-quiet", &json!({}));
+    open(&hub, "f-1", &json!({}));
+    lane(
+        &hub,
+        "claim",
+        &json!({ "key": "f-1", "evidence": "report 1" }),
+    )
+    .unwrap();
+    let closed = hub.until(WAIT, || {
+        let r = record(&hub, "f-1");
+        (r["state"] == "closed").then_some(r)
+    });
+    assert_eq!(closed["outcome"], "completed");
+    open(&hub, "f-2", &json!({ "ceilings": { "cost": 0.5 } }));
+    let r2 = record(&hub, "f-2");
+    let file = r2["session_file"].as_str().unwrap().to_string();
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&file)
+        .unwrap();
+    writeln!(
+        f,
+        r#"{{"type":"message","id":"u1","message":{{"role":"assistant","content":[],"usage":{{"input":10,"output":5,"cost":{{"total":0.75}}}}}}}}"#
+    )
+    .unwrap();
+    let held = hub.until(WAIT, || {
+        let r = record(&hub, "f-2");
+        (r["state"] == "held").then_some(r)
+    });
+    assert_eq!(held["held_by"], "oversight");
+    // Past the stall time plus two sweeps, the running lane heard nothing.
+    std::thread::sleep(Duration::from_secs(6).saturating_sub(opened.elapsed()));
+    let quiet = record(&hub, "f-quiet");
+    let text = std::fs::read_to_string(quiet["session_file"].as_str().unwrap()).unwrap();
+    assert!(!text.contains("[reminder "), "{text}");
+    let stalls = events_of(&hub, "lane.alert")
+        .into_iter()
+        .filter(|e| e["text"].as_str().unwrap().contains(" stall: "))
+        .count();
+    assert_eq!(stalls, 0, "no stall alert while switched off");
     hub.stop();
 }
 
@@ -1586,6 +1629,239 @@ fn owner_says(fake: &FakeDiscord, hub: &TestHub, base: u64, text: &str) -> Cited
         forward: cite(base + 1),
         quoted: format!("[discord {CH}/{base}]"),
     }
+}
+
+#[test]
+fn owner_word_closes_unsent_work_and_failed_checks_without_reasking() {
+    let (fake, mut hub, work) = question_hub();
+    let repo = pushed_repo(&work);
+    open(
+        &hub,
+        "owner-close",
+        &json!({
+            "cwd": repo, "checks": [{"kind": "command", "argv": ["false"]}]
+        }),
+    );
+    std::fs::write(repo.join("a.txt"), "unsent owner work").unwrap();
+    let (mut bridge, meta) = lead_bridge(&hub);
+    let session = &meta["session"];
+    let call = json!({"op": "lane.close", "key": "owner-close"});
+    let (why, error) = lead_tool(&mut bridge, session, "close-guard", call.clone());
+    assert!(error && why.contains("unsent work"), "{why}");
+    let words = owner_says(
+        &fake,
+        &hub,
+        800_000_000_000_001_001,
+        "I merged it myself; abandon unsent work and close owner-close now",
+    );
+    for (n, message) in [&words.stranger, &words.forward, &words.quoted]
+        .into_iter()
+        .enumerate()
+    {
+        let mut input = call.clone();
+        input["message"] = json!(message);
+        let (why, error) = lead_tool(&mut bridge, session, &format!("close-data-{n}"), input);
+        assert!(error, "{why}");
+        assert_ne!(record(&hub, "owner-close")["state"], "closed");
+    }
+    let mut input = call;
+    input["message"] = json!(words.own);
+    let (why, error) = lead_tool(&mut bridge, session, "close-owner", input);
+    assert!(!error, "{why}");
+    assert_eq!(record(&hub, "owner-close")["state"], "closed");
+    assert_eq!(
+        std::fs::read_to_string(repo.join("a.txt")).unwrap(),
+        "unsent owner work"
+    );
+    let history = lane(&hub, "history", &json!({"key": "owner-close"})).unwrap();
+    assert!(history.to_string().contains(&words.own), "{history}");
+    hub.stop();
+}
+
+#[test]
+fn clean_repository_without_a_remote_has_nothing_to_send() {
+    let (mut hub, work) = lane_hub("");
+    let repo = pushed_repo(&work);
+    git(&repo, &["remote", "remove", "origin"]);
+    start(&mut hub);
+    open(&hub, "local-only", &json!({"cwd": repo}));
+    lane(&hub, "close", &json!({"key": "local-only"})).unwrap();
+    assert_eq!(record(&hub, "local-only")["state"], "closed");
+    hub.stop();
+}
+
+#[test]
+fn owner_word_opens_past_lane_count_and_pressure_holds() {
+    let (fake, mut hub, _) = question_hub();
+    open(&hub, "limit-one", &json!({}));
+    let config = std::fs::read_to_string(hub.config_path()).unwrap();
+    hub.write_config(&config.replace("[lanes]\n", "[lanes]\nmax = 1\n"));
+    assert!(hub.cli(&["config", "reload"]).status.success());
+    let (mut bridge, meta) = lead_bridge(&hub);
+    let session = &meta["session"];
+    let call = json!({
+        "op": "lane.open", "key": "limit-two", "title": "Extra lane", "brief": "Do the work",
+        "checks": [{"kind": "command", "argv": ["true"]}]
+    });
+    let (why, error) = lead_tool(&mut bridge, session, "open-guard", call.clone());
+    assert!(error && why.contains("maximum"), "{why}");
+    let words = owner_says(
+        &fake,
+        &hub,
+        800_000_000_000_001_101,
+        "Open limit-two and pressure-three even past the lane count and pressure holds",
+    );
+    for (n, message) in [&words.stranger, &words.forward, &words.quoted]
+        .into_iter()
+        .enumerate()
+    {
+        let mut input = call.clone();
+        input["message"] = json!(message);
+        let (why, error) = lead_tool(&mut bridge, session, &format!("open-data-{n}"), input);
+        assert!(error, "{why}");
+        assert_eq!(record(&hub, "limit-two"), Value::Null);
+    }
+    let mut input = call;
+    input["message"] = json!(words.own);
+    let (why, error) = lead_tool(&mut bridge, session, "open-owner", input.clone());
+    assert!(!error, "{why}");
+    assert_eq!(record(&hub, "limit-two")["state"], "running");
+    hub.write_config(&config.replace("min_free_disk_gb = 0", "min_free_disk_gb = 1000000"));
+    assert!(hub.cli(&["config", "reload"]).status.success());
+    input["key"] = json!("pressure-three");
+    input.as_object_mut().unwrap().remove("message");
+    let (why, error) = lead_tool(&mut bridge, session, "pressure-guard", input.clone());
+    assert!(error && why.contains("admission holds"), "{why}");
+    input["message"] = json!(words.own);
+    let (why, error) = lead_tool(&mut bridge, session, "pressure-owner", input);
+    assert!(!error, "{why}");
+    assert_eq!(record(&hub, "pressure-three")["state"], "running");
+    hub.stop();
+}
+
+#[test]
+fn owner_word_updates_omps_cost_ceiling_and_continues_the_lane() {
+    let (fake, mut hub, _) = question_hub();
+    let config = std::fs::read_to_string(hub.config_path()).unwrap();
+    hub.write_config(&format!("{config}\n[lanes.oversight]\nsweep = \"1s\"\n"));
+    assert!(hub.cli(&["config", "reload"]).status.success());
+    open(&hub, "owner-cost", &json!({"ceilings": {"cost": 0.5}}));
+    let before = record(&hub, "owner-cost");
+    let mut transcript = std::fs::OpenOptions::new()
+        .append(true)
+        .open(before["session_file"].as_str().unwrap())
+        .unwrap();
+    writeln!(transcript, r#"{{"type":"message","id":"cost","message":{{"role":"assistant","content":[],"usage":{{"input":10,"output":5,"cost":{{"total":0.75}}}}}}}}"#).unwrap();
+    drop(transcript);
+    hub.until(WAIT, || {
+        (record(&hub, "owner-cost")["state"] == "held").then_some(())
+    });
+    let (mut bridge, meta) = lead_bridge(&hub);
+    let session = &meta["session"];
+    let call = json!({"op": "lane.ceiling", "key": "owner-cost", "ceilings": {"cost": 2}});
+    let (why, error) = lead_tool(&mut bridge, session, "cost-guard", call.clone());
+    assert!(error, "{why}");
+    let words = owner_says(
+        &fake,
+        &hub,
+        800_000_000_000_001_201,
+        "Raise owner-cost to 2 dollars and continue",
+    );
+    for (n, message) in [&words.stranger, &words.forward, &words.quoted]
+        .into_iter()
+        .enumerate()
+    {
+        let mut input = call.clone();
+        input["message"] = json!(message);
+        let (why, error) = lead_tool(&mut bridge, session, &format!("cost-data-{n}"), input);
+        assert!(error, "{why}");
+        assert_eq!(record(&hub, "owner-cost")["run_id"], before["run_id"]);
+    }
+    let mut input = call;
+    input["message"] = json!(words.own);
+    let (why, error) = lead_tool(&mut bridge, session, "cost-owner", input);
+    assert!(!error && why.contains("resumed on session"), "{why}");
+    let raised = record(&hub, "owner-cost");
+    assert_eq!(raised["session_id"], before["session_id"]);
+    assert_ne!(raised["run_id"], before["run_id"]);
+    assert_eq!(raised["state"], "running");
+    let argv = std::fs::read_to_string(data(&hub).join("argv")).unwrap();
+    assert!(
+        argv.lines().last().unwrap().contains("--max-cost=2"),
+        "{argv}"
+    );
+    let words = owner_says(
+        &fake,
+        &hub,
+        800_000_000_000_001_301,
+        "Remove owner-cost's cost ceiling and restart now",
+    );
+    let off = json!({"op": "lane.ceiling", "key": "owner-cost", "ceilings": {"cost": "off"}, "message": words.own});
+    let (why, error) = lead_tool(&mut bridge, session, "cost-off", off.clone());
+    assert!(!error && why.contains("resumed on session"), "{why}");
+    let unlimited = record(&hub, "owner-cost");
+    assert_eq!(unlimited["state"], "running");
+    let argv = std::fs::read_to_string(data(&hub).join("argv")).unwrap();
+    assert!(
+        !argv.lines().last().unwrap().contains("--max-cost"),
+        "{argv}"
+    );
+    let (why, _) = lead_tool(&mut bridge, session, "cost-repeat", off);
+    assert!(why.contains("once per owner message"), "{why}");
+    assert_eq!(record(&hub, "owner-cost")["run_id"], unlimited["run_id"]);
+    hub.stop();
+}
+
+#[test]
+fn owner_word_restarts_a_busy_lane_without_waiting_for_idle() {
+    let (fake, mut hub, _) = question_hub();
+    open(&hub, "owner-cost", &json!({}));
+    let before = record(&hub, "owner-cost");
+    let (mut bridge, meta) = lead_bridge(&hub);
+    let session = &meta["session"];
+    let restart = json!({"op": "lane.reopen", "key": "owner-cost"});
+    let (why, _) = lead_tool(&mut bridge, session, "restart-guard", restart.clone());
+    assert!(why.contains("only a closed, lost or parked"), "{why}");
+    let words = owner_says(
+        &fake,
+        &hub,
+        800_000_000_000_001_401,
+        "Restart owner-cost right now",
+    );
+    for (n, message) in [&words.stranger, &words.forward, &words.quoted]
+        .into_iter()
+        .enumerate()
+    {
+        let mut input = restart.clone();
+        input["message"] = json!(message);
+        let (why, error) = lead_tool(&mut bridge, session, &format!("restart-data-{n}"), input);
+        assert!(error, "{why}");
+    }
+    std::fs::write(data(&hub).join("hold"), "STILL-BUSY").unwrap();
+    lane(
+        &hub,
+        "send",
+        &json!({"key": "owner-cost", "text": "STILL-BUSY"}),
+    )
+    .unwrap();
+    // agent_start invalidates the host's cached status until its next readback. The fixture's
+    // per-session marker proves this turn is still suspended; no release is sent before reopen.
+    hub.until(WAIT, || {
+        (data(&hub)
+            .join(format!("held-{}", before["session_id"].as_str().unwrap()))
+            .exists()
+            && holds(&before["session_file"], "STILL-BUSY"))
+        .then_some(())
+    });
+    let mut restart = restart;
+    restart["message"] = json!(words.own);
+    let (why, error) = lead_tool(&mut bridge, session, "restart-owner", restart);
+    assert!(!error && why.contains("resumed on session"), "{why}");
+    let restarted = record(&hub, "owner-cost");
+    assert_eq!(restarted["session_id"], before["session_id"]);
+    assert_ne!(restarted["run_id"], before["run_id"]);
+    assert_eq!(restarted["state"], "running");
+    hub.stop();
 }
 
 /// COORD req. 47, plan §7: the lead creates the owner notes only on the owner's own message, once;
@@ -2784,11 +3060,6 @@ fn close_published_symlink_worktree(legacy: bool, missing_link: bool) {
     let link = hub.root.join("work-link");
     std::os::unix::fs::symlink(&work, &link).unwrap();
     let given = link.join("lane-tree");
-    let config = std::fs::read_to_string(hub.config_path()).unwrap();
-    hub.write_config(&format!(
-        "{config}\n[[coord.publish]]\ndir = \"{}\"\n",
-        work.canonicalize().unwrap().display()
-    ));
     start(&mut hub);
     // Close runs signals after the unsent-work check but before the preservation boundary.
     let argv = if missing_link {
@@ -2806,28 +3077,32 @@ fn close_published_symlink_worktree(legacy: bool, missing_link: bool) {
     );
     let real = given.canonicalize().unwrap();
     let before = record(&hub, "published-close");
-    let published = lane(
-        &hub,
-        "publish",
-        &json!({"key":"published-close", "path":real.join("a.txt")}),
+    // A file published before 0.2.9, when lanes could still publish: its registration is all that
+    // remains, and it still keeps the worktree at close.
+    hub.stop();
+    let db = recovery::db(&hub);
+    let file = real.join("a.txt").display().to_string();
+    let doc = json!({"lane": "published-close", "path": file, "versions": []}).to_string();
+    db.execute(
+        "INSERT INTO coord (kind, id, version, at_ms, doc) VALUES ('file', ?1, 1, 0, ?2)",
+        [file.as_str(), doc.as_str()],
     )
     .unwrap();
-    assert_eq!(published["path"], json!(real.join("a.txt")));
     if legacy {
         // Simulate ownership persisted by an older hub, without changing the canonical file path.
-        hub.stop();
         assert_eq!(
-            recovery::db(&hub).execute(
+            db.execute(
                 "UPDATE lanes SET record = json_set(record, '$.worktrees', json_array(?1)) WHERE key = 'published-close'",
                 [given.to_str().unwrap()],
             ).unwrap(),
             1
         );
-        start(&mut hub);
-        hub.until(WAIT, || {
-            (record(&hub, "published-close")["live"] == true).then_some(())
-        });
     }
+    drop(db);
+    start(&mut hub);
+    hub.until(WAIT, || {
+        (record(&hub, "published-close")["live"] == true).then_some(())
+    });
     lane(
         &hub,
         "close",
@@ -3014,49 +3289,6 @@ fn failed_fresh_worktree_removal_keeps_record() {
         "{rec}"
     );
     assert!(tree.is_dir());
-    hub.stop();
-}
-
-#[test]
-fn queued_fresh_failure_removes_only_its_unused_worktree() {
-    let (mut hub, work) = lane_hub("");
-    let repo = pushed_repo(&work);
-    let owned = work.join("owned");
-    let fresh = work.join("fresh");
-    start(&mut hub);
-    open(
-        &hub,
-        "existing",
-        &json!({"cwd":repo,
-        "worktree":{"path":owned,"branch":"owned","base":"HEAD"}}),
-    );
-    let before = record(&hub, "existing");
-    std::fs::write(owned.join("ignored.txt"), "another run's work").unwrap();
-    open(&hub, "predecessor", &json!({}));
-    open(
-        &hub,
-        "queued-fail",
-        &json!({"cwd":repo, "after":["predecessor"],
-        "worktree":{"path":fresh,"branch":"fresh","base":"HEAD"}}),
-    );
-    std::fs::write(
-        hub.state().join("sessions/lanes/queued-fail"),
-        "not a directory",
-    )
-    .unwrap();
-    lane(&hub, "close", &json!({"key":"predecessor","note":"done"})).unwrap();
-    assert!(lane(&hub, "start", &json!({"key":"queued-fail"})).is_err());
-    let queued = lane(&hub, "queued", &json!({})).unwrap();
-    assert!(queued.to_string().contains("failed"), "{queued}");
-    assert!(
-        !fresh.exists(),
-        "only the newly allocated unused worktree is removed"
-    );
-    assert_eq!(record(&hub, "existing")["run_id"], before["run_id"]);
-    assert_eq!(
-        std::fs::read_to_string(owned.join("ignored.txt")).unwrap(),
-        "another run's work"
-    );
     hub.stop();
 }
 

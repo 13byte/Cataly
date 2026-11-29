@@ -118,11 +118,7 @@ impl<R: Runtime> Lanes<R> {
             key: rec.key.clone(),
             run_id: rec.run_id.clone(),
             kind: r.kind.clone(),
-            text: if r.kind == "finished" {
-                format!("{}{}", r.text.trim(), self.published_lines(&rec.key).await)
-            } else {
-                r.text.trim().to_string()
-            },
+            text: r.text.trim().to_string(),
             summary: r.summary.clone(),
             evidence: serde_json::to_string(&json!({ "files": r.files, "calls": r.calls }))
                 .unwrap_or_default(),
@@ -353,7 +349,9 @@ impl<R: Runtime> Lanes<R> {
         }
     }
 
-    /// The oversight task (COORD-06, COORD-09 switch is `[lanes.oversight] enabled`).
+    /// The oversight task (COORD-06). `[lanes.oversight] enabled` (COORD-09) turns off only the
+    /// reminders, the stall alert and the stuck alert; closing after the objection window, dialog
+    /// notices, ceilings, held messages and the thread relay always run.
     pub(crate) async fn run(
         self: Arc<Self>,
         mut stop: watch::Receiver<bool>,
@@ -376,12 +374,9 @@ impl<R: Runtime> Lanes<R> {
                 return Ok(());
             }
             let o = self.cfg().lanes.oversight.clone();
-            let mut next = if o.enabled { self.pass(&o).await } else { None };
+            let next = self.pass(&o).await;
             self.reattach().await;
             self.queue_sweep().await;
-            if let Some(board) = self.board_tick().await {
-                next = Some(next.map_or(board, |n| n.min(board)));
-            }
             let now = now_ms();
             let sleep = next
                 .map_or(o.sweep, |at| {
@@ -453,14 +448,6 @@ impl<R: Runtime> Lanes<R> {
         }
         self.held_back(rec, &session).await;
         let (k, run) = (rec.key.clone(), rec.run_id.clone());
-        let progress = self
-            .env
-            .store
-            .read(move |r| r.progress_mark(&k, &run))
-            .await
-            .ok()
-            .flatten();
-        let (k, run) = (rec.key.clone(), rec.run_id.clone());
         let last = self
             .env
             .store
@@ -468,6 +455,18 @@ impl<R: Runtime> Lanes<R> {
             .await
             .ok()
             .and_then(|v| v.into_iter().next());
+        self.thread_quiet(rec, last.as_ref(), o, now).await;
+        if !o.enabled {
+            return None;
+        }
+        let (k, run) = (rec.key.clone(), rec.run_id.clone());
+        let progress = self
+            .env
+            .store
+            .read(move |r| r.progress_mark(&k, &run))
+            .await
+            .ok()
+            .flatten();
         let activity = rec
             .watch
             .active_ms
@@ -492,7 +491,6 @@ impl<R: Runtime> Lanes<R> {
                 .is_some();
             due = decide(&rec.watch, &facts, o);
         }
-        self.thread_quiet(rec, last.as_ref(), o, now).await;
         if let Some(n) = due.remind {
             self.remind(rec, n, facts.progress_ms, now).await;
         }
@@ -627,6 +625,30 @@ impl<R: Runtime> Lanes<R> {
         }
         let why = why.map(str::to_string);
         self.keep(&rec.key, |r| r.watch.held_back = why).await;
+    }
+
+    /// Raise or remove the cost cap on the owner's word. OMP receives its cap at launch, so the
+    /// existing session is reopened with the new cap instead of only changing Cataly's ledger.
+    pub(super) async fn raise_cost(self: &Arc<Self>, input: &Value) -> Result<String, String> {
+        let word = crate::hub::owner::word(&self.env.store, input).await?;
+        let key = p::KEY.some(input)?;
+        let value = p::CEILINGS
+            .raw(input)
+            .ok_or("ceilings: {cost: number or \"off\"} is required")?;
+        if !value
+            .as_object()
+            .is_some_and(|m| m.len() == 1 && m.contains_key("cost"))
+        {
+            return Err("lane.ceiling changes only ceilings.cost".into());
+        }
+        let cost =
+            super::record::ceilings(Some(value), &crate::config::lanes::Ceilings::default())?.cost;
+        self.reopen(
+            key,
+            Some("continue with the owner's new cost ceiling"),
+            Some(super::reopen::Override::Ceiling(word, cost)),
+        )
+        .await
     }
 
     /// Ceilings (WS req. 24-27): reached ones hold the lane; unknown totals warn once per kind.

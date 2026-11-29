@@ -52,6 +52,7 @@ impl<R: Runtime> Lanes<R> {
         self: &Arc<Self>,
         key: &str,
         note: Option<&str>,
+        owner: Option<super::reopen::Override>,
     ) -> Result<String, String> {
         let (first, answer) = oneshot::channel();
         let mut reply = Reply {
@@ -61,9 +62,19 @@ impl<R: Runtime> Lanes<R> {
         };
         let lanes = Arc::clone(self);
         let key = key.to_string();
-        let note = note.map(str::to_string);
+        let note = match &owner {
+            Some(request) => Some(format!(
+                "{}; owner {}: {}",
+                note.unwrap_or("restart now"),
+                request.word().tag(),
+                request.word().text
+            )),
+            None => note.map(str::to_string),
+        };
         tokio::spawn(async move {
-            let result = lanes.reopen_task(&key, note.as_deref(), &mut reply).await;
+            let result = lanes
+                .reopen_task(&key, note.as_deref(), owner, &mut reply)
+                .await;
             let (resumed, text) = match result {
                 Ok(text) => (true, text),
                 Err(why) => {
