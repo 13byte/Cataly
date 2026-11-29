@@ -279,19 +279,42 @@ fn handoffs(hub: &TestHub) -> i64 {
     .unwrap()
 }
 
-/// Moves both Discord hand-offs 31 minutes back, past the 30 min owed window, while the hub runs.
-fn age_handoffs(hub: &TestHub) {
+/// Discord hand-offs in the hub's store older than the 30 min owed window.
+fn aged_handoffs(hub: &TestHub) -> i64 {
+    let db = rusqlite::Connection::open_with_flags(
+        hub.state().join("cataly.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    db.query_row(
+        "SELECT COUNT(*) FROM handoffs WHERE relay = 'discord' \
+         AND created_ms < CAST(strftime('%s', 'now') AS INTEGER) * 1000 - 30 * 60 * 1000",
+        [],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+/// Starts the hub with its own writer moving both Discord hand-offs 31 minutes back, past the
+/// 30 min owed window, as it records the second. The rule is installed with the hub stopped: its
+/// writer never waits for the store's lock, so a write from the test while it runs can end the hub
+/// (DESIGN 2.2).
+fn start_aging_handoffs(hub: &mut TestHub) {
+    hub.start();
+    ready(hub);
+    assert!(hub.stop().success());
     let db = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
-    db.busy_timeout(Duration::from_secs(10)).unwrap();
-    // The hub's writer does not wait for the lock: hold it as briefly as possible.
-    db.execute_batch("PRAGMA synchronous=OFF").unwrap();
-    let aged = db
-        .execute(
-            "UPDATE handoffs SET created_ms = created_ms - 31 * 60 * 1000 WHERE relay = 'discord'",
-            [],
-        )
-        .unwrap();
-    assert_eq!(aged, 2);
+    db.execute_batch(
+        "CREATE TRIGGER age_handoffs AFTER INSERT ON handoffs
+         WHEN NEW.relay = 'discord'
+           AND (SELECT COUNT(*) FROM handoffs WHERE relay = 'discord') = 2
+         BEGIN
+           UPDATE handoffs SET created_ms = created_ms - 31 * 60 * 1000 WHERE relay = 'discord';
+         END;",
+    )
+    .unwrap();
+    hub.start();
+    ready(hub);
 }
 
 /// A request whose turn outlasts the 30 min owed window, and a request queued behind that turn,
@@ -303,8 +326,7 @@ fn answers_wait_for_a_turn_longer_than_the_owed_window() {
     let mut hub = relay_hub(&fake, &[], "");
     hub.fixture("omp", "hold", Some("the long job"));
     hub.fixture("omp", "hold-busy", Some(""));
-    hub.start();
-    ready(&hub);
+    start_aging_handoffs(&mut hub);
     let (long, queued) = ("800000000000000021", "800000000000000022");
     fake.say(FakeDiscord::message(
         CH,
@@ -327,9 +349,8 @@ fn answers_wait_for_a_turn_longer_than_the_owed_window() {
         "then this",
     ));
     // Handed to the lead, it waits behind the turn, not in the transcript yet (NotFound).
-    hub.until(WAIT, || (handoffs(&hub) == 2).then_some(()));
+    hub.until(WAIT, || (aged_handoffs(&hub) == 2).then_some(()));
     assert_eq!(requests(&hub).len(), 1);
-    age_handoffs(&hub);
     // Typing renews every 8 s while a request waits and the turn runs: the second renewal comes
     // from a round that began after the hand-offs aged.
     let typing = format!("/channels/{CH}/typing");
@@ -1051,8 +1072,7 @@ fn a_lane_hand_off_is_left_to_the_lane_while_the_lead_works() {
     ));
     hub.fixture("omp", "hold", Some("the long job"));
     hub.fixture("omp", "hold-busy", Some(""));
-    hub.start();
-    ready(&hub);
+    start_aging_handoffs(&mut hub);
     let thread = "800000000000000191";
     fake.put(FakeDiscord::message(
         CH,
@@ -1105,8 +1125,7 @@ fn a_lane_hand_off_is_left_to_the_lane_while_the_lead_works() {
         OWNER,
         "follow-up for the lane",
     ));
-    hub.until(WAIT, || (handoffs(&hub) == 2).then_some(()));
-    age_handoffs(&hub);
+    hub.until(WAIT, || (aged_handoffs(&hub) == 2).then_some(()));
     // Typing renews every 8 s while the lead's request waits and its turn runs: the second renewal
     // in the lead's channel comes from a round that began after the hand-offs aged.
     let typing = format!("/channels/{CH}/typing");
