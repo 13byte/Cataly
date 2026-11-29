@@ -894,7 +894,7 @@ async fn start<T: Runtime>(
     });
     let pipeline = Arc::new(Pipeline::new(
         relay,
-        env.parts(),
+        env.parts(&shutdown),
         shared.wake_latency.clone(),
     ));
     let round = Arc::new(Round::new(
@@ -1387,6 +1387,7 @@ mod tests {
                 spill_dir: dir.join("spill"),
                 events,
                 config,
+                stop: watch::channel(false).1,
             },
             shared.wake_latency.clone(),
         ));
