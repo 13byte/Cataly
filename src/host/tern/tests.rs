@@ -69,19 +69,32 @@ fn old_hello(session: &str, pid: u64) -> Value {
     hello
 }
 
+/// A port whose oversized deliveries would spill to the temp folder; tests that spill use
+/// `port_in` with a scratch directory.
 fn port() -> (Arc<Port>, oneshot::Receiver<()>) {
+    port_in(std::env::temp_dir())
+}
+
+fn port_in(spill: PathBuf) -> (Arc<Port>, oneshot::Receiver<()>) {
     Port::new(
         &spec("t1", None),
-        std::env::temp_dir(),
+        spill,
         Latency::default(),
         Duration::from_millis(300),
     )
 }
 
 async fn bound(answer: impl Fn(&Value) -> Value + Send + 'static) -> (Session, Seen) {
-    let (port, attached) = port();
+    bound_in(std::env::temp_dir(), answer).await
+}
+
+async fn bound_in(
+    spill: PathBuf,
+    answer: impl Fn(&Value) -> Value + Send + 'static,
+) -> (Session, Seen) {
+    let (port, attached) = port_in(spill);
     let (seen, tx) = fake_bridge(&port, answer);
-    port.attach(&hello("s1", 42), "k1", tx).unwrap();
+    port.attach(&hello("s1", 42), "k1", tx, false).unwrap();
     attached.await.unwrap();
     let started = port.bind(&spec("t1", None)).await.unwrap();
     assert_eq!(
@@ -216,7 +229,8 @@ fn the_block_runs_omp_with_the_token_and_without_rpc_flags() {
 
 #[tokio::test]
 async fn deliveries_go_through_the_bridge_and_not_current_keeps_them_pending() {
-    let (session, seen) = bound(|cmd| match cmd["id"].as_str() {
+    let spill = crate::sys::fs::tests::scratch("tern-spill");
+    let (session, seen) = bound_in(spill.to_path_buf(), |cmd| match cmd["id"].as_str() {
         Some("busy0001") => json!({ "refused": "not current" }),
         _ => json!({ "sent": true }),
     })
@@ -260,6 +274,13 @@ async fn deliveries_go_through_the_bridge_and_not_current_keeps_them_pending() {
         session.deliver(delivery("x", true)).await,
         DeliverOutcome::Refused(_)
     ));
+    // Text over the size limit can never be written: a typed refusal the inbox can fail.
+    assert!(matches!(
+        session
+            .deliver(delivery(&"x".repeat(TEXT_MAX + 1), false))
+            .await,
+        DeliverOutcome::TooLarge(_)
+    ));
     let mut other = delivery("x", false);
     other.expected_session = "s9".into();
     assert!(matches!(
@@ -291,7 +312,7 @@ async fn deliveries_go_through_the_bridge_and_not_current_keeps_them_pending() {
         .unwrap()
         .to_string();
     assert!(text.starts_with("[cataly:b16b16b1]") && text.contains("delivery-b16b16b1.txt"));
-    let _ = std::fs::remove_file(std::env::temp_dir().join("delivery-b16b16b1.txt"));
+    assert!(spill.join("delivery-b16b16b1.txt").exists());
 }
 
 #[tokio::test]
@@ -416,10 +437,18 @@ async fn a_silent_link_is_lost_after_45_s_and_the_same_process_restores_it() {
     assert!(session.snapshot().reason.clone().unwrap().contains("lost"));
     // Another process with the same token's session is refused.
     let (tx, _rx) = mpsc::channel(4);
-    assert!(session.port.attach(&hello("s1", 99), "k2", tx).is_err());
+    assert!(
+        session
+            .port
+            .attach(&hello("s1", 99), "k2", tx, false)
+            .is_err()
+    );
     // The same process with the same session restores it (check 5).
     let (_, tx) = fake_bridge(&session.port, |_| json!({}));
-    session.port.attach(&hello("s1", 42), "k3", tx).unwrap();
+    session
+        .port
+        .attach(&hello("s1", 42), "k3", tx, false)
+        .unwrap();
     let (_, restored) = events.recv().await.unwrap();
     assert_eq!(restored, SessionEvent::LinkRestored);
     assert_eq!(session.snapshot().status, Status::Idle);
@@ -427,7 +456,12 @@ async fn a_silent_link_is_lost_after_45_s_and_the_same_process_restores_it() {
     // The same process back with another session: a new identity, the old one is ended.
     session.port.detach("k3");
     let (tx, _rx) = mpsc::channel(4);
-    assert!(session.port.attach(&hello("s2", 42), "k4", tx).is_err());
+    assert!(
+        session
+            .port
+            .attach(&hello("s2", 42), "k4", tx, false)
+            .is_err()
+    );
     assert!(!session.alive());
 }
 
@@ -458,8 +492,13 @@ async fn a_detached_terminal_process_exit_emits_a_confirmed_stop() {
     let (port, attached) = port();
     *port.ownership.lock().unwrap() = Some(owner);
     let (_seen, tx) = fake_bridge(&port, |_| json!({}));
-    port.attach(&hello("s1", u64::from(child.pid().unwrap())), "owned", tx)
-        .unwrap();
+    port.attach(
+        &hello("s1", u64::from(child.pid().unwrap())),
+        "owned",
+        tx,
+        false,
+    )
+    .unwrap();
     attached.await.unwrap();
     port.bind(&spec("t1", None)).await.unwrap();
     let mut states = port.snapshot.subscribe();
@@ -526,7 +565,7 @@ async fn a_failed_terminal_open_does_not_claim_no_writer_was_spawned() {
 async fn a_suffixed_selector_verifies_and_an_old_bridge_is_unverified_at_once() {
     let (current, attached) = port();
     let (_seen, tx) = fake_bridge(&current, |_| json!({}));
-    current.attach(&hello("s1", 42), "k1", tx).unwrap();
+    current.attach(&hello("s1", 42), "k1", tx, false).unwrap();
     attached.await.unwrap();
     let mut high = spec("t1", None);
     high.model = "fake/primary:high".into();
@@ -535,7 +574,7 @@ async fn a_suffixed_selector_verifies_and_an_old_bridge_is_unverified_at_once() 
 
     let (old, attached) = port();
     let (seen, tx) = fake_bridge(&old, |_| json!({}));
-    old.attach(&old_hello("s1", 42), "k1", tx).unwrap();
+    old.attach(&old_hello("s1", 42), "k1", tx, false).unwrap();
     attached.await.unwrap();
     let held = old.bind(&high).await.unwrap().held.unwrap();
     assert!(

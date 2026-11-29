@@ -59,6 +59,9 @@ pub(crate) struct StartSpec {
     pub(crate) look_only: bool,
     /// The worker the session runs on (design 2.1); `None` runs it here.
     pub(crate) worker: Option<String>,
+    /// A quota block the logical session carries over from an earlier process (OPC-58): a
+    /// headless session starts blocked with it until a turn completes.
+    pub(crate) quota_blocked: Option<String>,
 }
 
 impl StartSpec {
@@ -161,6 +164,8 @@ pub(crate) enum DeliverOutcome {
     /// of it shows the real reason (a paused goal reads Idle).
     NotReady(Status, String),
     Refused(String),
+    /// Refused for its size: the text can never be written as it is.
+    TooLarge(String),
     /// Written, outcome unknown: never resent automatically.
     InDoubt(String),
 }
@@ -275,6 +280,10 @@ pub(crate) struct Snapshot {
     pub(crate) model: Option<String>,
     pub(crate) requested_model: String,
     pub(crate) turn_started_ms: Option<i64>,
+    /// When the last turn was seen over. Delivery confirmation times a follow-up, which waited
+    /// behind the running turn, from there (`host::inbox`).
+    #[serde(skip)]
+    pub(crate) turn_ended_ms: Option<i64>,
     /// Fault or hold reason.
     pub(crate) reason: Option<String>,
     pub(crate) quota_blocked: Option<String>,
@@ -288,15 +297,35 @@ pub(crate) struct Snapshot {
 
 impl Snapshot {
     /// Why this session may not be stopped now: a running turn or an open dialog (IR req. 33).
-    pub(crate) fn busy(&self) -> Option<&'static str> {
+    pub(crate) fn busy(&self) -> Option<Busy> {
         if !self.dialogs.is_empty() {
-            Some("waits on a dialog")
+            Some(Busy::Dialog)
         } else if self.status == Status::Working {
-            Some("is working")
+            Some(Busy::Working)
         } else {
             None
         }
     }
+
+    /// Whether a turn runs or waits on a dialog, as OMP's events and readbacks show it: a turn start
+    /// not read back as idle since (its readback may be stale meanwhile), a working readback, or an
+    /// open dialog. A fault or a stop ends it. A status that is merely not idle (a goal blocked by
+    /// its budget, no binding, no fresh readback) is none without one of these, however long.
+    pub(crate) fn in_turn(&self) -> bool {
+        self.stop.is_none()
+            && self.status != Status::Error
+            && (self.busy().is_some()
+                || (self.turn_started_ms.is_some() && self.status != Status::Idle))
+    }
+}
+
+/// Why a session refuses the hub's orderly stop (IR req. 33).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Busy {
+    /// It waits on a dialog.
+    Dialog,
+    /// A turn runs.
+    Working,
 }
 
 /// A page of numbered events; `missed` when the caller's number is older than the oldest kept.

@@ -1,15 +1,9 @@
-//! `[coord]` (milestone 3b): named slots (LANE req. 21, COORD req. 42-46), the planner and queued
-//! launches (COORD req. 26-41, LANE req. 23), the reviewer (COORD req. 53-56), event commands (COORD
-//! req. 57-58), publish roots (EVR req. 25) and board destinations (EVR req. 51).
+//! `[coord]` (milestone 3b): named slots (LANE req. 21, COORD req. 42-46), the owner-notes hour and
+//! queued launches (COORD req. 49, LANE req. 23). Removed feature settings are accepted and ignored.
 
-use std::path::PathBuf;
 use std::time::Duration;
 
 use super::{ConfigError, Section};
-
-/// Placeholders an event-command element may hold (COORD req. 57).
-pub(crate) const PLACEHOLDERS: [&str; 7] =
-    ["key", "text", "evidence", "pr", "repo", "number", "head"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SlotSettings {
@@ -29,17 +23,11 @@ impl SlotSettings {
     }
 }
 
+/// `[coord.planner]`: what is left after the planner's removal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PlannerSettings {
-    pub(crate) enabled: bool,
-    pub(crate) interval: Duration,
-    pub(crate) max_open: u32,
-    pub(crate) max_starts: u32,
-    /// Local hour of the owner-notes refresh; checked by the planner, which reports a bad one as a
-    /// finding (COORD req. 49).
+    /// Local hour of the daily owner-notes refresh (COORD req. 49).
     pub(crate) notes_hour: Option<i64>,
-    pub(crate) import_label: String,
-    pub(crate) decision_label: String,
     /// A queued launch expires after this (LANE req. 23).
     pub(crate) queue_expiry: Duration,
 }
@@ -47,44 +35,26 @@ pub(crate) struct PlannerSettings {
 impl Default for PlannerSettings {
     fn default() -> Self {
         Self {
-            enabled: true,
-            interval: Duration::from_hours(1),
-            max_open: 3,
-            max_starts: 2,
             notes_hour: None,
-            import_label: "cataly".into(),
-            decision_label: "needs-decision".into(),
             queue_expiry: Duration::from_hours(24),
         }
     }
 }
 
-/// Argv templates run on lane events (COORD req. 57).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct EventCommands {
-    pub(crate) finished: Option<Vec<String>>,
-    pub(crate) report: Option<Vec<String>>,
-    pub(crate) dead: Option<Vec<String>>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PublishRoot {
-    pub(crate) dir: PathBuf,
-    pub(crate) url: Option<String>,
-}
+/// The planner's own keys, kept accepted after its removal.
+const PLANNER_RETIRED: [&str; 6] = [
+    "enabled",
+    "interval",
+    "max_open",
+    "max_starts",
+    "import_label",
+    "decision_label",
+];
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct CoordSettings {
     pub(crate) slots: SlotSettings,
     pub(crate) planner: PlannerSettings,
-    /// OMP model of the built-in reviewer; `None` lets OMP choose.
-    pub(crate) review_model: Option<String>,
-    /// A custom reviewer replaces the built-in one (COORD req. 56).
-    pub(crate) reviewer: Option<Vec<String>>,
-    pub(crate) events: EventCommands,
-    pub(crate) publish: Vec<PublishRoot>,
-    /// Board destinations: `discord:<channel id>` (EVR req. 51).
-    pub(crate) board: Vec<String>,
 }
 
 impl Default for SlotSettings {
@@ -103,41 +73,6 @@ pub(crate) fn slot_name_ok(name: &str) -> bool {
     chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
         && name.len() <= 64
         && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
-}
-
-/// The placeholder names an element uses; `Err` names an unknown one or a stray brace.
-pub(crate) fn placeholders(element: &str) -> Result<Vec<&str>, String> {
-    let mut out = Vec::new();
-    let mut rest = element;
-    while let Some(open) = rest.find('{') {
-        let after = rest.get(open + 1..).unwrap_or_default();
-        let close = after.find('}').ok_or("a '{' without '}'")?;
-        let name = after.get(..close).unwrap_or_default();
-        if !PLACEHOLDERS.contains(&name) {
-            return Err(format!(
-                "unknown placeholder {{{name}}}; known: {}",
-                PLACEHOLDERS.join(", ")
-            ));
-        }
-        out.push(name);
-        rest = after.get(close + 1..).unwrap_or_default();
-    }
-    Ok(out)
-}
-
-fn template(errors: &mut Vec<ConfigError>, s: &mut Section<'_>, key: &str) -> Option<Vec<String>> {
-    s.get(key)?;
-    let argv = s.argv(errors, key)?;
-    for (i, element) in argv.iter().enumerate() {
-        if let Err(e) = placeholders(element) {
-            errors.push(ConfigError {
-                path: format!("{}[{i}]", s.child(key)),
-                message: e,
-            });
-            return None;
-        }
-    }
-    Some(argv)
 }
 
 fn parse_slots(errors: &mut Vec<ConfigError>, s: &mut Section<'_>, slots: &mut SlotSettings) {
@@ -167,33 +102,12 @@ fn parse_planner(
     errors: &mut Vec<ConfigError>,
     p: &mut Section<'_>,
     planner: &mut PlannerSettings,
+    retired: &mut Vec<String>,
 ) {
-    if let Some(b) = p.bool(errors, "enabled") {
-        planner.enabled = b;
-    }
-    if let Some(d) = p.duration(
-        errors,
-        "interval",
-        Duration::from_mins(1),
-        Duration::from_hours(24),
-    ) {
-        planner.interval = d;
-    }
-    if let Some(n) = p.integer(errors, "max_open", 0, 1000) {
-        planner.max_open = u32::try_from(n).unwrap_or(3);
-    }
-    if let Some(n) = p.integer(errors, "max_starts", 0, 100) {
-        planner.max_starts = u32::try_from(n).unwrap_or(2);
+    for key in PLANNER_RETIRED {
+        p.retired(key, retired);
     }
     planner.notes_hour = p.integer(errors, "notes_hour", 0, 23);
-    for (key, slot) in [
-        ("import_label", &mut planner.import_label),
-        ("decision_label", &mut planner.decision_label),
-    ] {
-        if let Some(v) = p.string(errors, key) {
-            *slot = v.to_string();
-        }
-    }
     if let Some(d) = p.duration(
         errors,
         "queue_expiry",
@@ -208,6 +122,7 @@ pub(super) fn parse(
     errors: &mut Vec<ConfigError>,
     root: &mut Section<'_>,
     out: &mut CoordSettings,
+    retired: &mut Vec<String>,
 ) {
     let Some(mut c) = root.table(errors, "coord") else {
         return;
@@ -217,68 +132,13 @@ pub(super) fn parse(
         s.finish(errors);
     }
     if let Some(mut p) = c.table(errors, "planner") {
-        parse_planner(errors, &mut p, &mut out.planner);
+        parse_planner(errors, &mut p, &mut out.planner, retired);
         p.finish(errors);
     }
-    if let Some(mut r) = c.table(errors, "review") {
-        out.review_model = r.string(errors, "model").map(str::to_string);
-        out.reviewer = template(errors, &mut r, "command");
-        r.finish(errors);
-    }
-    if let Some(mut e) = c.table(errors, "events") {
-        out.events = EventCommands {
-            finished: template(errors, &mut e, "finished"),
-            report: template(errors, &mut e, "report"),
-            dead: template(errors, &mut e, "dead"),
-        };
-        e.finish(errors);
-    }
-    for mut root in c.tables(errors, "publish").unwrap_or_default() {
-        let dir = root.required_string(errors, "dir");
-        if dir.is_some_and(|d| !std::path::Path::new(d).is_absolute()) {
-            errors.push(root.error("dir", "must be an absolute directory"));
-        }
-        let url = root.string(errors, "url").map(str::to_string);
-        if let Some(u) = &url {
-            let ok = (u.starts_with("https://") || u.starts_with("http://"))
-                && !u.contains(['?', '#', '@'])
-                && !u.chars().any(char::is_whitespace);
-            if !ok {
-                errors.push(root.error(
-                    "url",
-                    "expected http(s) without credentials, query or fragment",
-                ));
-            }
-        }
-        root.finish(errors);
-        out.publish.push(PublishRoot {
-            dir: PathBuf::from(dir.unwrap_or_default()),
-            url,
-        });
-    }
-    if let Some(dest) = c.strings(errors, "board") {
-        for (i, d) in dest.iter().enumerate() {
-            let discord = d.strip_prefix("discord:").is_some_and(|id| {
-                (17..=20).contains(&id.len()) && id.chars().all(|c| c.is_ascii_digit())
-            });
-            let telegram = d
-                .strip_prefix("telegram:")
-                .and_then(crate::relay::telegram::board_target)
-                .is_some();
-            let slack = d
-                .strip_prefix("slack:")
-                .and_then(crate::relay::slack::destination)
-                .is_some();
-            if !(discord || telegram || slack) {
-                errors.push(ConfigError {
-                    path: format!("coord.board[{i}]"),
-                    message: "expected discord:<channel id>, telegram:<chat>[/<topic>] or slack:<workspace>/<conversation>"
-                        .into(),
-                });
-            }
-        }
-        out.board = dest;
-    }
+    c.retired("review", retired);
+    c.retired("events", retired);
+    c.retired("publish", retired);
+    c.retired("board", retired);
     c.finish(errors);
 }
 
@@ -288,25 +148,31 @@ mod tests {
     fn coord_section_parses_and_names_errors() {
         let config = crate::config::parse(
             "[coord.slots]\ncount = 2\nsizes = { build = 1 }\n[coord.planner]\nmax_open = 4\n\
-             [coord.events]\nfinished = [\"/bin/echo\", \"{key} {pr}\"]\n\
-             [[coord.publish]]\ndir = \"/srv/pub\"\nurl = \"https://x.test/p\"\n",
+             interval = 3\nnotes_hour = 9\n\
+             [coord.events]\nfinished = [\"/bin/echo\", \"{nope}\"]\n\
+             [coord.review]\nmodel = 3\n\
+             [[coord.publish]]\nurl = \"https://x.test/p\"\n",
         )
         .unwrap();
         assert_eq!(config.coord.slots.size("build"), 1);
         assert_eq!(config.coord.slots.size("test"), 2);
-        assert_eq!(config.coord.planner.max_open, 4);
-        assert!(config.coord.events.finished.is_some());
-        let errors = crate::config::parse(
-            "[coord.events]\nreport = [\"/bin/echo\", \"{nope}\"]\n[coord]\nboard = [\"x\"]\n",
-        )
-        .unwrap_err();
-        let paths: Vec<&str> = errors.iter().map(|e| e.path.as_str()).collect();
-        assert!(paths.contains(&"coord.events.report[1]"), "{paths:?}");
-        assert!(paths.contains(&"coord.board[0]"), "{paths:?}");
+        assert_eq!(config.coord.planner.notes_hour, Some(9));
+        assert_eq!(
+            config.retired,
+            [
+                "coord.planner.interval",
+                "coord.planner.max_open",
+                "coord.review",
+                "coord.events",
+                "coord.publish"
+            ]
+        );
+        let config = crate::config::parse("[coord]\nboard = [\"x\"]\n").unwrap();
+        assert_eq!(config.retired, ["coord.board"]);
     }
 
     #[test]
-    fn notes_hour_and_publish_dir_are_checked_at_load() {
+    fn notes_hour_is_checked_at_load() {
         let paths = |text: &str| -> Vec<String> {
             crate::config::parse(text)
                 .unwrap_err()
@@ -317,10 +183,6 @@ mod tests {
         assert_eq!(
             paths("[coord.planner]\nnotes_hour = 24\n"),
             ["coord.planner.notes_hour"]
-        );
-        assert_eq!(
-            paths("[[coord.publish]]\nurl = \"https://x.test/p\"\n"),
-            ["coord.publish[0].dir"]
         );
     }
 }

@@ -8,7 +8,8 @@
 //!   The saved offset is sent only while the last non-empty batch is under 24 hours old by the local
 //!   clock; a replay guard of the handed-off message identities in the latest batch (at most 100)
 //!   skips repeats. Offset, batch time and guard are saved in one store commit after each update; a
-//!   failed save stops polling until it succeeds (MSG req. 5). 409: unhealthy, again every 30 s.
+//!   failed save stops polling until it succeeds (MSG req. 5). A full queue or failed arrival stops
+//!   the batch without advancing past that update, then retries after 60 s. 409: unhealthy, every 30 s.
 //!   401: stopped until the owner acts. 429: the requested delay is waited out however long.
 //! - Gate and normalise (TELE req. 24-28): the owner, not a bot, in his DM or the group and topic;
 //!   live-location edits are dropped. An edit is handed off as its own request; the room is the chat,
@@ -311,39 +312,6 @@ pub(crate) async fn send(
     Sent::Confirmed(done)
 }
 
-/// Edits one message in place; over 4096 units is refused before any request (TELE req. 32-33).
-pub(crate) async fn edit(
-    api: &Api,
-    scope: &Scope,
-    chat: i64,
-    message: i64,
-    text: &str,
-    html: bool,
-) -> Result<(), ApiError> {
-    let refuse = |why: String| ApiError {
-        status: None,
-        why,
-        retry_after: None,
-        uncertain: false,
-    };
-    scope.check(chat, None).or_else(|e| {
-        // A group topic message is edited by chat and ID; the topic does not matter.
-        if Some(chat) == scope.group {
-            Ok(())
-        } else {
-            Err(refuse(e))
-        }
-    })?;
-    if text::utf16_len(text) > LIMIT {
-        return Err(refuse("an edit over 4096 units is never split".into()));
-    }
-    let mut body = json!({"chat_id": chat, "message_id": message, "text": text});
-    if let (true, Some(map)) = (html, body.as_object_mut()) {
-        map.insert("parse_mode".into(), json!("HTML"));
-    }
-    api.write("editMessageText", &body).await.map(drop)
-}
-
 /// A room: the chat, or `<chat>:<topic>` in a forum.
 pub(crate) fn room_of(room: &str) -> Option<(i64, Option<i64>)> {
     match room.split_once(':') {
@@ -381,15 +349,6 @@ impl TelegramRelay {
             .map(drop)
             .map_err(|e| e.to_string())
     }
-}
-
-/// A board destination after `telegram:`: `<chat>` or `<chat>/<topic>`.
-pub(crate) fn board_target(target: &str) -> Option<(i64, Option<i64>)> {
-    let (chat, topic) = match target.split_once('/') {
-        Some((c, t)) => (c, Some(t.parse::<i64>().ok().filter(|t| *t > 0)?)),
-        None => (target, None),
-    };
-    Some((chat.parse::<i64>().ok().filter(|c| *c != 0)?, topic))
 }
 
 impl Relay for TelegramRelay {
@@ -735,28 +694,20 @@ async fn start<T: Runtime>(
         env.store.clone(),
         Arc::clone(&env.lead),
     ));
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    {
-        let poller = Poller {
-            api,
-            settings: settings.clone(),
-            shared: Arc::clone(&shared),
-            round: Arc::clone(&round),
-            store: env.store.clone(),
-            state,
-        };
-        let stop = shutdown.clone();
-        tokio::spawn(async move {
-            let end = poller.run(stop).await;
-            let _ = tx.send(end);
-        });
-    }
+    let poller = Poller {
+        api,
+        settings: settings.clone(),
+        shared: Arc::clone(&shared),
+        round: Arc::clone(&round),
+        store: env.store.clone(),
+        state,
+    };
     round
         .serve(
-            rx,
+            |stop| poller.run(stop),
             env.config.clone(),
             |c| c.telegram.clone(),
-            &shared.kick,
+            &shared,
             shutdown,
         )
         .await
@@ -841,6 +792,29 @@ async fn save(store: &crate::store::Store, state: &PollState) -> Result<(), Stri
         .map_err(|e| e.to_string())
 }
 
+/// Runs `save` until it succeeds, calling `failed` and waiting `SAVE_RETRY` after each failure;
+/// false when `halt` is raised first.
+async fn save_until_halt<F: Future<Output = Result<(), String>>>(
+    mut save: impl FnMut() -> F,
+    failed: impl Fn(String),
+    halt: &watch::Receiver<bool>,
+) -> bool {
+    let mut halt = halt.clone();
+    loop {
+        let Err(e) = save().await else {
+            return true;
+        };
+        failed(e);
+        if *halt.borrow_and_update() {
+            return false;
+        }
+        tokio::select! {
+            () = tokio::time::sleep(SAVE_RETRY) => {}
+            _ = halt.changed() => return false,
+        }
+    }
+}
+
 /// Sets an empty bot name to the product name (MSG req. 14); failures are logged once.
 async fn profile(api: &Api) {
     let result = tokio::time::timeout(PROFILE_TIMEOUT, async {
@@ -859,6 +833,13 @@ async fn profile(api: &Api) {
         Ok(Err(e)) => log::info("Telegram bot name not set", &[("error", &e)]),
         Err(_) => log::info("Telegram bot name not set", &[("error", &"timed out")]),
     }
+}
+
+/// Whether an update was consumed, or must be retried before acknowledging it to Telegram.
+enum Updated {
+    Admitted((i64, i64, i64)),
+    Dropped,
+    Failed,
 }
 
 /// The long-poll loop.
@@ -887,7 +868,8 @@ impl<T: Runtime> Poller<T> {
             };
             let read_at = Instant::now();
             let wait = match polled {
-                Ok(v) => match self.batch(&v, read_at).await {
+                Ok(v) => match self.batch(&v, read_at, &shutdown).await {
+                    Ok(()) if *shutdown.borrow() => return Stop::Shutdown,
                     Ok(()) => {
                         backoff = BACKOFF_FIRST;
                         conflict_logged = false;
@@ -942,9 +924,14 @@ impl<T: Runtime> Poller<T> {
         });
     }
 
-    /// One poll response. `Err(None)`: a protocol error, retried with backoff; `Err(Some(wait))`: a
-    /// failed save, retried after the wait.
-    async fn batch(&mut self, v: &Value, read_at: Instant) -> Result<(), Option<Duration>> {
+    /// One poll response. `Err(None)`: a protocol error, retried with backoff; `Err(Some(wait))`: an
+    /// arrival could not be saved, so retry the unconsumed updates after the wait.
+    async fn batch(
+        &mut self,
+        v: &Value,
+        read_at: Instant,
+        halt: &watch::Receiver<bool>,
+    ) -> Result<(), Option<Duration>> {
         let Some(updates) = v.as_array().filter(|a| a.len() <= BATCH_MAX) else {
             self.protocol("the update list is not an array of at most 100");
             return Err(None);
@@ -975,21 +962,39 @@ impl<T: Runtime> Poller<T> {
         }
         let old_guard = std::mem::take(&mut self.state.guard);
         let mut guard = Vec::new();
-        for (u, id) in updates.iter().zip(ids) {
-            if let Some(identity) = self.update(u, id, read_at, &old_guard).await {
-                guard.push(identity);
-                if guard.len() > GUARD_MAX {
-                    guard.remove(0);
+        for (index, (u, id)) in updates.iter().zip(ids).enumerate() {
+            match self.update(u, id, read_at, &old_guard).await {
+                Updated::Admitted(identity) => {
+                    guard.push(identity);
+                    if guard.len() > GUARD_MAX {
+                        guard.remove(0);
+                    }
+                }
+                Updated::Dropped => {}
+                Updated::Failed => {
+                    if index == 0 {
+                        self.state.guard = old_guard;
+                    }
+                    self.unhealthy("an owner message could not be queued");
+                    return Err(Some(SAVE_RETRY));
                 }
             }
             self.state.offset = Some(id + 1);
             self.state.batch_ms = Some(now_ms());
             self.state.guard.clone_from(&guard);
-            // Never poll past an unsaved position (MSG req. 5).
-            while let Err(e) = save(&self.store, &self.state).await {
-                log::warn("Telegram position not saved", &[("error", &e)]);
-                self.unhealthy("the position could not be saved");
-                tokio::time::sleep(SAVE_RETRY).await;
+            // Never poll past an unsaved position (MSG req. 5). A halt ends the batch here; the
+            // next start reads again from the saved position.
+            let saved = save_until_halt(
+                || save(&self.store, &self.state),
+                |e| {
+                    log::warn("Telegram position not saved", &[("error", &e)]);
+                    self.unhealthy("the position could not be saved");
+                },
+                halt,
+            )
+            .await;
+            if !saved || *halt.borrow() {
+                return Ok(());
             }
         }
         Ok(())
@@ -1000,21 +1005,27 @@ impl<T: Runtime> Poller<T> {
         self.shared.set(|h| h.last_error = Some(why.to_string()));
     }
 
-    /// One update: gate, guard, queue. The identity when it was handed off (or already was).
+    /// One update: distinguish admission (including duplicates), policy drops and retryable failure.
     async fn update(
         &self,
         u: &Value,
         update_id: i64,
         read_at: Instant,
         guard: &[(i64, i64, i64)],
-    ) -> Option<(i64, i64, i64)> {
+    ) -> Updated {
         let (m, edit) = match (u.get("message"), u.get("edited_message")) {
             (Some(m), _) => (m, false),
             (None, Some(m)) => (m, true),
-            _ => return None,
+            _ => return Updated::Dropped,
         };
-        let chat = m.get("chat")?.get("id")?.as_i64()?;
-        let mid = m.get("message_id")?.as_i64()?;
+        let (Some(chat), Some(mid)) = (
+            m.get("chat")
+                .and_then(|c| c.get("id"))
+                .and_then(Value::as_i64),
+            m.get("message_id").and_then(Value::as_i64),
+        ) else {
+            return Updated::Dropped;
+        };
         let edit_date = if edit {
             m.get("edit_date").and_then(Value::as_i64).unwrap_or(0)
         } else {
@@ -1022,10 +1033,10 @@ impl<T: Runtime> Poller<T> {
         };
         let identity = (chat, mid, edit_date);
         if guard.contains(&identity) {
-            return Some(identity);
+            return Updated::Admitted(identity);
         }
         let Gate::Owner(room, parent) = gate(m, edit, &self.settings) else {
-            return None;
+            return Updated::Dropped;
         };
         if let Some(date) = m.get("date").and_then(Value::as_i64) {
             let lag = (now_ms() - date * 1000).max(0);
@@ -1049,12 +1060,12 @@ impl<T: Runtime> Poller<T> {
                     "Telegram queue full; message left for later",
                     &[("message", &key)],
                 );
-                None
+                Updated::Failed
             }
-            Ok(_) => Some(identity),
+            Ok(_) => Updated::Admitted(identity),
             Err(e) => {
                 log::warn("Telegram owner message not queued", &[("error", &e)]);
-                None
+                Updated::Failed
             }
         }
     }
@@ -1071,6 +1082,35 @@ mod tests {
             topic: Some(5),
             ..TelegramSettings::default()
         }
+    }
+
+    /// A failing position save is retried every minute until a halt, which ends the wait at once.
+    #[tokio::test(start_paused = true)]
+    async fn a_halt_ends_the_save_retries() {
+        let tries = std::sync::atomic::AtomicUsize::new(0);
+        let (halt, halted) = watch::channel(false);
+        let started = tokio::time::Instant::now();
+        let saving = tokio::time::timeout(
+            SAVE_RETRY * 2 + Duration::from_secs(2),
+            save_until_halt(
+                || {
+                    tries.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    async { Err::<(), _>("disk full".to_string()) }
+                },
+                drop,
+                &halted,
+            ),
+        );
+        let stop = async {
+            tokio::time::sleep(SAVE_RETRY * 2 + Duration::from_secs(1)).await;
+            halt.send(true).unwrap();
+        };
+        let (saved, ()) = tokio::join!(saving, stop);
+        assert!(matches!(saved, Ok(false)), "a halt must end the retries");
+        assert_eq!(tries.load(std::sync::atomic::Ordering::Relaxed), 3);
+        assert_eq!(started.elapsed(), SAVE_RETRY * 2 + Duration::from_secs(1));
+        let ok = save_until_halt(|| async { Ok(()) }, drop, &halted).await;
+        assert!(ok);
     }
 
     fn msg(chat: &Value, from: i64, extra: &Value) -> Value {

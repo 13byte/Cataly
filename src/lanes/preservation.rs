@@ -1,16 +1,47 @@
 //! The only worktree removal boundary. Durable authority is necessary, never sufficient.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use super::docs::{self, FILE};
 use super::record::Record;
 use super::{Lanes, git};
 use crate::host::Runtime;
+use crate::worker::Place;
+
+/// A file registered by the publish feature removed in 0.2.9; only its path is read.
+#[derive(serde::Deserialize)]
+struct Published {
+    path: String,
+}
+
+/// Resolve paths where they are used, never against the hub's filesystem for a worker lane.
+pub(super) async fn canonical_path(place: &Place, path: &str) -> Result<PathBuf, String> {
+    match place {
+        Place::Local => std::fs::canonicalize(path).map_err(|e| format!("{path}: {e}")),
+        Place::Worker(worker) => {
+            let answer: serde_json::Value = crate::worker::link::connect(worker)
+                .await?
+                .call(
+                    crate::worker::method::STAT,
+                    serde_json::json!({ "path": path }),
+                    Duration::from_secs(10),
+                )
+                .await?;
+            answer
+                .get("real")
+                .and_then(serde_json::Value::as_str)
+                .map(PathBuf::from)
+                .ok_or_else(|| format!("cannot resolve {path} on worker {worker}"))
+        }
+    }
+}
 
 impl<R: Runtime> Lanes<R> {
     /// Re-read authority and preservation immediately before non-forced Git removal, locally
     /// or on the worker. Every unknown is a keep, including ignored files and stale ownership.
     pub(super) async fn remove_worktree(&self, rec: &Record, path: &str) -> Result<(), String> {
+        let _worktree_use = self.worktree_use.write().await;
         let (saved, _) = self.load(&rec.key).await?;
         if saved.run_id != rec.run_id || !saved.worktrees.iter().any(|p| p == path) {
             return Err("worktree ownership changed".into());
@@ -39,7 +70,12 @@ impl<R: Runtime> Lanes<R> {
         if self.delivery_doubt(&saved).await.is_some() || self.undelivered(&rec.key).await > 0 {
             return Err("input is pending or uncertain".into());
         }
-        if self.holds_published(path).await {
+        let place = saved.place();
+        // One resolution where the worktree lives serves both preservation checks below.
+        let Ok(tree) = canonical_path(&place, path).await else {
+            return Err("its path cannot be resolved".into());
+        };
+        if self.holds_published(path, &tree).await {
             return Err("it holds a published file".into());
         }
         if let Some(id) = &saved.session_id
@@ -47,7 +83,7 @@ impl<R: Runtime> Lanes<R> {
         {
             return Err("session lease is held or unknown".into());
         }
-        let place = saved.place();
+        self.worktree_unused(&saved, &place, &tree).await?;
         let dir = Path::new(path);
         let limit = Duration::from_secs(60);
         let (ok, status) = git::git(
@@ -83,6 +119,61 @@ impl<R: Runtime> Lanes<R> {
         } else {
             Err("git worktree remove refused; retained".into())
         }
+    }
+
+    /// Caller holds `worktree_use` alone until removal finishes, fencing new path reservations.
+    async fn worktree_unused(
+        &self,
+        rec: &Record,
+        place: &Place,
+        tree: &Path,
+    ) -> Result<(), String> {
+        let rows = self
+            .env
+            .store
+            .read(|r| r.lanes(true))
+            .await
+            .map_err(|e| format!("open lanes unreadable: {e}"))?;
+        for row in rows {
+            if row.key == rec.key {
+                continue;
+            }
+            let Record {
+                key,
+                cwd,
+                worktrees,
+                worker,
+                ..
+            } = serde_json::from_str(&row.record)
+                .map_err(|e| format!("lane {} unreadable: {e}", row.key))?;
+            if worker != rec.worker {
+                continue;
+            }
+            for used in std::iter::once(&cwd).chain(worktrees.iter().filter(|p| *p != &cwd)) {
+                let real = canonical_path(place, used)
+                    .await
+                    .map_err(|e| format!("lane {key} path unreadable: {e}"))?;
+                if real.starts_with(tree) {
+                    return Err(format!("in use by lane {key}"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a worktree holds a file published before 0.2.9 (EVR-19: kept at close, so public
+    /// links stay live). Older ownership records may name a symlink, so `real`, the worktree
+    /// resolved where it lives, is compared too. An unreadable registry keeps the worktree.
+    async fn holds_published(&self, worktree: &str, real: &Path) -> bool {
+        docs::all::<Published>(&self.env.store, FILE)
+            .await
+            .map_or(true, |(all, damaged)| {
+                !damaged.is_empty()
+                    || all.iter().any(|(d, _)| {
+                        let path = Path::new(&d.path);
+                        path.starts_with(worktree) || path.starts_with(real)
+                    })
+            })
     }
 
     pub(super) async fn delivery_doubt(&self, rec: &Record) -> Option<String> {

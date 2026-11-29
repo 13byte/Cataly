@@ -1,7 +1,7 @@
 //! Host readers: memory, load, disk and the hub's own resident memory, for Linux and macOS
-//! (HOST req. 101). macOS values come from one bounded `sysctl` or `ps` call each; parsers are pure
-//! functions, and the macOS ones are tested everywhere. Container headroom reads cgroups, so it and
-//! its parsers exist on Linux only.
+//! (HOST req. 101). macOS memory and load are read in process through `sysctl`, so admission never
+//! waits on a spawned helper; only the status page's own-RSS figure runs one bounded `ps` call.
+//! Container headroom reads cgroups, so it and its parsers exist on Linux only.
 
 use std::fmt;
 use std::path::Path;
@@ -92,12 +92,10 @@ pub(crate) fn parse_meminfo(text: &str) -> Result<(u64, u64), HostError> {
     }
 }
 
-/// Parses `/proc/loadavg` or the `{ 1.0 2.0 3.0 }` form of macOS `vm.loadavg`.
+/// Parses `/proc/loadavg`.
+#[cfg(target_os = "linux")]
 pub(crate) fn parse_loadavg(text: &str) -> Result<(f64, f64, f64), HostError> {
-    let mut nums = text
-        .split(|c: char| c.is_whitespace() || c == '{' || c == '}')
-        .filter(|w| !w.is_empty())
-        .map(str::parse::<f64>);
+    let mut nums = text.split_whitespace().map(str::parse::<f64>);
     match (nums.next(), nums.next(), nums.next()) {
         (Some(Ok(a)), Some(Ok(b)), Some(Ok(c)))
             if a.is_finite() && b.is_finite() && c.is_finite() =>
@@ -240,33 +238,6 @@ pub(crate) fn parse_ps_rss(text: &str) -> Result<u64, HostError> {
         .map_err(|_| HostError::Parse("ps rss"))
 }
 
-/// Parses `sysctl -n hw.memsize vm.pagesize vm.page_free_count kern.memorystatus_level`.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub(crate) fn parse_sysctl_memory(text: &str) -> Result<Memory, HostError> {
-    let mut lines = text.lines().map(|l| l.trim().parse::<u64>().ok());
-    let (Some(Some(total)), Some(Some(page)), Some(Some(free))) =
-        (lines.next(), lines.next(), lines.next())
-    else {
-        return Err(HostError::Parse("sysctl memory"));
-    };
-    let level = lines
-        .next()
-        .flatten()
-        .and_then(|l| u8::try_from(l).ok())
-        .filter(|l| *l <= 100);
-    let available = match level {
-        Some(pct) => total / 100 * u64::from(pct),
-        None => free.saturating_mul(page),
-    };
-    Ok(Memory {
-        total,
-        available,
-        cgroup_limit: None,
-        cgroup_used: None,
-        level_percent: level,
-    })
-}
-
 #[cfg(target_os = "linux")]
 mod platform {
     use super::{
@@ -332,11 +303,9 @@ mod platform {
 
 #[cfg(target_os = "macos")]
 mod platform {
-    use super::{
-        HELPER_TIMEOUT, HostError, Load, Memory, cores, parse_loadavg, parse_ps_rss,
-        parse_sysctl_memory,
-    };
+    use super::{HELPER_TIMEOUT, HostError, Load, Memory, cores, parse_ps_rss};
     use crate::sys::command::{KILL_GRACE, Output, Spec, run};
+    use sysctl::{Ctl, CtlValue, Sysctl};
 
     async fn helper(argv: &[&str]) -> Result<String, HostError> {
         let argv: Vec<String> = argv.iter().map(|a| (*a).to_string()).collect();
@@ -358,22 +327,68 @@ mod platform {
         String::from_utf8(done.stdout).map_err(|_| HostError::Parse("helper output"))
     }
 
+    fn ctl(name: &str) -> Result<CtlValue, HostError> {
+        Ctl::new(name)
+            .and_then(|c| c.value())
+            .map_err(|e| HostError::Read(format!("sysctl {name}: {e}")))
+    }
+
+    /// One integer sysctl, whatever width the kernel declares for it.
+    pub(super) fn number(name: &str) -> Result<u64, HostError> {
+        match ctl(name)? {
+            CtlValue::Int(n) | CtlValue::S32(n) => u64::try_from(n).ok(),
+            CtlValue::Uint(n) | CtlValue::U32(n) => Some(u64::from(n)),
+            CtlValue::Long(n) | CtlValue::S64(n) => u64::try_from(n).ok(),
+            CtlValue::Ulong(n) | CtlValue::U64(n) => Some(n),
+            _ => None,
+        }
+        .ok_or(HostError::Parse("sysctl number"))
+    }
+
+    /// Decodes `struct loadavg { fixpt_t ldavg[3]; long fscale; }`: three `u32` fixed-point values,
+    /// then the 64-bit scale at byte 16 on both 64-bit macOS targets.
+    pub(super) fn loadavg(raw: &[u8]) -> Result<(f64, f64, f64), HostError> {
+        let word = |at: usize| {
+            raw.get(at..at + 4)
+                .and_then(|b| b.try_into().ok())
+                .map(|b| f64::from(u32::from_ne_bytes(b)))
+        };
+        let scale = raw
+            .get(16..24)
+            .and_then(|b| b.try_into().ok())
+            .and_then(|b| u32::try_from(i64::from_ne_bytes(b)).ok())
+            .filter(|s| *s > 0)
+            .map(f64::from);
+        match (word(0), word(4), word(8), scale) {
+            (Some(a), Some(b), Some(c), Some(s)) => Ok((a / s, b / s, c / s)),
+            _ => Err(HostError::Parse("vm.loadavg")),
+        }
+    }
+
+    /// Free memory follows the kernel's memory level, falling back to free pages.
     pub(crate) async fn memory() -> Result<Memory, HostError> {
-        let text = helper(&[
-            "/usr/sbin/sysctl",
-            "-n",
-            "hw.memsize",
-            "vm.pagesize",
-            "vm.page_free_count",
-            "kern.memorystatus_level",
-        ])
-        .await?;
-        parse_sysctl_memory(&text)
+        let total = number("hw.memsize")?;
+        let level = number("kern.memorystatus_level")
+            .ok()
+            .and_then(|l| u8::try_from(l).ok())
+            .filter(|l| *l <= 100);
+        let available = match level {
+            Some(pct) => total / 100 * u64::from(pct),
+            None => number("vm.page_free_count")?.saturating_mul(number("vm.pagesize")?),
+        };
+        Ok(Memory {
+            total,
+            available,
+            level_percent: level,
+            ..Memory::default()
+        })
     }
 
     pub(crate) async fn load() -> Result<Load, HostError> {
-        let (one, five, fifteen) =
-            parse_loadavg(&helper(&["/usr/sbin/sysctl", "-n", "vm.loadavg"]).await?)?;
+        let CtlValue::Struct(raw) = ctl("vm.loadavg")? else {
+            return Err(HostError::Parse("vm.loadavg"));
+        };
+        let (one, five, fifteen) = loadavg(&raw)?;
         Ok(Load {
             one,
             five,
@@ -411,6 +426,7 @@ mod tests {
         assert_eq!(parse_cgroup_limit("1048576\n"), Some(1_048_576));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn parses_load_averages() {
         assert_eq!(
@@ -420,18 +436,36 @@ mod tests {
     }
 
     #[test]
-    fn parses_macos_formats() {
-        assert_eq!(
-            parse_loadavg("{ 1.10 1.20 1.30 }\n").unwrap(),
-            (1.1, 1.2, 1.3)
-        );
-        let m = parse_sysctl_memory("17179869184\n16384\n100000\n80\n").unwrap();
-        assert_eq!(m.level_percent, Some(80));
-        assert_eq!(m.available, 17_179_869_184 / 100 * 80);
-        let fallback = parse_sysctl_memory("17179869184\n16384\n100000\n").unwrap();
-        assert_eq!(fallback.available, 100_000 * 16384);
-        assert!(parse_sysctl_memory("x\n").is_err());
+    fn parses_ps_rss() {
         assert_eq!(parse_ps_rss("  2048\n").unwrap(), 2048 * 1024);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn decodes_macos_loadavg() {
+        let mut raw = Vec::new();
+        for word in [2048_u32, 3072, 1024, 0] {
+            raw.extend_from_slice(&word.to_ne_bytes());
+        }
+        raw.extend_from_slice(&2048_i64.to_ne_bytes());
+        assert_eq!(platform::loadavg(&raw).unwrap(), (1.0, 1.5, 0.5));
+        assert!(platform::loadavg(&raw[..20]).is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_kernel_reads_are_sane() {
+        let m = memory().await.unwrap();
+        assert!(m.total > 0 && m.available <= m.total);
+        assert!(m.level_percent.is_some_and(|l| l <= 100));
+        assert!(platform::number("vm.pagesize").unwrap() > 0);
+        assert!(platform::number("vm.page_free_count").is_ok());
+        let l = load().await.unwrap();
+        assert!(
+            [l.one, l.five, l.fifteen]
+                .iter()
+                .all(|v| v.is_finite() && *v >= 0.0)
+        );
     }
 
     #[tokio::test]

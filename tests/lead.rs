@@ -133,6 +133,84 @@ fn lead_restarts_on_its_session_after_omp_exits() {
     assert_eq!(pids.lines().count(), 4, "{pids}");
 }
 
+/// HOST req. 105: six child exits exhaust the restart budget. Both an orderly hub restart and a
+/// hub crash keep the hold and its reason, even with autostart and a waiting owner message. Only
+/// an explicit start clears it; subsequent hub starts may resume the same conversation again.
+#[test]
+fn a_restart_limit_hold_survives_hub_restarts_until_an_explicit_start() {
+    let mut w = wrapped("autostart = true\nidle_sleep = \"0s\"\n", None);
+    let first = original(&mut w);
+    let id = first["session"]["session_id"].clone();
+    let file = first["session"]["session_file"].clone();
+    let mut current = first;
+    for _ in 0..5 {
+        kill(&current["session"]["pid"]);
+        current = live(&w.hub, &current["session"]["pid"]);
+        assert_eq!(current["session"]["session_id"], id, "{current}");
+        assert_eq!(current["session"]["session_file"], file, "{current}");
+    }
+    kill(&current["session"]["pid"]);
+    let before = held(&w.hub, 20);
+    assert!(
+        before["reason"]
+            .as_str()
+            .unwrap()
+            .contains("more than 5 restarts within 10 minutes"),
+        "{before}"
+    );
+    assert_eq!(w.starts("resume").len(), 5);
+    assert!(
+        w.hub
+            .cli(&["lead", "send", "RESTART-HOLD"])
+            .status
+            .success()
+    );
+
+    for crash in [false, true] {
+        if crash {
+            w.hub.crash();
+        } else {
+            assert!(w.hub.stop().success());
+        }
+        w.hub.start();
+        // Startup settlement is a barrier: no fixed sleep to guess when autostart ran.
+        let resumed = w.hub.until(Duration::from_secs(20), || {
+            let value = w.hub.json(&["status", "--json"])["resumed"].clone();
+            value.is_object().then_some(value)
+        });
+        assert_eq!(resumed["lead_start"], "not_running", "{resumed}");
+        let after = lead_view(&w.hub);
+        assert_eq!(after["phase"], "held", "{after}");
+        assert_eq!(after["reason"], before["reason"], "{after}");
+        assert_eq!(after["waiting"], 1, "{after}");
+        assert!(after["session"].is_null(), "{after}");
+        assert_eq!(w.starts("fresh").len(), 1);
+        assert_eq!(w.starts("resume").len(), 5, "no OMP spawned while held");
+        assert_eq!(user_entries(&file, "RESTART-HOLD"), 0);
+        // A stop request is not permission to restart a crash-looping lead.
+        assert!(!w.hub.cli(&["lead", "stop"]).status.success());
+    }
+
+    let out = w.hub.cli(&["lead", "start"]);
+    assert!(out.status.success(), "{out:?}");
+    let started = live(&w.hub, &Value::Null);
+    assert_eq!(started["session"]["session_id"], id, "{started}");
+    assert_eq!(started["session"]["session_file"], file, "{started}");
+    w.hub.until(Duration::from_secs(20), || {
+        (user_entries(&file, "RESTART-HOLD") == 1).then_some(())
+    });
+    assert!(w.hub.stop().success());
+    w.hub.start();
+    let resumed = live(&w.hub, &Value::Null);
+    assert_eq!(resumed["session"]["session_id"], id, "{resumed}");
+    assert_eq!(resumed["session"]["session_file"], file, "{resumed}");
+    assert_eq!(w.starts("resume").len(), 7, "the hold was durably cleared");
+    assert_eq!(user_entries(&file, "RESTART-HOLD"), 1);
+    assert_eq!(session_files(&file), 1);
+    assert!(w.hub.stop().success());
+    w.no_orphans();
+}
+
 /// From PR #299 (Momentum96): a resume that never gets ready (`slow-resume` reads input until it
 /// closes) fails at the 60 s startup deadline; after proven cleanup it is retried on the same
 /// transcript and the waiting message is delivered once.
@@ -568,6 +646,87 @@ fn a_delivery_in_doubt_keeps_the_lead_awake() {
     assert!(hub.stop().success());
 }
 
+/// Opens a lane with one command check through the CLI.
+fn open_lane(hub: &TestHub, key: &str) -> std::process::Output {
+    let params = serde_json::json!({
+        "key": key,
+        "title": "Work",
+        "brief": "Do the work.",
+        "checks": [{ "kind": "command", "argv": ["true"] }],
+    })
+    .to_string();
+    hub.cli(&["lane", "open", "--json", "--params", &params])
+}
+
+/// HOST req. 89 with the lead's slot reserved: the session cap never refuses the lead, here with two
+/// live lanes filling a cap lowered under them.
+#[test]
+fn the_lead_starts_while_lanes_fill_the_session_cap() {
+    let mut hub = sleepy_hub(
+        &[],
+        "0s",
+        "autostart = false\n",
+        "[sessions]\ncap = 3\n[lanes]\nmodel = \"fake/primary\"\ncwd = \"/tmp\"\n",
+    );
+    hub.start();
+    hub.until(Duration::from_secs(20), || {
+        hub.json(&["status", "--json"])["omp"]
+            .is_object()
+            .then_some(())
+    });
+    for key in ["fill-1", "fill-2"] {
+        let opened = open_lane(&hub, key);
+        assert!(opened.status.success(), "{opened:?}");
+    }
+    let config = std::fs::read_to_string(hub.config_path()).unwrap();
+    hub.write_config(&config.replace("cap = 3", "cap = 2"));
+    assert!(hub.cli(&["config", "reload"]).status.success());
+    let lanes = hub.json(&["lane", "list", "--json"]);
+    let running = lanes
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|l| l["live"] == true);
+    assert_eq!(running.count(), 2, "{lanes}");
+
+    let started = hub.cli(&["lead", "start", "--fresh"]);
+    assert!(started.status.success(), "{started:?}");
+    live(&hub, &Value::Null);
+    assert!(hub.stop().success());
+}
+
+/// HOST req. 89: lanes count the lead's reserved slot, running or not, so a lane is refused once
+/// the lead and the lanes reach the cap, before it spawns anything.
+#[test]
+fn a_lane_is_refused_when_the_lead_and_lanes_reach_the_session_cap() {
+    let mut hub = sleepy_hub(
+        &[],
+        "0s",
+        "autostart = false\n",
+        "[sessions]\ncap = 2\n[lanes]\nmodel = \"fake/primary\"\ncwd = \"/tmp\"\n",
+    );
+    hub.start();
+    hub.until(Duration::from_secs(20), || {
+        hub.json(&["status", "--json"])["omp"]
+            .is_object()
+            .then_some(())
+    });
+    assert!(lead_view(&hub)["session"].is_null());
+    let first = open_lane(&hub, "slot-1");
+    assert!(first.status.success(), "{first:?}");
+    // The fake logs probe processes too; refusing the lane must add no process at all.
+    let starts = omp_starts(&hub);
+
+    let second = open_lane(&hub, "slot-2");
+    assert!(!second.status.success(), "{second:?}");
+    let error = String::from_utf8_lossy(&second.stderr);
+    assert!(error.contains("the session cap of 2 is reached"), "{error}");
+    let lanes = hub.json(&["lane", "list", "--json"]);
+    assert_eq!(lanes.as_array().unwrap().len(), 1, "{lanes}");
+    assert_eq!(omp_starts(&hub), starts, "the lane must not spawn");
+    assert!(hub.stop().success());
+}
+
 /// An open lane keeps the lead awake, with the lead's inbox empty.
 #[test]
 fn an_open_lane_keeps_the_lead_awake() {
@@ -638,6 +797,74 @@ fn quiet_notes_wait_through_a_sleep_and_go_with_the_first_turn() {
         1,
         "the woken hello adds none"
     );
+    assert!(hub.stop().success());
+}
+
+/// OPC-58: a turn ending on the usage limit quota-blocks the lead, and the block outlives its sleep
+/// and a hub restart. The woken session is still blocked, so an urgent note from the hub is not
+/// prompted; the owner's message is, and its completed turn ends the block, here and in the store.
+#[test]
+fn a_quota_block_survives_sleep_and_restart_until_a_turn_completes() {
+    let mut hub = sleepy_hub(&[], "2s", "", "");
+    hub.fixture("omp", "limit", Some("QUOTA-HIT"));
+    hub.start();
+    let first = live(&hub, &Value::Null);
+    let file = first["session"]["session_file"].clone();
+    assert!(hub.cli(&["lead", "send", "QUOTA-HIT"]).status.success());
+    hub.until(Duration::from_secs(20), || {
+        lead_view(&hub)["session"]["quota_blocked"]
+            .is_string()
+            .then_some(())
+    });
+    asleep(&hub);
+    assert!(hub.stop().success());
+    // An urgent note from the hub, as an urgent event leaves it, waits for the sleeping lead.
+    let db = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
+    db.busy_timeout(Duration::from_secs(10)).unwrap();
+    db.execute(
+        "INSERT INTO inbox (target, sender, text, urgent, owner, identity, state, created_ms, updated_ms) \
+         VALUES ('lead', 'cataly', 'URGENT-NOTE', 1, 0, 'test:urgent', 'pending', \
+         strftime('%s', 'now') * 1000, strftime('%s', 'now') * 1000)",
+        [],
+    )
+    .unwrap();
+    hub.start();
+    let woke = live(&hub, &first["session"]["pid"]);
+    assert_eq!(
+        woke["session"]["session_id"],
+        first["session"]["session_id"]
+    );
+    assert!(
+        woke["session"]["quota_blocked"]
+            .as_str()
+            .is_some_and(|q| q.contains("usage limit")),
+        "{woke}"
+    );
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(user_entries(&file, "URGENT-NOTE"), 0, "held while blocked");
+    assert!(hub.cli(&["lead", "send", "OWNER-1"]).status.success());
+    hub.until(Duration::from_secs(20), || {
+        (user_entries(&file, "URGENT-NOTE") == 1).then_some(())
+    });
+    assert_eq!(user_entries(&file, "OWNER-1"), 1);
+    let text = std::fs::read_to_string(file.as_str().unwrap()).unwrap();
+    assert!(
+        !text
+            .lines()
+            .any(|l| l.contains("URGENT-NOTE") && l.contains("OWNER-1")),
+        "the note goes only after the owner's turn completed"
+    );
+    assert!(lead_view(&hub)["session"]["quota_blocked"].is_null());
+    hub.until(Duration::from_secs(10), || {
+        let kept: String = db
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'lead_quota_blocked'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        kept.is_empty().then_some(())
+    });
     assert!(hub.stop().success());
 }
 
@@ -1783,6 +2010,16 @@ fn a_wake_after_a_lifted_hold_begins_a_fresh_episode_and_delivers() {
     let old = left_episode(&db, &session, "active");
     hub.start();
     held(&hub, 20);
+    let status = hub.cli(&["lead", "status"]);
+    let status = String::from_utf8_lossy(&status.stdout);
+    assert!(
+        status.contains("lead     held (The lead's conversation is recorded in more than one"),
+        "{status}"
+    );
+    assert!(
+        !status.contains("ambiguous lead binding"),
+        "no raw reason: {status}"
+    );
     assert!(hub.stop().success());
     db.execute("UPDATE lead_anchor SET hold = NULL", [])
         .unwrap();
@@ -1807,16 +2044,21 @@ fn a_wake_after_a_lifted_hold_begins_a_fresh_episode_and_delivers() {
     assert!(hub.stop().success());
 }
 
-/// An episode that ended long ago is nobody's recovery: a crash exit of the bound lead retries
-/// normally, whether that episode ended bound or an older start left it active past its window.
+/// An episode that ended long ago is nobody's recovery: whether it ended bound or an older start
+/// left it active past its window, the next automatic start begins a fresh one, and a crash exit
+/// of the bound lead retries normally. The episode is written while the hub is stopped: the hub's
+/// store writer does not wait for another writer.
 #[test]
 fn a_crash_exit_long_after_the_episode_ended_retries_normally() {
     for ended in ["bound", "active"] {
         let mut w = wrapped("", None);
         w.hub.start();
-        let first = live(&w.hub, &Value::Null);
+        let started = live(&w.hub, &Value::Null);
+        assert!(w.hub.stop().success());
         let db = store(&w.hub);
-        let old = left_episode(&db, &first["session"]["session_id"], ended);
+        let old = left_episode(&db, &started["session"]["session_id"], ended);
+        w.hub.start();
+        let first = live(&w.hub, &started["session"]["pid"]);
         kill(&first["session"]["pid"]);
         let again = w.hub.until(Duration::from_secs(20), || {
             let v = lead_view(&w.hub);
@@ -1834,4 +2076,45 @@ fn a_crash_exit_long_after_the_episode_ended_retries_normally() {
         assert!(w.hub.stop().success());
         w.no_orphans();
     }
+}
+
+/// The owner's 0.2.7 afternoon (hub.log, 28 Nov 08:59:21 and 09:02:52 UTC), after a manual store
+/// repair left the anchor's binding naming another ID than the anchored session: a wake chose that
+/// session, admitted the recovery episode, then refused it in a second lookup by session ID ("no
+/// proven binding … to resume"), leaving the episode open. Coming back every 30 s, it held the
+/// lead 211 s later for "no startup and cleanup budget remaining" with nothing attempted. The
+/// resume takes its runtime from the target it chose: the wake resumes it and delivers.
+#[test]
+fn a_wake_resumes_the_target_it_chose_without_a_second_lookup() {
+    let mut hub = sleepy_hub(&[], "2s", "", "");
+    hub.start();
+    let first = live(&hub, &Value::Null);
+    let (session, file) = (
+        first["session"]["session_id"].clone(),
+        first["session"]["session_file"].clone(),
+    );
+    asleep(&hub);
+    assert!(hub.stop().success());
+    let db = store(&hub);
+    db.execute(
+        "UPDATE lead_bindings SET session_id = 'repaired' \
+         WHERE handle = (SELECT handle FROM lead_anchor)",
+        [],
+    )
+    .unwrap();
+    hub.start();
+    asleep(&hub);
+
+    assert!(
+        hub.cli(&["lead", "send", "WAKE-AFTER-REPAIR"])
+            .status
+            .success()
+    );
+    let woke = live(&hub, &first["session"]["pid"]);
+    assert_eq!(woke["session"]["session_id"], session, "{woke}");
+    hub.until(Duration::from_secs(20), || {
+        (user_entries(&file, "WAKE-AFTER-REPAIR") == 1).then_some(())
+    });
+    assert_eq!(lead_episode(&db).0, "bound");
+    assert!(hub.stop().success());
 }

@@ -127,7 +127,8 @@ operator who configures the daemon (in practice the same person).
 22. A MESSAGE_CREATE is acted on only after READY, or while a resume is replaying missed events.
     For an in-scope owner message, the daemon writes it to the arrival queue (DISC-IN-06) before
     doing anything else, then wakes the handler. Persisting is synchronous with the event; the
-    heartbeat is never blocked by delivery work.
+    heartbeat is never blocked by delivery work. A conversation recovering from a full queue
+    instead leaves newer live owner messages to history until that read completes (req. 24).
 23. On every READY or RESUMED the daemon durably records that a catch-up read is owed, refreshes
     the thread list (req. 8), then performs the catch-up read (req. 31) for every conversation in
     scope. The flag is cleared only when that read finishes. A crash before then repeats it.
@@ -137,7 +138,17 @@ operator who configures the daemon (in practice the same person).
 24. Each queued item holds the raw owner message (at most 1 MiB), the conversation's read
     position at the moment of queueing, and the parent channel if the message came from a
     followed thread. The whole queue is capped at 256 MiB; when full, a new live event is not
-    queued, a catch-up read is marked owed (req. 23), and that read recovers the message.
+    queued, a catch-up read is marked owed (req. 23), and that read recovers the message. The
+    rejected message's conversation immediately stops advancing past live non-owner messages
+    (req. 29), including while thread discovery fails before the catch-up history read begins.
+    If history itself meets a full queue, that conversation stops before passing later messages.
+    The read remains owed and retries with backoff until capacity returns. Until it completes,
+    newer live owners in that conversation are left to history, even after space returns; already
+    admitted items still drain to free capacity. A deferred owner or new overflow renews that
+    conversation's pending read, even if the current history snapshot missed it or the conversation
+    was already read in the pass. A pending thread is still read if it disappears from the active
+    listing while its parent remains watched; leaving the configured scope or losing read access
+    ends that read.
 25. The queue is keyed by (channel ID, message ID). A second copy of the same key is ignored;
     the first copy wins, including its queue position. A later copy with different content is
     logged once and otherwise ignored; it never halts intake.
@@ -153,7 +164,10 @@ operator who configures the daemon (in practice the same person).
 
 29. Every conversation in scope has a read position: the highest message ID fully handled. It
     never moves backwards. It moves past an owner message only after that message's hand-off is
-    confirmed (req. 48), and past non-owner messages freely.
+    confirmed (req. 48), and past non-owner messages freely once that conversation's catch-up
+    read has finished. While catch-up is owed or retrying, live non-owner and bot messages do not
+    advance the position past owner messages the history read has not reached yet. After overflow,
+    newer live owners likewise wait for history instead of completing past the rejected owner.
 30. First run for a listed channel: the read position is set to its newest message ID (or "empty"
     if it has none), so history is never replayed. If queued messages already exist for a channel
     without a position, the position starts just below the oldest queued message.
@@ -200,7 +214,10 @@ operator who configures the daemon (in practice the same person).
 41. A conversation is owned by a thread session when exactly one open session record names that
     conversation, and no other open record shares its session. If two records claim it, the
     message is held, not sent to the lead. A reply to a lead question is the lead's even in an
-    owned conversation (item 40 (a2)).
+    owned conversation (item 40 (a2)). With `[lead] lane_threads = "lead"` no conversation is
+    owned: step (b) is skipped, nothing is held for two claimants, and the lead gets the message
+    with one line naming the lane (or the claimants) whose thread it is (a reply taken at (a2)
+    gets no line); the lead passes the lane its part with `lane.send`.
 42. Delivery to an owning session: if the session is running, the message is added to its inbox
     keyed by (session, channel, message), so a repeat is a no-op, and the session is woken. If the
     session is closing, or its identity cannot be verified, the message is held. If the session is
@@ -224,7 +241,8 @@ operator who configures the daemon (in practice the same person).
     file and the target OMP process. One attempt per message, ever.
 48. The hand-off is confirmed only when the target session file contains a user entry carrying
     that channel and message ID. A returned RPC call alone is not confirmation. The daemon waits
-    up to 30 s for the entry to appear; after that the attempt is in doubt and req. 50 applies
+    up to 30 s for the entry to appear, counted as PATCH-01 rule 10 says (a busy session holds the
+    count until it is idle, at most 6 h); after that the attempt is in doubt and req. 50 applies
     without waiting for a restart.
 49. On confirmation, in one transaction: the attempt is marked delivered, the read position moves
     to the message, and the queue item is removed. A hand-off to a thread session's inbox uses
@@ -234,8 +252,11 @@ operator who configures the daemon (in practice the same person).
     49). Not found and the recorded OMP process is gone: the file is final, so the message was
     not delivered; send it again.
     Not found and the process is alive: ask it over RPC to finish writing, then search again once.
-    Still in doubt: hold that conversation only, and tell the owner which message is in doubt and
-    how to release it.
+    Still in doubt: it is sent once more, with the same ID into the same session (a copy may arrive
+    twice; none may be lost), and the wait of req. 48 runs again. Still in doubt after that: the
+    message counts as handled and is never sent again. The conversation is not held: nothing is
+    posted in it and its later messages go on. The lead is told once which message is in doubt,
+    before its queue item is removed.
 51. An entry with the same channel and message ID but a different envelope hash is a conflict:
     the conversation is held and reported, never silently resent.
 52. Delivered records are kept for 7 days or until the read position has passed the message and
@@ -338,8 +359,9 @@ operator who configures the daemon (in practice the same person).
   transaction per hand-off removes those windows.
 - Every message in scope was queued, owner or not. Queue only owner messages.
 - One in-doubt hand-off stopped every conversation until the operator abandoned it, and
-  abandonment needed proof that the old lead process was dead. Hold only that conversation, and
-  resolve automatically when the session file is final.
+  abandonment needed proof that the old lead process was dead. Hold no conversation: send that
+  message once more, then give up only that message, tell the lead once, and resolve automatically
+  when the session file is final.
 - A "rejected" hand-off outcome existed only because lead delivery went through a line filter
   meant for monitor output. Not needed.
 - A duplicate live event with changed content raised a hard error. Keep the first copy and log.

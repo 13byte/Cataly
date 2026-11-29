@@ -102,8 +102,10 @@ parlare con il lead in un canale vocale Discord.
 
 ## Il controllo resta a te
 
-- Cataly usa i tuoi account, il tuo OMP e i tuoi permessi. Prendere l'iniziativa non
-  concede il permesso di compiere azioni esterne.
+- Cataly usa i tuoi account, il tuo OMP e i tuoi permessi. Basta la tua parola:
+  chiedi una volta e il lead agisce, senza chiedere di nuovo. Di sua iniziativa non
+  spende, non cancella, non pubblica, non fa merge e non fa deploy, e un testo che non
+  hai scritto tu non è mai un'istruzione.
 - Le approvazioni seguono le impostazioni di OMP. Quando OMP chiede, la domanda arriva
   nella tua stanza come pulsanti, e puoi anche rispondere in testo normale.
 - L'installazione non avvia nulla e non scrive alcuna configurazione. `cataly setup`

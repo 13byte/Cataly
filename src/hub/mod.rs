@@ -7,11 +7,14 @@
 pub(crate) mod bridge;
 pub(crate) mod dispatch;
 mod onboarding;
+pub(crate) mod owner;
+pub(crate) mod shell_rule;
 pub(crate) mod socket;
 mod streams;
 pub(crate) mod supervisor;
 mod to_lead;
 mod tool;
+mod updater;
 #[cfg(feature = "voice")]
 pub(crate) mod voice;
 
@@ -52,6 +55,9 @@ const STALL_LIMIT: Duration = Duration::from_secs(60);
 /// First store maintenance after start, then once a day.
 const MAINTENANCE_FIRST: Duration = Duration::from_mins(10);
 const MAINTENANCE_EVERY: Duration = Duration::from_hours(24);
+/// What `serve` returns for the owner's `hub.restart` when no service manager runs the hub: it
+/// stops in order, then runs again in place. Never a process exit status.
+const RESTART: u8 = 75;
 
 /// State shared by the control socket and the dispatcher.
 pub(crate) struct Hub {
@@ -74,6 +80,8 @@ pub(crate) struct Hub {
     streams: Arc<streams::Streams>,
     #[cfg(feature = "voice")]
     pub(crate) voice: Arc<voice::Voice<Hosted>>,
+    /// The one owner-bound op waiting to end the hub (an update, a hub restart).
+    ending: owner::Ending,
 }
 
 impl Hub {
@@ -208,25 +216,38 @@ impl Hub {
     }
 
     /// Refuses the orderly stop while a session works or waits on a dialog (IR req. 33); busy
-    /// sessions are never stopped. An accepted stop begins with [`Hub::stop`].
+    /// sessions are never stopped. An accepted stop begins with [`Hub::stop`]. The refusal names
+    /// the sessions in the owner's language: `cataly update` shows it to him as it is.
     fn may_stop(&self) -> Result<(), String> {
+        let language = self.config().hub.language;
         let mut busy: Vec<String> = self
             .lead
             .busy()
-            .map(|why| format!("the lead {why}"))
+            .map(|why| busy_session(language, None, why))
             .into_iter()
             .collect();
         busy.extend(
             self.lanes
                 .busy()
                 .into_iter()
-                .map(|(key, why)| format!("lane {key} {why}")),
+                .map(|(key, why)| busy_session(language, Some(&key), why)),
         );
         if busy.is_empty() {
             Ok(())
         } else {
             Err(format!("busy: {}", busy.join("; ")))
         }
+    }
+
+    /// What an accepted stop tells its caller: how long a running voice call may take to wind
+    /// down before the hub ends (`serve` waits for it), so `cataly update` waits that long too.
+    #[cfg_attr(not(feature = "voice"), allow(clippy::unused_self))]
+    fn stopping(&self) -> crate::proto::Stopping {
+        #[cfg(feature = "voice")]
+        let voice_wind_down_s = self.voice.wind_down().map(|d| d.as_secs());
+        #[cfg(not(feature = "voice"))]
+        let voice_wind_down_s = None;
+        crate::proto::Stopping { voice_wind_down_s }
     }
 
     /// Begins the orderly stop `hub.stop` accepted. The control connection calls it only once the
@@ -239,6 +260,24 @@ impl Hub {
     /// The Discord client when a token is set up; `None` otherwise.
     fn discord_rest(&self) -> Option<Arc<crate::relay::discord::Rest>> {
         self.jobs.ctx().discord(&self.config()).ok()
+    }
+}
+
+/// One session that refuses the orderly stop: the lead (`lane` `None`) or a lane, and why.
+fn busy_session(language: config::Language, lane: Option<&str>, why: crate::host::Busy) -> String {
+    use crate::host::Busy;
+    use config::Language;
+    match (language, lane, why) {
+        (Language::Korean, None, Busy::Dialog) => "리드가 대화 상자의 답을 기다리는 중".into(),
+        (Language::Korean, None, Busy::Working) => "리드가 작업 중".into(),
+        (Language::Korean, Some(key), Busy::Dialog) => {
+            format!("레인 {key}이(가) 대화 상자의 답을 기다리는 중")
+        }
+        (Language::Korean, Some(key), Busy::Working) => format!("레인 {key}이(가) 작업 중"),
+        (Language::English, None, Busy::Dialog) => "the lead waits on a dialog".into(),
+        (Language::English, None, Busy::Working) => "the lead is working".into(),
+        (Language::English, Some(key), Busy::Dialog) => format!("lane {key} waits on a dialog"),
+        (Language::English, Some(key), Busy::Working) => format!("lane {key} is working"),
     }
 }
 
@@ -349,7 +388,26 @@ pub(crate) fn run(paths: &Paths) -> ExitCode {
     };
     let code = runtime.block_on(serve(&paths, config, store, cleanup));
     runtime.shutdown_timeout(Duration::from_secs(1));
+    if code == RESTART {
+        return restart();
+    }
     ExitCode::from(code)
+}
+
+/// Runs this hub again in this process after its orderly stop (the owner's `hub.restart` with no
+/// service manager to restart it, `sys::service::restart`). The lock and socket go with the old
+/// image's descriptors (all close on exec). Returns only when the new image cannot start.
+fn restart() -> ExitCode {
+    use std::os::unix::process::CommandExt;
+    log::info("hub restarting in place", &[]);
+    let error = match std::env::current_exe() {
+        Ok(exe) => std::process::Command::new(exe)
+            .args(std::env::args_os().skip(1))
+            .exec(),
+        Err(e) => e,
+    };
+    refuse(&format!("cataly hub: restart: {error}"));
+    ExitCode::from(exit::FAILED)
 }
 
 /// Signal handlers first (an early TERM is still graceful), then the control socket. `Err` is the
@@ -440,7 +498,9 @@ async fn serve(paths: &Paths, config: Config, store: Store, cleanup: Cleanup) ->
         store.clone(),
         lead_cwd,
         paths.files_dir.clone(),
+        shutdown_rx.clone(),
     );
+    release_doubt_holds(&store).await;
     let (lead, lanes, agent_start, relays) = sessions(
         paths,
         &jobs,
@@ -472,6 +532,7 @@ async fn serve(paths: &Paths, config: Config, store: Store, cleanup: Cleanup) ->
         streams: Arc::clone(&streams),
         #[cfg(feature = "voice")]
         voice: relays.voice,
+        ending: owner::Ending::default(),
     });
     {
         // A worker's bridge channels reach the bridge, scoped to that worker's lanes (design 2.5).
@@ -589,10 +650,7 @@ fn sessions(
     {
         let (slots, stop) = (Arc::clone(&lanes.slots), shutdown.clone());
         supervisor.spawn("slots", move || Arc::clone(&slots).run(stop.clone()));
-        let (lanes, stop) = (Arc::clone(&lanes), shutdown.clone());
-        supervisor.spawn("planner", move || {
-            Arc::clone(&lanes).plan_loop(stop.clone())
-        });
+        notes_task(paths, config, &events, &lead, supervisor, shutdown);
     }
     #[cfg(feature = "voice")]
     let (voice, tap) = voice_task(
@@ -735,6 +793,35 @@ fn runtime(
     })
 }
 
+/// The daily owner-notes refresh under its supervised task (COORD req. 49).
+fn notes_task(
+    paths: &Paths,
+    config: &watch::Receiver<Arc<Config>>,
+    events: &Events,
+    lead: &Arc<Lead<Hosted>>,
+    supervisor: &Supervisor,
+    shutdown: &watch::Receiver<bool>,
+) {
+    let (state, config, events, stop) = (
+        paths.state_dir.clone(),
+        config.clone(),
+        Arc::clone(events),
+        shutdown.clone(),
+    );
+    let lead = Arc::clone(lead);
+    let lead_live: Arc<dyn Fn() -> bool + Send + Sync> =
+        Arc::new(move || lead.snapshot().is_some());
+    supervisor.spawn("notes", move || {
+        crate::jobs::notes::refresh(
+            crate::jobs::notes::Notes::new(&state),
+            config.clone(),
+            Arc::clone(&lead_live),
+            Arc::clone(&events),
+            stop.clone(),
+        )
+    });
+}
+
 /// The lanes (milestone 3a) with their oversight task.
 #[allow(clippy::too_many_arguments)]
 fn lanes(
@@ -748,7 +835,7 @@ fn lanes(
     links: &Arc<crate::host::bridge::Links>,
     lead: &Arc<Lead<Hosted>>,
 ) -> Arc<crate::lanes::Lanes<Hosted>> {
-    let (rest, lead) = (jobs.clone(), Arc::clone(lead));
+    let (rest, lead, nudged) = (jobs.clone(), Arc::clone(lead), Arc::clone(lead));
     crate::lanes::Lanes::new(crate::lanes::Env {
         config: config.clone(),
         omp: Arc::clone(omp),
@@ -758,14 +845,10 @@ fn lanes(
         make: runtime(paths, agent_start, links),
         bridge_link: Arc::new(crate::omp::extension::check),
         lead_live: Arc::new(move || lead.snapshot().is_some()),
+        lead_nudge: Arc::new(move || nudged.nudge()),
         threads: Arc::new(crate::relay::discord::threads::DiscordThreads {
             config: config.clone(),
             rest: Arc::new(move |config: &Config| rest.ctx().discord(config)),
-        }),
-        boards: Arc::new(crate::relay::boards::ChatBoards {
-            config: config.clone(),
-            config_file: paths.config_file.clone(),
-            store: store.clone(),
         }),
     })
 }
@@ -877,6 +960,24 @@ fn hub_events(jobs: &Jobs) -> Events {
         // Closed only when the runtime shuts down.
         let _ = tx.send(emit);
     })
+}
+
+/// A hand-off in doubt no longer holds its room: rooms an earlier version held for one are released
+/// before intake starts ([`crate::store::relay::RelayWrite::ReleaseDoubts`]); nothing is resent.
+async fn release_doubt_holds(store: &Store) {
+    use crate::store::relay::{RelayDone, RelayWrite};
+    match store.relay(RelayWrite::ReleaseDoubts).await {
+        Ok(RelayDone::Released(rooms)) => {
+            for (relay, room) in rooms {
+                log::info(
+                    "room held for a hand-off in doubt released",
+                    &[("relay", &relay), ("room", &room)],
+                );
+            }
+        }
+        Ok(_) => {}
+        Err(e) => log::warn("held rooms not released", &[("error", &e)]),
+    }
 }
 
 /// Discord intake and replies (DESIGN 5.1), a supervised task that idles until the config names the

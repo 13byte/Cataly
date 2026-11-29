@@ -17,8 +17,6 @@ use crate::jobs::event::{Emit, EventKind, Severity, one_line};
 
 const GH_TIMEOUT: Duration = Duration::from_secs(60);
 const GH_CAP: u64 = 8 * 1024 * 1024;
-const PAGE: usize = 100;
-const PAGES_MAX: usize = 30;
 const EXCERPT: usize = 160;
 /// Memory condition of a followed PR (value: start time).
 pub(crate) const FOLLOW: &str = "follow";
@@ -104,29 +102,10 @@ impl Gh<'_, '_> {
         self.json(&super::gh_api(path)).await
     }
 
-    /// Every row of a list endpoint, 100 per page, at most 30 pages (WS req. 46). `key` names the
-    /// array inside an object answer.
+    /// Every row of a list endpoint (WS req. 46); `key` names the array inside an object answer.
     async fn list(&self, path: &str, key: Option<&str>) -> Result<Vec<Value>, String> {
-        let mut rows = Vec::new();
-        for page in 1..=PAGES_MAX {
-            let sep = if path.contains('?') { '&' } else { '?' };
-            let answer = self
-                .api(&format!("{path}{sep}per_page={PAGE}&page={page}"))
-                .await?;
-            let found = match key {
-                Some(k) => answer.get(k).cloned().unwrap_or(Value::Null),
-                None => answer,
-            };
-            let Value::Array(batch) = found else {
-                return Err(format!("{path}: not a list"));
-            };
-            let n = batch.len();
-            rows.extend(batch);
-            if n < PAGE {
-                return Ok(rows);
-            }
-        }
-        Err(format!("{path}: more than {} rows", PAGE * PAGES_MAX))
+        let read = |page: String| async move { self.api(&page).await };
+        Ok(super::gh_list(path, key, None, read).await?.0)
     }
 }
 
@@ -318,12 +297,16 @@ pub(super) async fn follow_one(
     own: &Own,
     pr: &str,
     announce: bool,
+    listed_closed: bool,
 ) -> Result<(), String> {
     let cursor: Option<Cursor> = t
         .memory
         .get(pr, CURSOR)
         .and_then(|v| serde_json::from_str(v).ok());
-    if cursor.as_ref().is_some_and(|c| c.state == "merged") {
+    if cursor
+        .as_ref()
+        .is_some_and(|c| c.state == "merged" || (listed_closed && c.state == "closed"))
+    {
         return Ok(());
     }
     let (repo, number) = pr.split_once('#').ok_or("bad PR reference")?;
@@ -525,10 +508,12 @@ pub(super) async fn follow_all(
     gh: &str,
     own: &Own,
     announce: bool,
+    listed_closed: impl Fn(&str) -> bool,
 ) -> Result<(), String> {
     let login = own_login(t, gh, own).await?;
     for (pr, _) in t.memory.with_condition(FOLLOW) {
-        let Err(reason) = follow_one(t, gh, &login, own, &pr, announce).await else {
+        let closed = listed_closed(&pr);
+        let Err(reason) = follow_one(t, gh, &login, own, &pr, announce, closed).await else {
             t.memory.clear(&pr, FAILURES);
             continue;
         };
@@ -552,7 +537,7 @@ pub(super) async fn follow_all(
 }
 
 pub(super) async fn tick(t: &mut Tick<'_>, p: &Pr) -> Result<(), String> {
-    follow_all(t, &p.gh, &p.own, true).await
+    follow_all(t, &p.gh, &p.own, true, |_| false).await
 }
 
 #[cfg(test)]

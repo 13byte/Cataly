@@ -28,13 +28,12 @@ pub(crate) type Reply<T> = oneshot::Sender<Result<T, StoreError>>;
 
 /// Every mutation the store accepts.
 pub(crate) enum Request {
-    AppendEvents(Vec<NewEvent>, Reply<Vec<EventRecord>>),
     RegisterJob(JobRegistration, Reply<JobRow>),
     PatchJob(String, JobPatch, Reply<Option<JobRow>>),
     RunStarted(RunStart, Reply<i64>),
     RunPid(i64, i64, Reply<()>),
     RunEnded(RunEnd, Reply<()>),
-    Apply(Apply, Reply<()>),
+    Apply(Apply, Reply<Vec<EventRecord>>),
     Delivery {
         event_id: i64,
         destination: String,
@@ -102,7 +101,6 @@ fn run(
 
 fn execute(tx: &Transaction<'_>, req: Request) -> Finisher {
     match req {
-        Request::AppendEvents(events, r) => step(tx, r, |t| append_events(t, events)),
         Request::Host(write, r) => step(tx, r, |t| {
             super::host::write(t, &write, crate::sys::now_ms())
         }),
@@ -129,7 +127,7 @@ fn execute(tx: &Transaction<'_>, req: Request) -> Finisher {
             .map(drop)
         }),
         Request::RunEnded(end, r) => step(tx, r, |t| run_ended(t, &end)),
-        Request::Apply(apply, r) => step(tx, r, |t| apply_state(t, &apply)),
+        Request::Apply(apply, r) => step(tx, r, |t| apply_state(t, apply)),
         Request::Delivery {
             event_id,
             destination,
@@ -188,6 +186,9 @@ fn append_events(
     tx: &Transaction<'_>,
     events: Vec<NewEvent>,
 ) -> rusqlite::Result<Vec<EventRecord>> {
+    if events.is_empty() {
+        return Ok(Vec::new());
+    }
     let mut insert = tx.prepare_cached(
         "INSERT INTO events (at_ms, job, subject, kind, severity, text, body, body_path, urgent, dry, fields) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
@@ -347,7 +348,7 @@ fn write_memory(tx: &Transaction<'_>, writes: &[MemoryWrite]) -> rusqlite::Resul
     Ok(())
 }
 
-fn apply_state(tx: &Transaction<'_>, a: &Apply) -> rusqlite::Result<()> {
+fn apply_state(tx: &Transaction<'_>, a: Apply) -> rusqlite::Result<Vec<EventRecord>> {
     write_memory(tx, &a.memory)?;
     if let Some(run) = a.run {
         tx.execute(
@@ -358,7 +359,13 @@ fn apply_state(tx: &Transaction<'_>, a: &Apply) -> rusqlite::Result<()> {
     for run in &a.outputs_dropped {
         tx.execute("UPDATE job_runs SET kept = 0 WHERE id = ?1", [run])?;
     }
-    Ok(())
+    if let Some((name, next)) = a.next_due {
+        tx.execute(
+            "UPDATE jobs SET next_due_ms = ?2 WHERE name = ?1",
+            params![name, next],
+        )?;
+    }
+    append_events(tx, a.events)
 }
 
 fn recover(tx: &Transaction<'_>, now: i64) -> rusqlite::Result<Recovery> {
@@ -398,13 +405,29 @@ fn recover(tx: &Transaction<'_>, now: i64) -> rusqlite::Result<Recovery> {
 fn maintain(tx: &Transaction<'_>, now: i64) -> rusqlite::Result<Vec<String>> {
     super::host::maintain(tx, now)?;
     super::relay::maintain(tx, now)?;
+    // An event's file (a stream's long line, a run's large output) goes with the event, unless a
+    // kept run still names it; that run's own pruning removes it.
+    let pruned =
+        "FROM events WHERE at_ms < ?1 AND id <= (SELECT COALESCE(MAX(id), 0) FROM events) - ?2";
+    let mut files = Vec::new();
+    {
+        let mut stmt = tx.prepare(&format!(
+            "SELECT body_path {pruned} AND body_path IS NOT NULL AND NOT EXISTS \
+             (SELECT 1 FROM job_runs WHERE stdout_path = body_path OR stderr_path = body_path)"
+        ))?;
+        let rows = stmt.query_map(params![now - EVENT_KEEP_MS, EVENT_KEEP_MIN], |r| {
+            r.get::<_, String>(0)
+        })?;
+        for row in rows {
+            files.push(row?);
+        }
+    }
     tx.execute(
-        "DELETE FROM events WHERE at_ms < ?1 AND id <= (SELECT COALESCE(MAX(id), 0) FROM events) - ?2",
+        &format!("DELETE {pruned}"),
         params![now - EVENT_KEEP_MS, EVENT_KEEP_MIN],
     )?;
     let old = "FROM job_runs AS r WHERE r.state IN ('applied', 'broken') AND r.started_ms < ?1 \
                AND r.id < (SELECT MAX(id) FROM job_runs WHERE job = r.job)";
-    let mut files = Vec::new();
     {
         let mut stmt = tx.prepare(&format!("SELECT stdout_path, stderr_path, kept {old}"))?;
         let rows = stmt.query_map([now - RUN_KEEP_MS], |r| {

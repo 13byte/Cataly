@@ -92,7 +92,12 @@ pub(super) async fn tick(t: &mut Tick<'_>, g: &Github) -> Result<(), String> {
     }
     discover(t, &listed);
     notify(t, g, &notices);
-    pr::follow_all(t, &g.gh, &g.own, false).await
+    // Only this tick's list can save the closed PR's individual read. Open entries, first
+    // reads and followed PRs outside the list still go through the full follower.
+    pr::follow_all(t, &g.gh, &g.own, false, |key| {
+        listed.iter().any(|p| p.key == key && p.state == "closed")
+    })
+    .await
 }
 
 fn discover(t: &mut Tick<'_>, listed: &[Listed]) {

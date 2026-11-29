@@ -685,3 +685,117 @@ worker is a second Cataly home on the same machine behind `tests/support/fake-ss
 
 Steps: `worker add`, `worker init`, `worker add --host-key`, `cataly hub`, sleep 10,
 `grep VmRSS /proc/$P/status`, `worker doctor box`, sleep 10, `grep VmRSS` again.
+
+# Confirm by event, plan R3 (2026-11-29, Linux x64, release build, stock OMP 19.2.1, loopback fake model)
+
+`confirm_latency` (`cataly stats`): prompt line written to its entry found in the session file. Before:
+`q/e2e` 0259fbaf (the in-doubt resend committed between it and this change leaves the confirmation of a
+delivered batch as it was); after: this change. Both hub binaries built with `cargo test --release --test
+contract_session --no-run`, then run alternately (before, after, before, ...) with the same test binary,
+swapping only `target/release/cataly`, on a host loaded by other agents' builds (load average about 8 on
+16 cores).
+
+| Scenario | Before p50 / p90 | After p50 / p90 |
+| --- | --- | --- |
+| `lead_end_to_end_and_resume`, 40 wakes, turns of a few ms (5 runs each) | 20-21 ms / 36-53 ms | 21-22 ms / 37-63 ms |
+| Same, 10 wakes whose turns last about 4 s (fake model `SLOW`; a measurement-only copy of the case, not kept; 3 runs each) | 3532-3534 ms / 3542-3585 ms | 124-133 ms / 131-143 ms |
+
+With short turns the entry is found when the turn ends, a few ms after it is written, before and after.
+With a 4 s turn it was found only at that turn's end; now the check 100 or 300 ms after OMP's user
+message event finds it. In every run one of the ten long-turn wakes was still confirmed at its turn end
+(max 3.6 s before and after) [inference: the first message of the fresh session, whose file OMP writes
+only with the turn's answer]. Earlier same-day runs, not alternated: before p50 25-26 ms / p90 39-64 ms
+and 3544-3633 ms / 3607-3697 ms; after 24-26 ms / 58-80 ms and 128-139 ms / 174-761 ms.
+
+```sh
+cargo test --release --locked --test contract_session --no-run   # at each commit; keep target/release/cataly
+CATALY_CONTRACT_OMP=1 <contract_session binary> lead_end_to_end_and_resume --exact --nocapture
+```
+
+# Release profile: fat LTO (0.2.9, 2026-11-29, Linux x64, 16 cores, toolchain 1.100.0)
+
+`lto = "thin"` (parent `0259fbaf`) against `lto = "fat"`, the rest of the release profile unchanged
+(`codegen-units = 1`, `strip = "symbols"`, `panic = "unwind"`). Sizes: `wc -c` of the stripped
+`cargo build --locked --release [--features voice]`. Idle memory: the part A method (ten cron
+jobs, `VmRSS` 10 s after `status` first answers), seven starts each, median (range).
+
+| Measure | thin | fat | Change |
+| --- | ---: | ---: | ---: |
+| Binary, default | 17,734,520 | 17,320,440 | -414,080 (-2.3 %) |
+| Binary, voice | 27,695,992 | 26,337,400 | -1,358,592 (-4.9 %) |
+| Hub idle RSS, default (kB) | 17,168 (16,028-17,796) | 16,660 (15,440-17,568) | within the run-to-run spread |
+| Hub idle RSS, voice (kB) | 18,324 (18,180-19,092) | 18,384 (17,820-18,928) | within the run-to-run spread |
+| Rebuild after touching `src/main.rs`, default | 84 s | 326 s | +242 s |
+| Rebuild after touching `src/main.rs`, voice | 107 s | 333 s | +226 s |
+| `release.yml` build step, one voice build from scratch (host GNU target) | 341 s | 469 s | +128 s |
+
+The two-build step of `release.yml` (two fresh `git archive` folders, the same `RUSTFLAGS` path
+remapping, `SOURCE_DATE_EPOCH`, `CATALY_COMMIT`, `--features voice`, `incremental=false`), run here
+for `x86_64-unknown-linux-gnu` (the musl target is not installed on this machine), gave identical
+binaries with fat LTO (SHA-256 `d1e039a7…6d817`, both builds).
+
+## regex without `perf` (same machine and profile, fat LTO)
+
+| Binary (bytes) | `std`, `perf` | `std` | Change | `std`, `perf-dfa` (not taken) |
+| --- | ---: | ---: | ---: | ---: |
+| default | 17,320,440 | 16,829,176 | -491,264 | 16,932,344 (-388,096) |
+| voice | 26,337,400 | 25,842,552 | -494,848 | 25,941,624 (-395,776) |
+
+Matching speed, a stand-alone benchmark with the locked regex 1.13.2, the same features and a fat
+LTO release profile: 20,000 log lines of about 100 bytes (one in 50 an error line), `is_match`
+per line as a stream filter does, best of seven; and the secret pairs pattern of
+`sys::secrets::mask_all` over the same 1.8 MB joined.
+
+| Work | `perf` | no `perf` | `perf-dfa` only |
+| --- | ---: | ---: | ---: |
+| Filter `.` | 22 ns/line | 75 ns/line | 21 ns/line |
+| Filter `ERROR\|panic` | 17 ns/line | 2.1 µs/line | 164 ns/line |
+| Filter `(?i-u)error\|fail` | 21 ns/line | 3.8 µs/line | 159 ns/line |
+| Filter `worker\[[0-9]+\] (WARN\|ERROR)` | 37 ns/line | 2.7 µs/line | 158 ns/line |
+| Shell deny `git push --force.*` | 15 ns/line | 2.3 µs/line | 160 ns/line |
+| Secret pairs, `replace_all` over 1.8 MB | 1.5 ms | 87 ms | 3.8 ms |
+| Secret pairs, compile x100 | 23.6 ms | 15.6 ms | 28.3 ms |
+
+Without `perf` a filter costs at most about 4 µs a line: a stream job printing 1,000 lines a second
+costs about 0.4 % of one core, and masking a 2,000-character Discord message about 0.1 ms.
+
+### Correction: the shipped features (`std`, `unicode-perl`, `unicode-case`)
+
+The "no `perf`" figures above were measured with `std` alone. The release ships `std`,
+`unicode-perl` and `unicode-case` (`Cargo.toml`), which `\b`, `\w` and case-insensitive patterns in
+owner filters need. Re-measured at `prog/docs` `5ec825f4` on the same machine (rustc 1.100.0, fat
+LTO, `strip = "symbols"`), with the same benchmark and both feature sets built and run back to back
+in one session (load average 3-5 from other builds, so single figures vary by about ±10 %):
+
+| Binary (bytes) | shipped features | `std` alone (above) | Change |
+| --- | ---: | ---: | ---: |
+| default | 16,835,704 | 16,829,176 | +6,528 |
+| voice | 25,851,768 | 25,842,552 | +9,216 |
+
+| Work | shipped features | `std` alone, same session |
+| --- | ---: | ---: |
+| Filter `.` | 75 ns/line | 91 ns/line |
+| Filter `ERROR\|panic` | 2.3 µs/line | 2.5 µs/line |
+| Filter `(?i-u)error\|fail` | 4.0 µs/line | 4.2 µs/line |
+| Filter `worker\[[0-9]+\] (WARN\|ERROR)` | 3.0 µs/line | 3.1 µs/line |
+| Filter `git push --force.*` (no match) | 2.5 µs/line | 2.5 µs/line |
+| Secret pairs, `replace_all` over 1.8 MB | 108 ms | 109 ms |
+| Secret pairs, compile x100 | 19.0 ms | 18.1 ms |
+
+The two Unicode tables add about 6-9 KB and change matching speed by no more than the noise. The
+conclusion holds: a filter costs at most about 4 µs a line (0.4 % of one core at 1,000 lines a
+second), and masking a 2,000-character Discord message about 0.1 ms.
+
+# Ops panel edits per hour (R2, 0.2.9, 2026-11-29)
+
+The 0.2.7 hub edited its panel about 44 times an hour (about 2,567 edits, final plan §1); the
+plan puts this on moving numbers. Harness: `moving_numbers_edit_the_panel_once_a_quarter_hour`
+in `src/jobs/ops/tests.rs`, one panel pass every 30 s for an hour against the recording Discord
+stand-in; every pass moves the load (5 % steps), free memory and disk, a usage share and its reset
+time, and the lanes running count changes once, at minute 20. Board versions are the panel's
+board record version after the hour (the create stores two: pending, then posted).
+
+| Run | Board versions in the hour | Panel edits | Edit minutes |
+| --- | ---: | ---: | --- |
+| Parent `36e5a2e7` (edit on any change, once a minute) | 61 | 59 | every minute from 1 to 59 |
+| Gist check (numbers alone wait 15 min) | 6 | 4 | 15, 20 (the count), 35, 50 |

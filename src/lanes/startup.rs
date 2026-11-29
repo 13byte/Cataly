@@ -56,22 +56,8 @@ impl<R: Runtime> Lanes<R> {
             max_cost: rec.ceilings.cost,
             look_only: rec.look_only,
             worker: rec.worker.clone(),
+            quota_blocked: None,
         })
-    }
-
-    /// The kickoff with the learned rules; the lead hears which eligible rules were left out
-    /// (EVR req. 47).
-    async fn kickoff_text(&self, rec: &Record) -> String {
-        let (rules, left) = self.rules_for(rec).await;
-        if !left.is_empty() {
-            self.alert(
-                &rec.key,
-                "learned rules left out",
-                &format!("over the limit at launch: {}", left.join(", ")),
-                false,
-            );
-        }
-        record::kickoff(rec, &rules, &[])
     }
 
     /// The start sequence after the record exists (LANE req. 15-16; HOST-19). Returns the outcome
@@ -197,10 +183,10 @@ impl<R: Runtime> Lanes<R> {
         // lane's goal comes before the kickoff; over rpc (headless) a goal set while idle starts a
         // turn of its own, so it follows the kickoff, whose turn is then running.
         let goal_first = rec.runtime == crate::config::session::RuntimeKind::Tern;
-        if goal_first && let Err(why) = Self::set_goal(rec, session).await {
+        if goal_first && let Err(why) = self.set_goal(rec, session).await {
             return self.unconfirmed(rec, rev, &why).await;
         }
-        let kickoff = self.kickoff_text(rec).await;
+        let kickoff = record::kickoff(rec, &[]);
         let delivered = self
             .deliver_wait(
                 &rec.key,
@@ -224,7 +210,7 @@ impl<R: Runtime> Lanes<R> {
                 .await;
         }
         self.start_latency.record(began.elapsed());
-        if !goal_first && let Err(why) = Self::set_goal(rec, session).await {
+        if !goal_first && let Err(why) = self.set_goal(rec, session).await {
             return self.unconfirmed(rec, rev, &why).await;
         }
         rec.state = State::Running;

@@ -14,7 +14,6 @@ pub(crate) enum Role {
     Lead,
     Lane,
     Subagent,
-    Reviewer,
     LookOnly,
 }
 
@@ -173,7 +172,7 @@ pub(crate) fn env(root: &Map<String, Value>) -> Vec<(&'static str, String)> {
 pub(crate) fn selection(role: Role) -> Option<String> {
     match role {
         Role::Lead | Role::Lane | Role::Subagent => None,
-        Role::Reviewer | Role::LookOnly => {
+        Role::LookOnly => {
             let mut names = String::new();
             for tool in STOCK
                 .iter()

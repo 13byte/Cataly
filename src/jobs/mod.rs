@@ -253,11 +253,11 @@ impl Ctx {
     }
 }
 
-/// Runs one occurrence of a job: its command, or one tick of its owner kind.
+/// Runs a scheduled occurrence, or a manual dry tick when `scheduled_ms` is `None`.
 pub(crate) async fn perform(
     ctx: &Ctx,
     job: &Arc<Job>,
-    scheduled_ms: i64,
+    scheduled_ms: Option<i64>,
     dry: bool,
     consume: bool,
 ) -> Result<Vec<EventRecord>, JobsError> {
@@ -271,7 +271,7 @@ pub(crate) async fn perform(
             };
             run::execute(ctx, request).await
         }
-        Work::Owner(kind) => owner::tick(ctx, job, kind, dry).await,
+        Work::Owner(kind) => owner::tick(ctx, job, kind, dry, scheduled_ms).await,
     }
 }
 
@@ -401,7 +401,7 @@ impl Jobs {
         if !self.ctx.claim(name) {
             return Err(JobsError::Busy(name.into()));
         }
-        let result = perform(&self.ctx, &job, now_ms(), true, false).await;
+        let result = perform(&self.ctx, &job, None, true, false).await;
         self.ctx.release(name);
         result
     }
@@ -556,16 +556,9 @@ impl Jobs {
         Ok(())
     }
 
-    /// Appends one hub event: routed nowhere but the store and the event log, except one for the
-    /// owner ([`Emit::for_owner`]), which also goes to his home room.
+    /// Appends one hub event ([`event::hub_post`]).
     pub(crate) async fn hub_event(&self, emit: Emit) -> Result<(), JobsError> {
-        let event = if emit.owner {
-            let config = self.ctx.config();
-            let template = emit.kind.default_wording();
-            event::owner_post(emit, &template, None, &config, now_ms())
-        } else {
-            event::build("hub", emit, &[], false, &[], now_ms())
-        };
+        let event = event::hub_post(emit, &self.ctx.config(), now_ms());
         self.ctx.stream.append(vec![event]).await?;
         Ok(())
     }
@@ -725,6 +718,12 @@ pub(crate) mod tests {
         let (store, _writer, dir) = open_temp(tag);
         let (ctx, stop) = ctx_in(store, &dir, config_text);
         (ctx, stop, dir)
+    }
+
+    pub(crate) fn jobs_of(ctx: &Arc<Ctx>) -> Jobs {
+        Jobs {
+            ctx: Arc::clone(ctx),
+        }
     }
 
     pub(crate) fn ctx_in(
