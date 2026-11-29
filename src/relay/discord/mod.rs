@@ -327,7 +327,7 @@ impl Rest {
             method,
             path,
             headers,
-            json: bytes,
+            json: bytes.map(Into::into),
             kind,
         };
         let policy = if files { Policy::UPLOAD } else { Policy::RELAY };

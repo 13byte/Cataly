@@ -410,6 +410,10 @@ Measured on Linux x64 (16 cores); figures and commands in `docs/measurements.md`
   700 ms after OMP announces the message, and a second message no longer waits behind the first.
 - The database gives back WAL disk space after a checkpoint, keeping at most 1 MiB: retained WAL
   5.8 MB → 1.0 MB. Commit durability (`synchronous=FULL`) is unchanged.
+- Fewer copies on the busy paths: OMP replies are handed over instead of copied (a 100 KB reply
+  183 µs → 0.5 µs, 3,005 → 0 allocations), a Discord, Telegram or Slack request is no longer
+  copied for each retry, a reply's body and headers are kept as received, and an event reaches
+  the lead router and `cataly events --follow` without a copy for each of them.
 - Voice stays on but no longer wakes its audio loop every 20 ms while waiting for a call: idle
   context switches 109 → 52 a second. Call audio and the end-of-call summary keep their timing.
 - GitHub checks: 7 → 1 `gh` calls per tick with six closed PRs.
