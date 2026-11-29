@@ -405,14 +405,15 @@ export class Bridge {
 			const name = String(def.name);
 			if (this.registered.has(name)) continue;
 			this.registered.add(name);
-			// The hub sets each tool's answer deadline (a lane report reads evidence files).
-			const ms = Number(def.timeout_ms) || TOOL_MS;
+			// The hub sets each tool's answer deadline (a lane report reads evidence files), and longer ones per op (an answer
+			// waits for its post).
+			const ms = Number(def.timeout_ms) || TOOL_MS, ops = (def.op_timeout_ms ?? {}) as Json;
 			const parameters = (def.parameters ?? { type: "object" }) as ToolDefinition["parameters"];
 			const [label, description] = [String(def.label ?? name), String(def.description ?? "")];
 			// The hub checks every operation, so OMP need not ask (extension API `approval`; a user deny still wins). An
 			// `essential` tool stays a direct call, never a bash command, where the outer bash approval would ask.
 			const approval = { tier: "write", policy: "allow" } as const;
-			const execute: ToolDefinition["execute"] = (callId, params, _s, _u, ctx) => this.tool(name, ms, callId, params as Json, ctx);
+			const execute: ToolDefinition["execute"] = (callId, params, _s, _u, ctx) => this.tool(name, Number(ops[String((params as Json)?.op)]) || ms, callId, params as Json, ctx);
 			pi.registerTool({ name, label, description, parameters, approval, loadMode: "essential", execute });
 		}
 		this.toolsActive = this.toolsActive.then(() => safe(() => pi.setActiveTools?.([...(pi.getActiveTools?.() ?? []).filter((n: string) => n !== "cataly_lead" && n !== "cataly_lane"), ...names]))).catch(() => undefined);
