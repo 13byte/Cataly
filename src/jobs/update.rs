@@ -1,7 +1,8 @@
 //! The release notice (IR-21, IR-22; req. 36-39; owner decision 12): once a day the hub reads
 //! GitHub's latest stable release and tells the owner, once per version, when it is newer than this
-//! binary. It never downloads, installs or restarts anything; `cataly update` does that when the
-//! owner runs it. A version the owner rolled back from is never announced again. With the check off
+//! binary. It never downloads, installs or restarts anything by itself; `cataly update` does that
+//! when the owner runs it or asks the lead, whose `update.install` starts it (`hub::updater`). A
+//! version the owner rolled back from is never announced again. With the check off
 //! no request is made. The notice, and the message after the hub first runs an updated or rolled
 //! back version, go to `[update] destinations`, else to the owner's home room through the normal
 //! outgoing path; they are never work for the lead.
@@ -63,6 +64,10 @@ pub(crate) async fn run(
     mut stop: watch::Receiver<bool>,
 ) -> Result<(), String> {
     let started = Instant::now();
+    // Keep the old log open: a new owner request replaces it atomically and reports its own
+    // outcome. The old updater may still append its final result after this hub starts.
+    let mut outcome_log =
+        std::fs::File::open(jobs.ctx().event_log.with_file_name("update.log")).ok();
     let mut memory = load(&jobs).await?;
     let mut watched = BTreeSet::new();
     let mut pending = None;
@@ -101,6 +106,7 @@ pub(crate) async fn run(
     }
     let silenced_file = layout.map(|l| l.silenced());
     loop {
+        post_outcome(&jobs, &mut outcome_log).await?;
         let config = Arc::clone(&jobs.ctx().config.borrow());
         let mut memory = load(&jobs).await?;
         let last = memory
@@ -150,6 +156,58 @@ pub(crate) async fn run(
         }
         save(&jobs, memory).await?;
     }
+}
+
+/// Send the old updater's failure through the existing post-update route and notice memory.
+async fn post_outcome(jobs: &Jobs, log: &mut Option<std::fs::File>) -> Result<(), String> {
+    let Some((message, result)) = log.as_mut().and_then(stopped_outcome) else {
+        return Ok(());
+    };
+    let mut memory = load(jobs).await?;
+    if memory.transition(HUB, "outcome", &format!("{message}\n{result}")) {
+        let config = Arc::clone(&jobs.ctx().config.borrow());
+        let kind = EventKind::OwnerOp;
+        let emit = Emit::new(kind, Severity::Warning, false, "hub")
+            .with("op", "update.install")
+            .with("message", message)
+            .with("result", result);
+        jobs.ctx()
+            .stream
+            .append(vec![post(emit, &kind.default_wording(), &config)])
+            .await
+            .map_err(|e| e.to_string())?;
+        save(jobs, memory).await?;
+    }
+    *log = None;
+    Ok(())
+}
+
+/// A switch-back or attention outcome from the previous hub's owner-requested update. Read only
+/// the header and a bounded tail, never a package manager's entire download log. These are the
+/// existing CLI outcome prefixes (`cli::install::Say`), in either language; a partial last line
+/// is not an outcome yet. The normal release-task tick also catches a result appended after start.
+fn stopped_outcome(file: &mut std::fs::File) -> Option<(String, String)> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    file.seek(SeekFrom::Start(0)).ok()?;
+    let mut head = [0; 1024];
+    let count = file.read(&mut head).ok()?;
+    let head = String::from_utf8_lossy(head.get(..count)?);
+    let (message, _) = head
+        .strip_prefix("update started on the owner's message ")?
+        .split_once(": ")?;
+    let len = file.metadata().ok()?.len();
+    file.seek(SeekFrom::Start(len.saturating_sub(64 * 1024)))
+        .ok()?;
+    let mut tail = Vec::new();
+    file.take(64 * 1024).read_to_end(&mut tail).ok()?;
+    let tail = String::from_utf8_lossy(&tail);
+    let (_, result) = tail.strip_suffix('\n')?.rsplit_once("\ncataly: ")?;
+    let (outcome, _) = result.split_once(": ")?;
+    matches!(
+        outcome,
+        "switched back" | "needs attention" | "되돌림" | "확인 필요"
+    )
+    .then(|| (message.to_string(), result.to_string()))
 }
 
 async fn load(jobs: &Jobs) -> Result<Memory, String> {
@@ -571,7 +629,7 @@ mod tests {
         assert_eq!(
             event.text,
             format!(
-                "새로운 버전이 나왔습니다, 주인님! 콘솔 창에 `cataly update` 명령어를 입력해주세요.\n\
+                "새로운 버전이 나왔습니다, 주인님! \"업데이트해\"라고 말씀해 주시면 바로 설치하겠습니다.\n\
                  {} -> 99.0.0 https://github.com/{}/releases/tag/v99.0.0",
                 release::VERSION,
                 release::REPOSITORY
@@ -602,9 +660,9 @@ mod tests {
         let config = config::parse("[hub]\nlanguage = \"en\"\n").unwrap();
         let event = notice(&mut memory, &release("v99.2.0"), None, &config).unwrap();
         assert!(
-            event
-                .text
-                .starts_with("A new version is out, Master. Run `cataly update` in a terminal.\n")
+            event.text.starts_with(
+                "A new version is out, Master. Say \"update\" and I will install it.\n"
+            )
         );
         for bad in [
             "[update]\ntemplate = \"{version}\"\n",
@@ -792,6 +850,80 @@ mod tests {
         assert!(accepted.is_err(), "a request was made");
         stop_tx.send(true).unwrap();
         task.await.unwrap().unwrap();
+    }
+
+    /// An update can finish only after its replacement hub answers. Even without a version
+    /// change or release checks, that hub tells the owner the failure once, across restarts.
+    #[tokio::test(start_paused = true)]
+    async fn a_stopped_hubs_update_failure_is_posted_once_on_the_next_run() {
+        use std::io::Write as _;
+        for (outcome, late) in [
+            ("switched back", false),
+            ("needs attention", false),
+            ("되돌림", true),
+            ("확인 필요", true),
+        ] {
+            let (ctx, _stop, _dir) = crate::jobs::tests::ctx_with(
+                &format!(
+                    "{DISCORD}[destinations.phone]\nkind = \"command\"\nargv = [\"true\"]\n\
+                         [update]\ncheck = false\ndestinations = [\"phone\"]\n"
+                ),
+                "update-outcome",
+            );
+            let log = ctx.event_log.with_file_name("update.log");
+            let message = "discord:600000000000000001/800000000000000004";
+            let header =
+                format!("update started on the owner's message {message}: update cataly\n");
+            let ending =
+                format!("cataly: {outcome}: the replacement did not start; check the service\n");
+            std::fs::write(&log, format!("{header}{}\n", "진행".repeat(20_000))).unwrap();
+            let mut writer = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+            let mut appended = !late;
+            if appended {
+                writer.write_all(ending.as_bytes()).unwrap();
+            }
+            for _ in 0..2 {
+                let (tx, rx) = watch::channel(false);
+                let task = tokio::spawn(run(
+                    Jobs {
+                        ctx: Arc::clone(&ctx),
+                    },
+                    None,
+                    Arc::new(|| Some(Resumed::default())),
+                    rx,
+                ));
+                for _ in 0..100 {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    let rows = ctx.store.read(|r| r.memory(JOB, false)).await.unwrap();
+                    if !appended && rows.iter().any(|m| m.1 == "version") {
+                        // As restart_switch does: the old updater finishes after the new hub
+                        // has started. A once-at-start log read would miss this ending.
+                        writer.write_all(ending.as_bytes()).unwrap();
+                        appended = true;
+                    }
+                    if rows.iter().any(|m| m.1 == "outcome") {
+                        break;
+                    }
+                }
+                tx.send(true).unwrap();
+                task.await.unwrap().unwrap();
+            }
+            let events = ctx.store.read(|r| r.events_after(0, 100)).await.unwrap();
+            let failures: Vec<_> = events.iter().filter(|e| e.kind == "owner.op").collect();
+            assert_eq!(failures.len(), 1, "{outcome}: {events:?}");
+            let event = failures[0];
+            assert!(event.text.contains(message), "{}", event.text);
+            assert!(
+                event
+                    .text
+                    .contains(&format!("{outcome}: the replacement did not start")),
+                "{}",
+                event.text
+            );
+            let id = event.id;
+            let deliveries = ctx.store.read(move |r| r.deliveries(id)).await.unwrap();
+            assert_eq!(deliveries, [("phone".into(), "waiting".into(), None)]);
+        }
     }
 
     /// After an update the lead is still recovering at the one-minute mark: the first message

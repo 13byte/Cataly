@@ -3,6 +3,7 @@
 # starts a model session.
 #   omp --version            -> "omp/<omp-data/version>" (19.1.1 when the file is absent)
 #   omp usage --json         -> omp-data/usage.json; exit 1 when absent (usage unavailable)
+#   omp usage reset [target]  -> the line appended to omp-data/resets; "spent <target>" or a list
 #   omp session lease --json -> omp-data/lease.json, else {"held":[],"unknown":[]}
 #   omp config get modelRoles --json -> omp-data/model-roles.json; exit 1 when absent
 #   rpc mode (--mode rpc-ui) -> exit 3 (no rpc-ui in this fake) unless omp-data/rpc exists; then a
@@ -410,7 +411,10 @@ config)
     fi
     ;;
 usage)
-    if [ -f "$dir/usage.json" ]; then
+    if [ "$2" = reset ]; then
+        echo "$*" >> "$dir/resets"
+        if [ -n "$3" ]; then echo "spent $3"; else echo "fake/1 (1 saved)"; fi
+    elif [ -f "$dir/usage.json" ]; then
         cat "$dir/usage.json"
     else
         echo 'fake omp: usage unavailable' >&2

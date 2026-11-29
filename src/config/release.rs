@@ -7,10 +7,10 @@ use crate::jobs::event::{EventKind, Template};
 use crate::relay::http::Base;
 
 /// The default notice in Korean; `{current}`, `{latest}` and `{url}` are filled in.
-const KOREAN: &str = "새로운 버전이 나왔습니다, 주인님! 콘솔 창에 `cataly update` 명령어를 입력해주세요.\n\
+const KOREAN: &str = "새로운 버전이 나왔습니다, 주인님! \"업데이트해\"라고 말씀해 주시면 바로 설치하겠습니다.\n\
                       {current} -> {latest} {url}";
 /// The default notice in English.
-const ENGLISH: &str = "A new version is out, Master. Run `cataly update` in a terminal.\n\
+const ENGLISH: &str = "A new version is out, Master. Say \"update\" and I will install it.\n\
                        {current} -> {latest} {url}";
 /// After the hub first runs a newer version, in Korean and English; `{previous}`, `{latest}` and
 /// `{sessions}` (the sessions resumed, a sentence or nothing).

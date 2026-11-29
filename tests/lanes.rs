@@ -1494,17 +1494,55 @@ fn lead_tool(bridge: &mut Bridge, session: &Value, call: &str, input: Value) -> 
     )
 }
 
-/// COORD req. 47: the lead creates the owner notes only with the owner's message, once; a save
-/// before that is refused and one after it passes the check.
+/// The messages a test cites for an owner-bound lead op (plan §7): the owner's own words, a
+/// stranger's message, the owner's forward of it, and the stranger's message his reply quotes
+/// (`[data]` to the lead). Each is `discord:<room>/<message>`.
+struct Cited {
+    own: String,
+    stranger: String,
+    forward: String,
+    quoted: String,
+}
+
+/// Says them in the owner's room, `base` and up as IDs, and waits until the lead has read the
+/// owner's three. Discord passes a bare forward by, so this one carries a file: it reaches the lead
+/// with no words of the owner's own.
+fn owner_says(fake: &FakeDiscord, hub: &TestHub, base: u64, text: &str) -> Cited {
+    let lead_file = hub.json(&["lead", "status", "--json"])["session"]["session_file"].clone();
+    let stranger = "400000000000000077";
+    let first = base.to_string();
+    fake.say(FakeDiscord::message(CH, base, stranger, text));
+    let mut forward = FakeDiscord::message(CH, base + 1, OWNER, "");
+    forward["message_reference"] = json!({ "type": 1, "message_id": first, "channel_id": CH });
+    forward["message_snapshots"] = json!([{ "message": { "content": text } }]);
+    forward["attachments"] =
+        json!([{ "filename": "a.txt", "url": "https://cdn.example/a.txt", "size": 1 }]);
+    fake.say(forward);
+    let mut reply = FakeDiscord::message(CH, base + 2, OWNER, "noted");
+    reply["message_reference"] = json!({ "message_id": first, "channel_id": CH });
+    reply["referenced_message"] = FakeDiscord::message(CH, base, stranger, text);
+    fake.say(reply);
+    fake.say(FakeDiscord::message(CH, base + 3, OWNER, text));
+    hub.until(WAIT, || {
+        (1..=3)
+            .all(|n| holds(&lead_file, &format!("[discord {CH}/{}]", base + n)))
+            .then_some(())
+    });
+    let cite = |id: u64| format!("discord:{CH}/{id}");
+    Cited {
+        own: cite(base + 3),
+        stranger: cite(base),
+        forward: cite(base + 1),
+        quoted: format!("[discord {CH}/{base}]"),
+    }
+}
+
+/// COORD req. 47, plan §7: the lead creates the owner notes only on the owner's own message, once;
+/// a stranger's message, a forward, a quoted message and an invented citation create nothing. A
+/// save before that is refused and one after it passes the check.
 #[test]
 fn lead_creates_owner_notes_on_the_owners_request() {
-    let (mut hub, work) = lane_hub("");
-    let text = std::fs::read_to_string(hub.config_path()).unwrap();
-    hub.write_config(&format!(
-        "{text}[lead]\nmodel = \"fake/primary\"\ncwd = \"{}\"\n",
-        work.display()
-    ));
-    start(&mut hub);
+    let (fake, mut hub, _work) = question_hub();
     let (mut b, meta) = lead_bridge(&hub);
     let s = meta["session"].clone();
     let save = json!({ "op": "profile.save", "text": "# Owner notes\n" });
@@ -1512,15 +1550,17 @@ fn lead_creates_owner_notes_on_the_owners_request() {
     assert!(err && why.contains("profile.create"), "{why}");
     let (why, err) = lead_tool(&mut b, &s, "p2", json!({ "op": "profile.create" }));
     assert!(err && why.contains("message"), "{why}");
-    assert!(!hub.state().join("profile.md").exists());
+    let said = owner_says(&fake, &hub, 800_000_000_000_000_301, "keep owner notes");
     for (n, message) in [
         json!(null),
         json!(42),
         json!(" "),
         json!("first\nsecond"),
         json!("x".repeat(401)),
-        json!("someone@example.org"),
-        json!(format!("ghp_{}", "a1".repeat(18))),
+        json!("discord:1/2"),
+        json!(said.stranger),
+        json!(said.forward),
+        json!(said.quoted),
     ]
     .into_iter()
     .enumerate()
@@ -1534,15 +1574,19 @@ fn lead_creates_owner_notes_on_the_owners_request() {
         assert!(err, "invalid citation {n} was accepted: {why}");
         assert!(!hub.state().join("profile.md").exists());
     }
-    let create = json!({ "op": "profile.create", "message": "discord:1/2" });
-    let (why, err) = lead_tool(&mut b, &s, "p3", create.clone());
-    assert!(!err, "{why}");
+    let create = json!({ "op": "profile.create", "message": said.own });
+    let mut n = 0;
+    hub.until(WAIT, || {
+        n += 1;
+        let (why, err) = lead_tool(&mut b, &s, &format!("p3-{n}"), create.clone());
+        (!err).then_some(why)
+    });
     let (why, err) = lead_tool(&mut b, &s, "p4", create);
     assert!(err && why.contains("already exist"), "{why}");
     let (shown, err) = lead_tool(&mut b, &s, "p5", json!({ "op": "profile.read" }));
     assert!(!err, "{shown}");
     assert!(
-        shown.contains("on the owner's request (message discord:1/2)"),
+        shown.contains(&format!("on the owner's request (message {})", said.own)),
         "the create keeps the owner's message: {shown}"
     );
     let mut notes = shown.trim_end().to_string();
@@ -1558,6 +1602,166 @@ fn lead_creates_owner_notes_on_the_owners_request() {
         json!({ "op": "profile.save", "text": format!("{notes}\n") }),
     );
     assert!(!err, "{why}");
+    drop(b);
+    hub.stop();
+}
+
+/// Plan §7, owner decision 12 (DESIGN 12.1): the lead starts an update only on the owner's own
+/// message, one at a time, once its reply is posted; an update that ends without stopping the hub
+/// (here: no install to update) is told to the owner with the message that asked for it.
+#[test]
+fn the_lead_updates_only_on_the_owners_word() {
+    let (fake, mut hub, _work) = question_hub();
+    let (mut b, meta) = lead_bridge(&hub);
+    let s = meta["session"].clone();
+    let base = 800_000_000_000_000_401;
+    // The lead's turn on the owner's own message (the last one said) waits for `release`.
+    std::fs::write(data(&hub).join("hold"), format!("{CH}/{}", base + 3)).unwrap();
+    let said = owner_says(&fake, &hub, base, "update cataly");
+    let log = hub.state().join("logs/update.log");
+    for (n, message) in [
+        None,
+        Some(&said.stranger),
+        Some(&said.forward),
+        Some(&said.quoted),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut input = json!({ "op": "update.install" });
+        if let Some(m) = message {
+            input["message"] = json!(m);
+        }
+        let (why, err) = lead_tool(&mut b, &s, &format!("u{n}"), input);
+        assert!(err, "{why}");
+    }
+    let update = json!({ "op": "update.install", "message": said.own });
+    let mut n = 0;
+    let accepted = hub.until(WAIT, || {
+        n += 1;
+        let (why, err) = lead_tool(&mut b, &s, &format!("ok{n}"), update.clone());
+        (!err).then_some(why)
+    });
+    assert!(accepted.contains("End this turn"), "{accepted}");
+    let (why, err) = lead_tool(&mut b, &s, "again", update);
+    assert!(err && why.contains("already under way"), "{why}");
+    assert!(!log.exists(), "nothing starts before the reply is posted");
+    std::fs::write(data(&hub).join("release"), "").unwrap();
+    let told = hub.until(Duration::from_secs(60), || {
+        fake.bot_messages(CH).into_iter().find_map(|m| {
+            m["content"]
+                .as_str()
+                .filter(|c| c.contains("update.install"))
+                .map(str::to_string)
+        })
+    });
+    assert!(
+        told.contains(&said.own) && told.contains("kept running"),
+        "{told}"
+    );
+    let head = std::fs::read_to_string(&log).unwrap();
+    let asked = format!(
+        "update started on the owner's message {}: update cataly",
+        said.own
+    );
+    assert!(head.starts_with(&asked), "{head}");
+    drop(b);
+    hub.stop();
+}
+
+/// Plan §7: on the owner's own message the lead reloads the config, spends the reset he named
+/// (once per message) and restarts the hub in place once its reply is posted, without asking
+/// again; a stranger's message, a forward, a quoted message or no message runs none of them.
+#[test]
+fn owner_bound_ops_run_on_the_owners_word_only() {
+    let (fake, mut hub, _work) = question_hub();
+    let (mut b, meta) = lead_bridge(&hub);
+    let s = meta["session"].clone();
+    let base = 800_000_000_000_000_501;
+    std::fs::write(data(&hub).join("hold"), format!("{CH}/{}", base + 3)).unwrap();
+    let said = owner_says(&fake, &hub, base, "reload, use the reset and restart");
+    let resets = data(&hub).join("resets");
+    let status = |hub: &TestHub| {
+        let out = hub.cli(&["status", "--json"]);
+        out.status
+            .success()
+            .then(|| serde_json::from_slice::<Value>(&out.stdout).unwrap())
+    };
+    let before = status(&hub).unwrap();
+    let text = std::fs::read_to_string(hub.config_path()).unwrap();
+    hub.write_config(&format!("{text}# changed by the owner\n"));
+    let ops = [
+        json!({ "op": "config.reload" }),
+        json!({ "op": "omp.reset", "reset": "fake/1" }),
+        json!({ "op": "hub.restart" }),
+    ];
+    let mut n = 0;
+    for op in &ops {
+        for message in [
+            None,
+            Some(&said.stranger),
+            Some(&said.forward),
+            Some(&said.quoted),
+        ] {
+            let mut input = op.clone();
+            if let Some(m) = message {
+                input["message"] = json!(m);
+            }
+            n += 1;
+            let (why, err) = lead_tool(&mut b, &s, &format!("no{n}"), input);
+            assert!(err, "{op} ran without the owner's word: {why}");
+        }
+    }
+    let now = status(&hub).unwrap();
+    assert_eq!(
+        now["config_digest"], before["config_digest"],
+        "nothing reloaded"
+    );
+    assert!(!resets.exists(), "nothing spent");
+    let with = |op: &Value| {
+        let mut op = op.clone();
+        op["message"] = json!(said.own);
+        op
+    };
+    hub.until(WAIT, || {
+        n += 1;
+        let (why, err) = lead_tool(&mut b, &s, &format!("ok{n}"), with(&ops[0]));
+        (!err).then_some(why)
+    });
+    assert_ne!(
+        status(&hub).unwrap()["config_digest"],
+        before["config_digest"]
+    );
+    let (spent, err) = lead_tool(&mut b, &s, "reset1", with(&ops[1]));
+    assert!(!err && spent.contains("spent fake/1"), "{spent}");
+    let (why, err) = lead_tool(&mut b, &s, "reset2", with(&ops[1]));
+    assert!(err && why.contains("once per owner message"), "{why}");
+    let (listed, err) = lead_tool(&mut b, &s, "list", with(&json!({ "op": "omp.reset" })));
+    assert!(
+        !err && listed.contains("saved"),
+        "listing spends nothing: {listed}"
+    );
+    let spends = std::fs::read_to_string(&resets).unwrap();
+    assert_eq!(
+        spends.lines().filter(|l| l.contains("fake/1")).count(),
+        1,
+        "{spends}"
+    );
+    let (accepted, err) = lead_tool(&mut b, &s, "restart1", with(&ops[2]));
+    assert!(
+        !err && accepted.contains("Nothing else is running"),
+        "{accepted}"
+    );
+    let (why, err) = lead_tool(&mut b, &s, "restart2", with(&ops[2]));
+    assert!(err, "a second restart is refused: {why}");
+    let pid = hub.pid();
+    std::fs::write(data(&hub).join("release"), "").unwrap();
+    let again = hub.until(Duration::from_secs(60), || {
+        status(&hub).filter(|v| v["started_ms"] != before["started_ms"])
+    });
+    assert_eq!(again["pid"], pid, "the hub restarted in place");
+    drop(b);
+    hub.stop();
 }
 
 fn question_hub() -> (FakeDiscord, TestHub, PathBuf) {

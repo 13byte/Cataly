@@ -6,7 +6,7 @@ mod home;
 mod install;
 mod lead;
 pub(crate) mod out;
-mod setup;
+pub(crate) mod setup;
 mod setup_discord;
 mod setup_voice;
 mod slot;
