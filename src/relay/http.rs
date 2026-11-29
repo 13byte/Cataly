@@ -608,16 +608,11 @@ pub(crate) mod tests {
             (Some(Bytes::new()), Some("application/json")),
             (Some(Bytes::from(b"{}".to_vec())), Some("application/json")),
             (
-                Some(Bytes::from(vec![0, 1, 255, 13, 10])),
+                Some(Bytes::from_static(b"\0\x01\r\n\x7f")),
                 Some("application/octet-stream"),
             ),
         ] {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let base = Base::parse(&format!(
-                "http://127.0.0.1:{}/api",
-                listener.local_addr().unwrap().port()
-            ))
-            .unwrap();
+            let (base, seen) = canned(vec![LIMIT, OK]).await;
             let mut request = req(Kind::Once);
             request.json = body.clone();
             if content_type == Some("application/octet-stream") {
@@ -626,33 +621,6 @@ pub(crate) mod tests {
                     HeaderValue::from_static("application/octet-stream"),
                 ));
             }
-            let server = tokio::spawn(async move {
-                let expected = body.unwrap_or_default();
-                for response in [LIMIT, OK] {
-                    let (mut stream, _) = listener.accept().await.unwrap();
-                    let mut received = Vec::new();
-                    let end = loop {
-                        assert_ne!(stream.read_buf(&mut received).await.unwrap(), 0);
-                        if let Some(end) = received.windows(4).position(|w| w == b"\r\n\r\n") {
-                            break end + 4;
-                        }
-                    };
-                    let headers = std::str::from_utf8(&received[..end]).unwrap();
-                    assert!(headers.starts_with("POST /api/x HTTP/1.1\r\n"));
-                    assert!(headers.contains(&format!("content-length: {}\r\n", expected.len())));
-                    match content_type {
-                        Some(kind) => {
-                            assert!(headers.contains(&format!("content-type: {kind}\r\n")));
-                        }
-                        None => assert!(!headers.contains("content-type:")),
-                    }
-                    while received.len() < end + expected.len() {
-                        assert_ne!(stream.read_buf(&mut received).await.unwrap(), 0);
-                    }
-                    assert_eq!(&received[end..], expected.as_ref());
-                    stream.write_all(response.as_bytes()).await.unwrap();
-                }
-            });
             match call(&base, &request, FAST, |_| {}).await {
                 Outcome::Done(response) => {
                     assert_eq!(response.header("content-length"), Some("2"));
@@ -660,7 +628,22 @@ pub(crate) mod tests {
                 }
                 other => panic!("{other:?}"),
             }
-            timeout(FAST.attempt, server).await.unwrap().unwrap();
+            let expected = body.unwrap_or_default();
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.len(), 2);
+            for sent in seen.iter() {
+                let (head, sent_body) = sent.split_once("\r\n\r\n").unwrap();
+                let lines: Vec<&str> = head.split("\r\n").collect();
+                assert_eq!(lines[0], "POST /api/x HTTP/1.1");
+                assert!(lines.contains(&format!("content-length: {}", expected.len()).as_str()));
+                match content_type {
+                    Some(kind) => {
+                        assert!(lines.contains(&format!("content-type: {kind}").as_str()));
+                    }
+                    None => assert!(!head.contains("content-type:")),
+                }
+                assert_eq!(sent_body.as_bytes(), expected.as_ref());
+            }
         }
     }
 
