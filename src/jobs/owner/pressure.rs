@@ -452,13 +452,18 @@ mod tests {
                 s,
                 &limits(),
             );
-            render::panel(&p, Language::Korean, "x")["embeds"][0]["description"]
+            // The headline and the reason line under it, as `summary: reasons`.
+            let body = render::panel(&p, Language::Korean, "x");
+            let header = body["components"][0]["components"][1]["content"]
                 .as_str()
                 .unwrap()
-                .lines()
-                .next()
-                .unwrap()
-                .to_string()
+                .to_string();
+            let mut lines = header.lines().skip(1);
+            let summary = lines.next().unwrap().trim_start_matches("## ");
+            match lines.next() {
+                Some(reasons) => format!("{summary}: {reasons}"),
+                None => summary.to_string(),
+            }
         };
         for (bad, cause, words) in [
             (&low_disk, "disk", "디스크 여유 3 GB"),

@@ -53,6 +53,12 @@
   `health` warns when that worker's lanes are held. The hub keeps the `hello` of a worker it
   refused as incompatible, so it knows its version. A worker never reached is reported as
   unknown, never as outdated. Nothing is asked of, or installed on, a worker for this.
+- The ops panel is posted again once, as a Components V2 message, and the old embed panel is
+  deleted when the new one is up (#312). Discord never turns a V2 message back into an embed, so
+  the new panel has its own board record (`panel:<channel id>`) and the old one's record goes with
+  it: after a rollback to 0.2.8, that hub posts its own panel again and the 0.2.9 panel stays
+  behind, no longer updated; delete it by hand. A panel in doubt is now named to
+  `lane.board-found` as `panel:<channel id>`.
 - Rolling back to 0.2.8 keeps working: the store schema only gains one column for an answer's
   files (#310), which 0.2.8 ignores (an answer still being posted at that moment posts the line
   naming its files without them), and the retired lane record fields are still written for one
@@ -284,6 +290,13 @@ them.
   forever. They are now denied before posting; ordinary questions still accept text replies.
 - A question could still take its recommended answer on the old timer after intake restarted.
   Removing the card or ending intake now cancels the timer; a restarted intake uses the new time.
+- The ops panel is redesigned as a Discord Components V2 message (#312, @tknmaxxer). The banner
+  sits at the top of a container whose accent colour shows the state, under a large headline such
+  as "🟢 All fine"; when it is not green, the reasons follow on the line below. Host, lead and
+  lanes, usage, jobs and recent events each get their own titled part between dividers, the usage
+  details button sits next to the usage, Refresh is the highlighted button, the unmute button is
+  green while alerts are muted, and the version moves to a small last line. The usage details
+  reply uses the same layout. Alerts stay embeds.
 
 #### Lanes
 

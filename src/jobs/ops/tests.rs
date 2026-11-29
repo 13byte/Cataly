@@ -11,6 +11,8 @@ struct Fake {
     refuse: Mutex<u32>,
     /// What Discord shows as pinned.
     shown: Mutex<Option<bool>>,
+    /// Deletes to refuse.
+    delete_fails: Mutex<bool>,
 }
 
 impl Fake {
@@ -52,6 +54,18 @@ impl Board for Fake {
             .unwrap()
             .push((format!("edit {m}"), text.into()));
         Box::pin(async { Ok(()) })
+    }
+    fn board_delete<'a>(&'a self, _c: &'a str, m: &'a str) -> BoxFut<'a, Result<(), String>> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push((format!("delete {m}"), String::new()));
+        let result = if *self.delete_fails.lock().unwrap() {
+            Err("503 Service Unavailable".to_string())
+        } else {
+            Ok(())
+        };
+        Box::pin(async move { result })
     }
     fn board_pin<'a>(&'a self, _c: &'a str, m: &'a str) -> BoxFut<'a, Result<(), (bool, String)>> {
         self.calls
@@ -180,7 +194,7 @@ impl Room {
 
     /// The panel's board record version: one per stored change.
     async fn version(&self) -> i64 {
-        docs::get::<Post>(&self.store, BOARD, "ops:100000000000000012")
+        docs::get::<Post>(&self.store, BOARD, "panel:100000000000000012")
             .await
             .unwrap()
             .map_or(0, |(_, v)| v)
@@ -262,7 +276,7 @@ fn panel_with(load: f64, state: HostState) -> Panel {
     p
 }
 
-/// The panel is created once with both images and pinned, then edited in place on change and at
+/// The panel is created once with its banner and pinned, then edited in place on change and at
 /// most once a minute.
 #[tokio::test]
 async fn panel_created_once_then_edited_at_most_once_a_minute() {
@@ -274,7 +288,7 @@ async fn panel_created_once_then_edited_at_most_once_a_minute() {
     assert_eq!(calls.len(), 2, "{calls:?}");
     assert!(calls[0].0.starts_with("create"));
     assert!(calls[0].1.contains("attachment://panel-banner.jpg"));
-    assert!(calls[0].1.contains("attachment://panel-thumb.jpg"));
+    assert!(!calls[0].1.contains("attachment://panel-thumb.jpg"));
     assert!(calls[0].1.contains("Cataly 상황판"));
     assert!(calls[1].0.starts_with("pin"), "pinned after the create");
     let id = calls[0].0.trim_start_matches("create ").to_string();
@@ -292,7 +306,7 @@ async fn panel_created_once_then_edited_at_most_once_a_minute() {
     assert_eq!(room.fake.count("create"), 1);
 }
 
-/// A pin refused for lack of the permission is noted once in the footer and logged once, tried
+/// A pin refused for lack of the permission is noted once in the last line and logged once, tried
 /// again at most once an hour, and pinned once when the permission arrives.
 #[tokio::test]
 async fn refused_pin_is_retried_hourly_until_it_works() {
@@ -480,6 +494,19 @@ async fn pressure_alert_resolves_in_place() {
     assert!(last.1.contains("🔋 anthropic 사용량 85%"));
 }
 
+/// The text display of a recorded panel body that starts with `head`.
+fn part(panel: &str, head: &str) -> String {
+    let body: Value = serde_json::from_str(panel).unwrap();
+    body["components"][0]["components"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["content"].as_str())
+        .find(|c| c.starts_with(head))
+        .unwrap()
+        .to_string()
+}
+
 /// The report: 20 % load and 3 GB of disk free. The alert, the recent line, the host label and the
 /// summary all say disk, never overload; between the job's ticks a disk that has recovered shows as
 /// recovering, and the panel is green once the job has cleared the alert.
@@ -524,20 +551,17 @@ async fn a_disk_alert_says_disk_and_clears() {
         .iter()
         .rfind(|(_, t)| t.contains("Cataly 상황판"))
         .unwrap();
-    let body: Value = serde_json::from_str(&panel.1).unwrap();
-    let embed = &body["embeds"][0];
+    let header = part(&panel.1, "-# Cataly 상황판");
     assert!(
-        embed["description"]
-            .as_str()
-            .unwrap()
-            .starts_with("🔴 확인이 필요해요: 디스크 여유 3 GB\n")
+        header.contains("\n## 🔴 확인이 필요해요\n디스크 여유 3 GB"),
+        "{header}"
     );
-    let host = embed["fields"][0]["value"].as_str().unwrap();
+    let host = part(&panel.1, "### 🖥️");
     assert!(
         host.contains("20% · 디스크 부족") && !host.contains("과부하"),
         "{host}"
     );
-    let recent = embed["fields"][4]["value"].as_str().unwrap();
+    let recent = part(&panel.1, "### 📮");
     assert!(
         recent.contains("💾 디스크 여유가 5분 넘게 부족해요") && !recent.contains("서버 부하"),
         "{recent}"
@@ -575,14 +599,8 @@ async fn a_disk_alert_says_disk_and_clears() {
         .rfind(|(_, t)| t.contains("Cataly 상황판"))
         .unwrap();
     let body: Value = serde_json::from_str(&panel.1).unwrap();
-    let embed = &body["embeds"][0];
-    assert_eq!(embed["color"], 0x002E_CC71, "green");
-    assert!(
-        embed["description"]
-            .as_str()
-            .unwrap()
-            .starts_with("🟢 모두 정상\n")
-    );
+    assert_eq!(body["components"][0]["accent_color"], 0x002E_CC71, "green");
+    assert!(part(&panel.1, "-# Cataly 상황판").ends_with("\n## 🟢 모두 정상"));
     assert!(
         calls
             .iter()
@@ -627,6 +645,51 @@ async fn job_failing_twice_alerts_once_and_resolves() {
         .into_iter()
         .rfind(|(_, t)| t.contains("Cataly status"));
     assert!(panel.is_some_and(|(_, t)| t.contains("🔋 Usage")));
+}
+
+/// A panel an older Cataly posted as an embed is deleted with its record once the V2 panel is up,
+/// so a rolled-back hub posts its own panel instead of editing the V2 one, which Discord refuses.
+/// A failed delete keeps the record for the next pass.
+#[tokio::test]
+async fn the_embed_panel_is_deleted_once_the_v2_panel_is_up() {
+    let room = Room::new("ops-retire");
+    let ko = Language::Korean;
+    let old = "ops:100000000000000012";
+    let embed = Post {
+        message: Some("700000000000000099".into()),
+        body: r#"{"embeds":[]}"#.into(),
+        at_ms: START - MIN,
+        ..Post::default()
+    };
+    docs::put(&room.store, BOARD, old, &embed, None)
+        .await
+        .unwrap();
+    *room.fake.delete_fails.lock().unwrap() = true;
+    let ready = || panel_with(40.0, HostState::Ready);
+    room.at(START, ready(), Vec::new(), &[], ko).await;
+    let calls: Vec<String> = room.fake.calls().into_iter().map(|(c, _)| c).collect();
+    assert_eq!(
+        calls,
+        [
+            "create 700000000000000001",
+            "pin 700000000000000001",
+            "delete 700000000000000099"
+        ]
+    );
+    let kept = docs::get::<Post>(&room.store, BOARD, old).await.unwrap();
+    assert_eq!(kept.map(|(p, _)| p), Some(embed), "kept while undeleted");
+    *room.fake.delete_fails.lock().unwrap() = false;
+    room.at(START + MIN, ready(), Vec::new(), &[], ko).await;
+    assert_eq!(room.fake.count("delete 700000000000000099"), 2);
+    assert!(
+        docs::get::<Post>(&room.store, BOARD, old)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    room.at(START + 2 * MIN, ready(), Vec::new(), &[], ko).await;
+    assert_eq!(room.fake.count("delete"), 2, "nothing left to delete");
+    assert_eq!(room.fake.count("create"), 1);
 }
 
 /// The shapes stock OMP 19.2.1 printed on the owner's machine (account fields left out): every
@@ -700,7 +763,7 @@ fn the_live_omp_usage_renders_named_providers_and_green() {
         ),
     ] {
         let body = render::panel(&p, lang, "0.1.4");
-        assert_eq!(body["embeds"][0]["color"], 0x002E_CC71, "green");
+        assert_eq!(body["components"][0]["accent_color"], 0x002E_CC71, "green");
         let text = body.to_string();
         for want in words {
             assert!(text.contains(want), "{want} in {text}");
