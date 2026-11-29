@@ -905,6 +905,25 @@ fn a_saved_destination_survives_failed_reads_after_restart() {
     assert!(hub.stop().success());
 }
 
+/// The saved destination and in-flight uncertainty of the answer part `idx` to `source`.
+fn part_pin(hub: &TestHub, source: &str, idx: i64) -> (Option<String>, bool) {
+    use rusqlite::OptionalExtension;
+    let db = rusqlite::Connection::open_with_flags(
+        hub.state().join("cataly.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    db.query_row(
+        "SELECT destination, uncertain FROM outbox_parts \
+         WHERE relay = 'discord' AND source = ?1 AND idx = ?2",
+        rusqlite::params![source, idx],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .optional()
+    .unwrap()
+    .unwrap_or((None, false))
+}
+
 /// A definitely rejected pending part may move after restart when its saved thread refuses it.
 #[test]
 fn a_thread_gone_before_a_restart_moves_the_rest_as_a_reply() {
@@ -921,21 +940,38 @@ fn a_thread_gone_before_a_restart_moves_the_rest_as_a_reply() {
         );
         hub.start();
         ready(&hub);
+        assert!(hub.stop().success());
+        // A part's every try is pinned (destination, uncertain) before its post and cleared by a
+        // definite refusal: a stop between the two leaves it in doubt for good (DISC-OUT req. 24,
+        // 25), and a stop lands there whenever a try is under way. So the hub's own writer refuses
+        // to pin the second part again once it was tried: no try is under way at the stop. The
+        // rule is installed with the hub stopped; that writer never waits for the store's lock.
+        let db = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER one_try_before_the_restart BEFORE UPDATE OF uncertain ON outbox_parts
+             WHEN NEW.relay = 'discord' AND NEW.idx = 1 AND NEW.uncertain = 1
+               AND OLD.destination IS NOT NULL
+             BEGIN SELECT RAISE(ABORT, 'tried once before the restart'); END;",
+        )
+        .unwrap();
+        hub.start();
+        ready(&hub);
         let source = message.to_string();
         // The first part is confirmed in the thread; the second is refused for its own sake
-        // (nothing stored) until the restart.
-        let mut thread = vec![0];
-        thread.extend([400; 64]);
-        fake.script_in(&source, &thread);
+        // (nothing stored), and that definite refusal is recorded before the stop.
+        fake.script_in(&source, &[0, 400]);
         ask_with_thread(&fake, message, "gone");
         let in_thread = || {
             fake.calls("POST", &format!("/channels/{source}/messages"))
                 .len()
         };
-        fake.wait(WAIT, |_| (in_thread() >= 2).then_some(()));
+        hub.until(WAIT, || {
+            (part_pin(&hub, &source, 1) == (Some(source.clone()), false)).then_some(())
+        });
         assert!(hub.stop().success());
+        db.execute_batch("DROP TRIGGER one_try_before_the_restart;")
+            .unwrap();
         // While the hub is down the thread goes: reads and posts there are refused.
-        fake.unscript_in(&source);
         fake.script_in(&source, &[refusal; 64]);
         let first = fake.bot_messages(&source)[0]["id"]
             .as_str()
