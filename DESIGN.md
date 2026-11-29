@@ -407,7 +407,10 @@ relay destinations, or kept locally. Messenger posts never mention anyone and pa
 - Transition memory per (job, subject, condition), persisted; emit only on change; one warning per distinct
   failure reason; one recovery note; actions taken are reported every time (OJ-01, WS-01 requirement 4).
 - First tick takes a baseline and reports nothing that already existed, except health and spend problems.
-- State is committed after the tick's events are in the stream: a crash may repeat an event, never lose one.
+- Owner ticks commit their events, transition memory and next due time together, then publish the events
+  to live followers. A crash before that commit rechecks the tick; after it, the next due time wins.
+  Command jobs still commit state after their events enter the stream: a crash may repeat an event,
+  never lose one.
 - Per-tick deadline; an overrun cancels the tick, is reported once, and the next tick runs on schedule.
 - Commands: argument vector only, no shell; one per job, four across the hub; timeout, output cap, TERM then
   KILL after 5 s; stdin closed; output to private files (WS req. 59-60, OJ req. 9).
@@ -441,6 +444,8 @@ relay destinations, or kept locally. Messenger posts never mention anyone and pa
   exists). FULL costs one fsync per commit. The owner's wake does not wait for it: decision 15 writes an owner
   request to the lead while its arrival, delivery and hand-off records commit, and recovery reads the lead's
   transcript before any resend (9.3). Weaker durability stays ruled out.
+  `journal_size_limit=1048576` trims the reusable WAL to 1 MiB after a checkpoint; it is not a cap
+  on an active transaction or a WAL pinned by readers. Automatic checkpointing stays at SQLite's default.
 - **Owner-only files.** State and config directories 0700, files 0600; symlinks, foreign owners and loose modes
   are refused (HOST-37).
 - **Bounds.** Every growing table has a retention rule from its spec (7 days of delivered hand-offs, 512 receipts
@@ -762,7 +767,7 @@ OMP version under test, `biome` for lint and format.
 
 | Workflow | Runners | Contents |
 | --- | --- | --- |
-| On every pull request and push to `main` | `ubuntu-latest` (x64), `ubuntu-24.04-arm`, `macos-latest` (arm64), `macos-15-intel` | fmt, clippy `-D warnings`, tests with `--locked`, `cargo deny`, bridge type check and tests, release build, binary size and idle memory; every `contract*` suite against both OMP 19.1.1 (the minimum) and the latest stock release resolved at run time, each verified against its published `SHA256SUMS.txt` |
+| On every pull request and push to `main` | `ubuntu-latest` (x64), `ubuntu-24.04-arm`, `macos-latest` (arm64), `macos-15-intel` | fmt, clippy `-D warnings`, tests with `--locked`, `cargo deny`, bridge type check and tests, release build, binary size and idle memory, each failing past its per-target limit in `ci.yml`; every `contract*` suite against both OMP 19.1.1 (the minimum) and the latest stock release resolved at run time, each verified against its published `SHA256SUMS.txt` |
 | Nightly | same four | The same minimum/latest stock-OMP contract jobs (IR-38) |
 | Release (tag `v*`) | same four, then publish | Full reusable CI, including both stock-OMP contract versions, must succeed before release builds and publication (section 11.4) |
 

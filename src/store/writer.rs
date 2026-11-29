@@ -28,13 +28,12 @@ pub(crate) type Reply<T> = oneshot::Sender<Result<T, StoreError>>;
 
 /// Every mutation the store accepts.
 pub(crate) enum Request {
-    AppendEvents(Vec<NewEvent>, Reply<Vec<EventRecord>>),
     RegisterJob(JobRegistration, Reply<JobRow>),
     PatchJob(String, JobPatch, Reply<Option<JobRow>>),
     RunStarted(RunStart, Reply<i64>),
     RunPid(i64, i64, Reply<()>),
     RunEnded(RunEnd, Reply<()>),
-    Apply(Apply, Reply<()>),
+    Apply(Apply, Reply<Vec<EventRecord>>),
     Delivery {
         event_id: i64,
         destination: String,
@@ -102,7 +101,6 @@ fn run(
 
 fn execute(tx: &Transaction<'_>, req: Request) -> Finisher {
     match req {
-        Request::AppendEvents(events, r) => step(tx, r, |t| append_events(t, events)),
         Request::Host(write, r) => step(tx, r, |t| {
             super::host::write(t, &write, crate::sys::now_ms())
         }),
@@ -129,7 +127,7 @@ fn execute(tx: &Transaction<'_>, req: Request) -> Finisher {
             .map(drop)
         }),
         Request::RunEnded(end, r) => step(tx, r, |t| run_ended(t, &end)),
-        Request::Apply(apply, r) => step(tx, r, |t| apply_state(t, &apply)),
+        Request::Apply(apply, r) => step(tx, r, |t| apply_state(t, apply)),
         Request::Delivery {
             event_id,
             destination,
@@ -188,6 +186,9 @@ fn append_events(
     tx: &Transaction<'_>,
     events: Vec<NewEvent>,
 ) -> rusqlite::Result<Vec<EventRecord>> {
+    if events.is_empty() {
+        return Ok(Vec::new());
+    }
     let mut insert = tx.prepare_cached(
         "INSERT INTO events (at_ms, job, subject, kind, severity, text, body, body_path, urgent, dry, fields) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
@@ -347,7 +348,7 @@ fn write_memory(tx: &Transaction<'_>, writes: &[MemoryWrite]) -> rusqlite::Resul
     Ok(())
 }
 
-fn apply_state(tx: &Transaction<'_>, a: &Apply) -> rusqlite::Result<()> {
+fn apply_state(tx: &Transaction<'_>, a: Apply) -> rusqlite::Result<Vec<EventRecord>> {
     write_memory(tx, &a.memory)?;
     if let Some(run) = a.run {
         tx.execute(
@@ -358,7 +359,13 @@ fn apply_state(tx: &Transaction<'_>, a: &Apply) -> rusqlite::Result<()> {
     for run in &a.outputs_dropped {
         tx.execute("UPDATE job_runs SET kept = 0 WHERE id = ?1", [run])?;
     }
-    Ok(())
+    if let Some((name, next)) = a.next_due {
+        tx.execute(
+            "UPDATE jobs SET next_due_ms = ?2 WHERE name = ?1",
+            params![name, next],
+        )?;
+    }
+    append_events(tx, a.events)
 }
 
 fn recover(tx: &Transaction<'_>, now: i64) -> rusqlite::Result<Recovery> {

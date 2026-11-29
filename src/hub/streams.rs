@@ -610,6 +610,8 @@ mod tests {
         assert!(spec_of(&json!({"name": "bad name", "argv": ["tail"]})).is_err());
         assert!(spec_of(&json!({"name": "x", "argv": []})).is_err());
         assert!(spec_of(&json!({"name": "x", "argv": ["a"], "filter": "("})).is_err());
+        let perl = json!({"name": "x", "argv": ["a"], "filter": r"(?i)error \d+: \w+\s\b"});
+        assert!(spec_of(&perl).is_ok(), "{:?}", spec_of(&perl).err());
         assert!(spec_of(&json!({"name": "x", "argv": ["a"], "restarts": 101})).is_err());
     }
 

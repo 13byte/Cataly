@@ -52,6 +52,20 @@
 - If an update the lead started stops the hub, then switches back or needs attention, the next
   hub tells you why through the usual update notices, once even when its version is unchanged
   or release checks are off. Results written just after the hub starts are included.
+- Each owner-job tick now saves its events, remembered state and next run time in one commit.
+  A crash before that commit rechecks the job; a crash after it keeps the saved next run time.
+- GitHub checks stop fetching a PR again when it was already closed and this check's list
+  still says closed. Reopened PRs and open PRs outside the list keep being checked.
+- Voice stays enabled but no longer wakes its audio loop every 20 ms while waiting for a call.
+  Call audio, closing and the end-of-call summary keep their existing timing.
+- The database gives back excess WAL disk space after a checkpoint, keeping at most 1 MiB
+  for reuse. Commit durability (`synchronous=FULL`) is unchanged.
+- Owner regular expressions and stream filters now accept common patterns such as `\d+`, `\w`
+  and `(?i)secret`; the reduced regex build used to reject them.
+- CI now fails when a release binary (with or without voice) or the idle hub's memory grows past
+  its limit for that platform; it used to print the figures only. New tests keep Telegram and
+  Slack off, with no call to either, until their owner is set, and keep a real 0.2.6 config
+  passing `cataly config check`.
 - Discord form options with an explicit empty value keep that value instead of returning their
   label to OMP. Only options without a value attribute use their label as the value.
 - Discord: disabled select options could be offered as buttons or recommended defaults, then refused

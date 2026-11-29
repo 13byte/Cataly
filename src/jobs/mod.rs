@@ -271,7 +271,7 @@ pub(crate) async fn perform(
             };
             run::execute(ctx, request).await
         }
-        Work::Owner(kind) => owner::tick(ctx, job, kind, dry).await,
+        Work::Owner(kind) => owner::tick(ctx, job, kind, dry, scheduled_ms).await,
     }
 }
 

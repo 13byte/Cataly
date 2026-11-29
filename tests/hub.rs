@@ -207,6 +207,35 @@ fn config_check_reads_a_given_file() {
     assert!(String::from_utf8_lossy(&loose.stderr).contains("group or other users have access"));
 }
 
+/// The owner's 0.2.6 config, copied with identities, paths and names replaced (it holds no secret:
+/// tokens and keys live in their own files), still passes `config check` with exit 0 and the same
+/// warnings: none with voice built in, voice off without it (plan §5 release rules).
+#[test]
+fn a_real_0_2_6_config_still_passes_config_check() {
+    let hub = TestHub::new(include_str!("support/config-0.2.6.toml"));
+    let check = hub.json(&["config", "check", "--json"]);
+    assert_eq!(
+        (check["valid"].as_bool(), check["jobs"].as_u64()),
+        (Some(true), Some(6))
+    );
+    let warnings: Vec<&str> = check["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w.as_str().unwrap())
+        .collect();
+    if cfg!(feature = "voice") {
+        assert_eq!(warnings, Vec::<&str>::new());
+    } else {
+        assert_eq!(
+            warnings,
+            [
+                "voice stays off: voice.enabled: this build has no voice support (build with the `voice` feature)"
+            ]
+        );
+    }
+}
+
 #[test]
 fn events_since_and_follow() {
     let mut hub = TestHub::new(&probe("p", r#"["echo", "hello"]"#, ""));
