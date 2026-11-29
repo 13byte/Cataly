@@ -1393,7 +1393,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
     pub(crate) async fn lead_answers(self: &Arc<Self>, shared: &super::intake::Shared) {
         for a in shared.take_answers() {
             let outcome = self
-                .lead_answer(&a.room, &a.message, &a.text, a.to.as_deref())
+                .lead_answer(&a.room, &a.message, &a.text, a.to.as_deref(), &a.files)
                 .await;
             // The lead stopped waiting (its call timed out): the outcome is only logged.
             if let Err(Err(why) | Ok(why)) = a.done.send(outcome) {
@@ -1407,13 +1407,15 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
 
     /// The lead's answer to the owner message `message` in `room`, posted where its auto answer
     /// would go (or in `to`). The first is stored in the outbox like an auto answer, so it is posted
-    /// once, in parts, and settles the owed reply; a later one is a follow-up posted at once.
+    /// once, in parts, and settles the owed reply; a later one is a follow-up posted at once. Named
+    /// `files` go as one more part after the text: the line naming them (EVR req. 68).
     async fn lead_answer(
         self: &Arc<Self>,
         room: &str,
         message: &str,
         text: &str,
         to: Option<&str>,
+        files: &[String],
     ) -> Result<String, String> {
         let tag = Self::tag(room, message);
         // A message in doubt may have reached the lead, which was told of it: it may answer.
@@ -1428,7 +1430,11 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
         // Masked before it is split, stored or compared, as an automatic answer is.
         let masked = secrets::mask(text);
         let text: &str = &masked;
-        let parts = self.relay.parts(text)?;
+        let mut parts = self.relay.parts(text)?;
+        let files = (!files.is_empty()).then(|| {
+            parts.push(secrets::mask(&crate::lanes::attach::caption(files)).into_owned());
+            serde_json::to_string(files).unwrap_or_default()
+        });
         let named = to;
         let to = to.filter(|t| *t != room);
         // A refused post never moves to the request's room on such a relay (Slack), so a room
@@ -1440,7 +1446,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
             ));
         }
         if h.answer == "waiting" {
-            return self.first_answer(h, parts, text, to).await;
+            return self.first_answer(h, parts, text, to, files).await;
         }
         if h.answer == "dropped" {
             return Err(format!("{tag} was deleted: nothing posted"));
@@ -1456,11 +1462,14 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
         // An owed reply let go with nothing posted (DISC-OUT req. 21): a late answer is still the
         // reply, and settles the request as posted.
         if h.answer == "abandoned" && first.is_empty() {
-            return self.first_answer(h, parts, text, to).await;
+            return self.first_answer(h, parts, text, to, files).await;
         }
         // The same answer again (a retry after a timeout) posts nothing new, and only where it
         // went.
-        if !first.is_empty() && first.iter().map(|p| &p.text).eq(parts.iter()) {
+        if !first.is_empty()
+            && first.iter().map(|p| &p.text).eq(parts.iter())
+            && first.last().and_then(|p| p.files.as_ref()) == files.as_ref()
+        {
             if let Some(named) = named {
                 let went = match last_tried(&first) {
                     Some(part) => placed(part, room).map(str::to_string),
@@ -1492,7 +1501,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
                 "the answer to {tag} is still being posted: call again for a follow-up once it is out"
             ));
         }
-        self.follow_up(h, &first, &parts, text, named).await
+        self.follow_up(h, &first, &parts, text, named, files).await
     }
 
     /// `Err` when a repeated answer names a room other than the one it `went` to.
@@ -1521,6 +1530,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
         parts: Vec<String>,
         text: &str,
         to: Option<&str>,
+        files: Option<String>,
     ) -> Result<String, String> {
         let tag = Self::tag(&h.room, &h.message);
         if let Some(to) = to {
@@ -1543,6 +1553,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
                 source: h.message.clone(),
                 parts,
                 to: to.map(str::to_string),
+                files,
             })
             .await
             .map_err(|e| e.to_string())?;
@@ -1581,9 +1592,13 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
         parts: &[String],
         text: &str,
         named: Option<&str>,
+        files: Option<String>,
     ) -> Result<String, String> {
         let tag = Self::tag(&h.room, &h.message);
-        let digest = ring::digest::digest(&ring::digest::SHA256, text.as_bytes());
+        let digest = ring::digest::digest(
+            &ring::digest::SHA256,
+            format!("{text}{}", files.as_deref().unwrap_or_default()).as_bytes(),
+        );
         let digest = crate::sys::hex(digest.as_ref().get(..6).unwrap_or_default());
         let source = format!("{}~{digest}", h.message);
         let stored = self.parts_of(&h.room, &source).await?;
@@ -1617,6 +1632,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
                     // Stored with its room, the request's own included: a follow-up never looks
                     // the answer room up again.
                     to: Some(dest.unwrap_or_else(|| h.room.clone())),
+                    files,
                 })
                 .await
                 .map_err(|e| e.to_string())?;
@@ -1728,6 +1744,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
                             source: h.message.clone(),
                             parts,
                             to: None,
+                            files: None,
                         })
                         .await
                         .map_err(|e| e.to_string())?;
@@ -2004,6 +2021,23 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
             .insert(source.to_string(), target.clone());
     }
 
+    /// Posts `part` in `room`, with the files it carries (EVR req. 68).
+    async fn send(&self, room: &str, reply_to: Option<&str>, part: &PartRow) -> PartOutcome {
+        match &part.files {
+            Some(files) => {
+                let paths: Vec<String> = serde_json::from_str(files).unwrap_or_default();
+                self.relay
+                    .post_files(room, &part.text, &part.nonce, &paths)
+                    .await
+            }
+            None => {
+                self.relay
+                    .post(room, reply_to, &part.text, &part.nonce)
+                    .await
+            }
+        }
+    }
+
     /// Posts one part where the answer goes: in the room bound to the request without a reply, else
     /// in the request's room with the first part (or the first part moved there, after a note
     /// pointing back to where the answer began) as the reply. A later turn's part is never a reply.
@@ -2044,10 +2078,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
                     .await
                     .map_err(|e| e.to_string())?;
             }
-            let outcome = self
-                .relay
-                .post(room, reply_to, &part.text, &part.nonce)
-                .await;
+            let outcome = self.send(room, reply_to, part).await;
             if !part.uncertain
                 && matches!(
                     outcome,
@@ -2324,6 +2355,7 @@ mod tests {
             state: "pending".into(),
             uncertain: false,
             turn,
+            files: None,
         }
     }
 

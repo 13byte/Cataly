@@ -61,6 +61,7 @@ lane lifecycle area consumes the completion checker, the step records and the pu
 | EVR-39 | Pull-request policy check (commit identity, fixes need tests) | lanes | MERGE into EVR-32 | An optional signal kind; drop the UI test loop heuristic. |
 | EVR-40 | Thread title "finished" mark and last-lane-in-thread election | lifecycle | MERGE into LANE-16 | Thread binding owns it. |
 | EVR-41 | File locks with owner records, stale takeover, readback nonces, torn-line repair, stat caches | all records | DROP | One daemon writer and one embedded store make all of it unnecessary. |
+| EVR-42 | Files posted as Discord attachments with a report or a lead answer | lanes, lead, owner | NEW | Mockups and screenshots belong in the thread or the answer. |
 
 ## Requirements
 
@@ -269,6 +270,26 @@ lane lifecycle area consumes the completion checker, the step records and the pu
 63. Notices from the lifecycle area (claim recorded, objection) use the same path without waiting; a refused or
     unconfirmed notice is reported to the lead once.
 
+### Files posted as attachments (EVR-42)
+
+64. A lane's report may name files to attach (`attach`, relative to its working directory or absolute). They go
+    with the report's thread post, as Discord attachments on its last part (images show inline). A lane without a
+    Discord thread, or one on a worker PC, is refused. A held report posts no files.
+65. Each file is checked when named, all or nothing (one refused file refuses the report or the answer, nothing
+    stored): at most 10 regular files, together at most 24 MiB; inside a directory the session may post from (a
+    lane: its working directory and worktrees; the lead: its working directory and the working directories and
+    worktrees of the open lanes on this machine) before and after resolving symlinks; no hidden, secret-, token-,
+    credential- or private-named or dependency directory part below it; a kind on the allow list (images, PDF,
+    web page, style, script, JSON, Markdown, text, CSV, audio, video, fonts); text kinds free of secret-shaped
+    strings. The canonical paths are stored.
+66. At post time each file is read and checked again; one that went away or fails a check now is left out and
+    named under the text. A report with files that posts at once answers when stored and posts on its own task.
+67. The lead's `answer` may name files (`attach`) only on Discord and only when the message it answers is the
+    owner's own words (his word, DESIGN 9.1): the lead never posts files on its own.
+68. The files go as the answer's last part, a line naming them, stored in the outbox with the text parts and
+    posted like them: once, with an enforced deterministic nonce, where the answer goes. The same answer with the
+    same files again posts nothing new; other files make it a follow-up.
+
 ## Third-party interfaces used
 
 - OMP extension API: tool registration for the lane main agent; `tool_execution_start`, `tool_execution_update`
@@ -277,8 +298,8 @@ lane lifecycle area consumes the completion checker, the step records and the pu
   and sending a message that either starts a turn or waits for the next one.
 - OMP rpc-ui protocol: submit a prompt to a headless session and read its acceptance answer.
 - GitHub through `gh api` (read only): pull request, its commits and files, single commit, issue state.
-- Discord REST: create message, edit message, with allowed mentions empty. Telegram Bot API: sendMessage,
-  editMessageText with chat and topic IDs.
+- Discord REST: create message (with files as `multipart/form-data`), edit message, with allowed mentions empty.
+  Telegram Bot API: sendMessage, editMessageText with chat and topic IDs.
 - Plain HTTP GET for web signals.
 
 ## State that must survive a restart
@@ -290,6 +311,7 @@ lane lifecycle area consumes the completion checker, the step records and the pu
 - The owner question ledger, the request log and the learned rules, with full history.
 - Per status-message destination: message ID, last body, and the create-pending or in-doubt mark.
 - Pending thread posts with their retry count.
+- Each report's attachments (in its evidence) and each lead answer's files (in its outbox part).
 
 ## Problems in the old approach, and better ideas
 

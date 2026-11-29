@@ -314,6 +314,7 @@ impl Rest {
         } else {
             Vec::new()
         };
+        let files = matches!(body, Some(Body::Form(..)));
         let bytes = match body {
             None => None,
             Some(Body::Json(v)) => Some(v.to_string().into_bytes()),
@@ -329,7 +330,8 @@ impl Rest {
             json: bytes,
             kind,
         };
-        http::call(&self.base, &req, Policy::RELAY, |resp| {
+        let policy = if files { Policy::UPLOAD } else { Policy::RELAY };
+        http::call(&self.base, &req, policy, |resp| {
             self.observe(route, resp);
         })
         .await
@@ -437,6 +439,18 @@ impl Rest {
         seed: &str,
         checks: &Checks,
     ) -> Posted {
+        self.post_with(dest, text, seed, checks, &[]).await
+    }
+
+    /// [`Rest::post`] with `files` attached to the last part (EVR req. 66).
+    pub(crate) async fn post_with(
+        &self,
+        dest: &ChannelRef,
+        text: &str,
+        seed: &str,
+        checks: &Checks,
+        files: &[Upload<'_>],
+    ) -> Posted {
         let refuse = |channel, why: String| Posted {
             channel,
             ids: Vec::new(),
@@ -484,13 +498,19 @@ impl Rest {
                 "nonce": nonce(seed, index),
                 "enforce_nonce": true,
             });
+            let body = if index + 1 == parts.len() && !files.is_empty() {
+                form(&body, files)
+            } else {
+                Body::Json(body)
+            };
             let outcome = self
-                .request(
+                .request_as(
                     "POST channels/messages",
                     Method::POST,
                     &path,
                     Some(body),
                     Kind::Idempotent,
+                    true,
                 )
                 .await;
             let result = match outcome {
@@ -1071,13 +1091,14 @@ impl Rest {
     }
 
     /// One part of an answer: a linked reply for the first part (fail if the source is gone), with
-    /// an enforced deterministic nonce (DISC-OUT req. 15-16, 24-26).
+    /// an enforced deterministic nonce (DISC-OUT req. 15-16, 24-26), carrying `files`.
     pub(crate) async fn reply_part(
         &self,
         channel: Snowflake,
         reply_to: Option<Snowflake>,
         text: &str,
         nonce: &str,
+        files: &[Upload<'_>],
     ) -> crate::relay::PartOutcome {
         use crate::relay::PartOutcome;
         let mut body = json!({ "content": text, "nonce": nonce });
@@ -1092,7 +1113,7 @@ impl Rest {
                 }),
             );
         }
-        match self.create(channel, body).await {
+        match self.create_with(channel, body, files).await {
             Ok(v) => {
                 let id = v
                     .get("id")
@@ -1164,6 +1185,16 @@ pub(crate) struct Upload<'a> {
     pub(crate) name: &'a str,
     pub(crate) mime: &'a str,
     pub(crate) bytes: &'a [u8],
+}
+
+impl<'a> Upload<'a> {
+    pub(crate) fn of(file: &'a crate::lanes::attach::File) -> Self {
+        Self {
+            name: &file.name,
+            mime: file.mime,
+            bytes: &file.bytes,
+        }
+    }
 }
 
 /// The form Discord takes for a message with files: `payload_json`, then `files[n]`; the payload

@@ -135,7 +135,27 @@ impl Relay for DiscordRelay {
             return PartOutcome::Rejected("bad room".into());
         };
         let reply_to = reply_to.and_then(Snowflake::parse);
-        self.rest.reply_part(channel, reply_to, text, nonce).await
+        self.rest
+            .reply_part(channel, reply_to, text, nonce, &[])
+            .await
+    }
+
+    async fn post_files(
+        &self,
+        room: &str,
+        text: &str,
+        nonce: &str,
+        paths: &[String],
+    ) -> PartOutcome {
+        let Ok(channel) = id(room) else {
+            return PartOutcome::Rejected("bad room".into());
+        };
+        let (files, left_out) = crate::lanes::attach::load(paths);
+        let uploads: Vec<super::Upload<'_>> = files.iter().map(super::Upload::of).collect();
+        let text = format!("{text}{left_out}");
+        self.rest
+            .reply_part(channel, None, &text, nonce, &uploads)
+            .await
     }
 
     async fn seen(&self, room: &str, message: &str) -> Result<(), String> {

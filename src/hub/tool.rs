@@ -31,7 +31,9 @@ pub(crate) fn definition() -> Value {
         "op_timeout_ms": { "answer": ANSWER_TIMEOUT_MS },
         "description": "Cataly's records and watches. op is one of: answer (message: the owner message as \
     <relay>:<room>/<message> from its [<relay> <room>/<message>] tag, text, room?: another room such as a thread you \
-    opened, not on Slack): posts your answer to that owner message like an automatic answer (split, into the thread started from \
+    opened, not on Slack; attach?: 1 to 10 files, 24 MiB together, from your working directory or an open lane's, \
+    posted after the text as Discord attachments, only on Discord and only when message is the owner's own words): \
+    posts your answer to that owner message like an automatic answer (split, into the thread started from \
     it if any) and settles it; later calls for the same message post follow-ups. A repeat with the same text posts \
     only what is missing, where it went (naming another room is refused): after \"still being posted by itself\" it \
     is not needed; after \"may already be posted\" check the room first. With [lead] answers = \"tool\" it is \
@@ -246,20 +248,37 @@ const ANSWER_MAX: usize = 100_000;
 /// [`crate::relay::intake::ANSWER_WAIT`]) with room to spare.
 const ANSWER_TIMEOUT_MS: u64 = 150_000;
 
-/// Posts the lead's answer to one owner message through its relay (DISC-OUT req. 21).
+/// Posts the lead's answer to one owner message through its relay (DISC-OUT req. 21), with the
+/// files it names (EVR req. 67-68): files leave this machine only on the owner's word, so the
+/// message answered must be his own.
 async fn answer(hub: &Hub, input: &Value) -> Result<String, String> {
     let reference = p::MESSAGE.need(input, 400, true)?;
     let text = p::TEXT.need(input, ANSWER_MAX, false)?;
     let (relay, room, message) = super::owner::cited(reference.trim()).ok_or(
         "message: the owner message as <relay>:<room>/<message> (the [<relay> <room>/<message>] tag of the request)",
     )?;
+    let named = p::ATTACH.list(input);
+    let files = if named.is_empty() {
+        Vec::new()
+    } else if relay != "discord" {
+        return Err("attach: files post only on Discord; nothing posted".into());
+    } else {
+        super::owner::word(&hub.store, input).await?;
+        let cwd = hub
+            .lead
+            .snapshot()
+            .map(|s| std::path::PathBuf::from(&s.cwd));
+        let mut roots: Vec<std::path::PathBuf> = cwd.iter().cloned().collect();
+        roots.extend(hub.lanes.open_dirs().await?);
+        crate::lanes::attach::check(&named, cwd.as_deref(), &roots)?
+    };
     let shared = match relay {
         "discord" => &hub.discord,
         "telegram" => &hub.telegram,
         _ => &hub.slack,
     };
     shared
-        .answer(room, message, text, p::ROOM.text(input))
+        .answer(room, message, text, p::ROOM.text(input), files)
         .await
 }
 

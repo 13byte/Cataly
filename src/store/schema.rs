@@ -14,7 +14,7 @@ struct Migration {
     additive: bool,
 }
 
-const MIGRATIONS: [Migration; 13] = [
+const MIGRATIONS: [Migration; 14] = [
     Migration {
         sql: include_str!("migrations/0001_init.sql"),
         additive: false,
@@ -69,6 +69,11 @@ const MIGRATIONS: [Migration; 13] = [
     Migration {
         sql: include_str!("migrations/0013_lead_anchor_history.sql"),
         // Clears or rewords an 0011 ambiguity hold only; old readers see a plain anchor.
+        additive: true,
+    },
+    Migration {
+        sql: include_str!("migrations/0014_outbox_files.sql"),
+        // An old reader posts a files part's line without its files.
         additive: true,
     },
 ];
@@ -172,7 +177,7 @@ mod tests {
                 r.get(0)
             })
             .unwrap();
-        assert_eq!((latest(), floor.as_str()), (13, "11"));
+        assert_eq!((latest(), floor.as_str()), (14, "11"));
     }
 
     #[test]

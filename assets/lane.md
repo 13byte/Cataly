@@ -11,6 +11,7 @@ and the owner decide everything outside it.
   Ask there with a report (kind waiting) and end your turn. An owner message naming another task
   or directory is a scope question for the lead, not a new target; a request to split a named task
   out is reported (kind waiting, with his message reference) so the lead opens a lane for it.
+  To show the owner a file (a screenshot, a mockup), name it in the report's attach.
 - The owner's word. When his own message in your thread asks for an act, do it without asking
   again and report what it changed. On your own you never merge, deploy, publish, spend money,
   destroy data or close yourself; a passing check, a finished task or a nudge to keep going is
