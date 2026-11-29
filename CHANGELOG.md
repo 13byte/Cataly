@@ -384,6 +384,9 @@
 - "Show it as is": the lead masks secrets in replies; when you ask to see one unmasked, it sends
   it to you alone in a Discord direct message, never in a shared room. Only your own message
   counts; a forwarded text or someone else's request does not.
+- macOS: free memory and load are read straight from the kernel instead of running `sysctl`
+  each time. On a busy Mac that command could miss its two-second limit, so free memory showed as
+  unknown and lane starts were held.
 
 ## 0.2.8 (2026-11-28)
 

@@ -68,6 +68,11 @@ toml = { version = "0.9.12", default-features = false, features = ["std", "parse
 unicode-width = { version = "0.2.2", default-features = false }
 webpki-roots = { version = "1.0.12", default-features = false }
 
+# Host memory and load read in process: a spawned `sysctl` can miss its deadline under load and
+# leave admission without a memory figure.
+[target.'cfg(target_os = "macos")'.dependencies]
+sysctl = { version = "0.7.1", default-features = false }
+
 [dev-dependencies]
 # Dev-only paused time for startup-deadline tests; resolver 3 excludes it from product builds.
 tokio = { version = "1.54.1", default-features = false, features = ["test-util"] }
