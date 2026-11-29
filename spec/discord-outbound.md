@@ -153,8 +153,9 @@ Totals: KEEP 12, SIMPLIFY 8, MERGE 4, DROP 4.
     hand-off is in doubt (intake spec req. 50) may still be answered this way, and the lead's
     in-doubt notice says so. Reminders and the stop notice (35) name the operation, and a final
     message never counts as an answer for the stop gate. Once a request has an answer stored this
-    way it no longer waits for one, so an approval card later in the same run finds no request to
-    answer (it is refused, as one in a run no request started) and typing stops for it. On Slack,
+    way it no longer waits for one, so an approval card later in the same run goes to the newest
+    request still waiting, an earlier one, or with none is refused (as one in a run no request
+    started), and typing stops for it. On Slack,
     which never moves a refused post to the request's room, `answer` takes no other room. Onboarding
     holds no answer back. The request text the lead receives says, on a line of its own, that its final
     message is not posted and names the request for the call; the lead's guidance says only such a
