@@ -160,7 +160,7 @@ impl<R: Runtime> Lanes<R> {
     }
 
     async fn reopen_finished(&self, key: &str, text: &str, resumed: bool) {
-        // Terminal failure already emits the owner-facing start-held event at the failure owner.
+        // Terminal failure already emits the start-held lane alert at the failure owner.
         if resumed {
             self.emit(
                 Emit::new(EventKind::LaneRecap, Severity::Info, true, key)

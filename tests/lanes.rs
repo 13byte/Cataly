@@ -586,6 +586,48 @@ fn a_long_dialog_answer_is_not_refused_for_its_size() {
     hub.stop();
 }
 
+/// With `[lanes] owner_alerts = false` a lane alert that needs no action now (a refused goal) is
+/// recorded for the lead but routed to no destination, while an urgent one (a held start) still
+/// posts to the owner's home room, so a held lane never waits on a lead that is not running. An
+/// event's deliveries are written in the same transaction as the event, so the counts are final
+/// once both events show.
+#[test]
+fn owner_alerts_off_keeps_only_urgent_lane_alerts_in_the_home_room() {
+    let (mut hub, _) = lane_hub("");
+    let config = std::fs::read_to_string(hub.config_path()).unwrap();
+    hub.write_config(&config.replace("[lanes]\n", "[lanes]\nowner_alerts = false\n"));
+    let _owner = owner_room(&hub);
+    hub.fixture("omp", "goal-refuse", Some(""));
+    start(&mut hub);
+    assert_eq!(open(&hub, "g-1", &json!({}))["outcome"], "started");
+    hub.fixture("omp", "goal-refuse", None);
+    hub.fixture("omp", "model", Some("fake/other"));
+    assert_eq!(
+        open(&hub, "m-1", &json!({}))["outcome"],
+        "start held: model"
+    );
+    hub.until(WAIT, || {
+        (events_of(&hub, "lane.alert").len() >= 2).then_some(())
+    });
+    let routed = |what: &str| -> i64 {
+        recovery::db(&hub)
+            .query_row(
+                "SELECT COUNT(*) FROM event_deliveries d JOIN events e ON e.id = d.event_id \
+                 WHERE e.kind = 'lane.alert' AND e.text LIKE ?1",
+                [format!("%{what}%")],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(routed("goal not set"), 0, "a non-urgent alert was routed");
+    assert_eq!(
+        routed("start held: model"),
+        1,
+        "a held start missed the home room"
+    );
+    hub.stop();
+}
+
 /// Check 3: report authority and evidence novelty.
 #[test]
 fn reports_need_the_current_run_and_novelty_counts_only_new_evidence() {
