@@ -277,7 +277,6 @@ fn append(path: &Path, bytes: &[u8]) {
 /// Check 2 and the running-hub refusal of check 3: update to a higher build (held while a hub
 /// answers), rollback, status clean after each, and an interrupted switch repaired by status.
 #[test]
-#[allow(clippy::too_many_lines)]
 fn update_rollback_and_repair() {
     let v2 = bump(V1, 1);
     let mut hub = sandbox("");
@@ -319,28 +318,7 @@ fn update_rollback_and_repair() {
     let version = run(&hub, &command_link(&hub), &["version", "--json"]);
     assert!(String::from_utf8_lossy(&version.stdout).contains(&v2));
 
-    let out = run(
-        &hub,
-        &command_link(&hub),
-        &["rollback", "--expect", "9.9.9"],
-    );
-    assert_eq!(out.status.code(), Some(6), "{}", text(&out));
-    assert_eq!(
-        String::from_utf8_lossy(&out.stderr),
-        format!("cataly: 보류: 이전 버전은 9.9.9이(가) 아니라 {V1}입니다.\n"),
-    );
-    // The owner's language decides: in English, the same refusal.
-    hub.write_config("[hub]\nlanguage = \"en\"\n");
-    let out = run(
-        &hub,
-        &command_link(&hub),
-        &["rollback", "--expect", "9.9.9"],
-    );
-    assert_eq!(
-        String::from_utf8_lossy(&out.stderr),
-        format!("cataly: held: the previous version is {V1}, not 9.9.9\n"),
-    );
-    hub.write_config("");
+    rollback_refuses_another_previous(&hub);
     let out = run(&hub, &command_link(&hub), &["rollback", "--expect", V1]);
     assert!(out.status.success(), "{}", text(&out));
     let (out, s) = status_install(&hub);
@@ -385,17 +363,40 @@ fn update_rollback_and_repair() {
         text(&out)
     );
 
-    // Killed between rename and record: the link names the other version, records do not.
-    let current = root(&hub).join("current");
-    let tmp = root(&hub).join("current.tmp");
+    status_repairs_an_interrupted_switch(&hub, &v2);
+}
+
+/// `rollback --expect` naming another previous version is refused in the owner's language.
+fn rollback_refuses_another_previous(hub: &TestHub) {
+    let out = run(hub, &command_link(hub), &["rollback", "--expect", "9.9.9"]);
+    assert_eq!(out.status.code(), Some(6), "{}", text(&out));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        format!("cataly: 보류: 이전 버전은 9.9.9이(가) 아니라 {V1}입니다.\n"),
+    );
+    // The owner's language decides: in English, the same refusal.
+    hub.write_config("[hub]\nlanguage = \"en\"\n");
+    let out = run(hub, &command_link(hub), &["rollback", "--expect", "9.9.9"]);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        format!("cataly: held: the previous version is {V1}, not 9.9.9\n"),
+    );
+    hub.write_config("");
+}
+
+/// Killed between rename and record: the link names the other version, records do not. Status
+/// repairs the records once.
+fn status_repairs_an_interrupted_switch(hub: &TestHub, v2: &str) {
+    let current = root(hub).join("current");
+    let tmp = root(hub).join("current.tmp");
     std::os::unix::fs::symlink(Path::new("versions").join(V1), &tmp).unwrap();
     std::fs::rename(&tmp, &current).unwrap();
-    let (out, s) = status_install(&hub);
+    let (out, s) = status_install(hub);
     assert!(out.status.success(), "{}", text(&out));
     assert_eq!(s["repaired"].as_array().unwrap().len(), 2, "{s}");
     assert_eq!(s["current"]["version"], V1);
-    assert_eq!(s["previous"]["version"], v2.as_str());
-    let (out, s) = status_install(&hub);
+    assert_eq!(s["previous"]["version"], v2);
+    let (out, s) = status_install(hub);
     assert!(
         out.status.success() && s["repaired"].as_array().unwrap().is_empty(),
         "{s}"
@@ -1116,6 +1117,6 @@ fn a_sandbox_with_an_installed_layout_leaves_nothing_in_tmp() {
     let kept = std::env::var_os("CATALY_TEST_KEEP").is_some_and(|v| v == "1");
     assert_eq!(root.exists(), kept, "{}", root.display());
     if kept {
-        support::release(&root);
+        support::tree::release(&root);
     }
 }

@@ -408,6 +408,12 @@
 - macOS: free memory and load are read straight from the kernel instead of running `sysctl`
   each time. On a busy Mac that command could miss its two-second limit, so free memory showed as
   unknown and lane starts were held.
+- A lane open still busy setting up (a `git worktree add`, or preparing its worktree on a worker)
+  held up every other lane's open until it finished. Opens now go ahead side by side; only
+  removing a worktree waits for them, and they for it.
+- The files a stream job's over-long lines are saved to were never removed. Each now goes with its
+  event when store maintenance drops it (after 7 days, keeping the latest 1,000 events). The event
+  names the file as its body (`(body in …)`, `body:` in `cataly events`) instead of in its line.
 
 ## 0.2.8 (2026-11-28)
 

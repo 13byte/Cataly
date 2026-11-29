@@ -405,13 +405,29 @@ fn recover(tx: &Transaction<'_>, now: i64) -> rusqlite::Result<Recovery> {
 fn maintain(tx: &Transaction<'_>, now: i64) -> rusqlite::Result<Vec<String>> {
     super::host::maintain(tx, now)?;
     super::relay::maintain(tx, now)?;
+    // An event's file (a stream's long line, a run's large output) goes with the event, unless a
+    // kept run still names it; that run's own pruning removes it.
+    let pruned =
+        "FROM events WHERE at_ms < ?1 AND id <= (SELECT COALESCE(MAX(id), 0) FROM events) - ?2";
+    let mut files = Vec::new();
+    {
+        let mut stmt = tx.prepare(&format!(
+            "SELECT body_path {pruned} AND body_path IS NOT NULL AND NOT EXISTS \
+             (SELECT 1 FROM job_runs WHERE stdout_path = body_path OR stderr_path = body_path)"
+        ))?;
+        let rows = stmt.query_map(params![now - EVENT_KEEP_MS, EVENT_KEEP_MIN], |r| {
+            r.get::<_, String>(0)
+        })?;
+        for row in rows {
+            files.push(row?);
+        }
+    }
     tx.execute(
-        "DELETE FROM events WHERE at_ms < ?1 AND id <= (SELECT COALESCE(MAX(id), 0) FROM events) - ?2",
+        &format!("DELETE {pruned}"),
         params![now - EVENT_KEEP_MS, EVENT_KEEP_MIN],
     )?;
     let old = "FROM job_runs AS r WHERE r.state IN ('applied', 'broken') AND r.started_ms < ?1 \
                AND r.id < (SELECT MAX(id) FROM job_runs WHERE job = r.job)";
-    let mut files = Vec::new();
     {
         let mut stmt = tx.prepare(&format!("SELECT stdout_path, stderr_path, kept {old}"))?;
         let rows = stmt.query_map([now - RUN_KEEP_MS], |r| {

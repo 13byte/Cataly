@@ -35,7 +35,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedMutexGuard, watch};
+use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedMutexGuard, RwLock, watch};
 
 use crate::config::Config;
 use crate::host::inbox::{HUB_SENDER, LEAD, Mailbox, Message, Note, Receipt, ReceiptState};
@@ -124,9 +124,10 @@ pub(crate) struct Lanes<R: Runtime> {
     opening: Mutex<Vec<String>>,
     /// Closes on threads are serialised so two last lanes cannot both skip the hook (LANE req. 42).
     closing: AsyncMutex<()>,
-    /// Path reservations (open, reopen, registration) and worktree removal are serialised.
-    /// When both locks are needed, acquire the lane's turn before this lock.
-    worktree_use: AsyncMutex<()>,
+    /// Path reservations (open, reopen, registration) share this lock; a worktree removal takes
+    /// it alone, so no path is reserved while a removal checks and removes it, and reservations
+    /// never wait on each other. When both locks are needed, acquire the lane's turn first.
+    worktree_use: RwLock<()>,
     overlay: OnceLock<()>,
     spend: Mutex<HashMap<String, crate::omp::transcript::SpendTree>>,
     /// Wakes oversight early (a report, a state change, a claim).
@@ -173,7 +174,7 @@ impl<R: Runtime> Lanes<R> {
             inboxes: Inboxes::default(),
             opening: Mutex::new(Vec::new()),
             closing: AsyncMutex::new(()),
-            worktree_use: AsyncMutex::new(()),
+            worktree_use: RwLock::new(()),
             overlay: OnceLock::new(),
             spend: Mutex::new(HashMap::new()),
             nudge: Notify::new(),
@@ -814,7 +815,7 @@ impl<R: Runtime> Lanes<R> {
                 {
                     return Err(crate::store::lanes::MOVED_ON.into());
                 }
-                let _worktree_use = self.worktree_use.lock().await;
+                let _worktree_use = self.worktree_use.read().await;
                 let real = std::fs::canonicalize(path).map_err(|e| format!("{path}: {e}"))?;
                 let real = real.display().to_string();
                 let receipt = format!("worktree {real} registered for lane {key}");
@@ -1160,7 +1161,7 @@ impl<R: Runtime> Lanes<R> {
             rec.thread = Some(self.thread_for(&rec.key, &rec.title, &source).await?);
         }
         let mut note = None;
-        let worktree_use = self.worktree_use.lock().await;
+        let worktree_use = self.worktree_use.read().await;
         // Validation preceded the lock; a close may have removed this directory since then.
         if valid.worker.is_none() && !valid.cwd.is_dir() {
             return Err(format!("{} is not a directory", valid.cwd.display()));
@@ -2077,7 +2078,7 @@ mod tests {
         .await;
         let paths = lanes
             .worktree_use
-            .try_lock()
+            .try_write()
             .expect("a registration waiting for its turn must not reserve paths");
         let (_, rev) = lanes.load(&rec.key).await.unwrap();
         rec.state = State::Closed;

@@ -63,7 +63,7 @@ struct Sandbox {
 /// (unless `CATALY_TEST_KEEP=1` keeps a failed one). The OMP processes are dropped before it.
 impl Drop for Sandbox {
     fn drop(&mut self) {
-        support::release(&self.root);
+        support::tree::release(&self.root);
     }
 }
 

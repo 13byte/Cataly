@@ -281,7 +281,8 @@ pub(crate) mod tests {
     use super::*;
 
     /// A unique, owner-only scratch directory under the system temp folder, removed with everything
-    /// in it when the guard drops (also when a test fails: unwinding runs the drop). See `release`.
+    /// in it when the guard drops (also when a test fails: unwinding runs the drop). See
+    /// `sys::tree::release`.
     #[derive(Debug)]
     pub(crate) struct Scratch(PathBuf);
 
@@ -300,34 +301,7 @@ pub(crate) mod tests {
 
     impl Drop for Scratch {
         fn drop(&mut self) {
-            release(&self.0);
-        }
-    }
-
-    /// Removes a test's directory once the test is done with it, read-only folders (an installed
-    /// version) included. A failed test's directory stays when `CATALY_TEST_KEEP=1`, and its path
-    /// is printed. A directory that cannot be removed fails a test that passed, so none is left
-    /// behind unnoticed; a writer that has not quite stopped gets a few retries first.
-    pub(crate) fn release(dir: &Path) {
-        let failed = std::thread::panicking();
-        if failed && std::env::var_os("CATALY_TEST_KEEP").is_some_and(|v| v == "1") {
-            eprintln!("CATALY_TEST_KEEP=1: kept {}", dir.display());
-            return;
-        }
-        let mut left = Ok(());
-        for _ in 0..5 {
-            left = crate::sys::install::make_writable_and_remove(dir);
-            if left.is_ok() {
-                return;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-        if let Err(e) = left {
-            if failed {
-                eprintln!("test directory left behind: {e}");
-            } else {
-                panic!("test directory left behind: {e}");
-            }
+            crate::sys::tree::release(&self.0);
         }
     }
 
@@ -374,7 +348,7 @@ pub(crate) mod tests {
         let kept = std::env::var_os("CATALY_TEST_KEEP").is_some_and(|v| v == "1");
         assert_eq!(path.exists(), kept, "{}", path.display());
         if kept {
-            release(&path);
+            crate::sys::tree::release(&path);
         }
     }
 

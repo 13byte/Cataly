@@ -41,7 +41,7 @@ impl<R: Runtime> Lanes<R> {
     /// Re-read authority and preservation immediately before non-forced Git removal, locally
     /// or on the worker. Every unknown is a keep, including ignored files and stale ownership.
     pub(super) async fn remove_worktree(&self, rec: &Record, path: &str) -> Result<(), String> {
-        let _worktree_use = self.worktree_use.lock().await;
+        let _worktree_use = self.worktree_use.write().await;
         let (saved, _) = self.load(&rec.key).await?;
         if saved.run_id != rec.run_id || !saved.worktrees.iter().any(|p| p == path) {
             return Err("worktree ownership changed".into());
@@ -121,7 +121,7 @@ impl<R: Runtime> Lanes<R> {
         }
     }
 
-    /// Caller holds `worktree_use` until removal finishes, fencing new path reservations.
+    /// Caller holds `worktree_use` alone until removal finishes, fencing new path reservations.
     async fn worktree_unused(
         &self,
         rec: &Record,
