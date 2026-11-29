@@ -328,6 +328,21 @@
   now ends them itself; whatever is left once it exits is killed. `cataly update` and
   `cataly rollback` rewrite the unit before they start the hub; after `--no-restart`, or a switch
   outside them, run `cataly service refresh`.
+- The lead and lanes can now run `cataly` commands in their shell, such as `cataly slot build --
+  cargo test` and `cataly health`; the hub still refuses a session's owner-only commands, as before.
+  Shell rule 0 now refuses only spending a saved usage reset (`omp usage reset`, or turning on
+  auto-redeem with `omp config set`), and only where the line really runs it: a `grep`, a commit
+  message, `find` or an `if` that merely mentions it passes. Its refusal says why and what to tell
+  the owner.
+- Fewer refusals for small things: work you ask for during onboarding (lanes, questions, jobs)
+  now runs, and onboarding only keeps the lead from reading a tool's data before you allow it; the
+  lead can ask a question without options and take your free answer; when you tell it "you
+  decide" it picks for an open question and records that you said so; a lane's claim with a local
+  path in its evidence masks the path instead of being refused; a lane whose goal OMP refuses
+  starts anyway with a warning; long answers to a lane's dialog are no longer refused over 64 KiB.
+- "Show it as is": the lead masks secrets in replies; when you ask to see one unmasked, it sends
+  it to you alone in a Discord direct message, never in a shared room. Only your own message
+  counts; a forwarded text or someone else's request does not.
 
 ## 0.2.8 (2026-11-28)
 

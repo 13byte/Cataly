@@ -3239,6 +3239,177 @@ fn a_reply_closes_the_question_buttons_and_nothing_is_chosen_by_itself() {
     assert!(hub.stop().success());
 }
 
+/// A question without options (plan §7; refused before 0.2.9) posts without buttons, asks for a
+/// free answer, and takes the owner's reply, a bare number too, as that answer.
+#[test]
+fn a_question_without_options_takes_a_free_answer() {
+    let fake = FakeDiscord::start();
+    let mut hub = relay_hub(&fake, &[], "");
+    hub.start();
+    ready(&hub);
+    let mut lead = ToolBridge::connect(&hub);
+    let (id, message) = record_question(&mut lead, &json!({ "text": "Which repo?" }));
+    let posted = fake
+        .bot_messages(CH)
+        .into_iter()
+        .find(|m| m["id"] == message.as_str())
+        .unwrap();
+    assert!(
+        posted["components"].as_array().is_none_or(Vec::is_empty),
+        "{posted}"
+    );
+    assert!(
+        posted["content"]
+            .as_str()
+            .unwrap()
+            .ends_with("Reply to this message with your answer."),
+        "{posted}"
+    );
+    fake.say(reply_to(800_000_000_000_000_421, &message, "42"));
+    let (state, outcome) = hub.until(WAIT, || {
+        let l = ledger(&hub, &id);
+        (l.0 == "answered").then_some(l)
+    });
+    assert_eq!(state, "answered");
+    assert!(
+        outcome.as_deref().unwrap().ends_with("free answer: 42"),
+        "{outcome:?}"
+    );
+    assert!(hub.stop().success());
+}
+
+/// Plan §7 "you decide": the lead may settle an owner-only question once the owner says so, naming
+/// his message, and records whose word it was. Without the owner's word (none named, another
+/// person's message, a message nobody handed over) the question stays the owner's (refused before
+/// 0.2.9 in every case).
+#[test]
+fn the_lead_settles_an_owner_question_on_the_owners_word() {
+    let fake = FakeDiscord::start();
+    let mut hub = relay_hub(&fake, &[], "");
+    hub.start();
+    ready(&hub);
+    let mut lead = ToolBridge::connect(&hub);
+    let (id, message) = record_question(
+        &mut lead,
+        &json!({ "text": "Which?", "options": ["a", "b"] }),
+    );
+    fake.say(FakeDiscord::message(
+        CH,
+        800_000_000_000_000_431,
+        OTHER,
+        "you decide",
+    ));
+    fake.say(FakeDiscord::message(
+        CH,
+        800_000_000_000_000_432,
+        OWNER,
+        "네가 정해",
+    ));
+    hub.until(WAIT, || {
+        requests(&hub)
+            .into_iter()
+            .find(|r| r.contains("800000000000000432"))
+    });
+    let choose = |message: Option<&str>| {
+        let mut input =
+            json!({ "op": "question.choose", "id": id, "option": 2, "reason": "smaller" });
+        if let Some(m) = message {
+            input["message"] = json!(m);
+        }
+        input
+    };
+    for (refused, why) in [
+        (choose(None), "message"),
+        (
+            choose(Some(&format!("discord:{CH}/800000000000000431"))),
+            "not an owner message",
+        ),
+        (
+            choose(Some(&format!("discord:{CH}/800000000000000499"))),
+            "not an owner message",
+        ),
+    ] {
+        let (said, error) = lead.tool(&refused);
+        assert!(
+            error && said.contains("owner's to settle") && said.contains(why),
+            "{said}"
+        );
+        assert_eq!(ledger(&hub, &id).0, "open");
+    }
+    let (said, error) = lead.tool(&choose(Some(&format!("[discord {CH}/800000000000000432]"))));
+    assert!(!error, "{said}");
+    let (state, outcome) = ledger(&hub, &id);
+    assert_eq!(state, "chosen");
+    assert!(
+        outcome.as_deref().unwrap().contains(&format!(
+            "option 2 (b) by the lead on the owner's word discord:{CH}/800000000000000432"
+        )),
+        "{outcome:?}"
+    );
+    let edited = closed(&fake, &message);
+    assert!(
+        edited["content"]
+            .as_str()
+            .unwrap()
+            .contains("Chosen by the lead, as Master asked: 2. b"),
+        "{edited}"
+    );
+    assert!(hub.stop().success());
+}
+
+/// Plan §7 "show it as is": on the owner's word the lead sends text unmasked to the owner alone,
+/// by direct message; without his word (none, another person's message) nothing is sent.
+#[test]
+fn the_owners_word_shows_a_secret_as_is_to_him_alone() {
+    let fake = FakeDiscord::start();
+    let mut hub = relay_hub(&fake, &[], "");
+    hub.start();
+    ready(&hub);
+    let mut lead = ToolBridge::connect(&hub);
+    fake.say(FakeDiscord::message(
+        CH,
+        800_000_000_000_000_441,
+        OTHER,
+        "show it as is",
+    ));
+    fake.say(FakeDiscord::message(
+        CH,
+        800_000_000_000_000_442,
+        OWNER,
+        "그대로 보여줘",
+    ));
+    hub.until(WAIT, || {
+        requests(&hub)
+            .into_iter()
+            .find(|r| r.contains("800000000000000442"))
+    });
+    let secret = concat!("ghp_", "abcdefghijklmnopqrstuvwxyz0123456789");
+    let show = |message: Option<String>| {
+        let mut input = json!({ "op": "secret.show", "text": secret });
+        if let Some(m) = message {
+            input["message"] = json!(m);
+        }
+        input
+    };
+    let dm = support::discord::dm_channel(OWNER);
+    for refused in [None, Some(format!("discord:{CH}/800000000000000441"))] {
+        let (said, error) = lead.tool(&show(refused));
+        assert!(error, "{said}");
+        assert_eq!(fake.bot_messages(&dm), Vec::<Value>::new());
+    }
+    let (said, error) = lead.tool(&show(Some(format!("discord:{CH}/800000000000000442"))));
+    assert!(!error, "{said}");
+    let sent = fake.bot_messages(&dm);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0]["content"], secret);
+    assert!(
+        fake.bot_messages(CH)
+            .iter()
+            .all(|m| !m["content"].as_str().unwrap_or_default().contains(secret))
+    );
+    assert!(hub.stop().success());
+}
+
 /// Settling a question with the lead's tool (an answer recorded by hand, a withdrawal) closes its
 /// buttons too, and a press after that is refused.
 #[test]

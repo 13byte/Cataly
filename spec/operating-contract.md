@@ -89,7 +89,7 @@ supervision timers, delivery locks) are referenced, not repeated.
 | OPC-65 | The spending paragraph repeated in every prompt and reminder | all | SIMPLIFY | Once in the shared skill, enforced by OPC-63/64. |
 | OPC-66 | Onboarding: one consent question before reading anything; a no is recorded and not asked again unless the owner raises it | lead | KEEP | [code] Consent state stored by daemon. |
 | OPC-67 | Onboarding: per-tool consent, naming the integration and what it reads; declines remembered | lead | KEEP | [code] Per-tool consent records. |
-| OPC-68 | Onboarding is strictly read-only | lead | KEEP | [both] Prompt; extension blocks messenger writes during onboarding. |
+| OPC-68 | Onboarding is strictly read-only | lead | SIMPLIFY | [prompt] Onboarding only reads the owner's tools and never acts in them; work the owner asks for meanwhile runs (0.2.9). |
 | OPC-69 | Discover tools only from visible signals, without opening data | lead | KEEP | [prompt] |
 | OPC-70 | Per-tool reading depth guidance; mail subjects only unless bodies allowed | lead | SIMPLIFY | [prompt] Keep the mail-body limit; drop the per-category table. |
 | OPC-71 | Named third-party example integrations in the consent script | lead | DROP | Ties the contract to specific tools. |
@@ -282,8 +282,9 @@ Verdict count: KEEP 67, SIMPLIFY 21, DROP 5.
 61. Candidate tools are found only from visible signals (installed command-line tools, signed-in apps, config files
     naming a workspace). For each, the lead names the integration, what it would read and why, and asks for that one
     tool. Each answer is stored.
-62. Onboarding is read-only: no posting, reacting, editing, marking read, accepting or sending. Mail is read by
-    subject and correspondent only unless bodies were allowed.
+62. Onboarding only reads the owner's tools: it never posts, reacts, edits, marks read, accepts or sends in them.
+    Mail is read by subject and correspondent only unless bodies were allowed. Work the owner asks for meanwhile
+    (lanes, questions, jobs) runs as usual.
 63. Findings are written to memory as they are learned (work and goals, owner role and style, company, allowed and
     declined tools). It ends with one short summary of what is known, which tools were used or skipped, and gaps.
     Gaps are asked about only if they block work.

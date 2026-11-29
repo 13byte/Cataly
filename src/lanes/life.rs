@@ -382,11 +382,17 @@ impl<R: Runtime> Lanes<R> {
         })
     }
 
-    /// A completion claim (LANE req. 53-54).
+    /// A completion claim (LANE req. 53-54). Local paths in the evidence are masked as in a thread
+    /// post, not refused (plan §7).
     pub(super) async fn claim(&self, key: &str, evidence: &str) -> Result<String, String> {
-        if evidence.chars().count() > 4000 || evidence.contains("/home/") {
-            return Err("claim evidence is report IDs and shareable receipts, at most 4000 characters, no local paths".into());
+        if evidence.chars().count() > 4000 {
+            return Err(
+                "claim evidence is report IDs and shareable receipts, at most 4000 characters"
+                    .into(),
+            );
         }
+        let home = std::env::var("HOME").ok();
+        let evidence = super::evidence::thread_text(evidence, home.as_deref());
         let _turn = self.turn(key).await?;
         let (mut rec, rev) = self.load(key).await?;
         if !matches!(rec.state, State::Running | State::Rejected) || rec.intent.is_some() {
@@ -397,7 +403,7 @@ impl<R: Runtime> Lanes<R> {
         let close_at = now.saturating_add(window);
         rec.claim = Some(Claim {
             at_ms: now,
-            evidence: evidence.to_string(),
+            evidence: evidence.clone(),
             close_at_ms: close_at,
         });
         rec.objection.clear();

@@ -528,6 +528,46 @@ fn model_mismatch_holds_the_start() {
     hub.stop();
 }
 
+/// Plan §7: OMP refusing the lane's goal warns the owner and the lane runs without one (before
+/// 0.2.9 the start was held "unconfirmed").
+#[test]
+fn a_refused_goal_warns_and_the_lane_runs() {
+    let (mut hub, _) = lane_hub("");
+    hub.fixture("omp", "goal-refuse", Some(""));
+    start(&mut hub);
+    let out = open(&hub, "g-1", &json!({}));
+    assert_eq!(out["outcome"], "started", "{out}");
+    let rec = record(&hub, "g-1");
+    assert_eq!(rec["state"], "running", "{rec}");
+    assert!(goal(&hub, &rec["session_id"]).is_empty(), "no goal was set");
+    let file = std::fs::read_to_string(rec["session_file"].as_str().unwrap()).unwrap();
+    assert!(file.contains("Lane instructions"), "the brief was sent");
+    let alerts = hub.until(WAIT, || {
+        let a = events_of(&hub, "lane.alert");
+        (!a.is_empty()).then_some(a)
+    });
+    let text = alerts[0]["text"].as_str().unwrap();
+    assert!(
+        text.contains("goal not set") && text.contains("runs without a goal"),
+        "{text}"
+    );
+    hub.stop();
+}
+
+/// Plan §7: a long answer to a lane's dialog is judged by the dialog, not by its size (answers
+/// over 64 KiB were refused before 0.2.9).
+#[test]
+fn a_long_dialog_answer_is_not_refused_for_its_size() {
+    let (mut hub, _) = lane_hub("");
+    start(&mut hub);
+    open(&hub, "a-1", &json!({}));
+    let long = "x".repeat(70 * 1024);
+    let answer = json!({ "key": "a-1", "dialog": "none", "answer": { "value": long } });
+    let err = lane(&hub, "answer", &answer).unwrap_err();
+    assert!(err.contains("no such pending dialog"), "{err}");
+    hub.stop();
+}
+
 /// Check 3: report authority and evidence novelty.
 #[test]
 fn reports_need_the_current_run_and_novelty_counts_only_new_evidence() {
@@ -761,14 +801,25 @@ fn claims_object_on_unsent_work_and_failing_checks_and_close_survives_a_crash() 
         unsent["objection"].to_string().contains("unsent work"),
         "{unsent}"
     );
-    // An unopposed claim closes by itself after the window.
+    // An unopposed claim closes by itself after the window. A local path in its evidence is masked,
+    // not refused (plan §7; refused before 0.2.9).
     open(&hub, "c-ok", &json!({}));
+    let evidence = "report 1, log /home/someone/proj/test.log";
     lane(
         &hub,
         "claim",
-        &json!({ "key": "c-ok", "evidence": "report 1" }),
+        &json!({ "key": "c-ok", "evidence": evidence }),
     )
     .unwrap();
+    let shown = hub.until(WAIT, || {
+        let claimed = events_of(&hub, "lane.claimed");
+        let text = serde_json::to_string(&claimed).unwrap();
+        text.contains("c-ok").then_some(text)
+    });
+    assert!(
+        shown.contains("report 1, log [path removed]") && !shown.contains("/home/someone"),
+        "{shown}"
+    );
     let closed = hub.until(WAIT, || {
         let r = record(&hub, "c-ok");
         (r["state"] == "closed").then_some(r)
@@ -2033,10 +2084,10 @@ fn nonstock_capabilities_reach_status_and_stay_scoped_to_live_connections() {
 }
 
 /// Milestone 7 check 8: onboarding asks one consent question before reading anything (no tool is
-/// recorded before it), a "no" is stored and not asked again (also after a restart), and messenger
-/// writes from the lead (tool posts and `cataly` commands in its shell) are refused while it runs.
+/// recorded before it), a "no" is stored and not asked again (also after a restart). Work the owner
+/// asks for meanwhile is not held back by onboarding (plan §7; refused before 0.2.9).
 #[test]
-fn onboarding_consent_is_stored_and_writes_wait() {
+fn onboarding_consent_is_stored_and_other_work_runs() {
     let (mut hub, work) = lane_hub("");
     let text = std::fs::read_to_string(hub.config_path()).unwrap();
     hub.write_config(&format!(
@@ -2056,12 +2107,13 @@ fn onboarding_consent_is_stored_and_writes_wait() {
     let early = json!({ "op": "onboarding.tool", "name": "mail", "reply": "allowed", "reads": "subjects", "message": "m1" });
     let (_, err) = lead_tool(&mut b, &s, "o3", early);
     assert!(err, "a tool before consent is refused");
-    // Writes wait while onboarding runs.
+    // Work goes on while onboarding runs: questions, lanes and reads (these were refused before
+    // 0.2.9).
     let ask = json!({ "op": "question.ask", "text": "Which?", "source": "discord:1:2", "options": ["a", "b"] });
-    let (why, err) = lead_tool(&mut b, &s, "o4", ask.clone());
-    assert!(err && why.contains("onboarding"), "{why}");
-    let (why, err) = lead_tool(&mut b, &s, "o5", json!({ "op": "lane.open", "key": "k" }));
-    assert!(err && why.contains("onboarding"), "{why}");
+    let (why, _) = lead_tool(&mut b, &s, "o4", ask.clone());
+    assert!(!why.contains("onboarding"), "{why}");
+    let (why, _) = lead_tool(&mut b, &s, "o5", json!({ "op": "lane.open", "key": "k" }));
+    assert!(!why.contains("onboarding"), "{why}");
     let (why, _) = lead_tool(&mut b, &s, "o6", json!({ "op": "lane.list" }));
     assert!(!why.contains("onboarding"), "reads stay allowed: {why}");
     let shell = |b: &mut Bridge, command: &str| {
@@ -2070,15 +2122,17 @@ fn onboarding_consent_is_stored_and_writes_wait() {
             json!({ "tool": "bash", "command": command, "session": s }),
         )
     };
-    let refused = shell(&mut b, "cataly lead send hello");
+    // Rule 0 refuses only a spend, and says why and what to tell the owner (DESIGN 9.2).
+    let refused = shell(&mut b, "omp usage reset");
     assert_eq!(refused["allow"], false);
+    let why = refused["reason"].as_str().unwrap();
     assert!(
-        refused["reason"]
-            .as_str()
-            .unwrap()
-            .contains("cataly_lead tool"),
+        why.contains("spend") && why.contains("tell the owner"),
         "{refused}"
     );
+    // A `cataly` line passes the veto: the socket's roles refuse a session's owner verbs (DESIGN 8;
+    // `lead.rs` checks that), so rule 0 no longer refuses it (it did before 0.2.9).
+    assert_eq!(shell(&mut b, "cataly lead send hello")["allow"], true);
     // The lead's own tool named in bash (the owner's line) is refused with a pointer to the direct
     // call, which is the only form OMP offers (DESIGN 12.2 A13).
     let own = shell(
@@ -2094,8 +2148,8 @@ fn onboarding_consent_is_stored_and_writes_wait() {
         "{own}"
     );
     assert_eq!(
-        shell(&mut b, "/usr/bin/cataly slack upload T1/C1 /tmp/x")["allow"],
-        false
+        shell(&mut b, "cataly slot build -- cargo test")["allow"],
+        true
     );
     assert_eq!(shell(&mut b, "ls ~/.config")["allow"], true);
     // A "no" is stored and ends onboarding; it is not asked again.
@@ -2105,13 +2159,9 @@ fn onboarding_consent_is_stored_and_writes_wait() {
     let (why, err) = lead_tool(&mut b, &s, "o8", json!({ "op": "onboarding.start" }));
     assert!(err && why.contains("declined"), "{why}");
     let (why, _) = lead_tool(&mut b, &s, "o9", ask);
-    assert!(
-        !why.contains("onboarding"),
-        "writes are allowed again: {why}"
-    );
-    // Onboarding has ended, but rule 0 still refuses the lead's own mutating `cataly` command
-    // (DESIGN 9.2); reads pass.
-    assert_eq!(shell(&mut b, "cataly lead send hello")["allow"], false);
+    assert!(!why.contains("onboarding"), "{why}");
+    // Onboarding has ended; rule 0 still refuses the lead's spend (DESIGN 9.2).
+    assert_eq!(shell(&mut b, "omp usage reset")["allow"], false);
     assert_eq!(shell(&mut b, "cataly status")["allow"], true);
     drop(b);
     hub.stop();

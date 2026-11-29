@@ -109,6 +109,7 @@ in their own areas; this spec only states what lifecycle needs from them.
     g. record session ID and file on the lane, then send the kickoff (read the assembled brief, act as this lane)
        and set the goal through OMP's goal feature;
     h. confirm the goal reads back active (or already complete) and the session ID, file and process are unchanged.
+       When OMP refuses the goal, the owner is warned and the lane runs without one (0.2.9).
 16. Start outcomes, reported to the caller in one line: started; finished already (the lane closed during the
     wait); failed (nothing was sent to the agent: the process is stopped, any worktree created in step b is
     removed, and the record is deleted); unconfirmed (the kickoff may have reached the agent: the record and process
@@ -186,7 +187,7 @@ in their own areas; this spec only states what lifecycle needs from them.
     and fence until released, without resending. Settled steering receipts share the per-session receipt cap.
     Every control names the revision it saw and is refused if the lane's session changed since.
 34. Observe and answer: the lead may read a lane's live state and pending dialog and answer it with one of: cancel,
-    yes/no, a text value, or per-question selected options with optional free text. Answers over 64 KiB are refused.
+    yes/no, a text value, or per-question selected options with optional free text.
     The answer is refused if, after reading it, the lane is closed, closing, or bound to a different session.
 
 ### Session identity (LANE-14, LANE-15)
@@ -252,8 +253,8 @@ in their own areas; this spec only states what lifecycle needs from them.
 ### Completion claim and close (LANE-21, LANE-22, LANE-23, LANE-24)
 
 53. Only the lane itself (through the extension tool) or the lead may claim completion. A claim needs evidence text
-    (report ID and shareable receipts; no local paths). It is allowed from running and rejected, and refused while a
-    close is in progress.
+    (report ID and shareable receipts; local paths are masked as in a thread post). It is allowed from running and
+    rejected, and refused while a close is in progress.
 54. On a claim the daemon records the claimed state with the evidence, tells the lead once, and tells the lane that it
     will close automatically at a stated UTC time unless the lead objects, and that it must stay idle.
 55. The lead may object with one or more reasons. The lane goes to rejected and is told the reasons and to claim again

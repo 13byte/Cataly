@@ -8,6 +8,7 @@ pub(crate) mod bridge;
 pub(crate) mod dispatch;
 mod onboarding;
 pub(crate) mod owner;
+pub(crate) mod shell_rule;
 pub(crate) mod socket;
 mod streams;
 pub(crate) mod supervisor;

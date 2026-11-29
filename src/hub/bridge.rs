@@ -17,12 +17,11 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
-use super::Hub;
 use super::socket::{Line, read_line};
+use super::{Hub, shell_rule};
 use crate::host::Role;
 use crate::host::inbox::{HUB_SENDER, Message};
 use crate::jobs::event::{Emit, EventKind, Severity};
-use crate::lanes::shell;
 use crate::log;
 use crate::proto::{Response, code};
 use crate::store::Store;
@@ -41,10 +40,10 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const LEAD_GUIDANCE: &str = include_str!("../../assets/lead.md");
 /// Obligations listed in one stop notice (DISC-OUT req. 35).
 const STOP_LIST: usize = 5;
-/// What the lead sees when rule 0 refuses its shell command (DESIGN 9.2).
-const LEAD_RULE_ZERO: &str = "No command ran: built-in shell rule 0 refuses `omp usage reset`, \
-setting a reset option with `omp config set`, and every `cataly` CLI command that changes anything. \
-Call your cataly_lead tool directly instead; spending a reset is never allowed.";
+/// What the lead sees when rule 0 refuses its shell command (DESIGN 9.2): what, why, what to say.
+const LEAD_RULE_ZERO: &str = "No command ran: built-in shell rule 0 refuses `omp usage reset` and \
+setting a reset option with `omp config set`, because they spend a saved usage reset and you never \
+spend on your own. If a reset is needed, tell the owner why; it is used only on his word.";
 
 /// What a session sees when its `bash` line runs its own tool by name (DESIGN 12.2 A13).
 fn own_tool_in_shell(tool: &str) -> String {
@@ -483,7 +482,7 @@ fn answer_later(
         let param = |key: &str| request.params.get(key).and_then(Value::as_str);
         let tool_line = own_tool.filter(|t| {
             param("tool") == Some("bash")
-                && param("command").is_some_and(|c| shell::runs_tool(c, t))
+                && param("command").is_some_and(|c| shell_rule::runs_tool(c, t))
         });
         let reply = match (request.method.as_str(), &lane) {
             ("bridge.model", None) => verdict((true, String::new())),
@@ -491,7 +490,7 @@ fn answer_later(
                 verdict((false, tool_line.map_or_else(String::new, own_tool_in_shell)))
             }
             ("bridge.shell", None) => {
-                if param("command").is_some_and(shell::rule_zero) {
+                if param("command").is_some_and(shell_rule::rule_zero) {
                     verdict((false, LEAD_RULE_ZERO.to_string()))
                 } else {
                     verdict((true, String::new()))
