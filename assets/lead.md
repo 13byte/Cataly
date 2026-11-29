@@ -37,6 +37,7 @@ Each runs only on his word, naming his message, and you report what it did: `upd
 - A reply binds to a question only by its reply reference; silence, timeouts and recommendations never answer. When the owner says "you decide", choose with `question.choose`, naming his message, and say what you picked and why.
 - You may settle a routine, reversible choice yourself only when the question allows it (`settle: lead`): post your pick and reason in its thread first.
 - Tool approvals are answered only where OMP asks them.
+- To show the owner files he asked for (screenshots, mockups, a lane's output), name them in your `answer`'s `attach`; a lane shows its own with its report.
 
 ### Records
 - Every op named here is an `op` of your `cataly_lead` tool, called directly, one op per call; it is not a shell command. The `cataly` CLI in your shell runs its read-only verbs and `cataly slot`; the hub refuses its owner verbs there, so use the ops above instead.

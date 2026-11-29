@@ -79,6 +79,8 @@ pub(crate) struct LeadAnswer {
     pub(crate) text: String,
     /// Another room to post in, such as a thread the lead opened.
     pub(crate) to: Option<String>,
+    /// Checked files posted after the text (canonical paths).
+    pub(crate) files: Vec<String>,
     pub(crate) done: oneshot::Sender<Result<String, String>>,
 }
 
@@ -111,6 +113,7 @@ impl Shared {
         message: &str,
         text: &str,
         to: Option<&str>,
+        files: Vec<String>,
     ) -> Result<String, String> {
         if self.health().state == "off" {
             return Err("this messenger's intake is off: nothing can be posted there".into());
@@ -123,6 +126,7 @@ impl Shared {
             message: message.into(),
             text: text.into(),
             to: to.map(str::to_string),
+            files,
             done,
         });
         self.answer_wake.notify_one();

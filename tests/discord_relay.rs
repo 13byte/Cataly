@@ -4669,6 +4669,59 @@ fn the_lead_may_answer_a_message_in_doubt() {
     assert!(hub.stop().success());
 }
 
+/// EVR req. 65-68: the lead's answer to the owner's own words carries files from its working
+/// directory: the text as the reply, then the line naming the files with them, once; the same call
+/// again posts nothing. Files are refused outside its directories and for a message that holds no
+/// words of the owner's own, which still takes a plain answer.
+#[test]
+fn the_lead_answers_the_owner_with_files_once() {
+    let fake = FakeDiscord::start();
+    let mut hub = tool_hub(&fake, &[]);
+    hub.start();
+    ready(&hub);
+    std::fs::write(hub.root.join("work/shot.png"), b"\x89PNG shot").unwrap();
+    let source = ask_tool_lead(&hub, &fake, 800_000_000_000_000_451, "show me the mockup");
+    let (mut lead, _) = LeadBridge::connect(&hub);
+    let answer = |message: &str, attach: &str| {
+        json!({ "op": "answer", "message": format!("discord:{CH}/{message}"),
+            "text": "the mockup", "attach": [attach] })
+    };
+    let (said, error) = lead.tool(&answer(&source, "/etc/hosts"));
+    assert!(error && said.contains("not inside a directory"), "{said}");
+    assert!(fake.creates().is_empty(), "{:?}", fake.creates());
+    for _ in 0..2 {
+        let (said, error) = lead.tool(&answer(&source, "shot.png"));
+        assert!(!error, "{said}");
+    }
+    let creates = fake.creates();
+    assert_eq!(creates.len(), 2, "{creates:?}");
+    assert_eq!(creates[0].body["content"], "the mockup");
+    assert_eq!(creates[0].files, Vec::new());
+    assert_eq!(creates[1].body["content"], "-# shot.png");
+    assert_eq!(creates[1].files, vec![("shot.png".to_string(), 9)]);
+    assert!(creates[1].body.get("message_reference").is_none());
+    settled(&hub);
+    // An attachment alone is data, not the owner's word.
+    let mut bare = FakeDiscord::message(CH, 800_000_000_000_000_452, OWNER, "");
+    bare["attachments"] = json!([{ "id": "1", "filename": "a.png", "size": 3,
+        "url": "https://cdn/a.png?ex=1&is=2&hm=3" }]);
+    let before = requests(&hub).len();
+    fake.say(bare);
+    hub.until(WAIT, || (requests(&hub).len() > before).then_some(()));
+    let bare = "800000000000000452";
+    let (said, error) = lead.tool(&answer(bare, "shot.png"));
+    assert!(
+        error && said.contains("no words of the owner's own"),
+        "{said}"
+    );
+    let (said, error) = lead.tool(&json!({ "op": "answer",
+        "message": format!("discord:{CH}/{bare}"), "text": "a plain answer" }));
+    assert!(!error, "{said}");
+    assert_eq!(fake.creates().len(), 3);
+    assert!(fake.creates().iter().skip(2).all(|c| c.files.is_empty()));
+    assert!(hub.stop().success());
+}
+
 /// OPC req. 66 for `answer`: the answer and a follow-up are masked before they are stored, and the
 /// same text again is still recognized as the same answer.
 #[test]

@@ -1486,6 +1486,99 @@ fn reports_reach_the_thread_by_policy() {
     hub.stop();
 }
 
+/// EVR req. 64-66: a report's attachments go with its thread post as Discord files; a refused file
+/// refuses the whole report, nothing stored; a lane without a Discord thread cannot attach.
+#[test]
+fn report_attachments_reach_the_thread() {
+    let (fake, mut hub, work) = question_hub();
+    std::fs::create_dir_all(work.join("mock")).unwrap();
+    std::fs::create_dir_all(work.join(".hidden")).unwrap();
+    std::fs::write(work.join("mock/before.png"), b"\x89PNG before").unwrap();
+    std::fs::write(work.join("mock/a.webp"), b"RIFF a").unwrap();
+    std::fs::write(work.join(".hidden/c.png"), b"x").unwrap();
+    std::fs::write(work.join("mock/run.sh"), b"x").unwrap();
+    open(
+        &hub,
+        "att-1",
+        &json!({ "thread": format!("discord:{THREAD}"), "cwd": work }),
+    );
+    let rec = record(&hub, "att-1");
+    let (mut b, _) = hello(&hub, &rec);
+    let reports = || {
+        lane(&hub, "reports", &json!({ "key": "att-1" }))
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len()
+    };
+    for (n, (path, why)) in [
+        (".hidden/c.png", "path part '.hidden'"),
+        ("mock/run.sh", "not on the allow list"),
+        ("/etc/hosts", "not inside a directory"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let refused = b.lane_tool(
+            &format!("bad{n}"),
+            &rec["session_id"],
+            json!({ "op": "report", "kind": "waiting", "text": "look", "attach": [path] }),
+        );
+        assert_eq!(refused["error"], true, "{refused}");
+        assert!(refused["text"].as_str().unwrap().contains(why), "{refused}");
+    }
+    assert_eq!(reports(), 0, "a refused attachment stores nothing");
+    let said = b.lane_tool(
+        "ok",
+        &rec["session_id"],
+        json!({ "op": "report", "kind": "waiting", "text": "which mockup?",
+            "attach": ["mock/before.png", format!("{}/mock/a.webp", work.display())] }),
+    );
+    assert_eq!(said["error"], false, "{said}");
+    assert!(
+        said["text"]
+            .as_str()
+            .unwrap()
+            .contains("2 file(s) attached"),
+        "{said}"
+    );
+    let post = fake.wait(WAIT, |f| {
+        f.calls("POST", &format!("/channels/{THREAD}/messages"))
+            .into_iter()
+            .find(|s| !s.files.is_empty())
+    });
+    assert_eq!(
+        post.files,
+        vec![("before.png".to_string(), 11), ("a.webp".to_string(), 6)]
+    );
+    let content = post.body["content"].as_str().unwrap();
+    assert!(
+        content.starts_with("Lane update: which mockup?"),
+        "{content}"
+    );
+    assert_eq!(post.body["attachments"][1]["filename"], "a.webp");
+    hub.until(WAIT, || {
+        let rows = lane(&hub, "reports", &json!({ "key": "att-1" })).unwrap();
+        (rows[0]["relay"] == "posted").then_some(())
+    });
+    assert_eq!(fake.bot_messages(THREAD).len(), 1);
+    open(&hub, "att-2", &json!({ "cwd": work }));
+    let bare = record(&hub, "att-2");
+    let (mut b2, _) = hello(&hub, &bare);
+    let refused = b2.lane_tool(
+        "no-thread",
+        &bare["session_id"],
+        json!({ "op": "report", "kind": "waiting", "text": "x", "attach": ["mock/a.webp"] }),
+    );
+    assert_eq!(refused["error"], true, "{refused}");
+    assert!(
+        refused["text"].as_str().unwrap().contains("Discord thread"),
+        "{refused}"
+    );
+    drop((b, b2));
+    hub.stop();
+}
+
 /// Running lanes resume on their exact files; an owner-paused lane stays down with its goal paused.
 /// The owner receives the recap of both outcomes.
 #[test]

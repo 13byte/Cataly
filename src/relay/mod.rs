@@ -121,6 +121,19 @@ pub(crate) trait Relay: Send + Sync + 'static {
         nonce: &str,
     ) -> impl Future<Output = PartOutcome> + Send;
 
+    /// Posts one part carrying the files at `paths` (a lead answer's, EVR req. 68), read now;
+    /// those that fail their checks now are left out and named under `text`. Only Discord takes
+    /// files, and the lead's tool names none elsewhere.
+    fn post_files(
+        &self,
+        _room: &str,
+        _text: &str,
+        _nonce: &str,
+        _paths: &[String],
+    ) -> impl Future<Output = PartOutcome> + Send {
+        async { PartOutcome::Rejected(format!("{} takes no files", Self::NAME)) }
+    }
+
     /// Adds the seen mark to an admitted message (MSG-04).
     fn seen(&self, room: &str, message: &str) -> impl Future<Output = Result<(), String>> + Send;
 

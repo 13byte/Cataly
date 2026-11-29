@@ -193,7 +193,7 @@ impl<R: Runtime> Lanes<R> {
             rec.run_id,
             crate::sys::now_ms()
         );
-        match self.env.threads.post(thread, text, &seed).await {
+        match self.env.threads.post(thread, text, &seed, &[]).await {
             Posted::Confirmed => {}
             Posted::Rejected(why) | Posted::Uncertain(why) => {
                 self.alert(key, "recovery result not posted", &why, true);

@@ -59,8 +59,10 @@
   it: after a rollback to 0.2.8, that hub posts its own panel again and the 0.2.9 panel stays
   behind, no longer updated; delete it by hand. A panel in doubt is now named to
   `lane.board-found` as `panel:<channel id>`.
-- Rolling back to 0.2.8 keeps working: the store schema is unchanged, and the retired lane
-  record fields are still written for one more version.
+- Rolling back to 0.2.8 keeps working: the store schema only gains one column for an answer's
+  files (#310), which 0.2.8 ignores (an answer still being posted at that moment posts the line
+  naming its files without them), and the retired lane record fields are still written for one
+  more version.
 
 ### The owner's word now does it
 
@@ -93,6 +95,11 @@ pasting a token and inviting the bot. The lead's and lanes' instructions now say
   The lead never spends one by itself.
 - **Show a secret as is** ("show it as is"): the lead masks secrets in replies; this sends the
   unmasked text to you alone in a Discord direct message, never in a shared room.
+- **Show files** ("show me the mockup", #310): the lead's answer attaches files from its working
+  folder or an open lane's, on Discord, right after its text: up to 10, 24 MiB together, posted
+  once like the answer. Hidden, secret-named and dependency folders, other file kinds and text
+  holding a secret are refused. Lanes attach their own files (screenshots, mockups) to their
+  reports in their Discord thread.
 - **Create your owner notes**, and **let the lead pick** ("you decide"): it chooses for an open
   question and records that you said so.
 - **Lane overrides**: close a lane despite unsent work or failed checks ("close it, I merged it

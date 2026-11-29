@@ -1393,6 +1393,7 @@ impl<T: Runtime> Intake<T> {
                 Snowflake::parse(&row.message),
                 text,
                 &nonce(&seed, 0),
+                &[],
             )
             .await
         {
