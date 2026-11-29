@@ -164,6 +164,8 @@ pub(crate) enum DeliverOutcome {
     /// of it shows the real reason (a paused goal reads Idle).
     NotReady(Status, String),
     Refused(String),
+    /// Refused for its size: the text can never be written as it is.
+    TooLarge(String),
     /// Written, outcome unknown: never resent automatically.
     InDoubt(String),
 }

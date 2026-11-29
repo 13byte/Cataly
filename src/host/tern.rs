@@ -1179,7 +1179,7 @@ impl Control for Session {
             ) => {}
         }
         if d.text.len() > TEXT_MAX {
-            return DeliverOutcome::Refused("text over 256 KiB".into());
+            return DeliverOutcome::TooLarge("text over 256 KiB".into());
         }
         let timing_ok = match d.timing {
             Timing::Idle => status == Status::Idle,

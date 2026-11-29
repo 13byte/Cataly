@@ -274,6 +274,13 @@ async fn deliveries_go_through_the_bridge_and_not_current_keeps_them_pending() {
         session.deliver(delivery("x", true)).await,
         DeliverOutcome::Refused(_)
     ));
+    // Text over the size limit can never be written: a typed refusal the inbox can fail.
+    assert!(matches!(
+        session
+            .deliver(delivery(&"x".repeat(TEXT_MAX + 1), false))
+            .await,
+        DeliverOutcome::TooLarge(_)
+    ));
     let mut other = delivery("x", false);
     other.expected_session = "s9".into();
     assert!(matches!(
