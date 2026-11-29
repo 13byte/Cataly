@@ -736,8 +736,10 @@ fn answer_later(
             }
             (_, Some(_)) => json!({}),
             (_, None) => {
-                let answered =
-                    request.params.get("answered").and_then(Value::as_bool) == Some(true);
+                // A final message answers nothing when only `answer` calls post (DISC-OUT req. 21a).
+                let answered = request.params.get("answered").and_then(Value::as_bool)
+                    == Some(true)
+                    && !hub.lead.tool_answers();
                 json!({ "context": stop_gate(&hub, answered).await })
             }
         };
@@ -839,11 +841,12 @@ pub(crate) async fn stop_gate(hub: &Hub, answered: bool) -> Option<String> {
     {
         return None;
     }
-    owed_notice(&hub.store, now_ms()).await
+    owed_notice(&hub.store, now_ms(), hub.lead.tool_answers()).await
 }
 
 /// The stop gate's notice: owed messages on every relay, each taking one of its reminders.
-async fn owed_notice(store: &Store, now: i64) -> Option<String> {
+/// `tool_answers`: only the lead's `answer` calls post (`[lead] answers = "tool"`).
+async fn owed_notice(store: &Store, now: i64, tool_answers: bool) -> Option<String> {
     let since = now - OWED_WINDOW_MS;
     let open = store.read(move |r| r.owed_open(since)).await.ok()?;
     let open: Vec<_> = open
@@ -874,12 +877,17 @@ async fn owed_notice(store: &Store, now: i64) -> Option<String> {
     if more > 0 {
         let _ = write!(text, "\nand {more} more");
     }
-    text.push_str("\nAnswer each, or say in one line what happens next.");
+    text.push_str(if tool_answers {
+        "\nAnswer each with cataly_lead op answer (message: its tag above), or say in one line what happens next the same way."
+    } else {
+        "\nAnswer each, or say in one line what happens next."
+    });
     Some(text)
 }
 
 /// One owed message in a reminder. It carries the request's tag, so the answer the reminder brings
-/// is captured and posted as the linked reply to that message.
+/// is captured and posted as the linked reply to that message (with `[lead] answers = "tool"` the
+/// lead names the tag in its `answer` call).
 pub(crate) fn owed_line(o: &OwedOpen) -> String {
     let quoted: String = o.text.chars().take(200).collect();
     format!(
@@ -927,7 +935,9 @@ mod tests {
             })
             .await
             .unwrap();
-        let notice = owed_notice(&store, now_ms() + 120_000).await.unwrap();
+        let notice = owed_notice(&store, now_ms() + 120_000, false)
+            .await
+            .unwrap();
         assert!(notice.contains("- [telegram c/12] at "), "{notice}");
         let open = store.read(|r| r.owed_open(0)).await.unwrap();
         assert_eq!((open[0].relay.as_str(), open[0].reminders), ("telegram", 1));

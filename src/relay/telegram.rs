@@ -707,7 +707,7 @@ async fn start<T: Runtime>(
             |stop| poller.run(stop),
             env.config.clone(),
             |c| c.telegram.clone(),
-            &shared.kick,
+            &shared,
             shutdown,
         )
         .await

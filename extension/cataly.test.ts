@@ -876,3 +876,34 @@ test.each([{}, { exitCode: 0, build: { state: "passed", type: "debug", async: "r
 		expect(completed).toEqual({ ...result, details: { ...details, async: { ...async, state: "completed" } } });
 	},
 );
+
+test("an answer gets the per-op wait the hub serves, so a post after 5 s still reports", async () => {
+	const pi = fakePi();
+	let answer: (() => void) | undefined;
+	const connect: Deps["connect"] = async (_path, onLine) => ({
+		write(line: string) {
+			const msg = JSON.parse(line);
+			const reply = (ok: unknown) => onLine(JSON.stringify({ v: 1, id: msg.id, ok }));
+			if (msg.method === "bridge.hello")
+				queueMicrotask(() => reply({ role: "lead", key: "k1", tools: [{ name: "cataly_lead", parameters: { type: "object" }, op_timeout_ms: { answer: 150_000 } }] }));
+			if (msg.method === "bridge.tool") answer = () => reply({ text: `did ${msg.params.input.op}` });
+		},
+		close() {},
+	});
+	bridge(pi, { env: { CATALY_LAUNCH: "tok", CATALY_SOCKET: "/x.sock" }, connect, uid: () => 1 });
+	const ctx = ctxOf(pi);
+	await pi.emit("session_start", {}, ctx);
+	// A fake clock: timers armed during the call fire if they end before the hub's answer at 6 s.
+	const real = globalThis.setTimeout;
+	const timers: [() => void, number][] = [];
+	// The fake records timers instead of arming them, which the real signature cannot express.
+	globalThis.setTimeout = ((fn: () => void, ms: number) => (timers.push([fn, ms]), 0)) as unknown as typeof setTimeout;
+	try {
+		const call = pi.tools[0].execute("call-a", { op: "answer", message: "discord:1/2", text: "hi" }, undefined, undefined, ctx);
+		for (const [fn, ms] of timers) if (ms <= 6_000) fn();
+		answer?.();
+		expect((await call).content[0].text).toBe("did answer");
+	} finally {
+		globalThis.setTimeout = real;
+	}
+});

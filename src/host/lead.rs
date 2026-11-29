@@ -564,6 +564,13 @@ impl<R: Runtime> Lead<R> {
         })
     }
 
+    /// Whether owner messages are handed for an answer with the lead's tool (`[lead] answers =
+    /// "tool"`, DISC-OUT req. 21a). Each request says so in its own text, so a reload applies from
+    /// the next owner message and never changes how a request already handed is answered.
+    pub(crate) fn tool_answers(&self) -> bool {
+        self.env.config.borrow().tool_answers()
+    }
+
     fn current(&self) -> Option<Arc<R::Session>> {
         self.current
             .lock()
@@ -1813,11 +1820,12 @@ impl<R: Runtime> Lead<R> {
                             .with("reason", &reason),
                     );
                     if notify {
+                        let tool_answers = self.tool_answers();
                         let _ = self
                             .mailbox
                             .admit(&Message {
                                 sender: HUB_SENDER.into(),
-                                text: inbox::in_doubt_notice(LEAD, &rows, &reason),
+                                text: inbox::in_doubt_notice(LEAD, &rows, &reason, tool_answers),
                                 urgent: true,
                                 owner: false,
                                 identity: Some(inbox::in_doubt_identity(&delivery)),

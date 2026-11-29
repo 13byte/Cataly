@@ -918,7 +918,7 @@ async fn start<T: Runtime>(
             |stop| socket.run(stop),
             env.config.clone(),
             |c| c.slack.clone(),
-            &shared.kick,
+            &shared,
             shutdown,
         )
         .await

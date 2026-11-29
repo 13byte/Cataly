@@ -121,6 +121,51 @@ Totals: KEEP 12, SIMPLIFY 8, MERGE 4, DROP 4.
     never as the reply, and it settles nothing (rule 33). Each is stored as further parts of the
     same outbox entry under the same rules (24, 26-28) before it is posted, and a restart finds the
     later turns not stored yet in the transcript again.
+    21a. With `[lead] answers = "tool"` no turn text is posted, neither an answer nor a later turn:
+    the lead answers an owner message only with its tool's `answer` operation, naming the message
+    as `<relay>:<room>/<message>` (or the request's tag) with the text and optionally another
+    room. The first answer is stored in the outbox and posted like an automatic answer (rules
+    24-28, the thread rule of 25), at once, and settles the obligation (33); the call reports
+    whether it was posted. The same text again (a retry) posts nothing and says so; a retry naming
+    a room other than the one the answer went to (the request's room included; the destination
+    stored with its last part that has one, which a part moved from a closed thread changes) is
+    refused, so the first call's room is never silently kept for another. A reply that the answer
+    is still being posted by itself needs no retry; one that it may already be posted (uncertain)
+    asks to check the room first. While the answer is still being posted, another text is refused,
+    so nothing goes ahead of its remaining parts. Later calls for the same message are follow-ups:
+    each is stored as its own outbox entry (the message and a digest of its text, nonces from
+    those) for the room the answer went to (another room given now, else the destination stored
+    with its last confirmed part; with none confirmed, the last destination stored with its parts,
+    else where an answer would go now), kept for the earlier-conversation lookup like an answer
+    (intake spec req. 55), posted at once, and settles nothing; the same text again posts
+    only what is missing, also after a restart, and a room that refuses the bot as such sends the
+    follow-up to the request's room as its reply. Where the messenger enforces no nonce
+    (Telegram, Slack) an answer or follow-up whose send ended uncertain is never posted again, by
+    a round or by the same call: the call says to check the room. The bridge waits up to 150 s
+    for the call; the hub takes an answer back unposted when its messenger has not taken it within
+    120 s. A request the lead never answers is let go by rule 22's window (both its hand-off and
+    the lead's last work more than 30 minutes old); a later
+    `answer` to it is still its answer: with nothing of an answer stored it is posted as the first
+    answer and settles the request as posted, and after an answer of uncertain outcome a follow-up
+    that is posted in full settles it as posted too, its owed reply with it. A follow-up only
+    partly posted is completed by the same text again with no room (a room named again must be
+    the one it went to, which a part moved from a closed thread changes). A message whose
+    hand-off is in doubt (intake spec req. 50) may still be answered this way, and the lead's
+    in-doubt notice says so. Reminders and the stop notice (35) name the operation, and a final
+    message never counts as an answer for the stop gate. Once a request has an answer stored this
+    way it no longer waits for one, so an approval card later in the same run goes to the newest
+    request still waiting, an earlier one, or with none is refused (as one in a run no request
+    started), and typing stops for it. On Slack,
+    which never moves a refused post to the request's room, `answer` takes no other room. Onboarding
+    holds no answer back. The request text the lead receives says, on a line of its own, that its final
+    message is not posted and names the request for the call; the lead's guidance says only such a
+    request is answered this way. The operation is also available with the default `"final"`; an
+    answer posted with it replaces the automatic one. It works for Discord, Telegram and Slack
+    alike. The setting is read when a request is handed to the lead, so a reload applies from the
+    next owner message: the turn text of a request handed with `"tool"` (that line, never a quote
+    of it) is never taken, neither as its answer nor as later turns, also once the setting is
+    `"final"` again, and a request handed with `"final"` keeps its automatic answer after a reload
+    to `"tool"`.
 22. If, before that turn ends, another user input or request enters the same transcript, the pending
     reply is abandoned (the answer would belong to mixed work) and the obligation stays open.
     While a turn of the session runs or waits on a dialog, a pending reply waits however long that
@@ -166,6 +211,9 @@ Totals: KEEP 12, SIMPLIFY 8, MERGE 4, DROP 4.
     count toward the three). Lane ownership is checked again before posting. After a restart,
     the last attempted part's saved destination is used, or the last confirmed part's destination
     if the next part has not been attempted. A new lookup never overrides a persisted destination.
+    The first part of an answer stored for a room the lead's `answer` names (21a), and of every
+    follow-up, carries that room as its destination from the start; the later parts have none
+    until they are tried, so they follow the first part wherever it went.
     While the lead works, typing shows where the answer would go.
 26. If Discord reports the source message unknown (error 10008, on the post or on a follow-up check
     after a 400/404), remaining parts without uncertain earlier attempts are discarded and logged;

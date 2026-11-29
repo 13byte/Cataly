@@ -27,7 +27,15 @@ pub(crate) fn definition() -> Value {
     json!({
         "name": crate::omp::tools::LEAD_BRIDGE.name,
         "label": "Cataly",
-        "description": "Cataly's records and watches. op is one of: requests (all?), request.add (title, source, thread?), \
+        // `answer` waits for the messenger to post (at most `relay::intake::ANSWER_WAIT`).
+        "op_timeout_ms": { "answer": ANSWER_TIMEOUT_MS },
+        "description": "Cataly's records and watches. op is one of: answer (message: the owner message as \
+    <relay>:<room>/<message> from its [<relay> <room>/<message>] tag, text, room?: another room such as a thread you \
+    opened, not on Slack): posts your answer to that owner message like an automatic answer (split, into the thread started from \
+    it if any) and settles it; later calls for the same message post follow-ups. A repeat with the same text posts \
+    only what is missing, where it went (naming another room is refused): after \"still being posted by itself\" it \
+    is not needed; after \"may already be posted\" check the room first. With [lead] answers = \"tool\" it is \
+    the only way an answer reaches the owner: your final message is not posted. requests (all?), request.add (title, source, thread?), \
     request.next (id, text), request.note (id, text), request.close (id, text); questions, question.ask (text, source, \
     options? (none: a free answer), recommended?, settle owner|lead, thread?, request?, room?), question.answer (id, text, message), \
     question.choose (id, option, reason, message), question.withdraw (id, reason); jobs, job.start (name, argv, \
@@ -196,24 +204,9 @@ pub(crate) async fn call(hub: &Arc<Hub>, input: &Value) -> Result<String, String
                 lines.join("\n")
             ))
         }
-        "digest" => {
-            let since = match p::SINCE.text(input) {
-                Some(t) => t
-                    .parse::<jiff::Timestamp>()
-                    .map_err(|e| format!("since: {e}"))?
-                    .as_millisecond(),
-                None => now_ms() - 24 * 3_600_000,
-            };
-            Ok(crate::relay::discord::away::build(
-                hub.store.clone(),
-                hub.discord_rest(),
-                &hub.config(),
-                since,
-            )
-            .await
-            .0)
-        }
+        "digest" => digest(hub, input).await,
         "recap" => Ok(recap(hub).await),
+        "answer" => answer(hub, input).await,
         "update.install" => super::updater::install(hub, input).await,
         op if super::owner::OPS.contains(&op) => super::owner::act(hub, op, input).await,
         // Only on the owner's direct request, named by its message (COORD req. 47).
@@ -226,6 +219,48 @@ pub(crate) async fn call(hub: &Arc<Hub>, input: &Value) -> Result<String, String
         "" => Err("op is required".into()),
         other => Err(format!("unknown op {other}; see the tool description")),
     }
+}
+
+/// The digest of what happened since `since` (default the last 24 hours).
+async fn digest(hub: &Hub, input: &Value) -> Result<String, String> {
+    let since = match p::SINCE.text(input) {
+        Some(t) => t
+            .parse::<jiff::Timestamp>()
+            .map_err(|e| format!("since: {e}"))?
+            .as_millisecond(),
+        None => now_ms() - 24 * 3_600_000,
+    };
+    Ok(crate::relay::discord::away::build(
+        hub.store.clone(),
+        hub.discord_rest(),
+        &hub.config(),
+        since,
+    )
+    .await
+    .0)
+}
+
+/// The longest answer accepted, in characters.
+const ANSWER_MAX: usize = 100_000;
+/// How long the bridge waits for an `answer` call: the messenger's post (at most
+/// [`crate::relay::intake::ANSWER_WAIT`]) with room to spare.
+const ANSWER_TIMEOUT_MS: u64 = 150_000;
+
+/// Posts the lead's answer to one owner message through its relay (DISC-OUT req. 21).
+async fn answer(hub: &Hub, input: &Value) -> Result<String, String> {
+    let reference = p::MESSAGE.need(input, 400, true)?;
+    let text = p::TEXT.need(input, ANSWER_MAX, false)?;
+    let (relay, room, message) = super::owner::cited(reference.trim()).ok_or(
+        "message: the owner message as <relay>:<room>/<message> (the [<relay> <room>/<message>] tag of the request)",
+    )?;
+    let shared = match relay {
+        "discord" => &hub.discord,
+        "telegram" => &hub.telegram,
+        _ => &hub.slack,
+    };
+    shared
+        .answer(room, message, text, p::ROOM.text(input))
+        .await
 }
 
 /// The lead's owner-notes operations (COORD-34 to COORD-37, OPC-79).
@@ -611,6 +646,14 @@ pub(crate) async fn recap(hub: &Hub) -> String {
 mod tests {
     use super::*;
     use crate::store::tests::open_temp;
+
+    /// The bridge waits for an `answer` longer than the hub waits for the messenger's post.
+    #[test]
+    fn the_bridge_waits_for_an_answer_past_the_post_wait() {
+        let wait = definition()["op_timeout_ms"]["answer"].as_u64().unwrap();
+        let post = crate::relay::intake::ANSWER_WAIT.as_millis();
+        assert!(u128::from(wait) > post, "{wait} <= {post}");
+    }
 
     #[tokio::test]
     async fn open_lists_and_recap_count_all_items() {

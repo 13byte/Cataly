@@ -9,6 +9,8 @@
   A 0.2.8 or older hub refuses a config with this key: before you roll back, delete the line.
 - `[lead] lane_threads` is new (#318). A 0.2.8 or older hub refuses a config with this key: before
   you roll back, delete the line.
+- `[lead] answers` is new (#407). A 0.2.8 or older hub refuses a config with this key: before you
+  roll back, delete the line.
 - Stopping the hub's systemd user service now stops the hub alone first (`KillMode=mixed`, as
   launchd already did). The hub closes the lead, lanes, jobs and stream jobs itself; whatever is
   left once it exits is killed. Before, they all got the signal at once and could end before the
@@ -115,6 +117,17 @@ pasting a token and inviting the bot. The lead's and lanes' instructions now say
   ends. Two lanes claiming one thread no longer hold the message in this mode; the lead is told
   both. Replies and presses answering the lead's questions go to the lead as before. The default,
   `"lane"`, keeps today's routing.
+- `[lead] answers = "tool"` (#407): the lead posts its answers itself. Cataly then posts no turn
+  text on its own; each message handed to the lead says to answer it with `cataly_lead` op
+  `answer`, which posts it like an automatic answer (masked, split, once only, into the thread
+  started from your message or a room the lead names) and settles the owed reply. The same answer
+  again posts nothing new; later calls add follow-ups where the answer went, also after a restart.
+  A late answer still settles a message let go, and a message in doubt can still be answered.
+  Reminders and the stop notice name the op. A change applies from your next message. The op also
+  works with the default, `"final"`, which keeps posting the turn's final message. Discord,
+  Telegram and Slack (on Slack only where your message is). Known limit: an approval the lead's
+  run asks for after it has answered your message goes to an earlier message still unanswered, or
+  is refused when there is none.
 
 ### Removed
 
