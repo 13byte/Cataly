@@ -1448,14 +1448,16 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
     }
 
     /// Follows the newest answered request: its later turns not stored yet are stored, until an
-    /// input ends them or the request leaves the session file.
+    /// input ends them or the request leaves the session file. A turn still running after the
+    /// answer (`Pending`: its final message not written yet) ends nothing.
     async fn later_turns(&self, h: &HandoffRow, reply: Reply) -> Result<(), String> {
         let ended = match reply {
             Reply::Answer { more, open, .. } => {
                 self.store_later(h, &more).await?;
                 !open
             }
-            Reply::NotFound | Reply::Pending | Reply::Abandoned => true,
+            Reply::Pending => false,
+            Reply::NotFound | Reply::Abandoned => true,
         };
         if ended {
             self.later().ended = Some(h.message.clone());

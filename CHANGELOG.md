@@ -128,6 +128,9 @@
 
 ### Fixes
 
+- A background job's result that arrived after the lead's answer was posted could be lost: if the
+  lead's turn for it was still writing when Cataly looked, Cataly stopped following that answer.
+  It now waits for that turn and posts the result after the answer, also after a restart.
 - After `cataly setup --service off`, a plain `cataly setup` enabled and started the service
   again. The off is now remembered as `[setup] service = false`; setup leaves the service off
   until `--service on` or `cataly service enable`.
