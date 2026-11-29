@@ -82,8 +82,9 @@ impl Word {
     }
 }
 
-/// `discord:<room>/<message>` or the envelope's `[discord <room>/<message>]`.
-fn cited(text: &str) -> Option<(&str, &str, &str)> {
+/// `discord:<room>/<message>` or the envelope's `[discord <room>/<message>]`; also how the lead's
+/// `answer` names the owner message it answers.
+pub(crate) fn cited(text: &str) -> Option<(&str, &str, &str)> {
     let text = text
         .strip_prefix('[')
         .and_then(|t| t.strip_suffix(']'))
@@ -504,6 +505,10 @@ mod tests {
         assert_eq!(cited("discord:7/9"), Some(("discord", "7", "9")));
         assert_eq!(cited("[discord 7/9]"), Some(("discord", "7", "9")));
         assert_eq!(cited("[telegram -100/4]"), Some(("telegram", "-100", "4")));
+        assert_eq!(
+            cited("telegram:-100:5/77"),
+            Some(("telegram", "-100:5", "77"))
+        );
         assert_eq!(cited("slack:T1/C2/3.4"), Some(("slack", "T1/C2", "3.4")));
         for bad in [
             "9",

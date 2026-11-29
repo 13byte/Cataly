@@ -246,32 +246,17 @@ const ANSWER_MAX: usize = 100_000;
 /// [`crate::relay::intake::ANSWER_WAIT`]) with room to spare.
 const ANSWER_TIMEOUT_MS: u64 = 150_000;
 
-/// An owner message as the lead sees it: `<relay>:<room>/<message>`, or the request tag
-/// `[<relay> <room>/<message>]`; the relay, the room and the message.
-fn message_ref(text: &str) -> Option<(&str, &str, &str)> {
-    let text = text.trim();
-    let text = text
-        .strip_prefix('[')
-        .and_then(|t| t.strip_suffix(']'))
-        .unwrap_or(text);
-    let (relay, rest) = text.split_once([':', ' '])?;
-    let (room, message) = rest.trim().rsplit_once('/')?;
-    (!room.is_empty() && !message.is_empty() && !message.contains(char::is_whitespace))
-        .then_some((relay, room, message))
-}
-
 /// Posts the lead's answer to one owner message through its relay (DISC-OUT req. 21).
 async fn answer(hub: &Hub, input: &Value) -> Result<String, String> {
     let reference = p::MESSAGE.need(input, 400, true)?;
     let text = p::TEXT.need(input, ANSWER_MAX, false)?;
-    let (relay, room, message) = message_ref(reference).ok_or(
+    let (relay, room, message) = super::owner::cited(reference.trim()).ok_or(
         "message: the owner message as <relay>:<room>/<message> (the [<relay> <room>/<message>] tag of the request)",
     )?;
     let shared = match relay {
         "discord" => &hub.discord,
         "telegram" => &hub.telegram,
-        "slack" => &hub.slack,
-        other => return Err(format!("message: unknown messenger {other}")),
+        _ => &hub.slack,
     };
     shared
         .answer(room, message, text, p::ROOM.text(input))
@@ -668,22 +653,6 @@ mod tests {
         let wait = definition()["op_timeout_ms"]["answer"].as_u64().unwrap();
         let post = crate::relay::intake::ANSWER_WAIT.as_millis();
         assert!(u128::from(wait) > post, "{wait} <= {post}");
-    }
-
-    #[test]
-    fn answers_name_their_owner_message_as_the_lead_sees_it() {
-        assert_eq!(message_ref("discord:10/20"), Some(("discord", "10", "20")));
-        assert_eq!(
-            message_ref(" [discord 10/20] "),
-            Some(("discord", "10", "20"))
-        );
-        assert_eq!(
-            message_ref("telegram:-100:5/77"),
-            Some(("telegram", "-100:5", "77"))
-        );
-        assert_eq!(message_ref("discord:10"), None);
-        assert_eq!(message_ref("discord:/20"), None);
-        assert_eq!(message_ref("20"), None);
     }
 
     #[tokio::test]
