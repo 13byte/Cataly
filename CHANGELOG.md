@@ -373,6 +373,9 @@ them.
 - A worker lane's report or step with `files` read them on the hub: a file only on the worker was
   missing, and a hub file at the same path was recorded instead. They are now read on the worker
   (at most 8 MiB each).
+- After a worker reconnect, an earlier OMP that ended just as the hub asked about it could be
+  reported as unknown ("No such process"), which held its lane. It is now reported as ended, so the
+  hub reconciles it. The hub's own lead recovery uses the same check.
 
 #### Voice
 
