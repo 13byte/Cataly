@@ -307,13 +307,22 @@
   both write the same waiting messages, or both resend the same unconfirmed one, so the lane got
   them twice. A lane's inbox now takes one flush or delivery at a time, as the lead's does.
 - An owner message that may or may not have reached the lead or a lane (in doubt) no longer
-  holds its Discord, Telegram or Slack room. It is still never sent again, but nothing is posted
-  in the room, the room's next messages go on to the lead or the thread's lane, and the lead is
-  told once which message it was (with its text when the lead's transcript could not be
-  searched). Before, every later message from that room waited until you ran
-  `cataly discord release <room>`. Rooms held that way are released when the hub starts. A
-  hand-off that definitely failed (two lanes claim the thread, the lane is closing, the message
-  changed) still holds the room, and `release` now gives up only such failed hand-offs.
+  holds its Discord, Telegram or Slack room. Nothing is posted in the room, the room's next
+  messages go on to the lead or the thread's lane, and the lead is told once which message it was
+  (with its text when the lead's transcript could not be searched). Before, every later message
+  from that room waited until you ran `cataly discord release <room>`. Rooms held that way are
+  released when the hub starts. A hand-off that definitely failed (two lanes claim the thread, the
+  lane is closing, the message changed) still holds the room, and `release` now gives up only such
+  failed hand-offs.
+- Such an owner message in doubt is now written once more, under the same ID into the same
+  conversation, before it is given up: it may reach the lead or the lane twice, but one that did
+  not arrive the first time is no longer lost. A write whose answer from OMP never came is checked
+  the same way instead of being given up at once. The resend is recorded before it is written, so
+  a hub stop at any point never sends it a third time.
+- A message to the lead or a lane is confirmed 0.1-0.7 s after OMP shows it, instead of at the
+  end of the turn or up to 5 s later: OMP announces a message before it writes it to the
+  conversation file, so the hub now looks again 100, 300 and 700 ms after the announcement. A
+  second message sent meanwhile no longer waits that long behind the first.
 - A lead whose hold was lifted without `cataly lead start` (as 0.2.8's repair of the false
   "ambiguous lead binding history" does) could be held again by the first message that woke it,
   "300 s recovery episode has no startup and cleanup budget remaining", with nothing attempted:

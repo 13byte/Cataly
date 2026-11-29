@@ -1122,9 +1122,10 @@ fn a_lane_hand_off_is_left_to_the_lane_while_the_lead_works() {
     assert!(hub.stop().success());
 }
 
-/// A thread message to a lane that ends in doubt holds nothing: it is never resent, nothing is
-/// posted in the thread, the lead hears it once with the room and message, and the thread's next
-/// message goes to the lane.
+/// A thread message to a lane that ends in doubt holds nothing: it is written once more (its
+/// lane's 5 s check finds it in doubt), and in doubt again it is given up, never written a third
+/// time; nothing is posted in the thread, the lead hears it once with the room and message, and
+/// the thread's next message goes to the lane.
 #[test]
 fn a_lane_thread_goes_on_after_a_hand_off_in_doubt() {
     let fake = FakeDiscord::start();
@@ -1169,26 +1170,33 @@ fn a_lane_thread_goes_on_after_a_hand_off_in_doubt() {
     let lost = now_id();
     let next = lost + 1;
     hub.until(WAIT, || in_lane("Lane instructions").then_some(()));
-    // The lane's OMP takes the message and never writes its entry. Its batch is in doubt once 30 s
-    // have passed and the lane's inbox is next flushed: here by the thread's next message, which
-    // the unconfirmed one does not hold back.
+    // The lane's OMP takes the message, and its resend, and never writes their entry.
     hub.fixture("omp", "noentry", Some(""));
     fake.say(FakeDiscord::message(source, lost, OWNER, "lost on the way"));
     let envelope = format!("[discord {source}/{lost}] request from the owner");
     hub.until(WAIT, || {
         (prompts_with(&hub, &[&envelope]) == 1).then_some(())
     });
-    std::thread::sleep(Duration::from_secs(31));
+    // In doubt 30 s on: written once more, under the same ID, while the room stays open.
+    hub.until(Duration::from_secs(70), || {
+        (prompts_with(&hub, &[&envelope]) == 2).then_some(())
+    });
+    assert_eq!(status(&hub)["counts"]["held"], 0);
+    assert_ne!(
+        handoff_state(&hub, &lost.to_string()).as_deref(),
+        Some("in_doubt")
+    );
+    // In doubt 30 s after its resend: given up.
+    hub.until(Duration::from_secs(70), || {
+        (handoff_state(&hub, &lost.to_string()).as_deref() == Some("in_doubt")).then_some(())
+    });
     hub.fixture("omp", "noentry", None);
     fake.say(FakeDiscord::message(source, next, OWNER, "the next one"));
     hub.until(WAIT, || in_lane("the next one").then_some(()));
-    hub.until(WAIT, || {
-        (handoff_state(&hub, &lost.to_string()).as_deref() == Some("in_doubt")).then_some(())
-    });
     assert_eq!(status(&hub)["counts"]["held"], 0);
     assert!(!in_lane("lost on the way"));
-    // Never resent, and nothing posted in the thread about it.
-    assert_eq!(prompts_with(&hub, &[&envelope]), 1);
+    // Resent once only, and nothing posted in the thread about it.
+    assert_eq!(prompts_with(&hub, &[&envelope]), 2);
     assert!(
         !fake
             .creates()
@@ -1511,8 +1519,9 @@ fn crash_at_each_wake_point_delivers_once() {
 }
 
 /// Check 4: the prompt was written but never confirmed; with the OMP process gone the message is
-/// resent once into the resumed session; with it alive past 30 s it is in doubt: never resent,
-/// the lead told once, nothing posted in the room, and the room's next message goes to the lead.
+/// resent once into the resumed session. With it alive past 30 s it is in doubt and written once
+/// more under the same ID; in doubt again 30 s on, it is given up, never written a third time: the
+/// lead told once, nothing posted in the room, and the room's next message goes to the lead.
 #[test]
 fn unconfirmed_hand_offs_resend_once_or_go_on_in_doubt() {
     let fake = FakeDiscord::start();
@@ -1540,7 +1549,7 @@ fn unconfirmed_hand_offs_resend_once_or_go_on_in_doubt() {
     );
     assert_eq!(requests(&hub).len(), 1, "resent once");
 
-    // The process stays alive and never writes the entry: in doubt after 30 s.
+    // The process stays alive and never writes the entry: in doubt after 30 s, written once more.
     hub.fixture("omp", "noentry", Some(""));
     fake.say(FakeDiscord::message(
         CH,
@@ -1548,10 +1557,18 @@ fn unconfirmed_hand_offs_resend_once_or_go_on_in_doubt() {
         OWNER,
         "lost in transit",
     ));
+    let envelope = format!("[discord {CH}/800000000000000042] request from the owner");
+    hub.until(Duration::from_secs(70), || {
+        (prompts_with(&hub, &[&envelope]) == 2).then_some(())
+    });
+    // While the resend waits for its entry the room is not held and the message stays queued.
+    let s = status(&hub);
+    assert_eq!(s["counts"]["held"], 0, "{s}");
+    assert_eq!(queued(&hub, 800_000_000_000_000_042), 1);
+    // In doubt 30 s after its resend: given up, the room still not held, the message left the queue.
     hub.until(Duration::from_secs(70), || {
         (handoff_state(&hub, "800000000000000042").as_deref() == Some("in_doubt")).then_some(())
     });
-    // The room is not held and the in-doubt message left the queue, given up.
     let s = status(&hub);
     assert_eq!(s["counts"]["held"], 0, "{s}");
     assert_eq!(queued(&hub, 800_000_000_000_000_042), 0);
@@ -1584,9 +1601,8 @@ fn unconfirmed_hand_offs_resend_once_or_go_on_in_doubt() {
         "nothing posted for the message in doubt"
     );
     assert!(!hub.event_kinds().iter().any(|k| k == "relay.held"));
-    // Never resent: the owner's envelope went to OMP once.
-    let envelope = format!("[discord {CH}/800000000000000042] request from the owner");
-    assert_eq!(prompts_with(&hub, &[&envelope]), 1);
+    // Resent once only: the owner's envelope went to OMP twice, never a third time.
+    assert_eq!(prompts_with(&hub, &[&envelope]), 2);
     // The lead was told once, by the in-doubt notice naming the room and message.
     assert_eq!(
         prompts_with(&hub, &["[in-doubt delivery]", "800000000000000042"]),

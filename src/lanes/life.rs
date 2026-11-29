@@ -799,8 +799,8 @@ impl<R: Runtime> Lanes<R> {
     }
 
     /// Follows one lane session: lost on an exit not asked for (LANE req. 67), the held-lane turn
-    /// notice once per active stretch (LANE req. 47), inbox flushes at turn end and on a beat while
-    /// a written batch is unconfirmed, oversight wakes.
+    /// notice once per active stretch (LANE req. 47), inbox flushes at turn end, shortly after a user
+    /// message and on a beat while a written batch is unconfirmed, oversight wakes.
     pub(super) async fn watch(self: Arc<Self>, key: String, session: Arc<R::Session>) {
         let mut events = session.subscribe();
         // A batch behind a busy turn waits past its turn end (PATCH-01 rule 10) with no event to
@@ -809,6 +809,7 @@ impl<R: Runtime> Lanes<R> {
         // (the first beat also covers a batch written before this watch began).
         let mut beat = std::pin::pin!(tokio::time::sleep(CONFIRM_BEAT));
         let mut armed = true;
+        let mut rechecks = crate::host::inbox::Rechecks::default();
         loop {
             let got = tokio::select! {
                 got = events.recv() => got,
@@ -817,6 +818,13 @@ impl<R: Runtime> Lanes<R> {
                     if armed {
                         self.flush_inbox(&key, &session, false).await;
                         beat.as_mut().reset(tokio::time::Instant::now() + CONFIRM_BEAT);
+                    }
+                    continue;
+                }
+                // The batch a user-message event announced, checked again shortly after it.
+                () = rechecks.due() => {
+                    if self.mailbox(&key).unconfirmed().await {
+                        self.flush_inbox(&key, &session, false).await;
                     }
                     continue;
                 }
@@ -831,6 +839,7 @@ impl<R: Runtime> Lanes<R> {
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
             };
+            rechecks.follow(&event);
             match event {
                 SessionEvent::TurnStarted => {
                     let now = now_ms();

@@ -239,8 +239,8 @@ pub(crate) enum HostWrite {
         delivery: DeliveryRow,
         inbox: Vec<i64>,
     },
-    /// Ends or re-opens a delivery: `delivered`, `in_doubt`, `failed`, `misdelivered`, `superseded`
-    /// (never written: its rows become pending again), or `sent` again for the one resend.
+    /// Ends or re-opens a delivery: `delivered`, `in_doubt`, `failed`, `misdelivered` or
+    /// `superseded` (never written: its rows become pending again).
     Resolve {
         id: String,
         state: String,
@@ -256,10 +256,14 @@ pub(crate) enum HostWrite {
     Retire {
         target: String,
     },
-    /// A resent delivery now belongs to the process it was resent into.
-    Rebind {
+    /// The one resend of a sent delivery, recorded before it is written: `resent`, sent at
+    /// `sent_ms`, into the process `handle`. When nothing was written after all, the same write
+    /// puts back what it was (`resent: false`, its earlier time and process).
+    Resend {
         id: String,
         handle: String,
+        sent_ms: i64,
+        resent: bool,
     },
     /// Tests: makes a target's written deliveries older.
     #[cfg(test)]
@@ -414,15 +418,21 @@ pub(super) fn write(
                 params![target, now],
             )
             .map(HostDone::Rows),
-        HostWrite::Rebind { id, handle } => {
+        HostWrite::Resend {
+            id,
+            handle,
+            sent_ms,
+            resent,
+        } => {
             tx.execute(
                 "UPDATE receipts SET session = ?2 WHERE inbox_id IN \
                  (SELECT id FROM inbox WHERE delivery_id = ?1)",
                 params![id, handle],
             )?;
             tx.execute(
-                "UPDATE deliveries SET handle = ?2 WHERE id = ?1",
-                params![id, handle],
+                "UPDATE deliveries SET handle = ?2, sent_ms = ?3, resent = ?4 \
+                 WHERE id = ?1 AND state = 'sent'",
+                params![id, handle, sent_ms, resent],
             )
             .map(HostDone::Rows)
         }
@@ -630,19 +640,16 @@ fn resolve(
     now: i64,
 ) -> rusqlite::Result<HostDone> {
     let confirmed = (state == "delivered").then_some(now);
-    let sent = (state == "sent").then_some(now);
     let rows = tx.execute(
         "UPDATE deliveries SET state = ?2, detail = COALESCE(?3, detail), \
-         confirmed_ms = COALESCE(?4, confirmed_ms), sent_ms = COALESCE(?5, sent_ms), \
-         resent = CASE WHEN ?2 = 'sent' THEN 1 ELSE resent END WHERE id = ?1",
-        params![id, state, detail, confirmed, sent],
+         confirmed_ms = COALESCE(?4, confirmed_ms) WHERE id = ?1",
+        params![id, state, detail, confirmed],
     )?;
     let inbox_state = match state {
         "delivered" => Some("delivered"),
         "in_doubt" | "misdelivered" => Some("in_doubt"),
         "failed" => Some("failed"),
         "superseded" => Some("pending"),
-        "sent" => Some("sent"),
         _ => None,
     };
     if let Some(to) = inbox_state {
