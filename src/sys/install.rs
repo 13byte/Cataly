@@ -25,6 +25,7 @@ use super::package::Package;
 use super::release::{
     self, BINARY_MAX, EXTENSION_MAX, SIGNATURE, SIGNATURE_MAX, SUMS, SUMS_MAX, Sums, TARGET,
 };
+use super::tree::make_writable_and_remove;
 
 /// The two files of a version folder.
 pub(crate) const BINARY: &str = "cataly";
@@ -715,29 +716,6 @@ pub(crate) fn remove_all(layout: &Layout) -> Result<(), String> {
         }
     }
     make_writable_and_remove(&layout.root)
-}
-
-/// Removes a tree whose folders may be read-only (an installed version folder is 0555, which
-/// `remove_dir_all` alone cannot empty). An absent path is already removed.
-pub(crate) fn make_writable_and_remove(path: &Path) -> Result<(), String> {
-    fn unlock(path: &Path) {
-        if let Ok(meta) = fs::symlink_metadata(path)
-            && meta.is_dir()
-        {
-            let _ = fs::set_permissions(path, Permissions::from_mode(0o700));
-            if let Ok(dir) = fs::read_dir(path) {
-                for e in dir.filter_map(Result::ok) {
-                    unlock(&e.path());
-                }
-            }
-        }
-    }
-    unlock(path);
-    match fs::remove_dir_all(path) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(format!("{}: {e}", path.display())),
-    }
 }
 
 #[cfg(test)]

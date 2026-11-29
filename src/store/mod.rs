@@ -628,4 +628,35 @@ pub(crate) mod tests {
                 .is_ok()
         );
     }
+
+    /// A pruned event's file is returned for removal, unless a kept run still names it.
+    #[tokio::test]
+    async fn maintenance_returns_the_files_of_pruned_events() {
+        let (store, _h, _dir) = open_temp("store-event-files");
+        let now = 8 * 24 * 3600 * 1000;
+        store
+            .run_started(RunStart {
+                job: "j".into(),
+                dry: false,
+                scheduled_ms: now,
+                started_ms: now,
+                stdout_path: "/runs/kept.out".into(),
+                stderr_path: None,
+                consume: false,
+            })
+            .await
+            .unwrap();
+        let mut events: Vec<NewEvent> = (0..1002)
+            .map(|_| event("hub", "stream.line", &[]))
+            .collect();
+        events[0].body_path = Some("/streams/long.txt".into());
+        events[1].body_path = Some("/runs/kept.out".into());
+        events[1001].body_path = Some("/streams/recent.txt".into());
+        store.append_events(events).await.unwrap();
+        assert_eq!(store.maintain(now).await.unwrap(), ["/streams/long.txt"]);
+        assert_eq!(
+            store.read(|r| r.events_after(0, 2000)).await.unwrap().len(),
+            1000
+        );
+    }
 }

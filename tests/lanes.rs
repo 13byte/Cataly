@@ -2875,6 +2875,73 @@ fn pushed_repo(work: &Path) -> PathBuf {
     repo
 }
 
+/// An open still waiting in `git worktree add` holds up no other lane's open: path reservations
+/// exclude only a worktree removal, not each other.
+#[test]
+fn an_open_waiting_in_git_holds_up_no_other_open() {
+    let (mut hub, work) = lane_hub("");
+    let repo = pushed_repo(&work);
+    let gate = work.join("gate");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&gate)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let entered = work.join("hook-entered");
+    let hook = repo.join(".git/hooks/post-checkout");
+    std::fs::write(
+        &hook,
+        format!(
+            "#!/bin/sh\n: > '{}'\nread -r _ < '{}'\n",
+            entered.display(),
+            gate.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o700)).unwrap();
+    start(&mut hub);
+    let params = |key: &str, extra: Value| {
+        let mut p = json!({
+            "key": key,
+            "title": format!("Work {key}"),
+            "brief": "Do the work.",
+            "checks": [{ "kind": "command", "argv": ["true"] }],
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            p[k] = v.clone();
+        }
+        p.to_string()
+    };
+    let slow = params(
+        "slow",
+        json!({"cwd": repo, "worktree": {"path": work.join("slow-tree"), "branch": "slow", "base": "HEAD"}}),
+    );
+    let mut slow = hub
+        .command(&["lane", "open", "--json", "--params", &slow])
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    hub.until(WAIT, || entered.exists().then_some(()));
+    let quick = params("quick", json!({}));
+    let mut quick = hub
+        .command(&["lane", "open", "--json", "--params", &quick])
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let opened = hub.until(Duration::from_secs(20), || quick.try_wait().unwrap());
+    assert!(opened.success(), "the second open failed");
+    assert!(
+        slow.try_wait().unwrap().is_none(),
+        "the first open is still in git"
+    );
+    std::fs::write(&gate, b"go\n").unwrap();
+    assert!(slow.wait().unwrap().success(), "the first open failed");
+    assert_eq!(record(&hub, "slow")["state"], "running");
+    assert_eq!(record(&hub, "quick")["state"], "running");
+}
+
 fn resume_preserves_work(kind: &str, reopen: bool) {
     let (mut hub, work) = lane_hub("");
     let repo = pushed_repo(&work);

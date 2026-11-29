@@ -97,7 +97,7 @@ impl<R: Runtime> Lanes<R> {
         {
             return Err("only a closed, lost or parked lane is reopened".into());
         }
-        let worktree_use = self.worktree_use.lock().await;
+        let worktree_use = self.worktree_use.read().await;
         let (id, file) = self.reopen_source(&rec, note).await?;
         if self.session(key).is_some() && owner.is_none() {
             return Err("a live session already runs this session".into());
