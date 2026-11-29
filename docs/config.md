@@ -492,6 +492,7 @@ Defaults for lanes (worker sessions the lead opens) and the rules they run under
 | `post_kinds` | list of strings | all five | `progress`, `stuck`, `waiting`, `stopped`, `finished` | Report kinds posted to the lane's thread automatically. |
 | `post_raw` | boolean | `true` | | Post the lane's own report text (else only summaries). |
 | `thread_member` | boolean | `true` | | Add you to lane threads the hub creates. |
+| `owner_alerts` | boolean | `true` | | Post lane alerts (start held, stuck, stall, delivery in doubt and the like) to your home room as well as to the lead. With `false` they reach only the lead, which decides what to pass on to you. They queue in its inbox like its other events: while no lead runs they wait for it, up to the inbox's 200 undelivered messages (a newer one retires the oldest), and non-urgent ones wait for its next turn. Lane recaps (after a hub start, a worker's return or a resumed reopen) still come to you; a reopen that ends held is a start-held alert. |
 | `identities.<owner/name>` | string | none | an email address | The commit identity the policy check expects in that repository. |
 
 A lane that was running comes back on its own conversation after a hub restart, an update or

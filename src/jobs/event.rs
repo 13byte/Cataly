@@ -691,8 +691,11 @@ pub(crate) struct Emit {
     pub(crate) values: Vec<(&'static str, String)>,
     pub(crate) body: Option<String>,
     pub(crate) body_path: Option<String>,
-    /// A hub event that also goes to the owner's home room, line breaks kept.
+    /// A hub event worded for the owner, line breaks kept ([`owner_post`]).
     pub(crate) owner: bool,
+    /// The owner's event also goes to his home room; else only the store, the event log and the
+    /// lead get it.
+    pub(crate) home: bool,
 }
 
 impl Emit {
@@ -706,11 +709,20 @@ impl Emit {
             body: None,
             body_path: None,
             owner: false,
+            home: false,
         }
     }
 
     /// Sends a hub event to the owner's home room too ([`owner_post`]).
     pub(crate) fn for_owner(mut self) -> Self {
+        self.owner = true;
+        self.home = true;
+        self
+    }
+
+    /// Words a hub event for the owner as [`Emit::for_owner`] does, but posts it nowhere: the lead
+    /// hears it when its kind goes to the lead, and decides what to pass on.
+    pub(crate) fn for_owner_via_lead(mut self) -> Self {
         self.owner = true;
         self
     }
@@ -783,6 +795,19 @@ pub(crate) fn owner_post(
         .collect::<Vec<_>>()
         .join("\n");
     event
+}
+
+/// A hub event: routed nowhere but the store and the event log, except one for the owner
+/// ([`Emit::for_owner`]), which also goes to his home room. One for the owner through the lead
+/// ([`Emit::for_owner_via_lead`]) keeps the owner's wording and goes nowhere.
+pub(crate) fn hub_post(emit: Emit, config: &crate::config::Config, at_ms: i64) -> NewEvent {
+    if emit.owner {
+        let template = emit.kind.default_wording();
+        let destinations = (!emit.home).then(Vec::new);
+        owner_post(emit, &template, destinations, config, at_ms)
+    } else {
+        build("hub", emit, &[], false, &[], at_ms)
+    }
 }
 
 /// The named fields as one JSON object, `None` when there are none.
@@ -874,5 +899,28 @@ mod tests {
         assert_eq!(long.chars().count(), TEXT_MAX);
         assert!(long.ends_with('…'));
         assert_eq!(one_line("a\u{202e}b", 10), "a b");
+    }
+
+    #[test]
+    fn hub_posts_reach_the_home_room_only_when_asked() {
+        let config = crate::config::parse(
+            "[discord]\nowner = \"100000000000000001\"\nchannels = [\"100000000000000010\"]\n",
+        )
+        .unwrap();
+        let alert = || {
+            Emit::new(EventKind::LaneAlert, Severity::Warning, true, "l")
+                .with("lane", "l")
+                .with("what", "stall")
+                .with("detail", "first\nsecond")
+        };
+        let home = hub_post(alert().for_owner(), &config, 5);
+        assert_eq!(home.destinations, [crate::config::HOME_DESTINATION]);
+        assert_eq!(home.text, "lane l stall: first\nsecond");
+        let lead = hub_post(alert().for_owner_via_lead(), &config, 5);
+        assert_eq!(lead.destinations, Vec::<String>::new());
+        assert_eq!(lead.text, home.text, "only the routing differs");
+        let plain = hub_post(alert(), &config, 5);
+        assert_eq!(plain.destinations, Vec::<String>::new());
+        assert_eq!(plain.text, "lane l stall: first second");
     }
 }

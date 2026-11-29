@@ -528,6 +528,45 @@ fn model_mismatch_holds_the_start() {
     hub.stop();
 }
 
+/// With `[lanes] owner_alerts = false` a lane alert is still recorded for the lead but routed to no
+/// destination, so the owner's home room never gets it. An event's deliveries are written in the
+/// same transaction as the event, so none existing once the event shows is final. The owner room
+/// gives the hub a home room; `model_mismatch_holds_the_start` shows the same alert posted there by
+/// default.
+#[test]
+fn owner_alerts_off_keeps_lane_alerts_out_of_the_home_room() {
+    let (mut hub, _) = lane_hub("");
+    let config = std::fs::read_to_string(hub.config_path()).unwrap();
+    hub.write_config(&config.replace("[lanes]\n", "[lanes]\nowner_alerts = false\n"));
+    let _owner = owner_room(&hub);
+    hub.fixture("omp", "model", Some("fake/other"));
+    start(&mut hub);
+    assert_eq!(
+        open(&hub, "m-1", &json!({}))["outcome"],
+        "start held: model"
+    );
+    let alerts = hub.until(WAIT, || {
+        let a = events_of(&hub, "lane.alert");
+        (!a.is_empty()).then_some(a)
+    });
+    assert!(
+        alerts[0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("start held: model")
+    );
+    let routed: i64 = recovery::db(&hub)
+        .query_row(
+            "SELECT COUNT(*) FROM event_deliveries d JOIN events e ON e.id = d.event_id \
+             WHERE e.kind = 'lane.alert'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(routed, 0, "a lane alert was routed to a destination");
+    hub.stop();
+}
+
 /// Check 3: report authority and evidence novelty.
 #[test]
 fn reports_need_the_current_run_and_novelty_counts_only_new_evidence() {

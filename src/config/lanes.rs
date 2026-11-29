@@ -73,6 +73,8 @@ pub(crate) struct LaneSettings {
     pub(crate) post_raw: bool,
     /// Add the owner to a lane thread the hub creates (OJ-28).
     pub(crate) thread_member: bool,
+    /// A lane alert also goes to the owner's home room; off, it reaches him only through the lead.
+    pub(crate) owner_alerts: bool,
     pub(crate) deny: Vec<regex::Regex>,
     pub(crate) allow: Vec<Allow>,
     /// Repository (`owner/name`) to the commit identity the policy check expects (EVR req. 58).
@@ -94,6 +96,7 @@ impl Default for LaneSettings {
             post_kinds: KINDS.iter().map(|k| (*k).to_string()).collect(),
             post_raw: true,
             thread_member: true,
+            owner_alerts: true,
             deny: Vec::new(),
             allow: Vec::new(),
             identities: Vec::new(),
@@ -189,6 +192,9 @@ pub(super) fn parse(
     if let Some(member) = s.bool(errors, "thread_member") {
         lanes.thread_member = member;
     }
+    if let Some(owner) = s.bool(errors, "owner_alerts") {
+        lanes.owner_alerts = owner;
+    }
     if let Some(mut o) = s.table(errors, "oversight") {
         parse_oversight(errors, &mut o, &mut lanes.oversight);
         o.finish(errors);
@@ -275,5 +281,19 @@ mod tests {
         ] {
             assert!(paths.contains(&p), "{p}: {paths:?}");
         }
+    }
+
+    #[test]
+    fn owner_alerts_default_on_and_can_be_turned_off() {
+        assert!(crate::config::parse("").unwrap().lanes.owner_alerts);
+        let off = crate::config::parse("[lanes]\nowner_alerts = false\n").unwrap();
+        assert!(!off.lanes.owner_alerts);
+        let errors = crate::config::parse("[lanes]\nowner_alerts = \"no\"\n").unwrap_err();
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.path == "lanes.owner_alerts" && e.message == "expected true or false"),
+            "{errors:?}"
+        );
     }
 }

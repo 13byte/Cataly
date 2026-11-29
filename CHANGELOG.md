@@ -2,6 +2,9 @@
 
 ## 0.2.9 (Unreleased)
 
+- `[lanes] owner_alerts` (default `true`) chooses whether lane alerts also post to the owner's home
+  room. With `false` they reach only the lead, in the same wording, and the lead decides what to
+  pass on; lane recaps still go to the owner.
 - Discord form options with an explicit empty value keep that value instead of returning their
   label to OMP. Only options without a value attribute use their label as the value.
 - Discord: disabled select options could be offered as buttons or recommended defaults, then refused
