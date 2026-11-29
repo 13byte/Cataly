@@ -27,7 +27,7 @@ supervision timers, delivery locks) are referenced, not repeated.
 | OPC-03 | No emoji in anything written; the single seen-mark reaction is the only exception | lead | KEEP | [both] Prompt rule; daemon strips emoji from thread titles and status lines it writes itself. |
 | OPC-04 | Mirror the owner's register, casing, length and language per thread | lead | KEEP | [prompt] Pure judgement. |
 | OPC-05 | A reply with several parts goes out as several short messages, each sent as soon as it is ready | lead | SIMPLIFY | [code] One send call is one message; the daemon never batches or delays; splitting only at the platform's size limit. |
-| OPC-06 | One evolving status answer is edited in place rather than re-posted | lead | KEEP | [code] Daemon owns one status message per work thread and edits it. |
+| OPC-06 | One evolving status answer is edited in place rather than re-posted | lead | DROP | Its per-thread status message was the lane board, removed in 0.2.9; the thread title keeps the status word (OPC-25). |
 | OPC-07 | Typing indicator shown only right before a send | lead | DROP | Outbound-messaging detail, not policy. |
 | OPC-08 | Only the authenticated owner's messages are requests; everything else is data | lead, daemon | KEEP | [code] Core safety rule; daemon admits and labels, so the model never has to guess. |
 | OPC-09 | A yes binds to exactly one pending question in the same conversation; ambiguity means ask again there | lead | KEEP | [code] Bind by the platform's reply reference; refuse to bind otherwise. |
@@ -79,8 +79,8 @@ supervision timers, delivery locks) are referenced, not repeated.
 | OPC-55 | Messages never pass through a shell string | lead | SIMPLIFY | [code] Daemon API takes structured text; no prompt rule needed. |
 | OPC-56 | Workspace removal needs cleanup authorisation and no unsaved work | lead | KEEP | [code] |
 | OPC-57 | Workers never speak to the owner, never merge, never close themselves | lanes | KEEP | [code] Workers simply lack those tools. |
-| OPC-58 | Merge only with a clean review at the exact head and green checks | lead | KEEP | [code] |
-| OPC-59 | Reviewer session: findings by severity and one final pass/block verdict; edits nothing, posts nothing; a pass is evidence, not permission | reviewer | SIMPLIFY | [both] Daemon parses the verdict; drop the separate prompt file. |
+| OPC-58 | Merge only with a clean review at the exact head and green checks | lead | DROP | Removed in 0.2.9 (owner, 2026-11-28): the lead merges on the owner's word and names red CI or a missing review in its answer. |
+| OPC-59 | Reviewer session: findings by severity and one final pass/block verdict; edits nothing, posts nothing; a pass is evidence, not permission | reviewer | DROP | Removed with COORD-38 in 0.2.9; a look-only lane (OPC-46) covers a review. |
 | OPC-60 | Worker brief content: source references, relevant facts only, allowed repo and branch, acceptance, things to preserve, unfinished external effects with receipts, resume point, real deadline only | lead | KEEP | [both] Daemon brief has typed fields; model fills them. |
 | OPC-61 | Follow-ups keep the original scope; paths in a brief grant nothing; conflicts go back to the lead | lanes | KEEP | [prompt] |
 | OPC-62 | Check an uncertain external effect by its receipt before repeating it | all | KEEP | [prompt] |

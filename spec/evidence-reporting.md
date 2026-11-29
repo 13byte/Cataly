@@ -35,7 +35,7 @@ lane lifecycle area consumes the completion checker, the step records and the pu
 | EVR-13 | Lane pastes its own report line into the lead's input | lanes | DROP | Duplicates a daemon duty, needs terminal checks, and can be lost or doubled. |
 | EVR-14 | Report relay to the lane's messenger thread | owner | SIMPLIFY | Daemon posts directly; drop the shell hook and two-pass screen hold. |
 | EVR-15 | Lead acknowledges a manual relay and links a reply receipt | lead | MERGE into EVR-14 | Automatic when the lead replies through the daemon. |
-| EVR-16 | A stuck report names what it waits for (CI, label, session) | supervision | MERGE into the supervision area | Wait tracking is not reporting. |
+| EVR-16 | A stuck report names what it waits for (CI, label, session) | supervision | DROP | Dropped with COORD-42 in 0.2.9; the report text names the wait. |
 | EVR-17 | Published files: configured roots, filters, versions, public link | owner | DROP | Removed in 0.2.9 (owner, 2026-11-28): unused; the lead shares files as the owner asks. Registrations made earlier stay. |
 | EVR-18 | Operator-reported delivery receipts and step cross-links for files | lead | DROP | Self-asserted data that proves nothing. |
 | EVR-19 | Keep a worktree that holds a published file at close | close | MERGE into LANE-24 | One more condition in the worktree removal rule; still guards files published before 0.2.9. |

@@ -57,7 +57,7 @@ discord-outbound (DISC-OUT-09, DISC-OUT-15 to DISC-OUT-19). This spec states onl
 | EXT-28 | A lane taking over a separate messenger connection of its own | lanes | DROP | A second Discord client inside OMP; one daemon connection serves all. |
 | EXT-29 | Special case for a goal that a cold terminal start pauses before a messenger wake | lanes | DROP | Old wake path through a terminal resume; the daemon resumes sessions itself. |
 | EXT-30 | Mirroring OMP's interactive form to Discord and returning the answer (ASK) | lead, lanes | MERGE into DISC-OUT-15 | Extension share: forward the form, apply the answer. |
-| EXT-31 | Per-lane shell command rules checked on every shell call, fail closed, inherited by subagents | lanes | SIMPLIFY | Rule evaluation moves to the daemon (LANE-30); the hook stays. |
+| EXT-31 | Per-lane shell command rules checked on every shell call, fail closed, inherited by subagents | lanes | DROP | Per-lane rules go with LANE-30 in 0.2.9; the shell hook stays only for the hub's spend rule. |
 | EXT-32 | Refuse spawning a subagent when the parent is not on disk and a rule set applies | lanes | KEEP | Without a parent file the child could escape the rules. |
 | EXT-33 | Installation discovery: home, configuration file and state directory found from the extension's real path | all | SIMPLIFY | The extension needs only the daemon's socket address. |
 | EXT-34 | Health file written every second with process identity, source hash and child jobs | health check | DROP | Connection liveness and a version handshake replace it (WS-05). |
