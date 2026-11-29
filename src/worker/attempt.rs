@@ -277,24 +277,45 @@ impl Attempt {
 /// A process's identity: boot ID and start time, `None` once it no longer exists.
 #[cfg(target_os = "linux")]
 pub(crate) async fn birth(pid: u32) -> Result<Option<String>, String> {
-    tokio::task::spawn_blocking(move || {
-        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-            Ok(stat) => {
-                let (_, fields) = stat.rsplit_once(')').ok_or("invalid process identity")?;
-                let born = fields
-                    .split_whitespace()
-                    .nth(19)
-                    .ok_or("missing process birth identity")?;
-                let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
-                    .map_err(|e| e.to_string())?;
-                Ok(Some(format!("{}:{born}", boot.trim())))
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error.to_string()),
-        }
-    })
+    tokio::task::spawn_blocking(
+        move || match std::fs::File::open(format!("/proc/{pid}/stat")) {
+            Ok(stat) => identity(stat),
+            Err(error) => ended(&error),
+        },
+    )
     .await
     .map_err(|e| e.to_string())?
+}
+
+/// The identity in an open `/proc/<pid>/stat`, `None` if its process ended after the open.
+#[cfg(target_os = "linux")]
+fn identity(mut stat: std::fs::File) -> Result<Option<String>, String> {
+    use std::io::Read as _;
+    let mut text = String::new();
+    if let Err(error) = stat.read_to_string(&mut text) {
+        return ended(&error);
+    }
+    let (_, fields) = text.rsplit_once(')').ok_or("invalid process identity")?;
+    let born = fields
+        .split_whitespace()
+        .nth(19)
+        .ok_or("missing process birth identity")?;
+    let boot =
+        std::fs::read_to_string("/proc/sys/kernel/random/boot_id").map_err(|e| e.to_string())?;
+    Ok(Some(format!("{}:{born}", boot.trim())))
+}
+
+/// A failed `/proc/<pid>/stat` open or read. No such file, or ESRCH from a stat whose process was
+/// reaped after the open, proves the process gone; anything else proves nothing.
+#[cfg(target_os = "linux")]
+fn ended(error: &std::io::Error) -> Result<Option<String>, String> {
+    if error.kind() == std::io::ErrorKind::NotFound
+        || error.raw_os_error() == Some(rustix::io::Errno::SRCH.raw_os_error())
+    {
+        Ok(None)
+    } else {
+        Err(error.to_string())
+    }
 }
 
 /// A process's identity: its start time as `ps` reports it, `None` once it no longer exists.
@@ -453,5 +474,22 @@ mod tests {
             attempts.state("second").await,
             AttemptState::Unknown { reason } if reason.contains("token")
         ));
+    }
+
+    /// The window behind a reconnect's `unknown`: `/proc/<pid>/stat` opened while the process
+    /// still exists, read after it was reaped. The kernel answers ESRCH, which proves it gone.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_process_reaped_between_open_and_read_is_gone() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        assert!(birth(pid).await.unwrap().is_some());
+        let stat = std::fs::File::open(format!("/proc/{pid}/stat")).unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(identity(stat), Ok(None));
     }
 }
