@@ -920,15 +920,9 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
     /// With `[lead] answers = "tool"` the lead's final message is not posted (DISC-OUT req. 21):
     /// the text handed to it says how to answer instead.
     fn answer_notice(&self, row: &QueueRow, mut text: String) -> String {
-        if self.config.borrow().tool_answers() {
-            let _ = write!(
-                text,
-                "\n[answer] Your final message is not posted: answer with cataly_lead op answer, \
-                 message \"{}:{}/{}\".",
-                R::NAME,
-                row.room,
-                row.message
-            );
+        if self.lead.tool_answers() {
+            let id = format!("{}/{}", row.room, row.message);
+            let _ = write!(text, "\n{}", transcript::tool_request(R::NAME, &id));
         }
         text
     }
@@ -1122,7 +1116,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
                 return Ok(());
             }
         }
-        let tool_answers = self.config.borrow().tool_answers();
+        let tool_answers = self.lead.tool_answers();
         let text = if rows.is_empty() {
             // Written, but the batch's records were not stored: only the tag names it.
             let mut text = format!(
@@ -1187,7 +1181,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
                  ({reason}). It is not handed to you again as a request; later messages from room \
                  {room} still come to you.{} It read:\n{text}",
                 Self::tag(room, message),
-                inbox::no_reply(self.config.borrow().tool_answers())
+                inbox::no_reply(self.lead.tool_answers())
             ),
             urgent: true,
             owner: false,
@@ -1317,8 +1311,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
             // the session file: that entry is the confirmation itself.
             .filter(|h| h.answer == "waiting" && matches!(h.state.as_str(), "delivered" | "handed"))
             .collect();
-        let tool_answers = self.config.borrow().tool_answers();
-        if tool_answers {
+        if self.lead.transcript_tool_answers() {
             let worked = self.lead.snapshot().and_then(|snap| {
                 let settled = turn_over || snap.status == Status::Idle;
                 let file = snap.session_file.as_ref();
@@ -1496,9 +1489,14 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
         // went.
         if !first.is_empty() && first.iter().map(|p| &p.text).eq(parts.iter()) {
             if let Some(named) = named {
-                let went = self.answer_went(&h, &first).await.map_err(|why| {
-                    format!("where the answer to {tag} went cannot be read now ({why}): try again")
-                })?;
+                let went = match last_tried(&first) {
+                    Some(part) => placed(part, room).map(str::to_string),
+                    None => self.answer_went(&h, &first).await.map_err(|why| {
+                        format!(
+                            "where the answer to {tag} went cannot be read now ({why}): try again"
+                        )
+                    })?,
+                };
                 Self::same_room(&tag, named, went.as_deref().unwrap_or(room))?;
             }
             return if first.iter().all(|p| p.state == "confirmed") {
@@ -1560,8 +1558,6 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
             };
             self.set_target(&h.message, &target);
         }
-        self.remember(&h.room, &format!("{}:answer", h.message), "lead", text)
-            .await;
         let count = parts.len();
         let parts = parts
             .into_iter()
@@ -1578,6 +1574,10 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
             })
             .await
             .map_err(|e| e.to_string())?;
+        // Kept for the earlier-conversation lookup once the answer is stored, so a call repeated
+        // after a failed store keeps it once.
+        self.remember(&h.room, &format!("{}:answer", h.message), "lead", text)
+            .await;
         let posting = HandoffRow {
             answer: "posting".into(),
             ..h
@@ -1613,13 +1613,10 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
     ) -> Result<String, String> {
         let tag = Self::tag(&h.room, &h.message);
         let digest = ring::digest::digest(&ring::digest::SHA256, text.as_bytes());
-        let source = format!(
-            "{}~{}",
-            h.message,
-            crate::sys::hex(digest.as_ref().get(..6).unwrap_or_default())
-        );
+        let digest = crate::sys::hex(digest.as_ref().get(..6).unwrap_or_default());
+        let source = format!("{}~{digest}", h.message);
         let stored = self.parts_of(&h.room, &source).await?;
-        let dest = match (stored.first(), named) {
+        let dest = match (last_tried(&stored), named) {
             (Some(part), _) => {
                 // The same follow-up again goes only where it went.
                 let went = placed(part, &h.room).map(str::to_string);
@@ -1672,6 +1669,14 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
                 })
                 .await
                 .map_err(|e| e.to_string())?;
+            // Kept for the earlier-conversation lookup like the answer, once (DISC-IN req. 55).
+            self.remember(
+                &h.room,
+                &format!("{}:answer~{digest}", h.message),
+                "lead",
+                text,
+            )
+            .await;
         } else if stored.iter().all(|p| p.state == "confirmed") {
             return Ok(format!(
                 "this follow-up to {tag} is already posted: nothing posted again"
@@ -1796,8 +1801,9 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
             }
             // With the lead idle that long, `Pending` is a turn that ended without an answer and
             // `NotFound` a request that never reached this transcript (another session file, or
-            // outside the part read): neither waits on work still running.
-            Reply::NotFound | Reply::Pending => {
+            // outside the part read): neither waits on work still running. A request handed for an
+            // `answer` call (21a) takes no turn text, also when the lead now runs with "final".
+            Reply::NotFound | Reply::Pending | Reply::Tool => {
                 let since = worked.map_or(h.created_ms, |w| w.max(h.created_ms));
                 if now_ms() - since > OWED_WINDOW_MS {
                     self.store
@@ -1825,7 +1831,8 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
             // Its turn still runs, answered by an `answer` call meanwhile (21a), unless the lead
             // is settled: then the turn ended without a final message.
             Reply::Pending => settled,
-            Reply::NotFound | Reply::Abandoned => true,
+            // A request handed for an `answer` call (21a) has no later turns to post.
+            Reply::NotFound | Reply::Abandoned | Reply::Tool => true,
         };
         if ended {
             self.later().ended = Some(h.message.clone());
@@ -2304,6 +2311,12 @@ fn last_work(snap: &Snapshot, settled: bool, file: Option<&std::fs::Metadata>) -
 /// tried, or (untried) the room it is stored for; `None` for the request's room.
 fn placed<'a>(part: &'a PartRow, room: &str) -> Option<&'a str> {
     part.destination.as_deref().filter(|d| *d != room)
+}
+
+/// The last of `parts` with a destination (tried there, or stored for it): where the rest of them
+/// go, as `target` reads it after a restart. A part moved from a closed thread changes it.
+fn last_tried(parts: &[PartRow]) -> Option<&PartRow> {
+    parts.iter().rev().find(|p| p.destination.is_some())
 }
 
 /// Keeps only the sources still being posted: a delivery that finished or was given up leaves no

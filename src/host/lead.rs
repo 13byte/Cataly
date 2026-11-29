@@ -19,7 +19,7 @@ pub(crate) mod notice;
 pub(crate) mod ownership;
 mod sleep;
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -540,6 +540,10 @@ pub(crate) struct Lead<R: Runtime> {
     /// What the owner is told directly ([`notice`]).
     notices: notice::Notices,
     attempt: Mutex<Attempt>,
+    /// Whether the guidance given to a lead session's bridge, by session handle, says it answers
+    /// with its tool (`[lead] answers = "tool"`); only the current session's and the newest are
+    /// kept.
+    prompted_tool: Mutex<HashMap<String, bool>>,
 }
 
 impl<R: Runtime> Lead<R> {
@@ -572,7 +576,60 @@ impl<R: Runtime> Lead<R> {
             active: Mutex::new(Instant::now()),
             notices: notice::Notices::default(),
             attempt: Mutex::new(Attempt::default()),
+            prompted_tool: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Whether the lead answers with its tool only (`[lead] answers = "tool"`, DISC-OUT req. 21),
+    /// for what it is told now: while a session runs whose bridge was given guidance, as that
+    /// guidance says, so a reload takes effect at the lead's next start, never under a prompt that
+    /// says otherwise; else (not running, or no guidance given yet) the config, which the next
+    /// guidance is given with.
+    pub(crate) fn tool_answers(&self) -> bool {
+        self.answers_of(self.current().filter(|s| s.alive()))
+    }
+
+    /// [`Self::tool_answers`] for reading the lead's transcript: as the current session's guidance
+    /// said, also once it has ended, so its turns are not read under a setting reloaded since.
+    pub(crate) fn transcript_tool_answers(&self) -> bool {
+        self.answers_of(self.current())
+    }
+
+    /// The setting the guidance of `session` was given with, else the config.
+    fn answers_of(&self, session: Option<Arc<R::Session>>) -> bool {
+        let handle = session.map(|s| s.snapshot().handle.clone());
+        let given = handle.and_then(|h| {
+            self.prompted_tool
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&h)
+                .copied()
+        });
+        given.unwrap_or_else(|| self.env.config.borrow().tool_answers())
+    }
+
+    /// The way of answering for the guidance given to the bridge of the lead session `handle`:
+    /// what that session was given while it runs (a reconnect, or another hello for it, gets the
+    /// same guidance), else from the config (a launch, or a resume by hand of a session that is
+    /// not running). [`Self::tool_answers`] follows it while the session runs.
+    pub(crate) fn prompt_tool_answers(&self, handle: &str) -> bool {
+        let current = self.current();
+        let running = current.as_ref().is_some_and(|s| s.alive());
+        let current = current.map(|s| s.snapshot().handle.clone());
+        let mut prompted = self
+            .prompted_tool
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if running
+            && current.as_deref() == Some(handle)
+            && let Some(tool) = prompted.get(handle)
+        {
+            return *tool;
+        }
+        let tool = self.env.config.borrow().tool_answers();
+        prompted.retain(|h, _| current.as_ref() == Some(h));
+        prompted.insert(handle.to_string(), tool);
+        tool
     }
 
     fn current(&self) -> Option<Arc<R::Session>> {
@@ -1817,7 +1874,7 @@ impl<R: Runtime> Lead<R> {
                             .with("reason", &reason),
                     );
                     if notify {
-                        let tool_answers = self.env.config.borrow().tool_answers();
+                        let tool_answers = self.tool_answers();
                         let _ = self
                             .mailbox
                             .admit(&Message {

@@ -645,6 +645,18 @@ pub(crate) enum Reply {
     },
     /// Another input entered the transcript before an answer: the answer would belong to mixed work.
     Abandoned,
+    /// The request was handed for an answer with the lead's tool (a line of its text is its
+    /// [`tool_request`]): no turn text answers it.
+    Tool,
+}
+
+/// The line a request handed for an answer with the lead's tool carries (`[lead] answers =
+/// "tool"`, DISC-OUT req. 21a), naming it as `<relay>:<room>/<message>` (`id`: `<room>/<message>`).
+pub(crate) fn tool_request(relay: &str, id: &str) -> String {
+    format!(
+        "[answer] Your final message is not posted: answer with cataly_lead op answer, message \
+         \"{relay}:{id}\"."
+    )
 }
 
 /// One message entry: role, visible text, whether it calls a tool, and the stop reason.
@@ -960,7 +972,8 @@ fn message_lines(
 ///
 /// A turn ends with its final message, so the first final message after the request ends the turn
 /// the request started. Every later final message before the next input ends a turn OMP started by
-/// itself (a background job's result): it never replaces the answer.
+/// itself (a background job's result): it never replaces the answer. A request handed for an answer
+/// with the lead's tool takes none of them.
 pub(crate) fn replies(
     path: &Path,
     tags: &[String],
@@ -1005,12 +1018,12 @@ fn replies_from_entries(
                     _ => Reply::NotFound,
                 };
             };
-            let later_request = request
+            let rest = request
                 .text
                 .find(tag.as_str())
                 .and_then(|i| request.text.get(i + tag.len()..))
-                .is_some_and(|rest| rest.contains(prefix));
-            if later_request {
+                .unwrap_or_default();
+            if rest.contains(prefix) {
                 offsets.tags.remove(tag);
                 return Reply::Abandoned;
             }
@@ -1020,6 +1033,15 @@ fn replies_from_entries(
                 offsets.tags.remove(tag);
             } else {
                 offsets.remember(tag, ReplyPosition::Request(request.offset));
+            }
+            // Its own line, never a quote of it (the owner's text is quoted line by line).
+            let tool = tag
+                .strip_prefix('[')
+                .and_then(|t| t.strip_suffix(']'))
+                .and_then(|t| t.split_once(' '))
+                .map(|(relay, id)| tool_request(relay, id));
+            if tool.is_some_and(|line| rest.lines().any(|l| l.trim_end() == line)) {
+                return Reply::Tool;
             }
             let turns = span.get(..end.unwrap_or(span.len())).unwrap_or_default();
             // A final message counts once anything follows it or the session is idle.
@@ -1763,6 +1785,49 @@ mod tests {
             read(&lines, false),
             reply(&["the backup finished", "cleaned up"], false),
             "the next input closes the request's turns"
+        );
+    }
+
+    /// A request handed for an answer with the lead's tool takes no turn text; a quote of that
+    /// line in the owner's text, or the line naming another request, does not make one so.
+    #[test]
+    fn a_request_handed_for_a_tool_answer_takes_no_turn_text() {
+        let dir = crate::sys::fs::tests::scratch("tool-requests");
+        let path = dir.join("s.jsonl");
+        let user = |t: String| {
+            serde_json::json!({"type": "message", "message": {"role": "user", "content": t}})
+                .to_string()
+        };
+        let said = |t: &str| {
+            serde_json::json!({"type": "message", "message": {"role": "assistant",
+                "content": [{"type": "text", "text": t}], "stopReason": "stop"}})
+            .to_string()
+        };
+        let line = tool_request("d", "r/a");
+        let lines = [
+            serde_json::json!({"type": "session", "id": "x"}).to_string(),
+            user(format!("[d r/a] by tool\n{line}")),
+            said("not an answer"),
+            user(format!("[d r/b] what is this?\n> {line}")),
+            said("answer b"),
+            user(format!("[d r/c] another's line\n{line}")),
+            said("answer c"),
+        ];
+        std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+        let tags = ["[d r/a]", "[d r/b]", "[d r/c]"].map(String::from).to_vec();
+        let answer = |text: &str, open| Reply::Answer {
+            text: text.into(),
+            more: Vec::new(),
+            open,
+        };
+        let mut offsets = ReplyOffsets::default();
+        assert_eq!(
+            replies(&path, &tags, "[d ", true, &mut offsets).unwrap(),
+            vec![
+                Reply::Tool,
+                answer("answer b", false),
+                answer("answer c", true)
+            ]
         );
     }
 

@@ -287,7 +287,10 @@ pub(crate) async fn serve<R, W>(
         hub.links.connect(&handle, role, &key, &hello.session);
     }
     let role_name = if role == Role::Lane { "lane" } else { "lead" };
-    let mut guidance = lead_guidance(hub.config().tool_answers());
+    // The lead's way of answering follows the guidance its session is given here, so a reload
+    // never changes it under a prompt that says otherwise (DISC-OUT req. 21a).
+    let tool_answers = role == Role::Lead && !sub && hub.lead.prompt_tool_answers(&handle);
+    let mut guidance = lead_guidance(tool_answers);
     // The owner notes are named only when they exist, never embedded (COORD req. 48).
     if crate::jobs::notes::Notes::new(&hub.paths.state_dir).exists() {
         guidance.push('\n');
@@ -532,7 +535,7 @@ fn answer_later(
                 // A final message answers nothing when only `answer` calls post (DISC-OUT req. 21).
                 let answered = request.params.get("answered").and_then(Value::as_bool)
                     == Some(true)
-                    && !hub.config().tool_answers();
+                    && !hub.lead.tool_answers();
                 json!({ "context": stop_gate(&hub, answered).await })
             }
         };
@@ -634,7 +637,7 @@ pub(crate) async fn stop_gate(hub: &Hub, answered: bool) -> Option<String> {
     {
         return None;
     }
-    owed_notice(&hub.store, now_ms(), hub.config().tool_answers()).await
+    owed_notice(&hub.store, now_ms(), hub.lead.tool_answers()).await
 }
 
 /// The stop gate's notice: owed messages on every relay, each taking one of its reminders.

@@ -219,7 +219,7 @@ pub(crate) async fn remind(hub: Arc<Hub>, mut stop: watch::Receiver<bool>) -> Re
                 continue;
             }
             let line = super::bridge::owed_line(&o);
-            let how = if hub.config().tool_answers() {
+            let how = if hub.lead.tool_answers() {
                 "Answer it with cataly_lead op answer (message: its tag above), or say in one line what happens next the same way."
             } else {
                 "Answer it, or say in one line what happens next."

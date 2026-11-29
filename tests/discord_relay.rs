@@ -4457,6 +4457,215 @@ fn a_follow_up_refused_by_a_closed_thread_goes_to_the_channel() {
     assert!(hub.stop().success());
 }
 
+/// A follow-up named to a thread that closes after its first part goes on in the channel. The
+/// same text again went where its last part went: naming the channel it reports the follow-up
+/// posted, naming the thread is refused, and nothing is posted again.
+#[test]
+fn a_follow_up_moved_from_a_closed_thread_is_repeated_naming_the_channel() {
+    let fake = FakeDiscord::start();
+    let mut hub = tool_hub(&fake, &[]);
+    hub.start();
+    ready(&hub);
+    let thread = ask_with_thread(&fake, 800_000_000_000_000_343, "follow-up, then closed");
+    hub.until(WAIT, || (requests(&hub).len() == 1).then_some(()));
+    let (mut lead, _) = LeadBridge::connect(&hub);
+    let message = format!("discord:{CH}/{thread}");
+    let (said, error) =
+        lead.tool(&json!({ "op": "answer", "message": message, "text": "in the thread" }));
+    assert!(!error && said.contains("posted as its reply"), "{said}");
+    // Two parts: the first goes into the thread, which is closed for the second.
+    fake.script_in(&thread, &[0, 403]);
+    let text = "word ".repeat(600);
+    let in_thread = json!({ "op": "answer", "message": message, "text": text, "room": thread });
+    let (said, error) = lead.tool(&in_thread);
+    assert!(
+        !error && said.contains("follow-up") && said.contains("posted (2 part(s))"),
+        "{said}"
+    );
+    assert_eq!(fake.bot_messages(&thread).len(), 2);
+    let moved = fake.bot_messages(CH);
+    assert_eq!(moved.len(), 2, "the note and the second part: {moved:?}");
+    assert_eq!(moved[1]["message_reference"]["message_id"], thread.as_str());
+    let creates = fake.creates().len();
+    let in_channel = json!({ "op": "answer", "message": message, "text": text, "room": CH });
+    let (said, error) = lead.tool(&in_channel);
+    assert!(!error && said.contains("already posted"), "{said}");
+    let (said, error) = lead.tool(&in_thread);
+    assert!(
+        error && said.contains(&format!("already went to {CH}")),
+        "{said}"
+    );
+    assert_eq!(fake.creates().len(), creates, "nothing posted again");
+    assert!(hub.stop().success());
+}
+
+/// With the earlier-conversation lookup on, a follow-up is kept like the answer: a later owner
+/// message that refers back to it finds it.
+#[test]
+fn a_follow_up_is_kept_for_the_earlier_conversation_lookup() {
+    let fake = FakeDiscord::start();
+    let mut hub = relay_hub(&fake, &[], "\n[context]\nlookup = true\n");
+    hub.tool_answers();
+    hub.start();
+    ready(&hub);
+    let source = ask_tool_lead(&hub, &fake, 800_000_000_000_000_345, "a question");
+    let (mut lead, _) = LeadBridge::connect(&hub);
+    let message = format!("discord:{CH}/{source}");
+    for text in ["the answer", "the zebra code is purple"] {
+        let (said, error) = lead.tool(&json!({ "op": "answer", "message": message, "text": text }));
+        assert!(!error && said.contains("posted"), "{said}");
+    }
+    ask_tool_lead(
+        &hub,
+        &fake,
+        800_000_000_000_000_346,
+        "what did you say earlier about the zebra code?",
+    );
+    let asked = requests(&hub);
+    let last = asked.last().unwrap();
+    assert!(
+        last.contains("[earlier]") && last.contains("the zebra code is purple"),
+        "{asked:?}"
+    );
+    assert!(hub.stop().success());
+}
+
+/// Waits until the lead's turn is over, so an orderly stop is taken.
+fn lead_idle(hub: &TestHub) {
+    hub.until(WAIT, || {
+        (hub.json(&["lead", "status", "--json"])["session"]["status"] == "idle").then_some(())
+    });
+}
+
+/// A reload that sets `answers = "tool"` changes nothing under the running lead, whose guidance
+/// still says its final message is posted: that final is posted as the reply, and a reconnect of
+/// its bridge gets the same guidance. The lead's next start carries the new setting, and from
+/// then on its final is not posted.
+#[test]
+fn a_reload_changes_how_answers_are_taken_at_the_next_lead_start() {
+    let fake = FakeDiscord::start();
+    let mut hub = relay_hub(&fake, &[], "");
+    hub.fixture(
+        "omp",
+        "answer.json",
+        Some(&json!("final text A").to_string()),
+    );
+    hub.start();
+    ready(&hub);
+    // The lead's bridge got its guidance (it wrote its reconnect key after the hello).
+    let session = hub.json(&["lead", "status", "--json"])["session"]["session_id"].clone();
+    let key = hub
+        .root
+        .join(format!("bin/omp-data/bridge-{}", session.as_str().unwrap()));
+    hub.until(WAIT, || key.exists().then_some(()));
+    hub.tool_answers();
+    assert!(hub.cli(&["config", "reload"]).status.success());
+    let source = ask_tool_lead(&hub, &fake, 800_000_000_000_000_347, "after the reload");
+    let posted = fake.wait(WAIT, |f| {
+        let posted = f.bot_messages(CH);
+        (!posted.is_empty()).then_some(posted)
+    });
+    assert_eq!(posted[0]["content"], "final text A");
+    assert_eq!(
+        posted[0]["message_reference"]["message_id"],
+        source.as_str()
+    );
+    assert!(!requests(&hub)[0].contains("cataly_lead op answer"));
+    settled(&hub);
+    let (lead, hello) = LeadBridge::connect(&hub);
+    let guidance = hello["guidance"].as_str().unwrap();
+    assert!(
+        guidance.contains("Cataly posts your final message"),
+        "{guidance}"
+    );
+    drop(lead);
+    // The next start (the same session resumed) is given the new guidance.
+    lead_idle(&hub);
+    assert!(hub.cli(&["lead", "stop"]).status.success());
+    std::fs::remove_file(&key).unwrap();
+    assert!(hub.cli(&["lead", "start"]).status.success());
+    ready(&hub);
+    hub.until(WAIT, || key.exists().then_some(()));
+    let (_lead, hello) = LeadBridge::connect(&hub);
+    let guidance = hello["guidance"].as_str().unwrap();
+    assert!(
+        guidance.contains("Cataly does not post your final message."),
+        "{guidance}"
+    );
+    let second = ask_tool_lead(&hub, &fake, 800_000_000_000_000_348, "after the start");
+    assert!(requests(&hub)[1].contains(&format!(
+        "cataly_lead op answer, message \"discord:{CH}/{second}\""
+    )));
+    hub.until(WAIT, || {
+        let text = std::fs::read_to_string(session_file(&hub)).unwrap_or_default();
+        (text.matches("final text A").count() >= 2).then_some(())
+    });
+    // Several handling rounds go by: the second final is not posted.
+    std::thread::sleep(Duration::from_secs(5));
+    assert_eq!(answer_state(&hub, &second), "waiting");
+    let posted = fake.bot_messages(CH);
+    assert_eq!(posted.len(), 1, "{posted:?}");
+    assert!(hub.stop().success());
+}
+
+/// The way back: after a reload to `"final"`, neither a stop nor the next start posts turn text of
+/// the requests handed with `"tool"`: not the final of one never answered, nor a later turn of one
+/// answered with the tool.
+#[test]
+fn turn_text_of_tool_requests_stays_unposted_after_a_reload_to_final() {
+    let fake = FakeDiscord::start();
+    let mut hub = tool_hub(&fake, &[]);
+    hub.fixture(
+        "omp",
+        "answer.json",
+        Some(&json!("final text A").to_string()),
+    );
+    hub.fixture(
+        "omp",
+        "followup",
+        Some(&json!("background report B").to_string()),
+    );
+    hub.start();
+    ready(&hub);
+    let file = session_file(&hub);
+    let answered = ask_tool_lead(&hub, &fake, 800_000_000_000_000_349, "answered by tool");
+    hub.until(WAIT, || {
+        let text = std::fs::read_to_string(&file).unwrap_or_default();
+        text.contains("background report B").then_some(())
+    });
+    let (mut lead, _) = LeadBridge::connect(&hub);
+    let (said, error) = lead.tool(&json!({
+        "op": "answer",
+        "message": format!("discord:{CH}/{answered}"),
+        "text": "the tool answer"
+    }));
+    assert!(!error && said.contains("posted as its reply"), "{said}");
+    drop(lead);
+    let open = ask_tool_lead(&hub, &fake, 800_000_000_000_000_350, "never answered");
+    hub.until(WAIT, || {
+        let text = std::fs::read_to_string(&file).unwrap_or_default();
+        (text.matches("background report B").count() >= 2).then_some(())
+    });
+    let config = std::fs::read_to_string(hub.config_path()).unwrap();
+    hub.write_config(&config.replace("answers = \"tool\"\n", ""));
+    assert!(hub.cli(&["config", "reload"]).status.success());
+    lead_idle(&hub);
+    assert!(hub.cli(&["lead", "stop"]).status.success());
+    let unposted = |hub: &TestHub| {
+        // Several handling rounds go by: only the tool answer is posted.
+        std::thread::sleep(Duration::from_secs(5));
+        assert_eq!(answer_state(hub, &open), "waiting");
+        let posted = fake.bot_messages(CH);
+        assert_eq!(posted.len(), 1, "{posted:?}");
+        assert_eq!(posted[0]["content"], "the tool answer");
+    };
+    unposted(&hub);
+    assert!(hub.cli(&["lead", "start"]).status.success());
+    ready(&hub);
+    unposted(&hub);
+    assert!(hub.stop().success());
+}
+
 /// While onboarding runs (read-only) the lead still answers the owner in place: that is how its
 /// consent and tool questions reach the owner with answers = "tool". Posting elsewhere is refused.
 #[test]

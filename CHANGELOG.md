@@ -13,9 +13,10 @@
   still be answered this way (the in-doubt notice says so). While onboarding runs, `answer` still
   replies in place (that is how its questions reach you) but may not post anywhere else.
   Reminders and the stop notice name the operation. The operation also works with the default;
-  the default, `"final"`, keeps posting the final message of the turn as before. Answers are
-  masked like automatic ones. Discord, Telegram and Slack alike (on Slack only where the request
-  is).
+  the default, `"final"`, keeps posting the final message of the turn as before. A change of the
+  setting takes effect at the lead's next start. Answers are masked like automatic ones and kept,
+  follow-ups too, for the earlier-conversation lookup. Discord, Telegram and Slack alike (on
+  Slack only where the request is).
 - Discord form options with an explicit empty value keep that value instead of returning their
   label to OMP. Only options without a value attribute use their label as the value.
 - Discord: disabled select options could be offered as buttons or recommended defaults, then refused
