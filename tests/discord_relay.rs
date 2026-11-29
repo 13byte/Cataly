@@ -4642,10 +4642,23 @@ fn with_tool_answers_the_answer_goes_into_the_started_thread() {
 
 /// Sends one owner message to a tool-answers hub and waits until the lead has it.
 fn ask_tool_lead(hub: &TestHub, fake: &FakeDiscord, message: u64, text: &str) -> String {
-    let before = requests(hub).len();
     fake.say(FakeDiscord::message(CH, message, OWNER, text));
-    hub.until(WAIT, || (requests(hub).len() > before).then_some(()));
-    message.to_string()
+    let message = message.to_string();
+    wait_handed(hub, &message);
+    message
+}
+
+/// Waits until the lead has `message` itself, as a lead acting on it sees it: its hand-off in the
+/// transcript and its hand-off record committed. Counting requests is not enough (an earlier
+/// message's hand-off, a recap or a reminder naming it carries a `[discord …]` tag and can enter
+/// the transcript later), and neither is the transcript alone: the lead may get a message before
+/// its record commits (decision 15), and the tool's checks read that record.
+fn wait_handed(hub: &TestHub, message: &str) {
+    let handed = format!("[discord {CH}/{message}] request from");
+    hub.until(WAIT, || {
+        (requests(hub).iter().any(|r| r.contains(&handed)) && handoff_state(hub, message).is_some())
+            .then_some(())
+    });
 }
 
 /// A message in doubt may have reached the lead, which hears of it with how to answer it: its
@@ -4724,10 +4737,9 @@ fn the_lead_answers_the_owner_with_files_once() {
     let mut bare = FakeDiscord::message(CH, 800_000_000_000_000_452, OWNER, "");
     bare["attachments"] = json!([{ "id": "1", "filename": "a.png", "size": 3,
         "url": "https://cdn/a.png?ex=1&is=2&hm=3" }]);
-    let before = requests(&hub).len();
     fake.say(bare);
-    hub.until(WAIT, || (requests(&hub).len() > before).then_some(()));
     let bare = "800000000000000452";
+    wait_handed(&hub, bare);
     let (said, error) = lead.tool(&answer(bare, "shot.png"));
     assert!(
         error && said.contains("no words of the owner's own"),
