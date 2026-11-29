@@ -63,11 +63,11 @@ client) plus the lead's OMP session, and every record has one writer.
 | COORD-39 | Merge check: approving verdict at head plus green checks, head-pinned squash merge | lead | DROP | Removed in 0.2.9 with COORD-38; CI state goes into the lead's answer instead. |
 | COORD-40 | Custom reviewer command from config | owner | DROP | Removed in 0.2.9 with COORD-38; its setting is accepted and ignored. |
 | COORD-41 | Event commands on finish, report and death | owner | DROP | Removed in 0.2.9 (owner, 2026-11-28); its settings are accepted and ignored. |
-| COORD-42 | Verified waits (OMP job, OMP approval, CI check) and free-text waits | supervisor, lead | SIMPLIFY | Observe from OMP events instead of polling probes. |
+| COORD-42 | Verified waits (OMP job, OMP approval, CI check) and free-text waits | supervisor, lead | DROP | Not built; dropped in 0.2.9: OMP wakes a lane when its own job ends, and a waiting report names its wait in text. |
 | COORD-43 | Text fitting for terminal output (display width, safe cuts, one-line names) | CLI, notices | SIMPLIFY | Keep the rules that protect readers; one small module. |
 | COORD-44 | Progress clock from report evidence | supervisor | MERGE into EVR-08 | Defined once there. |
 | COORD-45 | Lane board in the status view | owner, lead | MERGE into EVR-29 | Status view owns layout; additions listed below. |
-| COORD-46 | Short session addresses (unique UUID prefix) | CLI | KEEP | Saves typing; refuses guesses. |
+| COORD-46 | Short session addresses (unique UUID prefix) | CLI | DROP | Not built; dropped in 0.2.9: lanes are addressed by key and the lead by role, so a second address form adds weight only. |
 | COORD-47 | Target resolution order for messages | CLI | KEEP | Predictable addressing. |
 | COORD-48 | Lane key syntax and reserved role names | all | MERGE into LANE-01 | Lane opening owns key rules. |
 | COORD-49 | Lane verbs in the coordination CLI (open, report, finish, close, priority) | lead, lanes | MERGE into LANE-01 | Specified by lane lifecycle and evidence areas. |
@@ -226,22 +226,10 @@ client) plus the lead's OMP session, and every record has one writer.
 53-58. Removed in 0.2.9. `[coord.review]` and `[coord.events]` are accepted and ignored with one
     warning each from `config check`. The lead merges with `gh` when the owner tells it to.
 
-### Waits (COORD-42)
+### Waits (COORD-42, dropped)
 
-59. A lane reporting a wait may name the target. Recognised: an OMP background job in its own session, a pending
-    OMP approval in its own session, a CI check of a PR (optionally one check run). Anything else is a free-text
-    label, shown as unverified. Control characters are folded to spaces; inner spaces are kept.
-60. A job or approval wait is accepted only if the daemon currently sees it running or pending in the lane's current
-    session; it is bound to session identity, start time, the job or call identity and the job start time. An
-    attempt to bind an observation older than, or ended compared with, the one already held is refused.
-61. A CI wait reads the PR head (must be a full commit hash). With a check run, the run must belong to that head and
-    be queued, in progress, pending, waiting or requested; completed is refused. The head is read again and a move
-    refuses the wait. CI waits are bound once and not polled afterwards.
-62. On OMP events the daemon updates job and approval waits: a different session means ended because the session
-    changed; an approval no longer pending means resolved; a job no longer running takes its final status, else it
-    is marked as no longer seen. An older observation never overwrites a newer one. Ended means the wait no longer
-    applies, never that work succeeded; it is logged and shown, and lane state and progress do not change.
-63. Reporting the same target again keeps the original "since"; reporting active clears the wait.
+59-63. (Removed.) A lane names what it waits on in its waiting report's text; the daemon binds no job, approval or
+    CI observation to it. OMP wakes the lane itself when one of its own background jobs ends.
 
 ### Text fitting and addresses (COORD-43, COORD-46, COORD-47, COORD-45)
 
@@ -250,13 +238,10 @@ client) plus the lead's OMP session, and every record has one writer.
     is never split across lines; when a line had to cut one, the full name follows on its own indented line.
 65. Text from lanes shown on one line has control characters, line separators and bidirectional overrides replaced
     by a space. Durations read "45m", "2h10m", "1d3h"; clock times are local "HH:MM". Default width 120.
-66. A headless session's UUID may be shown and typed as its shortest prefix of at least 8 characters, not ending in
-    a hyphen, that no other known session (any role or lane, any status) shares. A shorter, unknown or ambiguous
-    prefix is refused, listing the matches when ambiguous.
-67. A message target resolves in this order: a session address (full or short), a role name, an open lane key, a
-    terminal session address. Anything else is refused.
+66. (Removed with COORD-46.)
+67. A message target is the lead or an open lane key. Anything else is refused.
 68. The status view (EVR-29) also shows: runtime and where that choice came from, lead address, home path, open
-    lanes oldest-progress first with wait target and since, closed lanes folded into one line per status, and one
+    lanes oldest-progress first, closed lanes folded into one line per status, and one
     line per slot with holder, age and queue ("+N more" when it does not fit).
 
 ### Usage counts (COORD-50, dropped)
