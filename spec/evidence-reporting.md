@@ -226,7 +226,7 @@ lane lifecycle area consumes the completion checker, the step records and the pu
     watches. Any value that could not be read shows as unknown with a warning; nothing is guessed. It writes nothing.
 51.–53. Lane board posting was removed in 0.2.9. The ops panel still records a pending create before sending,
     never repeats an uncertain creation, and accepts the found message ID with `lane.board-found`
-    (`destination: ops:<channel id>`). Confirmed posts are edited, not recreated.
+    (`destination: panel:<channel id>`). Confirmed posts are edited, not recreated.
 
 ### Completion signals (EVR-32, EVR-39)
 

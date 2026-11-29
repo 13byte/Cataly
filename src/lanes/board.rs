@@ -33,6 +33,12 @@ pub(crate) trait Board: Send + Sync {
         message: &'a str,
         text: &'a str,
     ) -> BoxFut<'a, Result<(), String>>;
+    /// Deletes a post; one already gone counts as deleted.
+    fn board_delete<'a>(
+        &'a self,
+        channel: &'a str,
+        message: &'a str,
+    ) -> BoxFut<'a, Result<(), String>>;
     /// Pins a newly created post where the messenger and the bot's permissions allow; best effort.
     /// `Err((refused, why))`: `refused` when the bot lacks the permission to pin.
     fn board_pin<'a>(
@@ -411,6 +417,10 @@ mod tests {
             text: &'a str,
         ) -> BoxFut<'a, Result<(), String>> {
             self.calls.lock().unwrap().push(format!("edit {m} {text}"));
+            Box::pin(async { Ok(()) })
+        }
+        fn board_delete<'a>(&'a self, _c: &'a str, m: &'a str) -> BoxFut<'a, Result<(), String>> {
+            self.calls.lock().unwrap().push(format!("delete {m}"));
             Box::pin(async { Ok(()) })
         }
     }
