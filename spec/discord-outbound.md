@@ -333,8 +333,10 @@ Totals: KEEP 12, SIMPLIFY 8, MERGE 4, DROP 4.
     keep defaults; values must be enabled choices (or one "other" value where allowed), numbers
     within min/max, text within length limits, required fields non-empty. A plain value may match an
     option's value or, uniquely, its visible label.
-73. An invalid answer gets one reply to that answer explaining the problem and asking to try again;
-    only one such correction is in flight at a time. The question stays open.
+73. An invalid answer in a reply gets one reply to that answer explaining the problem and asking to
+    try again; only one such correction is in flight at a time. The question stays open. An ordinary
+    owner message (rule 70) that is not a valid answer is not one: it goes to normal intake,
+    uncorrected.
 74. Recommended default: if exactly one option is pre-selected, the question says it will be used
     after 3 minutes without an answer. After 3 minutes with no accepted answer and no press being
     acknowledged, the daemon re-checks that the route is still valid, then returns the recommended
