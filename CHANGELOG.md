@@ -2,6 +2,29 @@
 
 ## 0.2.9 (Unreleased)
 
+- The lead's owner-only actions now check that the owner really asked. The message the lead
+  names must be one the owner sent and Cataly handed to the lead, written in the owner's own
+  words: a stranger's message, a forward, a quoted message or text from a tool, page or memory
+  is refused. Creating the owner notes is the first action held to this check.
+- The lead can update Cataly when you ask for it ("update"): it names your message, and once its
+  reply has gone out `cataly update` runs on its own, waits for busy lanes, installs the newest
+  release and starts the hub again, which tells you the new version. A second update while one is
+  under way is refused; an update that does not go through tells you why. The release notice
+  now says to ask for it instead of running `cataly update` in a terminal (which still works).
+  Its log is `<state>/logs/update.log`.
+- Now said in one message to the lead, no terminal needed: restart the hub (right after its reply,
+  even while lanes work; it says which work that interrupts, and lanes come back on their own),
+  restart the lead, reload the config, turn a job on or off, follow or unfollow a PR, release a
+  held room, restart voice, set the lead's model and the fallback, add a worker, and use a saved
+  reset you name (`omp usage reset`, spent once per message; the lead never spends one by
+  itself). Each needs your own message: a stranger's, a forward or a quote does nothing. Voice
+  requests are answered through the lead's own tool instead of a blocked shell command.
+- A hub restart the lead does on your word goes through the Cataly service (systemd or launchd),
+  which stops the hub in order and starts it again, as a restart from your terminal would. The
+  lead comes back on the same conversation. Without the service the hub restarts by itself.
+- If an update the lead started stops the hub, then switches back or needs attention, the next
+  hub tells you why through the usual update notices, once even when its version is unchanged
+  or release checks are off. Results written just after the hub starts are included.
 - Discord form options with an explicit empty value keep that value instead of returning their
   label to OMP. Only options without a value attribute use their label as the value.
 - Discord: disabled select options could be offered as buttons or recommended defaults, then refused

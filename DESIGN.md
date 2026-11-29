@@ -770,7 +770,12 @@ one client connection with hello, heartbeat, reconnect and bounded buffer; forwa
 tools registered after hello with schemas and descriptions supplied by the hub (`cataly_lead` for the lead,
 `cataly_lane` for lanes; each takes an `op` and typed arguments, so new operations need no bridge release; neither
 is named `cataly`, because OMP also offers a tool as a command of its embedded shell, where that name would hide the
-CLI from rule 0);
+CLI from rule 0; the owner's own actions, such as a restart, a config reload, jobs on or off, a followed PR, a
+released room, voice, the model and fallback, a worker or a reset he names, are `cataly_lead` ops bound to his
+message (`hub::owner`: a real owner hand-off to the lead in his own words) that run the same dispatcher method or
+CLI command with the owner's authority; a restart or a reset runs once per owner message, and a hub restart
+is the restart of the service that runs the hub (`systemctl --user restart`, `launchctl kickstart -k`; in place
+with no service), even while lanes work, once the lead's reply is posted);
 fingerprints and background-job completion facts from the live branch; hooks that exist only inside OMP
 (shell veto, subagent-spawn veto, system-prompt append, model barrier, stop gate, tern form interception);
 session marker and resumed-transcript ownership; tern control commands. It holds no records, no credentials,
@@ -829,7 +834,14 @@ rest on the registry's own integrity check, not on the release signature (11.4).
   release repository also holds prereleases and releases of other software: the check reads the list of the
   30 newest releases and takes the highest `v<major>.<minor>.<patch>` that is neither draft nor prerelease and
   carries `SHA256SUMS` and `cataly-<v>.ts`; one that lacks this host's binary or the signature is refused by
-  name. `install.sh` makes the same choice. It never downloads or installs by itself (IR-21, IR-22).
+  name. `install.sh` makes the same choice. It never downloads or installs by itself (IR-21, IR-22). When
+  the owner asks the lead to update, the lead's `update.install` names his message (plan §7: a real owner
+  hand-off) and starts `cataly update` once its reply is posted and the lead is idle, as a process of its
+  own (a transient user unit under Cataly's systemd service); a second update while one is under way is
+  refused, and an update that ends without stopping the hub is reported to the owner.
+  A switch-back or attention outcome after the hub stopped is read from the existing `update.log`
+  by the next hub's release-notice task, through the same destinations and durable notice memory.
+  Its normal tick also reads an ending appended after startup; a newer request's log is not followed.
 - `cataly update [--restart]`, `cataly rollback [--expect V] [--restart]`, `cataly status --install`,
   `cataly check`, `cataly uninstall`. One exclusive lock; distinct exit statuses for done, held, switched back,
   needs attention (IR requirement 34).
@@ -891,12 +903,12 @@ From `docs/decisions.md`. These are no longer assumptions.
 | 4 | Windows | No Windows build or CI; Telegram on Windows dropped | A5 |
 | 5 | Lane goals | Lanes use OMP goals over rpc `goal` (verified present in 19.1.1, against HOST req. 65) | C2 |
 | 6 | Helper session | The lead is the only standing session; no `duty` role | C5, part of A26 |
-| 7 | Model fallback | On: overlay pins `retry.modelFallback: true` and `cooldown-expiry` revert; chains from the owner's config; resets, credits and overage refused in code; model job reports instead of repairing (4.2, 6.1, 9.2) | A1 |
+| 7 | Model fallback | On: overlay pins `retry.modelFallback: true` and `cooldown-expiry` revert; chains from the owner's config; resets, credits and overage refused in code, except a reset the owner names, spent once per his message through the lead's `omp.reset` (plan §7); model job reports instead of repairing (4.2, 6.1, 9.2) | A1 |
 | 8 | Stuck OMP exit | End input, 15 s, SIGTERM, 5 s, SIGKILL, own children only (4.2) | A4 |
 | 9 | Hub restart | Running lanes resume their exact session only after writer-exit and free-lease checks. Explicit reopen continues its persisted episode, run, note and step. Owner-paused or held lanes without that intent stay down; no kickoff or reopen note is replayed (OPC-34). | A7 |
 | 10 | Slack senders | Allowlist, default the owner only | part of A20 |
 | 11 | Voice transport | WebSocket and WebRTC behind one `RealtimeLink` (5.2); a gated live test against the real API before release, at a cost the owner approves; CI uses a fake | A21 |
-| 12 | Updates | Notice only; `cataly update` installs; nothing installs by itself (11.3) | part of A28 |
+| 12 | Updates | Notice only; `cataly update` installs, run by the owner or started by the lead's `update.install` on the owner's own message; nothing installs by itself (11.3) | part of A28 |
 | 13 | Weight | Two crates, one implementation per concern, dependency list cut (10.1, 10.2) | — |
 
 ### 12.2 Resolved conflicts and open assumptions

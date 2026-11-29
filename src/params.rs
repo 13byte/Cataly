@@ -371,9 +371,9 @@ params! {
     /// The thread or room.
     THREAD: "thread", Type::Text, "the thread or room it belongs to; question.ask posts in a discord:<id> thread when room is not given", [Lead], false;
     /// The channel to ask in.
-    ROOM: "room", Type::Text, "the Discord channel ID to post a question in (default the discord:<id> thread, else the home channel)", [Lead], false;
+    ROOM: "room", Type::Text, "question.ask: the Discord channel ID to post in (default the discord:<id> thread, else the home channel); relay.release: the held room, <relay>:<id> or its ID", [Lead], false;
     /// A message ID.
-    MESSAGE: "message", Type::Text, "the owner's or the announcing message ID", [Lead], false;
+    MESSAGE: "message", Type::Text, "the owner's message as received (discord:<room>/<message>), or the announcing message ID", [Lead], false;
     /// Why.
     REASON: "reason", Type::Text, "why", [Lead], false;
     /// Why, as a list.
@@ -389,7 +389,7 @@ params! {
     /// The request-log item a question belongs to.
     REQUEST: "request", Type::Int, "the request-log item the question belongs to", [Lead], false;
     /// A job or step name.
-    NAME: "name", Type::Text, "a name: the job's, the step's or the integration's", [Lead, Lane], false;
+    NAME: "name", Type::Text, "a name: the job's, the step's, the integration's or the worker's", [Lead, Lane], false;
     /// A job's command.
     ARGV: "argv", Type::Texts, "the command and its arguments, run without a shell", [Lead], false;
     /// A line filter.
@@ -453,7 +453,7 @@ params! {
     /// A board's destination.
     DESTINATION: "destination", Type::Text, "the thread or channel the message was found in", [Lead], false;
     /// A repository.
-    REPO: "repo", Type::Text, "the repository, as owner/name", [Lead], false;
+    REPO: "repo", Type::Text, "the repository, as owner/name; worker.add: its origins, comma-separated", [Lead], false;
     /// An import label.
     LABEL: "label", Type::Text, "a label to filter issues by", [Lead], false;
     /// An objection's condition.
@@ -496,6 +496,22 @@ params! {
     RECEIPTS: "receipts", Type::Texts, "remote-effect receipts: push commit, merge link, deploy ID", [Lane], false;
     /// The bridge's facts about the calls a report names.
     FACTS: "facts", Type::Any, "the bridge's facts about the named calls", [Lane], false;
+    /// A voice request ID.
+    VOICE: "voice", Type::Text, "voice.reply: the ID in [voice request <id>]", [Lead], false;
+    /// The fallback models.
+    FALLBACK: "fallback", Type::Text, "model.set: the models to fall back to, in order, provider/id separated by commas", [Lead], false;
+    /// When to fall back.
+    FALLBACK_ON: "fallback_on", Type::Choice(&["any", "usage-limit", "except-usage-limit"]), "model.set: on which errors OMP falls back", [Lead], false;
+    /// A worker's address.
+    HOST: "host", Type::Text, "worker.add: user@host[:port]", [Lead], false;
+    /// A worker's host key.
+    HOST_KEY: "host_key", Type::Text, "worker.add: the SHA256:… fingerprint `worker init` printed there", [Lead], false;
+    /// A worker's lane count.
+    LANES: "lanes", Type::Int, "worker.add: lanes it runs at once, 1 to 8", [Lead], false;
+    /// Resolve the worker through Tailscale.
+    TAILSCALE: "tailscale", Type::Flag, "worker.add: resolve the host with tailscale ip", [Lead], false;
+    /// A saved reset.
+    RESET: "reset", Type::Text, "omp.reset: the saved reset to spend, <provider>/<credential id> as listed", [Lead], false;
 }
 
 /// The `parameters` object of one tool's schema.
@@ -557,7 +573,9 @@ mod tests {
     const OP_FILES: &[&str] = &[
         "src/hub/tool.rs",
         "src/hub/onboarding.rs",
+        "src/hub/owner.rs",
         "src/hub/streams.rs",
+        "src/hub/updater.rs",
         "src/lanes/board.rs",
         "src/lanes/mod.rs",
         "src/lanes/oversight.rs",

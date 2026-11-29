@@ -670,7 +670,8 @@ ignore = ["bridge"]
 ## `[update]`
 
 Each newer stable release is announced once, never one you rolled back from. The notice only
-tells you; `cataly update` installs (it restarts a running hub on the new version; see the README).
+tells you; say "update" to the lead, or run `cataly update`, and it installs (it restarts a running
+hub on the new version; see the README).
 After the hub first runs a different version than its previous run, it says once that it was
 updated (or rolled back) and which sessions it resumed; an ordinary restart says nothing. Both go
 out like any job post (no mentions) and are not sent to the lead as work. Without `destinations`
@@ -702,10 +703,10 @@ in the store is lost. Install the current version again to get the hub and the c
 Default notice, in `[hub] language` (`ko`, then `en`):
 
 ```text
-새로운 버전이 나왔습니다, 주인님! 콘솔 창에 `cataly update` 명령어를 입력해주세요.
+새로운 버전이 나왔습니다, 주인님! "업데이트해"라고 말씀해 주시면 바로 설치하겠습니다.
 {current} -> {latest} {url}
 
-A new version is out, Master. Run `cataly update` in a terminal.
+A new version is out, Master. Say "update" and I will install it.
 {current} -> {latest} {url}
 ```
 

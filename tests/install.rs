@@ -651,7 +651,7 @@ fn update_notice_check_and_download() {
         .find(|e| e["kind"] == "update.available")
         .unwrap();
     assert!(
-        event["text"].as_str().unwrap().contains("cataly update"),
+        event["text"].as_str().unwrap().contains("\"업데이트해\""),
         "{event}"
     );
     std::thread::sleep(Duration::from_secs(3));

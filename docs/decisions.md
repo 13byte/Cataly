@@ -17,7 +17,7 @@ concern the project's origin, which `docs/provenance.md` covers.
 | 9 | Hub restart | Running lanes are brought back from their session files. |
 | 10 | Slack senders | Restricted to an allowlist. Default: the owner only. |
 | 11 | Voice transport | WebRTC next to WebSocket. Before a release that changes voice, both are tested against the real realtime API by a gated live test whose cost the owner approves. |
-| 12 | Updates | Notice only. `cataly update` installs. Nothing installs by itself. |
+| 12 | Updates | Notice only. `cataly update` installs: the owner runs it, or asks the lead, which starts it on his message. Nothing installs by itself. |
 | 13 | Weight | Always light. Reuse code where it can be reused. One implementation per concern, no duplication. |
 | 15 | Fastest wake without weaker safety | An owner request to the lead is written to OMP at once; the durable commit of its arrival in the lead's inbox, its delivery record and the relay's hand-off record runs alongside instead of before (commits stay `synchronous=FULL`). A message is never delivered twice and never lost: the early wake carries a delivery marker derived from the request ID, and after a crash any message not read live in that hub run is looked up in the lead's transcript before any send (restart, catch-up, a hand-off made again). |
 | 16 | Home backup | Every Cataly user's home backup goes to a private GitHub repository named `cataly-home` (under the authenticated `gh` user) by default. The home is the state folder; the backup holds a copy of the config file and an online-backup snapshot of the store, never the live SQLite files. Secrets and token files stay out; the secret scan runs before every push. A public repository is refused and never created. |

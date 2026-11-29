@@ -12,6 +12,9 @@ use super::Reads;
 pub(crate) const REMINDERS_MAX: i64 = 3;
 /// Maximum UTF-8 bytes of accepted notes, including separators (EVR req. 44).
 const NOTES_MAX: usize = 16 * 1024;
+/// The `once_ids` target of owner messages spent on owner-bound ops; no lane key or inbox
+/// target starts with `#`.
+const OWNER_ONCE: &str = "#owner";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct RequestRow {
@@ -125,6 +128,12 @@ pub(crate) enum LeadWrite {
     Meta {
         key: String,
         value: String,
+    },
+    /// Spends one owner message on one owner-bound op (plan §7): `Done` the first time, refused
+    /// after that or when the message is older than once-only identities are remembered.
+    OwnerOnce {
+        identity: String,
+        admitted_ms: i64,
     },
     /// Takes one reminder of an open owed reply, if any are left.
     Remind {
@@ -248,6 +257,10 @@ pub(crate) fn write(tx: &Transaction<'_>, w: &LeadWrite, now: i64) -> rusqlite::
              ON CONFLICT (key) DO UPDATE SET value = excluded.value",
             params![key, value],
         )?),
+        LeadWrite::OwnerOnce {
+            identity,
+            admitted_ms,
+        } => spend_once(tx, identity, *admitted_ms, now)?,
         LeadWrite::Remind {
             relay,
             room,
@@ -257,6 +270,27 @@ pub(crate) fn write(tx: &Transaction<'_>, w: &LeadWrite, now: i64) -> rusqlite::
              AND message = ?3 AND settled_ms IS NULL AND reminders < ?4",
             params![relay, room, message, REMINDERS_MAX],
         )?),
+    })
+}
+
+/// [`LeadWrite::OwnerOnce`]: remembered with the once-only identities, for as long as they are.
+fn spend_once(
+    tx: &Transaction<'_>,
+    identity: &str,
+    admitted_ms: i64,
+    now: i64,
+) -> rusqlite::Result<LeadDone> {
+    let spent = admitted_ms >= now - super::host::ONCE_KEEP_MS
+        && tx.execute(
+            "INSERT OR IGNORE INTO once_ids (target, identity, at_ms) VALUES (?1, ?2, ?3)",
+            params![OWNER_ONCE, identity, now],
+        )? == 1;
+    Ok(if spent {
+        LeadDone::Done
+    } else {
+        LeadDone::Refused(
+            "that owner message was already used for this, or is older than 30 days".into(),
+        )
     })
 }
 
