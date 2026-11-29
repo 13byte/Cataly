@@ -2,6 +2,20 @@
 
 ## 0.2.9 (Unreleased)
 
+- `[lead] answers = "tool"` lets the lead choose its answers: Cataly then posts no turn text by
+  itself, neither the answer nor a later turn's text, and the lead answers each owner message with
+  its tool (`cataly_lead` op `answer`, naming the message as `<relay>:<room>/<message>`). The
+  answer is posted like an automatic one (split, once only, into the thread started from the
+  message, or into a room the lead names) and settles the owed reply; the same answer again posts
+  nothing (naming another room for it is refused), and later calls add follow-ups in the room the
+  answer went to, also after a restart. An answer that comes after the owed reply was let go is
+  still posted as the reply and settles the request, and a message whose hand-off is in doubt can
+  still be answered this way (the in-doubt notice says so). While onboarding runs, `answer` still
+  replies in place (that is how its questions reach you) but may not post anywhere else.
+  Reminders and the stop notice name the operation. The operation also works with the default;
+  the default, `"final"`, keeps posting the final message of the turn as before. Answers are
+  masked like automatic ones. Discord, Telegram and Slack alike (on Slack only where the request
+  is).
 - Discord form options with an explicit empty value keep that value instead of returning their
   label to OMP. Only options without a value attribute use their label as the value.
 - Discord: disabled select options could be offered as buttons or recommended defaults, then refused
