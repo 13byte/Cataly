@@ -23,6 +23,8 @@ pub mod model;
 pub mod release;
 pub mod slack;
 pub mod telegram;
+#[path = "../../src/sys/tree.rs"]
+pub mod tree;
 
 pub const BIN: &str = env!("CARGO_BIN_EXE_cataly");
 
@@ -70,56 +72,8 @@ pub fn unique_root(prefix: &str) -> PathBuf {
         std::process::id(),
         N.fetch_add(1, Ordering::Relaxed)
     ));
-    remove_tree(&root).unwrap();
+    tree::make_writable_and_remove(&root).unwrap();
     root
-}
-
-/// Removes `path` and everything under it. Folders are opened up first: an install leaves its
-/// version folders read-only (0555), which `remove_dir_all` alone cannot empty. An absent path is
-/// already removed.
-pub fn remove_tree(path: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt as _;
-    fn unlock(path: &Path) {
-        if std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) {
-            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
-            for entry in std::fs::read_dir(path).into_iter().flatten().flatten() {
-                unlock(&entry.path());
-            }
-        }
-    }
-    unlock(path);
-    match std::fs::remove_dir_all(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        other => other,
-    }
-}
-
-/// Removes a test's directory once the test is done with it (its processes stopped first). A
-/// failed test's directory stays when `CATALY_TEST_KEEP=1`, and its path is printed. A directory
-/// that cannot be removed fails a test that passed, so none is left behind unnoticed; a writer
-/// that has not quite stopped gets a few retries first.
-pub fn release(dir: &Path) {
-    let failed = std::thread::panicking();
-    if failed && std::env::var_os("CATALY_TEST_KEEP").is_some_and(|v| v == "1") {
-        eprintln!("CATALY_TEST_KEEP=1: kept {}", dir.display());
-        return;
-    }
-    let mut left = Ok(());
-    for _ in 0..5 {
-        left = remove_tree(dir);
-        if left.is_ok() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    if let Err(e) = left {
-        let text = format!("test directory left behind: {}: {e}", dir.display());
-        if failed {
-            eprintln!("{text}");
-        } else {
-            panic!("{text}");
-        }
-    }
 }
 
 /// A `unique_root` directory, created owner-only and released when the guard drops.
@@ -146,7 +100,7 @@ impl std::ops::Deref for TempRoot {
 
 impl Drop for TempRoot {
     fn drop(&mut self) {
-        release(&self.0);
+        tree::release(&self.0);
     }
 }
 
@@ -586,7 +540,8 @@ impl TestHub {
     }
 
     /// Ends the Tern stand-in's blocks (TERM to each recorded process group, KILL after 5 s); then
-    /// whatever still runs with this sandbox on its command line 2 s later is killed and returned.
+    /// whatever still runs with this sandbox on its command line 2 s later is killed, waited for
+    /// (the sandbox is removed next) and returned.
     fn end_blocks(&self) -> Vec<String> {
         let groups = self.block_groups();
         let signal = |sig: &str| {
@@ -611,18 +566,23 @@ impl TestHub {
         }
         signal("-KILL");
         let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            let left = self.sandbox_processes();
-            if left.is_empty() || Instant::now() >= deadline {
-                for (pid, _) in &left {
-                    let _ = Command::new("kill")
-                        .args(["-KILL", &pid.to_string()])
-                        .status();
-                }
-                return left.into_iter().map(|(p, a)| format!("{p} {a}")).collect();
-            }
+        let mut left = self.sandbox_processes();
+        while !left.is_empty() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(100));
+            left = self.sandbox_processes();
         }
+        if !left.is_empty() {
+            for (pid, _) in &left {
+                let _ = Command::new("kill")
+                    .args(["-KILL", &pid.to_string()])
+                    .status();
+            }
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !self.sandbox_processes().is_empty() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        left.into_iter().map(|(p, a)| format!("{p} {a}")).collect()
     }
 }
 
@@ -699,7 +659,7 @@ impl Drop for TestHub {
                 );
             }
         }
-        release(&self.root);
+        tree::release(&self.root);
         if !left.is_empty() {
             let text = format!("left running after the hub was dropped (killed): {left:?}");
             if std::thread::panicking() {

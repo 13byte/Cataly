@@ -57,7 +57,7 @@ discord-outbound (DISC-OUT-09, DISC-OUT-15 to DISC-OUT-19). This spec states onl
 | EXT-28 | A lane taking over a separate messenger connection of its own | lanes | DROP | A second Discord client inside OMP; one daemon connection serves all. |
 | EXT-29 | Special case for a goal that a cold terminal start pauses before a messenger wake | lanes | DROP | Old wake path through a terminal resume; the daemon resumes sessions itself. |
 | EXT-30 | Mirroring OMP's interactive form to Discord and returning the answer (ASK) | lead, lanes | MERGE into DISC-OUT-15 | Extension share: forward the form, apply the answer. |
-| EXT-31 | Per-lane shell command rules checked on every shell call, fail closed, inherited by subagents | lanes | SIMPLIFY | Rule evaluation moves to the daemon (LANE-30); the hook stays. |
+| EXT-31 | Per-lane shell command rules checked on every shell call, fail closed, inherited by subagents | lanes | DROP | Per-lane rules go with LANE-30 in 0.2.9; the shell hook stays only for the hub's spend rule. |
 | EXT-32 | Refuse spawning a subagent when the parent is not on disk and a rule set applies | lanes | KEEP | Without a parent file the child could escape the rules. |
 | EXT-33 | Installation discovery: home, configuration file and state directory found from the extension's real path | all | SIMPLIFY | The extension needs only the daemon's socket address. |
 | EXT-34 | Health file written every second with process identity, source hash and child jobs | health check | DROP | Connection liveness and a version handshake replace it (WS-05). |
@@ -142,9 +142,27 @@ logic can move to Rust, leaving the extension as a forwarder.
    carries the ID observed after the flush. If the flush fails, the extension does not connect and shows one
    warning.
 8. On session switch, branch move and tree move, the extension sends a transition event with the new session ID
-   and file. The daemon answers with the role for the new session (rule 4). A switch caused by the new-session
-   command keeps the previous role: the extension re-appends the marker to the fresh session and the daemon links
-   the new session ID to the same lane or lead record (lane-lifecycle requirement 38).
+   and file. The daemon answers with the role for the new session (rule 4). New-session and fork commands,
+   and session branches (including rewind and btw promotion), mint a continuing session and keep the previous
+   role: the extension re-appends the marker and the daemon links the new ID to the same lane or lead record
+   (lane-lifecycle requirement 38). Resumes and tree moves are resolved against the stored lead anchor or an
+   open lane's current session ID and transcript file, not the connection's previous role. Returning to a
+   terminal session, including a lane reached by its marker after an unrelated session, reattaches its port
+   only after the normal process-ID and session checks. An unrelated session loses its reconnect key, tools
+   and this connection's adopted process role; its CLI children remain unplaced, never owner. Other processes
+   of the same handle keep their roles. Subsequent calls on the old connection are refused. A missing reply
+   for a resume, tree or current move clears the extension's role and key and cancels queued reconnects.
+   A new/fork/branch continuation instead keeps its role pending and replays the switch after reconnecting,
+   before buffered events. Its hello identifies the pending continuation; only a valid reconnect key and
+   the same terminal process permit the new identity. The switch saves the lead binding or lane record
+   before acknowledging it. A changed session ID or transcript path sends a switch, including a copied
+   transcript whose session ID is unchanged. A same-ID file move is accepted only when the new transcript's
+   session header lists the stored path in `previousSessionFiles`; its new path is saved before the reply.
+   Copies without that trace remain unrelated. Local transcript paths are canonicalized for comparison and
+   storage, including a fresh file's existing parent before its first write; worker paths stay in the worker's
+   filesystem.
+   A continuation retains the binding's original runtime and ownership provenance. Accepted switches refresh
+   the terminal snapshot.
 9. Subagents: in the same process, a subagent's events carry agent kind "sub"; the extension sends them on the
    parent's connection, tagged with the subagent ID. A subagent running as a separate worker opens its own
    connection and its hello names the parent session ID from the session header; the daemon applies the parent's
@@ -185,10 +203,7 @@ logic can move to Rust, leaving the extension as a forwarder.
     main agent gets the report tool; subagents and role-less sessions get neither. Visibility is re-applied on every
     session transition, and any of the extension's tools found active in a subagent is removed.
 18. Each tool call is forwarded to the daemon with the session ID, agent ID and tool call ID, and the daemon's
-    answer text is returned unchanged. Timeout: 10 s for the report tool, 5 s for the background-job tool, except that an operation the daemon
-    lists with its own wait in the tool definition (`op_timeout_ms`) gets that wait: `lane.review` answers only
-    when the review ends, so it waits the review limit plus
-    the GitHub reads before it and a minute (about 40 minutes). On
+    answer text is returned unchanged. Timeout: 10 s for the report tool, 5 s for the background-job tool. On
     timeout or disconnect the tool returns an error stating that nothing was recorded or started, unless the
     daemon later reports otherwise; a retry is safe because the daemon deduplicates by tool call ID.
 19. The extension never checks lane registration, run identity or ownership for a report. The daemon does, based

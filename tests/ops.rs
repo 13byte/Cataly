@@ -168,3 +168,29 @@ fn the_panel_speaks_english_when_asked() {
     );
     assert!(hub.stop().success());
 }
+
+/// A reload that moves the room posts the panel there right away, not at the panel's next 30 s
+/// tick. No job runs, so no event wakes the panel instead.
+#[test]
+fn a_reload_that_moves_the_room_posts_the_panel_at_once() {
+    const MOVED: &str = "600000000000000003";
+    let fake = FakeDiscord::start();
+    let mut hub = hub(&fake, "ko");
+    fake.channel(MOVED, 0, None);
+    let config = std::fs::read_to_string(hub.config_path()).unwrap();
+    let (config, _probe) = config.split_once("[jobs.ping]").unwrap();
+    hub.write_config(config);
+    hub.start();
+    panel(&fake);
+    hub.write_config(&config.replace(
+        &format!("channel = \"{OPS}\""),
+        &format!("channel = \"{MOVED}\""),
+    ));
+    assert!(hub.cli(&["config", "reload"]).status.success());
+    fake.wait(Duration::from_secs(10), |f| {
+        f.creates()
+            .into_iter()
+            .find(|c| c.path == format!("/channels/{MOVED}/messages"))
+    });
+    assert!(hub.stop().success());
+}

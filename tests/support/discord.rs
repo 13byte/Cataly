@@ -30,6 +30,11 @@ pub const GUILD: &str = "500000000000000003";
 /// The user who owns the fake application.
 pub const APP_OWNER: &str = "500000000000000004";
 
+/// The fake's direct-message channel with `user`: its ID with the first digit made 9.
+pub fn dm_channel(user: &str) -> String {
+    format!("9{}", user.get(1..).unwrap_or_default())
+}
+
 /// One request as the server saw it.
 #[derive(Debug, Clone)]
 pub struct Seen {
@@ -740,6 +745,11 @@ fn setup_route(
             )
         }
         ("GET", ["users", "@me", "guilds"]) => reply(200, &Value::Array(s.guilds.clone())),
+        // One direct-message channel per recipient, as Discord answers it every time.
+        ("POST", ["users", "@me", "channels"]) => {
+            let recipient = body["recipient_id"].as_str().unwrap_or_default();
+            reply(200, &json!({ "id": dm_channel(recipient), "type": 1 }))
+        }
         ("GET", ["guilds", guild]) => {
             let everyone = s
                 .everyone

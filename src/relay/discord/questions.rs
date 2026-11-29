@@ -1260,7 +1260,8 @@ impl<T: Runtime> Intake<T> {
 
     /// An owner message that answers an open question (DISC-OUT req. 70-73): a reply to the question
     /// (or to one part of it), or a plain message in its channel when exactly one question is open
-    /// there. On a card with several parts it answers one part; the others stay open.
+    /// there. On a card with several parts it answers one part; the others stay open. A plain
+    /// message that does not parse as an answer is not one: it goes to normal intake, uncorrected.
     pub(super) async fn answer_by_text(&self, row: &QueueRow, inbound: &Inbound) -> bool {
         let words = typed::words(self.language);
         let target = {
@@ -1305,8 +1306,10 @@ impl<T: Runtime> Intake<T> {
             Ok(a) => a,
             Err(problem) => {
                 self.cards.reopen(&card.dialog);
-                self.correct(&card, row, &words.retry(&problem)).await;
-                return true;
+                if reply {
+                    self.correct(&card, row, &words.retry(&problem)).await;
+                }
+                return reply;
             }
         };
         let live = self
@@ -1349,8 +1352,10 @@ impl<T: Runtime> Intake<T> {
         let val = match typed::part_value(card, n, &inbound.text, words) {
             Ok(v) => v,
             Err(problem) => {
-                self.correct(card, row, &words.retry(&problem)).await;
-                return true;
+                if reply {
+                    self.correct(card, row, &words.retry(&problem)).await;
+                }
+                return reply;
             }
         };
         self.cards.set(&card.dialog, n, val);

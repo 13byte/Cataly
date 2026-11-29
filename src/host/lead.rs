@@ -394,24 +394,13 @@ fn lead_spec(
 
 /// Canonical binding path, including OMP's not-yet-created fresh transcript.
 fn binding_file(file: &Path, how: LeadStart) -> Result<PathBuf, String> {
-    // Stock OMP creates a fresh transcript on its first write, after reporting the binding.
-    // Resolve its existing parent, never create a substitute transcript or relax resume checks.
-    match std::fs::canonicalize(file) {
-        Ok(path) => Ok(path),
-        Err(error)
-            if error.kind() == std::io::ErrorKind::NotFound
-                && matches!(how, LeadStart::First | LeadStart::Asked) =>
-        {
-            let parent = file.parent().ok_or("binding transcript has no parent")?;
-            let name = file
-                .file_name()
-                .ok_or("binding transcript has no filename")?;
-            std::fs::canonicalize(parent)
-                .map(|parent| parent.join(name))
-                .map_err(|error| format!("binding transcript parent: {error}"))
-        }
-        Err(error) => Err(format!("binding transcript: {error}")),
-    }
+    // A fresh transcript may not exist before its first write; a resume must already exist.
+    let canonical = if matches!(how, LeadStart::First | LeadStart::Asked) {
+        crate::sys::fs::canonical_file(file)
+    } else {
+        std::fs::canonicalize(file)
+    };
+    canonical.map_err(|error| format!("binding transcript: {error}"))
 }
 
 /// The recovery of a lead row the hub left starting with no session ID. Every start journals its
@@ -1639,6 +1628,7 @@ impl<R: Runtime> Lead<R> {
         let mut states_open = true;
         // Whether a kept quota block is in force: one this session started with, or its own.
         let mut quota = states.borrow().quota_blocked.is_some();
+        let mut rechecks = inbox::Rechecks::default();
         loop {
             let received = tokio::select! {
                 received = events.recv() => received,
@@ -1655,6 +1645,11 @@ impl<R: Runtime> Lead<R> {
                     }
                     continue;
                 }
+                // The batch a user-message event announced, checked again shortly after it.
+                () = rechecks.due() => {
+                    self.wake.notify_one();
+                    continue;
+                }
             };
             let event = match received {
                 Ok((_, event)) => event,
@@ -1665,6 +1660,7 @@ impl<R: Runtime> Lead<R> {
                 Err(broadcast::error::RecvError::Closed) => return,
             };
             self.forward(&event);
+            rechecks.follow(&event);
             match event {
                 SessionEvent::Settled { status, .. } => {
                     // A completed turn ends the block in the session, so in the store too.

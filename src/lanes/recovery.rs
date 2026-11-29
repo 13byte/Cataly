@@ -25,6 +25,7 @@ impl<R: Runtime> Lanes<R> {
                 config,
                 std::path::Path::new(&rec.cwd),
                 rec.worker.as_deref(),
+                rec.pending_reopen.as_ref().is_some_and(|p| p.owner),
             )
             .await?;
         self.tern_spend(config, rec).await?;

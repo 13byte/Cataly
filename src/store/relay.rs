@@ -1051,6 +1051,28 @@ impl Reads {
             .optional()
     }
 
+    /// The owner's own words of a message handed off to `target`, and when it was admitted: the
+    /// proof an owner-bound lead op cites (plan §7). `None` when no such hand-off exists; the text
+    /// is empty when the owner wrote nothing of his own (a forward, an attachment alone).
+    pub(crate) fn owner_word(
+        &self,
+        relay: &str,
+        room: &str,
+        message: &str,
+        target: &str,
+    ) -> rusqlite::Result<Option<(String, i64)>> {
+        self.0
+            .query_row(
+                "SELECT o.text, o.admitted_ms FROM handoffs h JOIN owed_replies o \
+                 ON o.relay = h.relay AND o.room = h.room AND o.message = h.message \
+                 WHERE h.relay = ?1 AND h.room = ?2 AND h.message = ?3 AND h.target = ?4 \
+                 AND h.state IN ('handed', 'delivered')",
+                params![relay, room, message, target],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+    }
+
     /// Hand-offs to the lead whose answer is still to be read or posted, oldest first. A lane
     /// answers in its own thread, so its hand-offs never get a lead answer.
     pub(crate) fn answers_open(&self, relay: &str) -> rusqlite::Result<Vec<HandoffRow>> {

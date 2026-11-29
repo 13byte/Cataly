@@ -9,9 +9,9 @@ use tokio::time::Instant;
 
 use super::record::State;
 use super::{Lanes, replies::Reply, startup::Ownership};
-use crate::host::Runtime;
 use crate::host::inbox::ReceiptState;
 use crate::host::startup::Recovery;
+use crate::host::{Control, Runtime};
 use crate::sys::now_ms;
 
 #[path = "reopen_record.rs"]
@@ -23,6 +23,46 @@ pub(super) struct Pending {
     pub(super) episode_ms: i64,
     note: Option<String>,
     step: Step,
+    /// An accepted owner override stays with this recovery episode, not with later restarts.
+    #[serde(default)]
+    pub(super) owner: bool,
+}
+
+/// The owner-authorized action applied atomically with its reopen intent.
+pub(super) enum Override {
+    Restart(crate::hub::owner::Word),
+    Ceiling(crate::hub::owner::Word, Option<f64>),
+}
+
+impl Override {
+    pub(super) fn word(&self) -> &crate::hub::owner::Word {
+        match self {
+            Self::Restart(word) | Self::Ceiling(word, _) => word,
+        }
+    }
+
+    async fn apply(
+        &self,
+        store: &crate::store::Store,
+        rec: &mut super::record::Record,
+    ) -> Result<(), String> {
+        let op = match self {
+            Self::Restart(_) => "lane.reopen",
+            Self::Ceiling(_, cost) => {
+                if !rec.open() || rec.pending_reopen.is_some() {
+                    return Err("the lane must be open with no reopen in progress".into());
+                }
+                if cost.is_some_and(|cost| rec.ceilings.cost.is_none_or(|old| cost <= old)) {
+                    return Err("the new cost ceiling must be higher, or \"off\"".into());
+                }
+                rec.ceilings.cost = *cost;
+                rec.watch.ceiling = None;
+                rec.watch.ceiling_warned.clear();
+                "lane.ceiling"
+            }
+        };
+        crate::hub::owner::once(store, self.word(), &format!("{op}:{}", rec.key)).await
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -37,47 +77,45 @@ impl<R: Runtime> Lanes<R> {
         self: &Arc<Self>,
         key: &str,
         note: Option<&str>,
+        owner: Option<Override>,
         reply: &mut Reply,
     ) -> Result<String, String> {
         self.starts.cancel(key);
         self.starts.wait(Some(key)).await;
         let _turn = self.turn(key).await?;
-        let (mut rec, rev) = self.load(key).await?;
+        let (mut rec, mut rev) = self.load(key).await?;
         let parked_held =
             rec.state == State::Held && rec.intent.as_ref().is_some_and(|i| i.outcome == "parked");
+        if rec.intent.is_some() && !parked_held {
+            return Err("finish the recorded close before reopening".into());
+        }
         if rec.state != State::Closed
             && !parked_held
             && rec.lost.is_none()
             && rec.pending_reopen.is_none()
+            && owner.is_none()
         {
             return Err("only a closed, lost or parked lane is reopened".into());
         }
-        if let Some(pending) = &rec.pending_reopen
-            && note.is_some()
-            && note != pending.note.as_deref()
-        {
-            return Err("a pending reopen already owns its note; finish or park it before replacing the request".into());
-        }
-        let (Some(id), Some(file)) = (rec.session_id.clone(), rec.session_file.clone()) else {
-            return Err("no recorded session ID".into());
-        };
-        let verified = crate::omp::transcript::verify(
-            PathBuf::from(&file),
-            self.session_root(&rec),
-            id.clone(),
-            crate::omp::transcript::Folder::Exactly(PathBuf::from(&rec.cwd)),
-        )
-        .await;
-        if !matches!(verified, Ok(Some(_))) {
-            return Err("the saved session file is missing or its header names another session or directory".into());
-        }
-        if self.session(key).is_some() {
+        let worktree_use = self.worktree_use.read().await;
+        let (id, file) = self.reopen_source(&rec, note).await?;
+        if self.session(key).is_some() && owner.is_none() {
             return Err("a live session already runs this session".into());
         }
-        let worktree_use = self.worktree_use.lock().await;
-        super::preservation::canonical_path(&rec.place(), &rec.cwd).await?;
         let config = self.cfg();
-        let exe = self.admit_restart(&config, &rec).await?;
+        let authorized = owner.is_some() || rec.pending_reopen.as_ref().is_some_and(|p| p.owner);
+        let exe = self
+            .admission(
+                &config,
+                std::path::Path::new(&rec.cwd),
+                rec.worker.as_deref(),
+                authorized,
+            )
+            .await?;
+        self.tern_spend(&config, &rec).await?;
+        if let Some(request) = &owner {
+            request.apply(&self.env.store, &mut rec).await?;
+        }
         reply.begun = true;
         let target = format!("lane:{key}");
         let episode = Recovery {
@@ -92,12 +130,13 @@ impl<R: Runtime> Lanes<R> {
             step: Step::Starting {
                 run_id: crate::host::random_hex(8),
             },
+            owner: authorized,
         });
         pending.episode_ms = episode.started_ms;
         rec.intent = None;
         rec.prev = Some(State::Running);
         rec.state = State::Held;
-        let rev = self
+        rev = self
             .save(
                 &rec,
                 Some(rev),
@@ -105,6 +144,26 @@ impl<R: Runtime> Lanes<R> {
             )
             .await?;
         drop(worktree_use);
+        // Record the recovery intent before interrupting the old writer. A crash resumes this
+        // same episode; a new allocation never races an unconfirmed old process.
+        if let Some(session) = self.session(key) {
+            let stopped = super::supervisor::stop(&*session).await;
+            rec.startup_cleanup = Some(stopped.cleanup);
+            rev = self
+                .save(
+                    &rec,
+                    Some(rev),
+                    Some(format!(
+                        "owner restart interrupted the lane: {}",
+                        stopped.detail
+                    )),
+                )
+                .await?;
+            if session.alive() || !stopped.cleanup.confirmed() {
+                return Err("the old writer's exit is unconfirmed; restart stays held".into());
+            }
+            self.drop_session(key);
+        }
         let outcome = self
             .start(
                 rec,
@@ -121,6 +180,35 @@ impl<R: Runtime> Lanes<R> {
             ));
         }
         self.finish_reopen(key).await
+    }
+
+    /// Validate the saved conversation and the note already owned by any pending episode.
+    async fn reopen_source(
+        &self,
+        rec: &super::record::Record,
+        note: Option<&str>,
+    ) -> Result<(String, String), String> {
+        if let Some(pending) = &rec.pending_reopen
+            && note.is_some()
+            && note != pending.note.as_deref()
+        {
+            return Err("a pending reopen already owns its note; finish or park it before replacing the request".into());
+        }
+        let (Some(id), Some(file)) = (rec.session_id.clone(), rec.session_file.clone()) else {
+            return Err("no recorded session ID".into());
+        };
+        let verified = crate::omp::transcript::verify(
+            PathBuf::from(&file),
+            self.session_root(rec),
+            id.clone(),
+            crate::omp::transcript::Folder::Exactly(PathBuf::from(&rec.cwd)),
+        )
+        .await;
+        if !matches!(verified, Ok(Some(_))) {
+            return Err("the saved session file is missing or its header names another session or directory".into());
+        }
+        super::preservation::canonical_path(&rec.place(), &rec.cwd).await?;
+        Ok((id, file))
     }
 
     pub(super) async fn finish_reopen(&self, key: &str) -> Result<String, String> {

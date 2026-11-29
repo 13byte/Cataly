@@ -35,10 +35,10 @@ lane lifecycle area consumes the completion checker, the step records and the pu
 | EVR-13 | Lane pastes its own report line into the lead's input | lanes | DROP | Duplicates a daemon duty, needs terminal checks, and can be lost or doubled. |
 | EVR-14 | Report relay to the lane's messenger thread | owner | SIMPLIFY | Daemon posts directly; drop the shell hook and two-pass screen hold. |
 | EVR-15 | Lead acknowledges a manual relay and links a reply receipt | lead | MERGE into EVR-14 | Automatic when the lead replies through the daemon. |
-| EVR-16 | A stuck report names what it waits for (CI, label, session) | supervision | MERGE into the supervision area | Wait tracking is not reporting. |
-| EVR-17 | Published files: configured roots, filters, versions, public link | owner | SIMPLIFY | Keep register, version and link; drop delivery claims and noise fields. |
+| EVR-16 | A stuck report names what it waits for (CI, label, session) | supervision | DROP | Dropped with COORD-42 in 0.2.9; the report text names the wait. |
+| EVR-17 | Published files: configured roots, filters, versions, public link | owner | DROP | Removed in 0.2.9 (owner, 2026-11-28): unused; the lead shares files as the owner asks. Registrations made earlier stay. |
 | EVR-18 | Operator-reported delivery receipts and step cross-links for files | lead | DROP | Self-asserted data that proves nothing. |
-| EVR-19 | Keep a worktree that holds a published file at close | close | MERGE into LANE-24 | One more condition in the worktree removal rule. |
+| EVR-19 | Keep a worktree that holds a published file at close | close | MERGE into LANE-24 | One more condition in the worktree removal rule; still guards files published before 0.2.9. |
 | EVR-20 | Step records with remote-effect receipts, idempotent by step | lanes | KEEP | Stops repeated pushes, merges and deploys after a crash or reopen. |
 | EVR-21 | Track pull-request links found in step records and claims | PR follow-up | MERGE into the PR follow-up area | Same link extraction, owned there. |
 | EVR-22 | Owner question ledger (ask, bind message, answer, withdraw, digest) | lead, owner | SIMPLIFY | Keep the record; single writer removes the readback protocol. |
@@ -46,10 +46,10 @@ lane lifecycle area consumes the completion checker, the step records and the pu
 | EVR-24 | Lead chooses among named options of a lead-decidable question | lead | KEEP | Saves the owner from trivia while keeping a written reason. |
 | EVR-25 | Request log of owner requests (open, next step, notes, close) | lead | SIMPLIFY | Keep the record; the boot summary reads it. |
 | EVR-26 | Generated Markdown copy of the request log | operator | DROP | A second file to guard; the summary and listing cover it. |
-| EVR-27 | Learned rules handed to new lanes (repo and global) | lead, lanes | SIMPLIFY | Two states instead of five; authority by session, not environment. |
+| EVR-27 | Learned rules handed to new lanes (repo and global) | lead, lanes | DROP | Removed in 0.2.9 (owner, 2026-11-28): OMP memory carries lessons; stored rules stay, unread. |
 | EVR-28 | Recovery summary after restart or compaction | lead | SIMPLIFY | Pushed by the extension on the right event; no command to remember. |
 | EVR-29 | Read-only status view | lead, voice, owner | KEEP | One call answers "what is going on". |
-| EVR-30 | Status message kept current in a chat | owner | SIMPLIFY | Update on change inside the daemon instead of a timed loop process. |
+| EVR-30 | Status message kept current in a chat | owner | DROP | Lane board removed in 0.2.9; the ops panel keeps the publication and uncertain-create recovery mechanism. |
 | EVR-31 | Duration estimate from past lanes with a key prefix | lead | DROP | Rarely right, never acted on. |
 | EVR-32 | Completion-signal checker | lifecycle, queue | SIMPLIFY | Structured input; drop the package-registry kind (a command covers it). |
 | EVR-33 | Lead-to-lane message delivery with an in-doubt fence | lead | SIMPLIFY | rpc answers remove most doubt; serialise in memory, not with lock files. |
@@ -142,22 +142,8 @@ lane lifecycle area consumes the completion checker, the step records and the pu
 
 ### Published files (EVR-17)
 
-25. The owner may configure publish roots: an absolute directory and an optional public base URL (http or https,
-    no credentials, query or fragment). Without roots the feature is off and every request is refused.
-26. A lane (for itself) or the lead (for any open lane) registers a file with an optional title (1 to 200
-    characters, default the file name) and a visibility, private or public. Refused when: the lane is not open; the
-    file is not inside a root (longest root wins) before and after resolving symlinks; any path part below the root
-    starts with a dot, contains "secret", "credential", "token" or "private" in any case, or is a dependency folder;
-    the extension is not on the allow list (web page, style, script, JSON, common image, font, Markdown, text, CSV,
-    PDF, common audio and video); it is not a regular file; it changed while hashed; public is asked for a root
-    without a URL; or the file lies inside a worktree of another open lane.
-27. A registration stores SHA-256, size, canonical path, title, visibility, link (public only, built from the base
-    URL and the percent-encoded relative path) and time. Registering an unchanged file again adds nothing; a change
-    in bytes, title or visibility adds a version.
-28. Listing shows each file with its latest version and a live state: current (bytes and link match), changed, or
-    unavailable (with reason). Nothing is uploaded, fetched or marked as viewed.
-29. A finished report of a lane with public files gets one line per current public file appended (title, link,
-    hash); files not current are listed as withheld; private files are only counted.
+25.–29. Removed in 0.2.9 (EVR-17 dropped). Files registered before 0.2.9 stay in the store; a worktree holding one
+    is still kept at close (EVR-19).
 
 ### Step records (EVR-20)
 
@@ -177,7 +163,8 @@ lane lifecycle area consumes the completion checker, the step records and the pu
 ### Owner questions (EVR-22, EVR-23, EVR-24)
 
 34. The lead records a question it puts to the owner: text (one line, 1 to 1000), a source reference (where the need
-    came from, 1 to 400), optional lane, thread, 1 to 9 options (each one line, 1 to 200), a recommended option
+    came from, 1 to 400), optional lane, thread, 0 to 9 options (each one line, 1 to 200; none asks for a free
+    answer), a recommended option
     number, a request-log item, and the posted message reference. The daemon assigns an 8-hex-digit ID.
     It posts the question in the Discord channel the lead names, else in the Discord thread the
     question belongs to (`discord:<id>`), else in the home channel. A named channel that is not a
@@ -189,8 +176,9 @@ lane lifecycle area consumes the completion checker, the step records and the pu
 36. One open question per posted message. Binding a message that another open question holds is refused.
 37. When an owner message arrives that replies to a message bound to an open question (Slack: to the bound thread
     root), the daemon records it as the answer before handing the message to the lead, and the hand-off says which
-    question it answered. A bare number within the options names that option; a number outside them is not recorded
-    and the lead is told; other text is a free answer. Replies to unbound messages are ordinary messages.
+    question it answered. A bare number within the options names that option; for a question with options a number
+    outside them is not recorded and the lead is told; other text, and any reply to a question without options, is a
+    free answer. Replies to unbound messages are ordinary messages.
     A reply to the lead's open question, or the reply recorded as its answer, goes to the lead even in a thread an
     open lane owns; a later reply to a settled question is an ordinary message.
 38. The lead may also record an owner answer by hand, citing the owner's message reference.
@@ -216,14 +204,7 @@ lane lifecycle area consumes the completion checker, the step records and the pu
 
 ### Learned rules (EVR-27)
 
-45. A learned rule has text (one line, 1 to 400), evidence (one line, 1 to 2000), the lane it came from, a scope
-    (one repository, by canonical directory, or global), a time and a state, active or retired. Only the state may
-    change after creation.
-46. Lanes may add and retire rules for their own repository. Only the lead adds global rules or changes their state.
-    The daemon decides by the calling connection, not by anything the caller declares.
-47. At launch the daemon puts before the brief, separately headed, the newest active global rules (at most 12) and
-    the newest active rules for the lane's repository (at most 8). If any eligible rule is left out, the lead is told
-    which, at launch.
+45.–47. Removed in 0.2.9 (EVR-27 dropped). Stored rules stay; nothing reads or writes them.
 
 ### Recovery summary (EVR-28)
 
@@ -243,17 +224,9 @@ lane lifecycle area consumes the completion checker, the step records and the pu
     latest report (time, kind, one line), latest step record (time, step, result), open questions for the lane,
     last nudge, last thread post, relay state of the latest report, and warnings. Totals: open questions, scheduled
     watches. Any value that could not be read shows as unknown with a warning; nothing is guessed. It writes nothing.
-51. A status message is one message per configured destination (Discord channel or thread, Telegram chat or topic).
-    Its body fits in one message with a margin (Discord 2000, Telegram 4096 characters): a header with lane count and
-    open questions, then per lane one line (key, status, agent state, approval pending or progress state) and the
-    latest report cut to 240 characters, cleaned as in rule 20. Lanes that do not fit are summed as "N more". The
-    last line is the update time.
-52. The daemon rebuilds it when a lane changes status, a report is accepted or a question changes, at most once per
-    60 s per destination. An unchanged body makes no API call.
-53. Before creating the message the daemon records "create pending". A confirmed creation stores the message ID; later
-    updates edit it. An uncertain creation is never repeated: the destination stays in doubt until the lead supplies
-    the message ID it found. A clearly rejected creation (4xx) clears the pending mark. Telegram has no message
-    lookup, so its recovery accepts only an ID the daemon recorded earlier.
+51.–53. Lane board posting was removed in 0.2.9. The ops panel still records a pending create before sending,
+    never repeats an uncertain creation, and accepts the found message ID with `lane.board-found`
+    (`destination: ops:<channel id>`). Confirmed posts are edited, not recreated.
 
 ### Completion signals (EVR-32, EVR-39)
 

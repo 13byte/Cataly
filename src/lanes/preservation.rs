@@ -3,10 +3,17 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use super::docs::{self, FILE};
 use super::record::Record;
 use super::{Lanes, git};
 use crate::host::Runtime;
 use crate::worker::Place;
+
+/// A file registered by the publish feature removed in 0.2.9; only its path is read.
+#[derive(serde::Deserialize)]
+struct Published {
+    path: String,
+}
 
 /// Resolve paths where they are used, never against the hub's filesystem for a worker lane.
 pub(super) async fn canonical_path(place: &Place, path: &str) -> Result<PathBuf, String> {
@@ -34,7 +41,7 @@ impl<R: Runtime> Lanes<R> {
     /// Re-read authority and preservation immediately before non-forced Git removal, locally
     /// or on the worker. Every unknown is a keep, including ignored files and stale ownership.
     pub(super) async fn remove_worktree(&self, rec: &Record, path: &str) -> Result<(), String> {
-        let _worktree_use = self.worktree_use.lock().await;
+        let _worktree_use = self.worktree_use.write().await;
         let (saved, _) = self.load(&rec.key).await?;
         if saved.run_id != rec.run_id || !saved.worktrees.iter().any(|p| p == path) {
             return Err("worktree ownership changed".into());
@@ -114,7 +121,7 @@ impl<R: Runtime> Lanes<R> {
         }
     }
 
-    /// Caller holds `worktree_use` until removal finishes, fencing new path reservations.
+    /// Caller holds `worktree_use` alone until removal finishes, fencing new path reservations.
     async fn worktree_unused(
         &self,
         rec: &Record,
@@ -152,6 +159,21 @@ impl<R: Runtime> Lanes<R> {
             }
         }
         Ok(())
+    }
+
+    /// Whether a worktree holds a file published before 0.2.9 (EVR-19: kept at close, so public
+    /// links stay live). Older ownership records may name a symlink, so `real`, the worktree
+    /// resolved where it lives, is compared too. An unreadable registry keeps the worktree.
+    async fn holds_published(&self, worktree: &str, real: &Path) -> bool {
+        docs::all::<Published>(&self.env.store, FILE)
+            .await
+            .map_or(true, |(all, damaged)| {
+                !damaged.is_empty()
+                    || all.iter().any(|(d, _)| {
+                        let path = Path::new(&d.path);
+                        path.starts_with(worktree) || path.starts_with(real)
+                    })
+            })
     }
 
     pub(super) async fn delivery_doubt(&self, rec: &Record) -> Option<String> {

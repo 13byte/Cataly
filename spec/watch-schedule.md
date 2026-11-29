@@ -36,7 +36,7 @@ lead's OMP session. The new model: **one Rust daemon, one job table, one typed e
 | WS-11 | Send a lane's latest report to its messenger thread after a quiet period | owner | SIMPLIFY | Daemon sends through its own messenger client; keep the policy, drop command templates. |
 | WS-12 | Read report lines from terminal screens, with a two-sample hold and template filters | lead | DROP | Screen scraping; reports come only through the report tool. |
 | WS-13 | Notice that a held lane is working again | lead | MERGE into LANE-18 | Already specified in lane-lifecycle. |
-| WS-14 | Notice that the thing a blocked lane waits on has ended | lead | KEEP | Cheap, useful, one notice per wait. |
+| WS-14 | Notice that the thing a blocked lane waits on has ended | lead | DROP | Dropped with COORD-42 in 0.2.9; OMP wakes the lane when its own job ends. |
 | WS-15 | Notice that a lane is held by a pending dialog | lead | KEEP | Owner-visible; once per distinct set of dialogs. |
 | WS-16 | Stuck-lane detection (busy a long time with no fresh evidence) | lead | SIMPLIFY | Use OMP's busy-since time, not an on-screen timer. |
 | WS-17 | Evidence sampling from git status, declared files, submodules and side-effect path bookkeeping | stuck detection | SIMPLIFY | One bounded fingerprint per sample; drop the window and re-sample machinery. |
@@ -52,7 +52,7 @@ lead's OMP session. The new model: **one Rust daemon, one job table, one typed e
 | WS-27 | Condition jobs: probe every N seconds, act on a change to success | owner | KEEP | The native form of the owner's personal watch scripts. |
 | WS-28 | Per-run time limit for job commands | owner | KEEP | Every external call needs a bound. |
 | WS-29 | Job result destinations: keep locally, give to the lead, send to a messenger | owner | KEEP | Single-attempt delivery with receipts. |
-| WS-30 | Preview a job's next five trigger times without saving | owner | MERGE into WS-26 | An option on job creation. |
+| WS-30 | Preview a job's next five trigger times without saving | owner | DROP | Not built; dropped in 0.2.9: `config check` refuses an invalid trigger before anything runs. |
 | WS-31 | Adopt external systemd timers for read-only display | owner | DROP | Native jobs replace them; Linux-only; not Cataly's job. |
 | WS-32 | Separate job-runner process with an ownership marker and a file writer lock | runner | SIMPLIFY | The daemon is the only runner; its single-instance lock covers it. |
 | WS-33 | Read-only start-up summary after a restart | lead | SIMPLIFY | One status view produced by the daemon, also on demand. |
@@ -119,10 +119,7 @@ lead's OMP session. The new model: **one Rust daemon, one job table, one typed e
 16. A failed send stays unsent and is retried at the next evaluation; the failure is reported once per (reason,
     report). A report withheld by policy is reported once per (reason, report) as needing the lead to pass it on.
     A successful send records time, report ID and messenger receipt.
-17. Wait ended: when a lane's latest report is an obstacle that names a job or an approval it waits on, and the
-    daemon sees that job finish or that approval answered, it emits one urgent event per wait saying the wait is
-    over, that the lane's obstacle report still stands, and that the lane must not be continued on this basis alone.
-    A failed observation is reported once per reason. Reports older than the lane's opening are ignored.
+17. (Removed with WS-14.)
 18. Dialog hold: when OMP reports the lane held by pending dialogs, emit one urgent event listing their kinds and
     IDs; emit again only when the set changes; clear silently when none remain.
 
@@ -236,8 +233,7 @@ lead's OMP session. The new model: **one Rust daemon, one job table, one typed e
     at creation; a warning is given when it is under two minutes away.
 54. Condition trigger: an interval of 30 to 86,400 s, a firing rule (on a change to success, or on every success),
     and an optional "skip identical output" switch. Default time limit 30 s. The first probe runs at creation.
-55. A preview option validates and shows the next five trigger instants (UTC and the job's zone) without saving or
-    running anything.
+55. (Removed with WS-30.)
 56. Cron due handling: an occurrence starting less than 60 s late runs; 60 s or more late is counted as skipped (at
     most 1,000 counted per evaluation) and never replayed. For scheduled command jobs, lateness includes waiting
     for a command slot and is checked again after acquiring it, before recording a run. This post-slot check does

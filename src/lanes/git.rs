@@ -92,6 +92,12 @@ pub(crate) async fn unsent(place: &Place, dir: &Path) -> Option<String> {
         Ok((true, _)) => return Some(format!("{}: uncommitted tracked changes", dir.display())),
         _ => return Some(format!("{}: git status unreadable", dir.display())),
     }
+    // A local-only repository has nothing to send. Dirty tracked files above remain protected.
+    match git(place, dir, &["remote"], LOCAL).await {
+        Ok((true, out)) if out.trim().is_empty() => return None,
+        Ok((true, _)) => {}
+        _ => return Some(format!("{}: remotes unreadable", dir.display())),
+    }
     match git(
         place,
         dir,
