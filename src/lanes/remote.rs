@@ -132,6 +132,7 @@ impl<R: Runtime> Lanes<R> {
         &self,
         config: &Config,
         worker: &str,
+        owner: bool,
     ) -> Result<PathBuf, String> {
         let exe = self
             .env
@@ -144,12 +145,12 @@ impl<R: Runtime> Lanes<R> {
             .ok_or_else(|| format!("no worker named {worker}"))?;
         let live = self.live_map().values().filter(|s| s.alive()).count();
         let max = usize::try_from(config.lanes.max).unwrap_or(usize::MAX);
-        if max > 0 && live >= max {
+        if !owner && max > 0 && live >= max {
             return Err(format!("{live} live lanes reach the maximum of {max}"));
         }
         let link = self.worker_up(worker).await?;
         let used = link.lanes.load(std::sync::atomic::Ordering::Acquire);
-        if used >= usize::try_from(settings.lanes).unwrap_or(usize::MAX) {
+        if !owner && used >= usize::try_from(settings.lanes).unwrap_or(usize::MAX) {
             return Err(format!(
                 "{worker} runs {used} lane(s), its maximum of {}",
                 settings.lanes
@@ -348,7 +349,11 @@ impl<R: Runtime> Lanes<R> {
     /// session file. A delivery the drop left unconfirmed is then found in that file or ends in
     /// doubt; it is never resent (DESIGN 9.3).
     pub(super) async fn reattach(self: &Arc<Self>) {
-        if self.stopping.load(std::sync::atomic::Ordering::Acquire) {
+        if self
+            .starts
+            .stopping
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
             return;
         }
         let Ok(rows) = self.env.store.read(|r| r.lanes(false)).await else {
@@ -367,6 +372,7 @@ impl<R: Runtime> Lanes<R> {
                 || rec.state == State::Starting
                 || rec.session_id.is_none()
                 || self.session(&rec.key).is_some()
+                || rec.start_note.as_deref() == Some("start failed; work retained")
                 || self.worker_up(&worker).await.is_err()
             {
                 continue;
@@ -384,6 +390,7 @@ impl<R: Runtime> Lanes<R> {
                     true,
                     &rec.key,
                 )
+                .for_owner()
                 .with("lane", &rec.key)
                 .with("detail", format!("{worker} is back: {line}")),
             );
@@ -392,6 +399,7 @@ impl<R: Runtime> Lanes<R> {
                 self.worker_note(&rec, &worker, true).await;
             }
         }
+        self.prune_attempts().await;
     }
 
     /// One line in the lane's thread, in the owner's language, when its worker drops (`back` false)

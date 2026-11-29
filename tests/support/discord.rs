@@ -5,8 +5,9 @@
 //! Gateway WebSocket server. It records
 //! every request, deduplicates creates by their enforced nonce as Discord does, keeps a history per
 //! channel, answers a reply with message type 19 and its reference, and lets a test script the next
-//! create statuses, fail every read of a path, start a thread from a message, push dispatches, and
-//! send op 7, op 9 or a close code. With a token set, any other token gets 401.
+//! create statuses, fail every read of a path, start a thread from a message, hold the reply to a
+//! thread start or a history read, push dispatches, and send op 7, op 9 or a close code. With a token
+//! set, any other token gets 401.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -19,7 +20,7 @@ use hyper::service::service_fn;
 use hyper::{Request, Response};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 
@@ -28,6 +29,11 @@ pub const APP: &str = "500000000000000002";
 pub const GUILD: &str = "500000000000000003";
 /// The user who owns the fake application.
 pub const APP_OWNER: &str = "500000000000000004";
+
+/// The fake's direct-message channel with `user`: its ID with the first digit made 9.
+pub fn dm_channel(user: &str) -> String {
+    format!("9{}", user.get(1..).unwrap_or_default())
+}
 
 /// One request as the server saw it.
 #[derive(Debug, Clone)]
@@ -65,6 +71,8 @@ struct State {
     created: usize,
     /// Channel -> messages, oldest first.
     history: HashMap<String, Vec<Value>>,
+    /// History path -> release of its next response, snapshotted when requested.
+    history_holds: HashMap<String, oneshot::Receiver<()>>,
     /// Channel -> its object.
     channels: HashMap<String, Value>,
     threads: Vec<Value>,
@@ -95,6 +103,8 @@ struct State {
     /// Setup's permission check: the server's `@everyone` permissions (View Channel, Send
     /// Messages, Connect and Speak when unset).
     everyone: Option<u64>,
+    /// A thread start is made at once but its reply waits while this is set.
+    hold_thread_starts: bool,
 }
 
 pub struct FakeDiscord {
@@ -167,9 +177,9 @@ impl FakeDiscord {
         self.state.lock().unwrap().scripted.extend(statuses);
     }
 
-    /// Statuses for the next message creates in one channel: a 4xx refuses before anything is
-    /// stored; any other status is answered after the message is stored (the create may have
-    /// happened); `0` answers as usual.
+    /// Statuses for the next message creates in one channel: a 4xx, and a 502 (a proxy that never
+    /// reached Discord), answer before anything is stored; any other status is answered after the
+    /// message is stored (the create may have happened); `0` answers as usual.
     pub fn script_in(&self, channel: &str, statuses: &[u16]) {
         self.state
             .lock()
@@ -188,6 +198,12 @@ impl FakeDiscord {
     /// Drops the statuses still scripted for one channel.
     pub fn unscript_in(&self, channel: &str) {
         self.state.lock().unwrap().scripted_in.remove(channel);
+    }
+
+    /// While `on`, a thread start is made at once (its message names it, the active list has it)
+    /// but its reply waits until this is turned off: the hub does not know the thread yet.
+    pub fn hold_thread_starts(&self, on: bool) {
+        self.state.lock().unwrap().hold_thread_starts = on;
     }
 
     /// Sets `locked` on a thread started with [`Self::start_thread`], as Discord shows it.
@@ -291,6 +307,19 @@ impl FakeDiscord {
             "guild_id": GUILD, "thread_metadata": {"archived": false}}));
     }
 
+    /// An active thread with a title, which status words go in front of.
+    pub fn named_thread(&self, id: &str, parent: &str, name: &str) {
+        self.thread(id, parent);
+        if let Some(c) = self.state.lock().unwrap().channels.get_mut(id) {
+            c["name"] = json!(name);
+        }
+    }
+
+    /// Removes a thread from discovery without removing its readable channel or history.
+    pub fn hide_thread(&self, id: &str) {
+        self.state.lock().unwrap().threads.retain(|t| t["id"] != id);
+    }
+
     /// Starts a thread from a message as the Discord client does: the thread takes the message's
     /// ID, the message names it in `thread`, the active listing has it and `THREAD_CREATE` is sent.
     pub fn start_thread(&self, channel: &str, message: &str, by: &str) {
@@ -320,6 +349,11 @@ impl FakeDiscord {
             .insert(path.into(), (status, None));
     }
 
+    /// Stops the scripted failure of reads at `path`.
+    pub fn allow_reads(&self, path: &str) {
+        self.state.lock().unwrap().failing_reads.remove(path);
+    }
+
     /// The next `times` GETs of `path` get `status`; later ones are answered as usual.
     pub fn fail_reads_times(&self, path: &str, status: u16, times: usize) {
         self.state
@@ -327,6 +361,18 @@ impl FakeDiscord {
             .unwrap()
             .failing_reads
             .insert(path.into(), (status, Some(times)));
+    }
+
+    /// Holds the next history response until the sender is sent or dropped. The response keeps
+    /// the snapshot from when the request arrived, even if more messages arrive while it waits.
+    pub fn hold_history(&self, channel: &str) -> oneshot::Sender<()> {
+        let (tx, rx) = oneshot::channel();
+        self.state
+            .lock()
+            .unwrap()
+            .history_holds
+            .insert(format!("/channels/{channel}/messages"), rx);
+        tx
     }
 
     /// A message object.
@@ -699,6 +745,11 @@ fn setup_route(
             )
         }
         ("GET", ["users", "@me", "guilds"]) => reply(200, &Value::Array(s.guilds.clone())),
+        // One direct-message channel per recipient, as Discord answers it every time.
+        ("POST", ["users", "@me", "channels"]) => {
+            let recipient = body["recipient_id"].as_str().unwrap_or_default();
+            reply(200, &json!({ "id": dm_channel(recipient), "type": 1 }))
+        }
         ("GET", ["guilds", guild]) => {
             let everyone = s
                 .everyone
@@ -777,44 +828,68 @@ async fn answer(
     let content_type = req.headers().get("content-type").cloned();
     let bytes = req.into_body().collect().await.unwrap().to_bytes();
     let (body, files) = decode(content_type.as_ref().and_then(|v| v.to_str().ok()), &bytes);
+    let history_release = if method == "GET" {
+        state.lock().unwrap().history_holds.remove(&path)
+    } else {
+        None
+    };
+    let (response, held) = respond(&state, &method, &path, &query, authorization, &body, files);
+    if let Some(release) = history_release {
+        let _ = release.await;
+    }
+    while held && state.lock().unwrap().hold_thread_starts {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    Ok(response)
+}
+
+/// The reply to one request, and whether it waits (a thread start while they are held).
+fn respond(
+    state: &Mutex<State>,
+    method: &str,
+    path: &str,
+    query: &str,
+    authorization: Option<String>,
+    body: &Value,
+    files: Vec<(String, usize)>,
+) -> (Response<Full<Bytes>>, bool) {
     let mut s = state.lock().unwrap();
     let refused = s
         .token
         .as_ref()
         .is_some_and(|t| authorization.as_deref() != Some(format!("Bot {t}").as_str()));
     s.seen.push(Seen {
-        method: method.clone(),
-        path: path.clone(),
-        query: query.clone(),
+        method: method.to_string(),
+        path: path.to_string(),
+        query: query.to_string(),
         authorization,
         body: body.clone(),
         files,
     });
     let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
     if refused {
-        return Ok(reply(
-            401,
-            &json!({ "message": "401: Unauthorized", "code": 0 }),
-        ));
+        let why = json!({ "message": "401: Unauthorized", "code": 0 });
+        return (reply(401, &why), false);
     }
     // The live archived-thread API requires 2; message history permits 1.
-    let invalid = match (method.as_str(), parts.as_slice()) {
-        ("GET", ["channels", _, "threads", "archived", "public"]) => invalid_limit(&query, 2),
-        ("GET", ["channels", _, "messages"]) => invalid_limit(&query, 1),
+    let invalid = match (method, parts.as_slice()) {
+        ("GET", ["channels", _, "threads", "archived", "public"]) => invalid_limit(query, 2),
+        ("GET", ["channels", _, "messages"]) => invalid_limit(query, 1),
         _ => None,
     };
     if let Some(r) = invalid {
-        return Ok(r);
+        return (r, false);
     }
-    let failed = failed_read(&mut s, &method, &path);
+    let failed = failed_read(&mut s, method, path);
     if let Some(r) = failed
-        .or_else(|| setup_route(&mut s, &method, &parts, &body))
-        .or_else(|| access(&s, &method, &parts))
+        .or_else(|| setup_route(&mut s, method, &parts, body))
+        .or_else(|| access(&s, method, &parts))
     {
-        return Ok(r);
+        return (r, false);
     }
     let unknown = json!({ "message": "Unknown Message", "code": 10008 });
-    let response = match (method.as_str(), parts.as_slice()) {
+    let mut held = false;
+    let response = match (method, parts.as_slice()) {
         ("GET", ["applications", "@me"]) => reply(200, &application(&s)),
         ("GET", ["gateway"]) => {
             let url = s
@@ -833,11 +908,11 @@ async fn answer(
                 .unwrap_or(json!({ "id": id, "type": 0, "guild_id": GUILD }));
             reply(200, &channel)
         }
-        ("PATCH", ["channels", id]) => patch_channel(&mut s, id, &body),
+        ("PATCH", ["channels", id]) => patch_channel(&mut s, id, body),
         ("GET", ["guilds", _, "threads", "active"]) => {
             reply(200, &json!({ "threads": s.threads, "members": [] }))
         }
-        ("GET", ["channels", id, "messages"]) => history_page(&s, id, &query),
+        ("GET", ["channels", id, "messages"]) => history_page(&s, id, query),
         ("GET", ["channels", id, "messages", mid]) => {
             match s
                 .history
@@ -848,21 +923,25 @@ async fn answer(
                 None => reply(404, &unknown),
             }
         }
-        ("POST", ["channels", id, "messages"]) => create(&mut s, id, &body),
-        ("POST", ["channels", id, .., "threads"]) => start_thread(&mut s, id, &parts, &body),
-        ("PATCH", ["channels", id, "messages", mid]) => edit_message(&mut s, id, mid, &body),
+        ("POST", ["channels", id, "messages"]) => create(&mut s, id, body),
+        ("POST", ["channels", id, .., "threads"]) => {
+            held = s.hold_thread_starts;
+            start_thread(&mut s, id, &parts, body)
+        }
+        ("PATCH", ["channels", id, "messages", mid]) => edit_message(&mut s, id, mid, body),
         (
             "PUT",
             ["channels", _, "messages", _, "reactions", _, "@me"]
             | ["channels", _, "messages", "pins", _],
         )
+        | ("DELETE", ["channels", _, "messages", _, "reactions", _, "@me"])
         | ("POST", ["channels", _, "typing"]) => reply(204, &Value::Null),
         ("POST", ["interactions", _, _, "callback"]) => {
             reply(s.callbacks.pop_front().unwrap_or(204), &Value::Null)
         }
         _ => reply(404, &json!({ "message": "Unknown", "code": 0 })),
     };
-    Ok(response)
+    (response, held)
 }
 
 /// One page of a channel's history, newest first, as `limit` and `before` ask.
@@ -1006,7 +1085,7 @@ fn create(s: &mut State, id: &str, body: &Value) -> Response<Full<Bytes>> {
         .and_then(VecDeque::pop_front)
         .or_else(|| s.scripted.pop_front())
         .filter(|status| *status != 0);
-    if let Some(status) = scripted.filter(|s| (400..500).contains(s)) {
+    if let Some(status) = scripted.filter(|s| (400..500).contains(s) || *s == 502) {
         return scripted_failure(status);
     }
     // As on Discord, content over 2000 UTF-16 units is an invalid body.

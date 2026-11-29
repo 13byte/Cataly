@@ -1,6 +1,6 @@
 //! `[lanes]` (LANE req. 2, 15, 18, 56, 72; WS req. 12-28; COORD req. 6-12; EVR req. 19): defaults
 //! for opening lanes, the start deadline and objection window, ceilings, the oversight timings,
-//! thread posting policy and the per-lane shell rules.
+//! thread posting policy. Retired per-lane shell settings remain accepted and ignored.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -10,14 +10,6 @@ use crate::omp::transcript::model_selector;
 
 const SECOND: Duration = Duration::from_secs(1);
 const DAY: Duration = Duration::from_hours(24);
-
-/// One allow rule: lane keys matching `lanes` (only `*` is special) may run commands that match one
-/// of `patterns` whole (LANE req. 72).
-#[derive(Debug, Clone)]
-pub(crate) struct Allow {
-    pub(crate) lanes: String,
-    pub(crate) patterns: Vec<regex::Regex>,
-}
 
 /// Oversight timings (COORD req. 8-10, WS req. 22). Different timings are configuration only (C6).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,8 +65,8 @@ pub(crate) struct LaneSettings {
     pub(crate) post_raw: bool,
     /// Add the owner to a lane thread the hub creates (OJ-28).
     pub(crate) thread_member: bool,
-    pub(crate) deny: Vec<regex::Regex>,
-    pub(crate) allow: Vec<Allow>,
+    /// A lane alert also goes to the owner's home room; off, it reaches him only through the lead.
+    pub(crate) owner_alerts: bool,
     /// Repository (`owner/name`) to the commit identity the policy check expects (EVR req. 58).
     pub(crate) identities: Vec<(String, String)>,
 }
@@ -94,8 +86,7 @@ impl Default for LaneSettings {
             post_kinds: KINDS.iter().map(|k| (*k).to_string()).collect(),
             post_raw: true,
             thread_member: true,
-            deny: Vec::new(),
-            allow: Vec::new(),
+            owner_alerts: true,
             identities: Vec::new(),
         }
     }
@@ -113,29 +104,11 @@ fn ceiling(errors: &mut Vec<ConfigError>, s: &mut Section<'_>, key: &str) -> Opt
     }
 }
 
-fn patterns(errors: &mut Vec<ConfigError>, s: &mut Section<'_>, key: &str) -> Vec<regex::Regex> {
-    let mut out = Vec::new();
-    for (i, text) in s
-        .strings(errors, key)
-        .unwrap_or_default()
-        .iter()
-        .enumerate()
-    {
-        match regex::Regex::new(text) {
-            Ok(re) => out.push(re),
-            Err(e) => errors.push(ConfigError {
-                path: format!("{}[{i}]", s.child(key)),
-                message: format!("invalid pattern: {e}"),
-            }),
-        }
-    }
-    out
-}
-
 pub(super) fn parse(
     errors: &mut Vec<ConfigError>,
     root: &mut Section<'_>,
     lanes: &mut LaneSettings,
+    retired: &mut Vec<String>,
 ) {
     let Some(mut s) = root.table(errors, "lanes") else {
         return;
@@ -189,6 +162,9 @@ pub(super) fn parse(
     if let Some(member) = s.bool(errors, "thread_member") {
         lanes.thread_member = member;
     }
+    if let Some(owner) = s.bool(errors, "owner_alerts") {
+        lanes.owner_alerts = owner;
+    }
     if let Some(mut o) = s.table(errors, "oversight") {
         parse_oversight(errors, &mut o, &mut lanes.oversight);
         o.finish(errors);
@@ -207,19 +183,7 @@ pub(super) fn parse(
         }
         ids.finish(errors);
     }
-    if let Some(mut sh) = s.table(errors, "shell") {
-        lanes.deny = patterns(errors, &mut sh, "deny");
-        for mut a in sh.tables(errors, "allow").unwrap_or_default() {
-            let glob = a.required_string(errors, "lanes").unwrap_or("").to_string();
-            let list = patterns(errors, &mut a, "patterns");
-            a.finish(errors);
-            lanes.allow.push(Allow {
-                lanes: glob,
-                patterns: list,
-            });
-        }
-        sh.finish(errors);
-    }
+    s.retired("shell", retired);
     s.finish(errors);
 }
 
@@ -260,20 +224,28 @@ mod tests {
         .unwrap();
         assert_eq!(config.lanes.model.as_deref(), Some("p/m"));
         assert_eq!(config.lanes.ceilings.cost, Some(1.5));
-        assert_eq!(config.lanes.deny.len(), 1);
-        assert_eq!(config.lanes.allow.len(), 1);
+        assert_eq!(config.retired, ["lanes.shell"]);
         let errors = crate::config::parse(
             "[lanes]\nmodel = \"bad\"\nceiling_cost = -1\nbogus = 1\n[lanes.shell]\ndeny = [\"(\"]\n",
         )
         .unwrap_err();
         let paths: Vec<&str> = errors.iter().map(|e| e.path.as_str()).collect();
-        for p in [
-            "lanes.model",
-            "lanes.ceiling_cost",
-            "lanes.bogus",
-            "lanes.shell.deny[0]",
-        ] {
+        for p in ["lanes.model", "lanes.ceiling_cost", "lanes.bogus"] {
             assert!(paths.contains(&p), "{p}: {paths:?}");
         }
+    }
+
+    #[test]
+    fn owner_alerts_default_on_and_can_be_turned_off() {
+        assert!(crate::config::parse("").unwrap().lanes.owner_alerts);
+        let off = crate::config::parse("[lanes]\nowner_alerts = false\n").unwrap();
+        assert!(!off.lanes.owner_alerts);
+        let errors = crate::config::parse("[lanes]\nowner_alerts = \"no\"\n").unwrap_err();
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.path == "lanes.owner_alerts" && e.message == "expected true or false"),
+            "{errors:?}"
+        );
     }
 }

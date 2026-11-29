@@ -1,8 +1,6 @@
-//! Queued launches (LANE-11; LANE req. 22-27): an open that names predecessor lanes is validated and
-//! its brief assembled now, then kept with the key reserved until the lead or the owner starts it.
-//! The hub tells the lead once per change when it becomes ready or is held again, and never starts it
-//! by itself, except a lane that waits only for its worker to be reachable (the owner's decision,
-//! docs/design/workers.md 2.6): that one starts as soon as the worker answers.
+//! Worker-offline queued launches. Their keys stay reserved, and they start as soon as the worker
+//! answers (docs/design/workers.md 2.6). Legacy predecessor launches remain cancellable but never
+//! run with their removed dependency checks silently bypassed.
 
 use std::sync::Arc;
 
@@ -10,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::docs::{self, QUEUED};
-use super::record::{self, OpenInput, Record, State};
+use super::record::{self, OpenInput};
 use super::{Lanes, s};
 use crate::host::Runtime;
 use crate::jobs::event::{Emit, EventKind, Severity};
@@ -26,6 +24,7 @@ pub(crate) struct Queued {
     pub(crate) key: String,
     /// The open's inputs with the brief inline and the directory canonical.
     pub(crate) input: Value,
+    /// Written empty for rollback; a pre-upgrade dependency launch stays held until cancelled.
     pub(crate) after: Vec<String>,
     pub(crate) priority: u8,
     pub(crate) created_ms: i64,
@@ -37,17 +36,15 @@ pub(crate) struct Queued {
     /// The kickoff line for its thread, posted when it starts (a lane queued for its worker).
     #[serde(default)]
     pub(crate) kickoff: Option<String>,
+    /// Reauthenticated at start; old readers ignore this and still parse the ordinary input.
+    #[serde(default)]
+    pub(crate) owner_message: Option<String>,
 }
 
 impl Queued {
     /// The worker the launch waits for, when it names one.
     fn worker(&self) -> Option<&str> {
         p::WORKER.text(&self.input)
-    }
-
-    /// It waits for nothing but its worker, so the hub starts it by itself.
-    fn waits_for_worker(&self) -> bool {
-        self.after.is_empty() && self.worker().is_some()
     }
 }
 
@@ -57,24 +54,8 @@ impl Queued {
     }
 }
 
-/// Whether a predecessor closed completed with every completion signal passed (LANE req. 24).
-pub(crate) fn completed(rec: &Record) -> Result<(), String> {
-    if rec.state != State::Closed || rec.outcome.as_deref() != Some("completed") {
-        return Err(format!("{} is {}", rec.key, rec.status()));
-    }
-    let passed = rec
-        .receipt
-        .iter()
-        .filter(|l| l.starts_with("pass "))
-        .count();
-    if rec.receipt.iter().any(|l| l.starts_with("fail ")) || passed < rec.checks.len() {
-        return Err(format!("{} closed without every signal passed", rec.key));
-    }
-    Ok(())
-}
-
 impl<R: Runtime> Lanes<R> {
-    /// Stores an open that names predecessors (LANE req. 22-23), or whose worker cannot be reached.
+    /// Stores an open whose worker cannot be reached.
     pub(super) async fn queue(
         &self,
         open: &OpenInput,
@@ -92,38 +73,6 @@ impl<R: Runtime> Lanes<R> {
         {
             return Err(format!("the key {key} is already queued"));
         }
-        let mut after = open.after.clone();
-        after.sort();
-        after.dedup();
-        if after.len() != open.after.len() || after.contains(key) {
-            return Err("predecessors must be distinct and not the key itself".into());
-        }
-        for p in &after {
-            let lane = self.row(p).await?.is_some();
-            let queued = docs::get::<Queued>(&self.env.store, QUEUED, p)
-                .await?
-                .is_some();
-            if !lane && !queued {
-                return Err(format!(
-                    "predecessor {p} is neither a lane nor a queued launch"
-                ));
-            }
-        }
-        // A cycle runs through queued launches only: lanes have no predecessors.
-        let mut stack = after.clone();
-        let mut seen = Vec::new();
-        while let Some(p) = stack.pop() {
-            if &p == key {
-                return Err("the predecessors form a cycle".into());
-            }
-            if seen.contains(&p) {
-                continue;
-            }
-            if let Some((q, _)) = docs::get::<Queued>(&self.env.store, QUEUED, &p).await? {
-                stack.extend(q.after);
-            }
-            seen.push(p);
-        }
         let hours = open
             .expires_hours
             .unwrap_or_else(|| self.cfg().coord.planner.queue_expiry.as_secs_f64() / 3600.0);
@@ -131,13 +80,7 @@ impl<R: Runtime> Lanes<R> {
             return Err("expires_hours must be a positive number".into());
         }
         if let Some(m) = input.as_object_mut() {
-            for param in [
-                p::BRIEF_FILE,
-                p::PREVIEW,
-                p::REQUEST_ID,
-                p::AFTER,
-                p::EXPIRES_HOURS,
-            ] {
+            for param in [p::BRIEF_FILE, p::PREVIEW, p::REQUEST_ID, p::EXPIRES_HOURS] {
                 m.remove(param.name());
             }
             m.insert(p::BRIEF.name().to_string(), json!(valid.brief));
@@ -151,7 +94,7 @@ impl<R: Runtime> Lanes<R> {
         let q = Queued {
             key: key.clone(),
             input,
-            after,
+            after: Vec::new(),
             priority: valid.priority,
             created_ms: now,
             expires_ms: now + (hours * 3_600_000.0) as i64,
@@ -159,41 +102,29 @@ impl<R: Runtime> Lanes<R> {
             told: None,
             note: None,
             kickoff,
+            owner_message: valid.owner_word.as_ref().map(crate::hub::owner::Word::tag),
         };
         // A started entry of an earlier lane under this key is replaced.
         docs::put(&self.env.store, QUEUED, key, &q, None).await?;
         self.nudge.notify_one();
-        Ok(json!({ "key": key, "outcome": "queued", "after": q.after }))
+        Ok(json!({ "key": key, "outcome": "queued" }))
     }
 
-    /// Why a queued launch cannot start now; `Ok` when every predecessor is ready and its worker,
-    /// if it names one, answers.
+    /// A fresh worker launch is ready once its worker answers; old dependency launches stay held.
     async fn readiness(&self, q: &Queued, now: i64) -> Result<(), String> {
         if now >= q.expires_ms {
             return Err("expired".into());
         }
-        let mut held = Vec::new();
-        for p in &q.after {
-            match self.load(p).await {
-                Ok((rec, _)) => {
-                    if let Err(e) = completed(&rec) {
-                        held.push(e);
-                    }
-                }
-                Err(_) => held.push(format!("{p} has no lane yet")),
-            }
+        if !q.after.is_empty() {
+            return Err(
+                "predecessor launches were removed; cancel this entry and open it when ready"
+                    .into(),
+            );
         }
-        if held.is_empty()
-            && let Some(worker) = q.worker()
-            && let Err(why) = self.worker_up(worker).await
-        {
-            held.push(why);
-        }
-        if held.is_empty() {
-            Ok(())
-        } else {
-            Err(held.join("; "))
-        }
+        let worker = q
+            .worker()
+            .ok_or("this legacy queued launch has no worker; cancel it")?;
+        self.worker_up(worker).await.map(drop)
     }
 
     /// Tells the lead when a pending launch became ready, held or expired, once per change (LANE
@@ -214,8 +145,10 @@ impl<R: Runtime> Lanes<R> {
                 Err(e) => format!("held: {e}"),
             };
             if state == "ready"
-                && q.waits_for_worker()
-                && !self.stopping.load(std::sync::atomic::Ordering::Acquire)
+                && !self
+                    .starts
+                    .stopping
+                    .load(std::sync::atomic::Ordering::Acquire)
             {
                 let detail = match self.start_queued(&q.key).await {
                     Ok(v) => format!(
@@ -281,21 +214,13 @@ impl<R: Runtime> Lanes<R> {
         self.readiness(&q, now)
             .await
             .map_err(|e| format!("not ready: {e}"))?;
-        // Predecessors' signals read back live now, with their records unchanged meanwhile.
-        for pre in &q.after {
-            let (rec, before) = self.load(pre).await?;
-            let results = self.read_checks(&rec).await;
-            if let Some(f) = results.iter().find(|o| !o.pass) {
-                return Err(format!("{pre}: {} fails now: {}", f.signal, f.detail));
-            }
-            let (_, after) = self.load(pre).await?;
-            if after != before {
-                return Err(format!("{pre} changed during the checks; try again"));
-            }
-        }
         let open: OpenInput =
             p::parse::<OpenInput>(&q.input).map_err(|e| format!("queued input: {e}"))?;
-        let valid = record::validate(&open, &self.cfg().lanes)?;
+        let mut valid = record::validate(&open, &self.cfg().lanes)?;
+        if let Some(message) = &q.owner_message {
+            valid.owner_word =
+                Some(crate::hub::owner::word(&self.env.store, &json!({"message": message})).await?);
+        }
         q.state = STARTING.into();
         let version = docs::put(&self.env.store, QUEUED, key, &q, Some(version)).await?;
         let digest = record::digest(&open);
@@ -307,9 +232,15 @@ impl<R: Runtime> Lanes<R> {
             // The kickoff may have reached the agent: left for inspection, never retried.
             Ok(o) if o.starts_with("unconfirmed") => q.note = Some(o.clone()),
             Ok(_) => q.state = STARTED.into(),
-            // Nothing reached an agent: the entry is pending again.
+            // Only a proven unused rollback releases the key for another fresh attempt.
+            // A retained lane owns its allocation and must be inspected, not opened again.
             Err(e) => {
-                q.state = PENDING.into();
+                q.state = if self.row(key).await?.is_some() {
+                    STARTING
+                } else {
+                    PENDING
+                }
+                .into();
                 q.note = Some(e.clone());
             }
         }

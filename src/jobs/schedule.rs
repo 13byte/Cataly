@@ -10,8 +10,8 @@ use std::time::Duration;
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 
-use crate::config::{Config, Job, Trigger};
-use crate::store::{JobPatch, JobRegistration, JobRow};
+use crate::config::{Config, Job, Trigger, Work};
+use crate::store::{EventRecord, JobPatch, JobRegistration, JobRow};
 use crate::sys::now_ms;
 
 use super::cron::Cron;
@@ -19,7 +19,9 @@ use super::event::{Emit, EventKind, Severity, build};
 use super::{Command, Ctx, JobsError, duration_ms, log_failure};
 
 /// An occurrence this late or later is skipped, never replayed.
-const LATE_MS: i64 = 60_000;
+pub(super) const LATE_MS: i64 = 60_000;
+/// The reason a late occurrence is skipped.
+pub(super) const LATE: &str = "60 s or more late";
 /// Most skipped occurrences counted per evaluation.
 const SKIP_COUNT_MAX: u64 = 1000;
 /// Longest single sleep.
@@ -53,7 +55,9 @@ pub(super) fn cron_due(cron: &Cron, tz: &TimeZone, due: i64, now: i64, busy: boo
             .and_then(|t| cron.next_after(tz, t))
             .map(Timestamp::as_millisecond)
     };
-    let mut occurrence = Some(due);
+    // A stored due time that is not an occurrence (computed under an older rule) moves to the first
+    // occurrence at or after it.
+    let mut occurrence = next_after(due.saturating_sub(1));
     while let Some(at) = occurrence.filter(|at| *at <= now) {
         if now - at >= LATE_MS {
             out.late += 1;
@@ -287,16 +291,14 @@ impl Sched {
                 let d = cron_due(cron, zone, due, now, busy);
                 let mut skips = Vec::new();
                 if d.late > 0 {
-                    skips.push((d.late, "60 s or more late"));
+                    skips.push((d.late, LATE));
                 }
                 if d.overlap > 0 {
                     skips.push((d.overlap, "previous run unfinished"));
                 }
                 (d.run, d.next, skips, false)
             }
-            Trigger::Once { .. } if now - due >= LATE_MS => {
-                (None, None, vec![(1, "60 s or more late")], true)
-            }
+            Trigger::Once { .. } if now - due >= LATE_MS => (None, None, vec![(1, LATE)], true),
             Trigger::Once { .. } => (Some(due), None, Vec::new(), true),
             Trigger::Probe { every, .. } | Trigger::Every { every } if busy => (
                 None,
@@ -307,27 +309,6 @@ impl Sched {
             // The next probe or tick is scheduled when this one finishes.
             Trigger::Probe { .. } | Trigger::Every { .. } => (Some(due), None, Vec::new(), false),
         };
-        let skipped: u64 = skips.iter().map(|(n, _)| n).sum();
-        if !skips.is_empty() {
-            let events = skips
-                .iter()
-                .map(|(count, reason)| {
-                    let emit = Emit::new(EventKind::RunSkipped, Severity::Info, false, name)
-                        .with("job", name)
-                        .with("count", count)
-                        .with("reason", reason);
-                    build(
-                        name,
-                        emit,
-                        &job.templates,
-                        job.dry_run,
-                        &job.destinations,
-                        now,
-                    )
-                })
-                .collect();
-            ctx.stream.append(events).await?;
-        }
         let probe = job.trigger.every().is_some();
         if run_at.is_some() && (consume || probe) {
             // Nothing is written here. A one-shot is consumed in the same transaction that records its
@@ -341,12 +322,11 @@ impl Sched {
         } else {
             let patch = JobPatch {
                 next_due_ms: Some(next),
-                add_skipped: i64::try_from(skipped).unwrap_or(i64::MAX),
                 consumed: consume.then_some(true),
                 held: consume.then_some(true),
                 ..JobPatch::default()
             };
-            if let Some(row) = ctx.store.patch_job(name.to_string(), patch).await? {
+            if let (_, Some(row)) = record_skips(ctx, job, &skips, now, patch).await? {
                 self.put(name, Arc::clone(job), row);
             }
         }
@@ -355,6 +335,48 @@ impl Sched {
         }
         Ok(())
     }
+}
+
+/// Records what one evaluation of `job` decided (WS req. 56-57): a `run.skipped` event per reason,
+/// then `patch` counting the skipped occurrences. Also used for a timed run that turned late while
+/// it waited for a command slot.
+pub(super) async fn record_skips(
+    ctx: &Ctx,
+    job: &Job,
+    skips: &[(u64, &str)],
+    now: i64,
+    patch: JobPatch,
+) -> Result<(Vec<EventRecord>, Option<JobRow>), JobsError> {
+    let name = job.name.as_str();
+    let events = if skips.is_empty() {
+        Vec::new()
+    } else {
+        let events = skips
+            .iter()
+            .map(|(count, reason)| {
+                let emit = Emit::new(EventKind::RunSkipped, Severity::Info, false, name)
+                    .with("job", name)
+                    .with("count", count)
+                    .with("reason", reason);
+                build(
+                    name,
+                    emit,
+                    &job.templates,
+                    job.dry_run,
+                    &job.destinations,
+                    now,
+                )
+            })
+            .collect();
+        ctx.stream.append(events).await?
+    };
+    let skipped: u64 = skips.iter().map(|(n, _)| n).sum();
+    let patch = JobPatch {
+        add_skipped: i64::try_from(skipped).unwrap_or(i64::MAX),
+        ..patch
+    };
+    let row = ctx.store.patch_job(name.to_string(), patch).await?;
+    Ok((events, row))
 }
 
 /// Starts a run task; the registry keeps runs of one job from overlapping.
@@ -367,15 +389,21 @@ fn start_run(ctx: &Arc<Ctx>, job: &Arc<Job>, scheduled_ms: i64, consume: bool) {
     tokio::spawn(async move {
         let dry = job.dry_run;
         let probe = job.trigger.every().is_some();
-        if let Err(e) = super::perform(&ctx, &job, scheduled_ms, dry, consume).await {
+        let result = super::perform(&ctx, &job, Some(scheduled_ms), dry, consume).await;
+        let committed = result.is_ok() && matches!(job.work, Work::Owner(_));
+        if let Err(e) = result {
             log_failure("job run failed", &job.name, &e);
         }
         ctx.release(&job.name);
         if probe {
-            let finished = Command::Finished {
-                name: job.name.clone(),
-                scheduled_ms,
-                finished_ms: now_ms(),
+            let finished = if committed {
+                Command::Refresh(job.name.clone())
+            } else {
+                Command::Finished {
+                    name: job.name.clone(),
+                    scheduled_ms,
+                    finished_ms: now_ms(),
+                }
             };
             let _ = ctx.commands_tx.send(finished).await;
         }
@@ -387,6 +415,108 @@ mod tests {
     use super::*;
     use crate::jobs::cron::parse;
     use crate::jobs::tests::ctx_with;
+
+    /// An owner tick records its state and next due time with one durable commit.
+    #[tokio::test]
+    async fn owner_ticks_use_one_commit() {
+        let (ctx, _stop, _dir) = ctx_with("[jobs.h]\nkind = \"health\"\n", "owner-commits");
+        let mut sched = Sched::default();
+        sched.reconcile(&ctx, &ctx.config(), None).await.unwrap();
+        let job = Arc::clone(&ctx.config().jobs["h"]);
+        let before = ctx.store.commit_latency().summary().unwrap().count;
+        for _ in 0..8 {
+            let now = now_ms();
+            sched.due(&ctx, &job, now, now).await.unwrap();
+            let command =
+                tokio::time::timeout(Duration::from_secs(5), ctx.commands.lock().await.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            sched.command(&ctx, command).await.unwrap();
+            let row = ctx.store.read(|r| r.job("h")).await.unwrap().unwrap();
+            assert!(row.next_due_ms.unwrap() >= now + 120_000);
+        }
+        let commits = ctx.store.commit_latency().summary().unwrap().count - before;
+        eprintln!("eight owner ticks: {commits} commits");
+        assert_eq!(commits, 8);
+    }
+
+    /// A completed owner command is rechecked only if its single commit did not happen.
+    #[tokio::test]
+    async fn owner_commit_is_the_crash_boundary() {
+        use crate::jobs::tests::ctx_in;
+        use std::os::unix::process::ExitStatusExt;
+        let config = |dir: &std::path::Path| {
+            format!(
+                "[jobs.mail]\nkind = \"items\"\ncwd = \"{}\"\n\
+                 argv = [\"sh\", \"-c\", \"echo run >> runs; exit 1\"]\n",
+                dir.display()
+            )
+        };
+        if let Ok(dir) = std::env::var("CATALY_OWNER_CRASH_DIR") {
+            let dir = std::path::PathBuf::from(dir);
+            let (store, _writer) =
+                crate::store::Store::open(&dir.join("cataly.db"), &dir.join("backup")).unwrap();
+            let (ctx, _stop) = ctx_in(store, &dir, &config(&dir));
+            let mut sched = Sched::default();
+            sched.reconcile(&ctx, &ctx.config(), None).await.unwrap();
+            sched.fire_due(&ctx, now_ms()).await.unwrap();
+            ctx.commands.lock().await.recv().await.unwrap();
+            panic!("the owner commit fault must abort");
+        }
+        for fault in ["before_owner_commit", "after_owner_commit"] {
+            let dir = crate::sys::fs::tests::scratch(fault);
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "jobs::schedule::tests::owner_commit_is_the_crash_boundary",
+                    "--nocapture",
+                ])
+                .env("CATALY_OWNER_CRASH_DIR", dir.as_os_str())
+                .env("CATALY_FAULT", fault)
+                .status()
+                .unwrap();
+            assert_eq!(status.signal(), Some(6), "the fault aborted the child");
+            let runs = || {
+                std::fs::read_to_string(dir.join("runs"))
+                    .unwrap()
+                    .lines()
+                    .count()
+            };
+            assert_eq!(runs(), 1, "the child completed the command");
+            let (store, _writer) =
+                crate::store::Store::open(&dir.join("cataly.db"), &dir.join("backup")).unwrap();
+            let (ctx, _stop) = ctx_in(store, &dir, &config(&dir));
+            let committed = fault == "after_owner_commit";
+            let (memory, events, row) = ctx
+                .store
+                .read(|r| {
+                    Ok((
+                        r.memory("mail", false)?,
+                        r.events_after(0, 10)?,
+                        r.job("mail")?.unwrap(),
+                    ))
+                })
+                .await
+                .unwrap();
+            assert_eq!(!memory.is_empty(), committed);
+            assert_eq!(events.len(), usize::from(committed));
+            assert_eq!(row.next_due_ms.unwrap() > now_ms(), committed);
+            let mut sched = Sched::default();
+            sched.reconcile(&ctx, &ctx.config(), None).await.unwrap();
+            sched.fire_due(&ctx, now_ms()).await.unwrap();
+            assert_eq!(ctx.is_running("mail"), !committed);
+            if !committed {
+                let command =
+                    tokio::time::timeout(Duration::from_secs(5), ctx.commands.lock().await.recv())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                sched.command(&ctx, command).await.unwrap();
+            }
+            assert_eq!(runs(), if committed { 1 } else { 2 });
+        }
+    }
 
     /// Reschedules of a job with a far due time leave no pile of superseded heap entries.
     #[tokio::test]
@@ -441,6 +571,19 @@ mod tests {
         let d = cron_due(&c, &utc, due, due + 30 * 86_400_000, false);
         assert_eq!(d.late, SKIP_COUNT_MAX);
         assert!(d.next.unwrap() > due + 30 * 86_400_000);
+    }
+
+    #[test]
+    fn cron_stale_due_moves_to_a_valid_day() {
+        // `*/2` in day-of-month: 2 January was due under the old rule but is not an occurrence.
+        let c = parse("0 0 */2 * *").unwrap();
+        let utc = TimeZone::UTC;
+        let stale = ms("2026-01-02T00:00:00Z");
+        let d = cron_due(&c, &utc, stale, stale + 10_000, false);
+        assert_eq!(
+            (d.run, d.late, d.overlap, d.next),
+            (None, 0, 0, Some(ms("2026-01-03T00:00:00Z")))
+        );
     }
 
     #[test]

@@ -14,6 +14,7 @@ use super::evidence::{self, ReportInput};
 use super::record::{Record, State};
 use super::{Lanes, Posted};
 use crate::config::lanes::Oversight;
+use crate::host::dialogs::GoalStatus;
 use crate::host::{Control, Runtime, Status};
 use crate::jobs::event::{Emit, EventKind, Severity};
 use crate::log;
@@ -109,7 +110,7 @@ impl<R: Runtime> Lanes<R> {
         evidence::check_report(&r)?;
         let mut items = Vec::new();
         for f in &r.files {
-            items.push(evidence::file_item(Path::new(&rec.cwd), f)?);
+            items.push(evidence::place_file_item(&rec.place(), Path::new(&rec.cwd), f).await?);
         }
         items.extend(evidence::tool_items(&r.calls, r.facts.as_ref())?);
         let total = items.len();
@@ -117,11 +118,7 @@ impl<R: Runtime> Lanes<R> {
             key: rec.key.clone(),
             run_id: rec.run_id.clone(),
             kind: r.kind.clone(),
-            text: if r.kind == "finished" {
-                format!("{}{}", r.text.trim(), self.published_lines(&rec.key).await)
-            } else {
-                r.text.trim().to_string()
-            },
+            text: r.text.trim().to_string(),
             summary: r.summary.clone(),
             evidence: serde_json::to_string(&json!({ "files": r.files, "calls": r.calls }))
                 .unwrap_or_default(),
@@ -152,18 +149,7 @@ impl<R: Runtime> Lanes<R> {
             .with("report", &id)
             .with("text", &shown),
         );
-        if new_items > 0 {
-            // New evidence starts a new progress round (COORD req. 7).
-            self.keep(&rec.key, |x| {
-                x.watch.round_ms = now_ms();
-                x.watch.reminders = 0;
-                x.watch.alerted = false;
-                if x.watch.stuck {
-                    x.watch.stuck = false;
-                }
-            })
-            .await;
-        }
+        self.new_round(&rec.key, new_items).await;
         let row = ReportRow {
             key: rec.key.clone(),
             number,
@@ -188,6 +174,19 @@ impl<R: Runtime> Lanes<R> {
             "report {id} recorded at {}; {attached}",
             crate::jobs::instant_text(row.at_ms)
         ))
+    }
+
+    /// New evidence from a report or a step starts a new progress round (COORD req. 7).
+    async fn new_round(&self, key: &str, new_items: i64) {
+        if new_items > 0 {
+            self.keep(key, |x| {
+                x.watch.round_ms = now_ms();
+                x.watch.reminders = 0;
+                x.watch.alerted = false;
+                x.watch.stuck = false;
+            })
+            .await;
+        }
     }
 
     /// Posts a report to the lane's thread by policy (EVR req. 19-24); each report at most once.
@@ -285,9 +284,29 @@ impl<R: Runtime> Lanes<R> {
         {
             return Err("each receipt holds 1 to 500 characters".into());
         }
+        let key = rec.key.clone();
+        let step_name = name.clone();
+        if let Some(earlier) = self
+            .env
+            .store
+            .read(move |r| r.step(&key, &step_name))
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            // Repeated steps do not read evidence again (EVR req. 31). The writer still checks
+            // atomically in case another call records this name after the read.
+            return if earlier.result == result
+                && earlier.evidence == evidence_ref
+                && earlier.receipts == receipts
+            {
+                Ok(format!("step '{name}' unchanged (recorded before)"))
+            } else {
+                Err(format!("step '{name}' is recorded with other content"))
+            };
+        }
         let mut items = Vec::new();
         for f in p::FILES.list(input) {
-            items.push(evidence::file_item(Path::new(&rec.cwd), &f)?);
+            items.push(evidence::place_file_item(&rec.place(), Path::new(&rec.cwd), &f).await?);
         }
         let calls = p::CALLS.list(input);
         items.extend(evidence::tool_items(&calls, p::FACTS.raw(input))?);
@@ -308,20 +327,31 @@ impl<R: Runtime> Lanes<R> {
             .await
             .map_err(|e| e.to_string())?
         {
-            LaneDone::Step(true) => {
+            LaneDone::Step {
+                stored: true,
+                new_items,
+            } => {
+                if !unverified {
+                    // Only a step of the current run moves the last-progress mark.
+                    self.new_round(&rec.key, new_items).await;
+                }
                 self.nudge.notify_one();
                 Ok(format!(
                     "step '{name}' recorded{}",
                     if unverified { " (run unverified)" } else { "" }
                 ))
             }
-            LaneDone::Step(false) => Ok(format!("step '{name}' unchanged (recorded before)")),
+            LaneDone::Step { stored: false, .. } => {
+                Ok(format!("step '{name}' unchanged (recorded before)"))
+            }
             LaneDone::Refused(why) => Err(why),
             other => Err(format!("step not stored: {other:?}")),
         }
     }
 
-    /// The oversight task (COORD-06, COORD-09 switch is `[lanes.oversight] enabled`).
+    /// The oversight task (COORD-06). `[lanes.oversight] enabled` (COORD-09) turns off only the
+    /// reminders, the stall alert and the stuck alert; closing after the objection window, dialog
+    /// notices, ceilings, held messages and the thread relay always run.
     pub(crate) async fn run(
         self: Arc<Self>,
         mut stop: watch::Receiver<bool>,
@@ -344,12 +374,9 @@ impl<R: Runtime> Lanes<R> {
                 return Ok(());
             }
             let o = self.cfg().lanes.oversight.clone();
-            let mut next = if o.enabled { self.pass(&o).await } else { None };
+            let next = self.pass(&o).await;
             self.reattach().await;
             self.queue_sweep().await;
-            if let Some(board) = self.board_tick().await {
-                next = Some(next.map_or(board, |n| n.min(board)));
-            }
             let now = now_ms();
             let sleep = next
                 .map_or(o.sweep, |at| {
@@ -419,14 +446,7 @@ impl<R: Runtime> Lanes<R> {
         if self.ceilings(rec, now).await {
             return None;
         }
-        let (k, run) = (rec.key.clone(), rec.run_id.clone());
-        let progress = self
-            .env
-            .store
-            .read(move |r| r.progress_mark(&k, &run))
-            .await
-            .ok()
-            .flatten();
+        self.held_back(rec, &session).await;
         let (k, run) = (rec.key.clone(), rec.run_id.clone());
         let last = self
             .env
@@ -435,6 +455,18 @@ impl<R: Runtime> Lanes<R> {
             .await
             .ok()
             .and_then(|v| v.into_iter().next());
+        self.thread_quiet(rec, last.as_ref(), o, now).await;
+        if !o.enabled {
+            return None;
+        }
+        let (k, run) = (rec.key.clone(), rec.run_id.clone());
+        let progress = self
+            .env
+            .store
+            .read(move |r| r.progress_mark(&k, &run))
+            .await
+            .ok()
+            .flatten();
         let activity = rec
             .watch
             .active_ms
@@ -459,7 +491,6 @@ impl<R: Runtime> Lanes<R> {
                 .is_some();
             due = decide(&rec.watch, &facts, o);
         }
-        self.thread_quiet(rec, last.as_ref(), o, now).await;
         if let Some(n) = due.remind {
             self.remind(rec, n, facts.progress_ms, now).await;
         }
@@ -547,6 +578,77 @@ impl<R: Runtime> Lanes<R> {
             self.alert(&rec.key, "held by a dialog", &set.join(", "), true);
         }
         self.keep(&rec.key, |r| r.watch.dialogs = set).await;
+    }
+
+    /// Messages from the owner or the lead that the lane's goal keeps out (HOST req. 50). A goal
+    /// the lane paused itself is resumed for them and they are delivered ([`Lanes::flush_inbox`]);
+    /// when the goal still refuses (blocked by its budget, or the resume failed) the lead hears
+    /// the real reason once, and again only when it changes (LANE req. 47).
+    async fn held_back(&self, rec: &Record, session: &R::Session) {
+        let goal = || session.snapshot().goal.as_ref().map(|g| g.status);
+        if matches!(goal(), Some(GoalStatus::Paused)) {
+            self.flush_inbox(&rec.key, session, false).await;
+        }
+        let why = match goal() {
+            Some(GoalStatus::Paused)
+                if rec.runtime == crate::config::session::RuntimeKind::Tern =>
+            {
+                Some("the goal is paused in its terminal; pause provenance is unknown")
+            }
+            Some(GoalStatus::Paused) => Some("the goal is paused"),
+            Some(GoalStatus::Blocked) => Some("the goal is blocked by its budget"),
+            _ => None,
+        };
+        let waiting = match why {
+            Some(_) => self.mailbox(&rec.key).list().await.map_or(0, |rows| {
+                rows.iter()
+                    .filter(|(_, row)| super::life::answers(row))
+                    .count()
+            }),
+            None => 0,
+        };
+        let why = why.filter(|_| waiting > 0);
+        if rec.watch.held_back.as_deref() == why {
+            return;
+        }
+        if let Some(why) = why {
+            self.alert(
+                &rec.key,
+                "messages undelivered",
+                &format!(
+                    "{waiting} message(s) from the owner or the lead wait undelivered: {why}. \
+                     Run cataly lane pause --params '{{\"key\":\"{key}\",\"reason\":\"resume terminal goal\"}}', then cataly lane resume --params '{{\"key\":\"{key}\"}}' to resume explicitly; a budget stop needs the owner.",
+                    key = rec.key
+                ),
+                true,
+            );
+        }
+        let why = why.map(str::to_string);
+        self.keep(&rec.key, |r| r.watch.held_back = why).await;
+    }
+
+    /// Raise or remove the cost cap on the owner's word. OMP receives its cap at launch, so the
+    /// existing session is reopened with the new cap instead of only changing Cataly's ledger.
+    pub(super) async fn raise_cost(self: &Arc<Self>, input: &Value) -> Result<String, String> {
+        let word = crate::hub::owner::word(&self.env.store, input).await?;
+        let key = p::KEY.some(input)?;
+        let value = p::CEILINGS
+            .raw(input)
+            .ok_or("ceilings: {cost: number or \"off\"} is required")?;
+        if !value
+            .as_object()
+            .is_some_and(|m| m.len() == 1 && m.contains_key("cost"))
+        {
+            return Err("lane.ceiling changes only ceilings.cost".into());
+        }
+        let cost =
+            super::record::ceilings(Some(value), &crate::config::lanes::Ceilings::default())?.cost;
+        self.reopen(
+            key,
+            Some("continue with the owner's new cost ceiling"),
+            Some(super::reopen::Override::Ceiling(word, cost)),
+        )
+        .await
     }
 
     /// Ceilings (WS req. 24-27): reached ones hold the lane; unknown totals warn once per kind.

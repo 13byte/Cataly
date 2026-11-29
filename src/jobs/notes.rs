@@ -1,14 +1,22 @@
 //! The owner notes (COORD-34 to COORD-37, OPC-79; COORD req. 47-52): one private file the lead keeps
 //! from its own session, off until the owner creates it. The hub only checks, snapshots and reverts
-//! it (DESIGN 7.1). Five sections in fixed order, each entry one line `- (YYYY-MM-DD) text`. The
-//! check never lets a decision of today's snapshot get lost.
+//! it (DESIGN 7.1), and once a day asks the lead to refresh it. Five sections in fixed order, each
+//! entry one line `- (YYYY-MM-DD) text`. The check never lets a decision of today's snapshot get lost.
 
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
 
+use jiff::Zoned;
 use jiff::civil::Date;
+use tokio::sync::watch;
 
+use crate::config::Config;
+use crate::host::lead::Events;
+use crate::jobs::event::{Emit, EventKind, Severity};
+use crate::log;
 use crate::sys::fs::{self, FsError};
 use crate::sys::now_ms;
 
@@ -26,6 +34,8 @@ const DECISIONS_MAX: usize = 20;
 const LOG_MAX: usize = 14;
 const BACKUPS_KEPT: usize = 10;
 const GUARD: &str = "revert.guard";
+/// A refresh that is due waits this long while the notes or the lead are missing.
+const RETRY: Duration = Duration::from_hours(1);
 
 /// Where the notes live: `<state>/profile.md`, with snapshots, backups, the decision archive and
 /// procedures under `<state>/files/profile/`.
@@ -396,6 +406,85 @@ impl Notes {
     }
 }
 
+/// How long until the daily refresh at local `hour` is due; `None` when it is due now.
+fn wait_for(now: &Zoned, hour: i8, done_today: bool) -> Option<Duration> {
+    if !done_today && now.hour() >= hour {
+        return None;
+    }
+    let day = if now.hour() < hour {
+        Ok(now.date())
+    } else {
+        now.date().tomorrow()
+    };
+    let next = day.and_then(|d| d.at(hour, 0, 0, 0).to_zoned(now.time_zone().clone()));
+    Some(next.map_or(RETRY, |at| {
+        let ms = at.timestamp().as_millisecond() - now.timestamp().as_millisecond();
+        Duration::from_millis(u64::try_from(ms).unwrap_or(0))
+    }))
+}
+
+/// The daily owner-notes refresh (COORD req. 49): at `[coord.planner] notes_hour`, once per local
+/// day while the notes exist and the lead's session is live, the lead gets that day's procedure.
+/// A day's procedure file marks its refresh as done, across restarts.
+pub(crate) async fn refresh(
+    notes: Notes,
+    mut config: watch::Receiver<Arc<Config>>,
+    lead_live: Arc<dyn Fn() -> bool + Send + Sync>,
+    events: Events,
+    mut stop: watch::Receiver<bool>,
+) -> Result<(), String> {
+    loop {
+        if *stop.borrow() {
+            return Ok(());
+        }
+        let hour = config
+            .borrow_and_update()
+            .coord
+            .planner
+            .notes_hour
+            .and_then(|h| i8::try_from(h).ok());
+        let wait = hour.map(|h| notes.refresh_step(h, lead_live(), &events));
+        let sleep = async {
+            match wait {
+                Some(d) => tokio::time::sleep(d).await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            () = sleep => {}
+            _ = config.changed() => {}
+            _ = stop.changed() => {}
+        }
+    }
+}
+
+impl Notes {
+    /// One look at the refresh: asks the lead when it is due; returns the wait until the next look.
+    fn refresh_step(&self, hour: i8, lead_live: bool, events: &Events) -> Duration {
+        let now = Zoned::now();
+        let today = now.date().to_string();
+        let done = self.dir.join(format!("procedure-{today}.md")).exists();
+        if let Some(wait) = wait_for(&now, hour, done) {
+            return wait;
+        }
+        if !self.exists() || !lead_live {
+            return RETRY;
+        }
+        match self.write_procedure(&today) {
+            Ok(path) => events(
+                Emit::new(EventKind::NotesRefresh, Severity::Info, true, "notes")
+                    .with("date", &today)
+                    .with("procedure", path.display()),
+            ),
+            Err(e) => {
+                log::warn("owner notes procedure not written", &[("error", &e)]);
+                return RETRY;
+            }
+        }
+        wait_for(&now, hour, true).unwrap_or(RETRY)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -489,5 +578,36 @@ mod tests {
         assert!(n.list().iter().any(|x| x.starts_with("backup-")));
         assert!(n.show().unwrap().contains("ship on Fridays"));
         assert!(!n.dir.join(GUARD).exists());
+    }
+
+    #[test]
+    fn the_refresh_is_due_once_a_day_from_its_hour() {
+        let at = |t: &str| -> Zoned { format!("{t}[UTC]").parse().unwrap() };
+        let morning = at("2026-11-25T07:30:00");
+        assert_eq!(wait_for(&morning, 9, false), Some(Duration::from_mins(90)));
+        assert_eq!(wait_for(&at("2026-11-25T09:00:00"), 9, false), None);
+        assert_eq!(wait_for(&at("2026-11-25T23:00:00"), 9, false), None);
+        assert_eq!(
+            wait_for(&at("2026-11-25T23:00:00"), 9, true),
+            Some(Duration::from_hours(10))
+        );
+    }
+
+    #[test]
+    fn the_refresh_asks_the_lead_once_and_waits_without_notes_or_lead() {
+        let dir = scratch("refresh");
+        let n = Notes::new(&dir);
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let events: Events = {
+            let seen = Arc::clone(&seen);
+            Arc::new(move |e: Emit| seen.lock().unwrap().push(e.kind))
+        };
+        assert_eq!(n.refresh_step(0, true, &events), RETRY, "no notes yet");
+        n.create(None).unwrap();
+        assert_eq!(n.refresh_step(0, false, &events), RETRY, "no lead");
+        assert!(seen.lock().unwrap().is_empty());
+        assert!(n.refresh_step(0, true, &events) > Duration::ZERO);
+        assert!(n.refresh_step(0, true, &events) > Duration::ZERO);
+        assert_eq!(*seen.lock().unwrap(), [EventKind::NotesRefresh]);
     }
 }

@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use serde::Deserialize as _;
 use serde_json::{Value, json};
 
 use super::client::Client;
@@ -23,10 +24,21 @@ fn text(v: &Value, key: &str) -> String {
 }
 
 fn print_view(v: &Value) {
+    let held = v.get("phase").and_then(Value::as_str) == Some("held");
     let reason = v
         .get("reason")
         .and_then(Value::as_str)
-        .map_or_else(String::new, |r| format!(" ({r})"));
+        .map_or_else(String::new, |r| {
+            // A hold says why in plain words, as its notice does; the raw reason is in `--json`.
+            let r = if held {
+                crate::host::lead::notice::Cause::of(r)
+                    .text(crate::config::Language::English)
+                    .0
+            } else {
+                r
+            };
+            format!(" ({r})")
+        });
     match v.get("asleep").filter(|a| a.is_object()) {
         Some(a) => out::line(&format!(
             "lead     asleep since {}, session {}; it wakes when a message needs it",
@@ -56,6 +68,13 @@ fn print_view(v: &Value) {
             out::line(&format!("dialogs  {dialogs} pending"));
         }
     }
+    if let Some(reports) = v.get("tools").and_then(Value::as_array) {
+        for report in reports {
+            if let Ok(report) = crate::proto::ToolCapabilities::deserialize(report) {
+                print_tools(&report);
+            }
+        }
+    }
     out::line(&format!(
         "inbox    {} waiting, {} notes for the next wake, {} sent, {} in doubt",
         text(v, "waiting"),
@@ -63,6 +82,28 @@ fn print_view(v: &Value) {
         text(v, "sent"),
         text(v, "in_doubt")
     ));
+    for line in v
+        .get("startup")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        out::line(line);
+    }
+    if let Some(notice) = v.get("notice").and_then(Value::as_str) {
+        out::line("");
+        for line in notice.lines() {
+            out::line(line);
+        }
+    }
+}
+
+/// The same session inventory line in both `status` and `lead status`.
+pub(super) fn print_tools(report: &crate::proto::ToolCapabilities) {
+    let names = report.nonstock.join(", ");
+    let names = if names.is_empty() { "none" } else { &names };
+    out::line(&format!("tools    {}: non-stock {names}", report.session));
 }
 
 fn simple(hub: &mut Client, name: &str, params: Value, as_json: bool) -> Result<(), Failure> {

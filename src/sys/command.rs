@@ -22,7 +22,7 @@ use super::ErrorClass;
 use super::fs::{FsError, create_private};
 
 /// Environment variables a child inherits from the hub; everything else starts empty.
-const PASS_ENV: [&str; 8] = [
+pub(crate) const PASS_ENV: [&str; 8] = [
     "PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TMPDIR", "TZ",
 ];
 /// How long a child's pipes may stay open after it exited (a detached grandchild may hold them).

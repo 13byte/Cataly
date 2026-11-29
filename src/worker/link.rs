@@ -13,11 +13,12 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncWriteExt, BufReader, DuplexStream};
 use tokio::sync::{mpsc, oneshot, watch};
 
+use super::attempt::{AttemptState, QUERY_MAX, Report};
 use super::enrol::{self, Destination};
 use super::mux::{Accepted, Mux, Timing};
-use super::{Hello, LINE_MAX, method};
-use crate::config::Config;
+use super::{Hello, LINE_MAX, PROTOCOL, method};
 use crate::config::workers::WorkerSettings;
+use crate::config::{Config, Language};
 use crate::jobs::event::{Emit, EventKind, Severity};
 use crate::log;
 use crate::proto::{Line, Request, Response};
@@ -83,8 +84,8 @@ pub(crate) enum ConnectError {
     NoForcedCommand,
     /// The worker refused the hub's key.
     Denied,
-    /// Speaks another protocol (design 2.8).
-    Incompatible(String),
+    /// Speaks another protocol (design 2.8); the worker's `hello`, which says what it runs.
+    Incompatible(String, Box<Hello>),
     /// Anything else: the network, the worker's sshd, a timeout.
     Unreachable(String),
 }
@@ -112,7 +113,7 @@ impl std::fmt::Display for ConnectError {
                 "refused: the worker did not accept this hub's key; run the `cataly worker init` \
                  line `worker add` printed on the worker",
             ),
-            Self::Incompatible(why) | Self::Unreachable(why) => f.write_str(why),
+            Self::Incompatible(why, _) | Self::Unreachable(why) => f.write_str(why),
         }
     }
 }
@@ -268,7 +269,7 @@ impl Client {
         name: &str,
         params: Value,
         limit: Duration,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, CallError> {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let mut line = serde_json::to_string(&Request {
             v: crate::proto::VERSION,
@@ -277,10 +278,10 @@ impl Client {
             params,
             launch: None,
         })
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| CallError::Refused(e.to_string()))?;
         line.push('\n');
         if line.len() > LINE_MAX {
-            return Err("request too large".into());
+            return Err(CallError::Refused("request too large".into()));
         }
         let (tx, rx) = oneshot::channel();
         self.pending
@@ -290,20 +291,23 @@ impl Client {
         let ended = || "the worker connection ended".to_string();
         if self.lines.send(line).await.is_err() {
             self.forget(id);
-            return Err(ended());
+            return Err(CallError::Refused(ended()));
         }
         let reply = match tokio::time::timeout(limit, rx).await {
             Ok(Ok(reply)) => reply,
-            Ok(Err(_)) => return Err(ended()),
+            Ok(Err(_)) => return Err(CallError::Unanswered(ended())),
             Err(_) => {
                 self.forget(id);
-                return Err(format!("{name} took longer than {} s", limit.as_secs()));
+                return Err(CallError::Unanswered(format!(
+                    "{name} took longer than {} s",
+                    limit.as_secs()
+                )));
             }
         };
         match (reply.ok, reply.err) {
             (Some(v), _) => Ok(v),
-            (None, Some(e)) => Err(e.message),
-            (None, None) => Err("an empty answer".into()),
+            (None, Some(e)) => Err(CallError::Refused(e.message)),
+            (None, None) => Err(CallError::Unanswered("an empty answer".into())),
         }
     }
 
@@ -312,6 +316,24 @@ impl Client {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&id);
+    }
+}
+
+/// Why a channel-0 call has no result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CallError {
+    /// Never sent, or answered with an error: the worker did not carry it out.
+    Refused(String),
+    /// Sent and not answered (the connection ended, or the limit passed): the worker may have
+    /// carried it out.
+    Unanswered(String),
+}
+
+impl std::fmt::Display for CallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refused(why) | Self::Unanswered(why) => f.write_str(why),
+        }
     }
 }
 
@@ -355,9 +377,90 @@ pub(crate) struct Link {
     pending: AtomicUsize,
     /// Remote lanes running on it; a [`LaneHold`] counts one.
     pub(crate) lanes: AtomicUsize,
-    /// Channels of spawned OMP children the worker opened, until their `spawn` answer takes them.
-    spawned: Mutex<HashMap<u32, DuplexStream>>,
+    /// Active spawn waiters, keyed by attempt, and any channel waiting for its answer. Removing a
+    /// waiter drops its channel; a channel arriving without a waiter is dropped by `accept`.
+    spawned: Mutex<HashMap<String, Option<Accepted>>>,
     spawned_ready: tokio::sync::Notify,
+}
+
+/// One OMP attempt the worker started: its channel, the stream to its stdin and from its stdout,
+/// the hold on the connection, and the wait for its exit acknowledgement.
+pub(crate) struct Spawned {
+    pub(crate) channel: u32,
+    pub(crate) stream: DuplexStream,
+    pub(crate) hold: LaneHold,
+    pub(crate) exit: ExitWait,
+}
+
+/// Why a `spawn` gave no attempt to talk to, and what that proves about a process for its token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SpawnError {
+    /// Not sent, or refused before the worker recorded the attempt: no process was started.
+    Refused(String),
+    /// Recorded, then failed: the state the worker recorded (never started, or how it ended).
+    Ended { detail: String, state: AttemptState },
+    /// No usable answer: a process may run for the token; only reconciling it can tell.
+    Unanswered(String),
+}
+
+impl std::fmt::Display for SpawnError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refused(why) | Self::Unanswered(why) | Self::Ended { detail: why, .. } => {
+                f.write_str(why)
+            }
+        }
+    }
+}
+
+/// The wait for one attempt's exit acknowledgement: the worker sends it once it reaped the OMP and
+/// recorded how it ended. The end of the channel's output, or of the connection, is no such proof.
+pub(crate) struct ExitWait {
+    attempt: String,
+    rx: oneshot::Receiver<Value>,
+    got: Option<AttemptState>,
+}
+
+impl ExitWait {
+    /// The attempt token it waits for.
+    pub(crate) fn attempt(&self) -> &str {
+        &self.attempt
+    }
+
+    /// The acknowledged state: [`AttemptState::Reaped`] with the exit, or
+    /// [`AttemptState::Unknown`] when the worker could not reap it. A connection that ended first
+    /// (an SSH drop, EOF) gives [`AttemptState::Unknown`]: the attempt is then reconciled with
+    /// [`Link::attempts`] after a reconnect. Cancel-safe; once answered it answers the same again.
+    pub(crate) async fn wait(&mut self) -> AttemptState {
+        if let Some(got) = &self.got {
+            return got.clone();
+        }
+        let state = match (&mut self.rx).await {
+            Ok(value) => acknowledged(&self.attempt, value),
+            Err(_) => AttemptState::Unknown {
+                reason: "the worker connection ended before the exit acknowledgement".into(),
+            },
+        };
+        self.got = Some(state.clone());
+        state
+    }
+}
+
+/// The state an `exit` frame's payload acknowledges for `attempt`; anything that is not this
+/// attempt's well-formed report is unknown.
+fn acknowledged(attempt: &str, value: Value) -> AttemptState {
+    match serde_json::from_value::<Report>(value) {
+        Ok(report) if report.attempt == attempt => report.state,
+        Ok(report) => AttemptState::Unknown {
+            reason: format!(
+                "the exit acknowledgement names attempt {}, not {attempt}",
+                report.attempt
+            ),
+        },
+        Err(e) => AttemptState::Unknown {
+            reason: format!("a malformed exit acknowledgement: {e}"),
+        },
+    }
 }
 
 /// One remote lane's hold on its connection: it is not idle while a lane runs on it.
@@ -373,6 +476,49 @@ impl Drop for LaneHold {
     fn drop(&mut self) {
         self.0.lanes.fetch_sub(1, Ordering::AcqRel);
         self.0.touch();
+    }
+}
+
+/// One request's hold on the connection, released even when its future is cancelled.
+struct PendingRequest<'a>(&'a Link);
+
+impl Drop for PendingRequest<'_> {
+    fn drop(&mut self) {
+        self.0.pending.fetch_sub(1, Ordering::AcqRel);
+        self.0.touch();
+    }
+}
+
+/// A spawn owns its unclaimed channel only while its caller still waits for it.
+struct WaitingSpawn<'a> {
+    link: &'a Link,
+    attempt: &'a str,
+}
+
+impl<'a> WaitingSpawn<'a> {
+    fn new(link: &'a Link, attempt: &'a str) -> Result<Self, SpawnError> {
+        let mut spawned = link.spawned.lock().unwrap_or_else(PoisonError::into_inner);
+        match spawned.entry(attempt.to_string()) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(None);
+            }
+            std::collections::hash_map::Entry::Occupied(_) => {
+                return Err(SpawnError::Unanswered(format!(
+                    "a spawn is already waiting for attempt {attempt}"
+                )));
+            }
+        }
+        Ok(Self { link, attempt })
+    }
+}
+
+impl Drop for WaitingSpawn<'_> {
+    fn drop(&mut self) {
+        self.link
+            .spawned
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(self.attempt);
     }
 }
 
@@ -399,6 +545,7 @@ impl Link {
         let hello = client
             .call(method::HELLO, json!({}), CONNECT + HELLO)
             .await
+            .map_err(|e| e.to_string())
             .and_then(|v| serde_json::from_value::<Hello>(v).map_err(|e| e.to_string()));
         let hello = match hello {
             Ok(h) => h,
@@ -422,21 +569,54 @@ impl Link {
             child
                 .close(Duration::from_secs(2), Duration::from_secs(1))
                 .await;
-            return Err(ConnectError::Incompatible(why));
+            return Err(ConnectError::Incompatible(why, Box::new(hello)));
         }
-        let link = Arc::new(Self {
-            name: target.name.clone(),
+        Ok((
+            Self::assemble(&target.name, hello, mux, client, Some(child)),
+            accepted,
+        ))
+    }
+
+    /// A connection whose `hello` was answered and found compatible.
+    fn assemble(
+        name: &str,
+        hello: Hello,
+        mux: Mux,
+        client: Client,
+        child: Option<Attached>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            name: name.to_string(),
             hello,
             mux,
             client,
-            child: tokio::sync::Mutex::new(Some(child)),
+            child: tokio::sync::Mutex::new(child),
             used: Mutex::new(Instant::now()),
             pending: AtomicUsize::new(0),
             lanes: AtomicUsize::new(0),
             spawned: Mutex::new(HashMap::new()),
             spawned_ready: tokio::sync::Notify::new(),
-        });
-        Ok((link, accepted))
+        })
+    }
+
+    /// Takes a channel the worker opened: a spawned OMP's waits, with its exit acknowledgement, for
+    /// its `spawn` answer, or is dropped if that caller no longer waits; any other is handed back.
+    fn accept(&self, channel: Accepted) -> Option<Accepted> {
+        if channel.header.get("kind").and_then(Value::as_str) != Some("spawn") {
+            return Some(channel);
+        }
+        let mut spawned = self.spawned.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(slot) = channel
+            .header
+            .get("attempt")
+            .and_then(Value::as_str)
+            .and_then(|attempt| spawned.get_mut(attempt))
+            && slot.is_none()
+        {
+            *slot = Some(channel);
+            self.spawned_ready.notify_waiters();
+        }
+        None
     }
 
     /// One worker-protocol call; counts as use.
@@ -446,11 +626,21 @@ impl Link {
         params: Value,
         limit: Duration,
     ) -> Result<Value, String> {
+        self.request(name, params, limit)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    /// [`Link::call`], telling a refusal from a call the worker may have carried out.
+    async fn request(
+        &self,
+        name: &str,
+        params: Value,
+        limit: Duration,
+    ) -> Result<Value, CallError> {
         self.pending.fetch_add(1, Ordering::AcqRel);
-        let out = self.client.call(name, params, limit).await;
-        self.pending.fetch_sub(1, Ordering::AcqRel);
-        self.touch();
-        out
+        let _pending = PendingRequest(self);
+        self.client.call(name, params, limit).await
     }
 
     fn touch(&self) {
@@ -517,44 +707,157 @@ impl Link {
         .map(|_| ())
     }
 
-    /// Starts the worker's OMP with `argv` (the first word `omp`); returns its channel and stream:
-    /// the child's stdout to read, its stdin to write. Ending the stream's input closes the child.
+    /// Starts the worker's OMP with `argv` (the first word `omp`) for the hub's attempt token
+    /// (protocol 2); `session` names the OMP session it is to bind, for the worker's lease check once
+    /// it ended. The worker records the attempt before the process exists and refuses a token it
+    /// already recorded. Ending the stream's input closes the child. A failure says what it proves
+    /// about a process for the token.
     pub(crate) async fn spawn(
         self: &Arc<Self>,
         argv: &[String],
         cwd: &str,
         env: &[(String, String)],
-    ) -> Result<(u32, DuplexStream, LaneHold), String> {
+        attempt: &str,
+        session: Option<&str>,
+    ) -> Result<Spawned, SpawnError> {
+        let _waiting = WaitingSpawn::new(self, attempt)?;
         let env: HashMap<&str, &str> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
         let reply = self
-            .call(
+            .request(
                 method::SPAWN,
-                json!({ "argv": argv, "cwd": cwd, "env": env }),
+                json!({
+                    "argv": argv,
+                    "cwd": cwd,
+                    "env": env,
+                    "attempt": attempt,
+                    "session": session,
+                }),
                 Duration::from_secs(30),
             )
-            .await?;
-        let channel = reply
+            .await
+            .map_err(|e| match e {
+                CallError::Refused(why) => SpawnError::Refused(why),
+                CallError::Unanswered(why) => SpawnError::Unanswered(why),
+            })?;
+        if reply.get("attempt").and_then(Value::as_str) != Some(attempt) {
+            return Err(SpawnError::Unanswered(format!(
+                "the spawn answer does not name attempt {attempt}"
+            )));
+        }
+        if let Some(why) = reply.get("failed") {
+            let state = reply
+                .get("state")
+                .cloned()
+                .and_then(|s| serde_json::from_value(s).ok())
+                .unwrap_or_else(|| AttemptState::Unknown {
+                    reason: "the failed spawn answer has no attempt state".into(),
+                });
+            return Err(SpawnError::Ended {
+                detail: why.as_str().unwrap_or_default().to_string(),
+                state,
+            });
+        }
+        let Some(channel) = reply
             .get("channel")
             .and_then(Value::as_u64)
             .and_then(|c| u32::try_from(c).ok())
-            .ok_or("spawn answer without a channel")?;
+        else {
+            return Err(SpawnError::Unanswered(
+                "spawn answer without a channel".into(),
+            ));
+        };
         // The open frame came first on the stream; its hand-over may still be on its way.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
             let ready = self.spawned_ready.notified();
-            if let Some(stream) = self
+            if let Some(opened) = self
                 .spawned
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .remove(&channel)
+                .get_mut(attempt)
+                .and_then(Option::take)
             {
+                if opened.channel != channel {
+                    return Err(SpawnError::Unanswered(
+                        "the spawn answer names a different channel".into(),
+                    ));
+                }
                 self.lanes.fetch_add(1, Ordering::AcqRel);
-                return Ok((channel, stream, LaneHold(Arc::clone(self))));
+                return Ok(Spawned {
+                    channel,
+                    stream: opened.stream,
+                    hold: LaneHold(Arc::clone(self)),
+                    exit: ExitWait {
+                        attempt: attempt.to_string(),
+                        rx: opened.exit,
+                        got: None,
+                    },
+                });
             }
             if tokio::time::timeout_at(deadline, ready).await.is_err() {
-                return Err("the spawned OMP's channel did not arrive".into());
+                // The process runs with nobody to talk to it: end it; its token answers for it.
+                let killed = self.signal(channel, "KILL").await;
+                return Err(SpawnError::Unanswered(format!(
+                    "the spawned OMP's channel did not arrive (KILL: {killed:?})"
+                )));
             }
         }
+    }
+
+    /// What the worker knows of each attempt token, answered within its 10 s bound: running (the
+    /// recorded process still lives; it is never killed or adopted), reaped with its exit, or
+    /// unknown. A token the answer leaves out is unknown.
+    pub(crate) async fn attempts(
+        &self,
+        tokens: &[&str],
+    ) -> Result<HashMap<String, AttemptState>, String> {
+        if tokens.len() > QUERY_MAX {
+            return Err(format!("at most {QUERY_MAX} attempt tokens per question"));
+        }
+        let reply = self
+            .call(
+                method::ATTEMPTS,
+                json!({ "attempts": tokens }),
+                Duration::from_secs(15),
+            )
+            .await?;
+        let answered = reply
+            .get("attempts")
+            .and_then(Value::as_object)
+            .ok_or("attempts answer without attempts")?;
+        Ok(tokens
+            .iter()
+            .map(|token| {
+                let state = match answered.get(*token) {
+                    Some(value) => serde_json::from_value(value.clone()).unwrap_or_else(|e| {
+                        AttemptState::Unknown {
+                            reason: format!("a malformed attempt state: {e}"),
+                        }
+                    }),
+                    None => AttemptState::Unknown {
+                        reason: "the worker did not answer for it".into(),
+                    },
+                };
+                ((*token).to_string(), state)
+            })
+            .collect())
+    }
+
+    /// Acknowledges tokens no durable hub state references. The worker retains unknown/live
+    /// writers; callers keep their journals on an error so a later reconciliation can retry.
+    pub(crate) async fn forget_attempts(&self, tokens: &[&str]) -> Result<(), String> {
+        if tokens.len() > QUERY_MAX {
+            return Err(format!(
+                "at most {QUERY_MAX} attempt tokens per acknowledgement"
+            ));
+        }
+        self.call(
+            method::FORGET_ATTEMPTS,
+            json!({ "attempts": tokens }),
+            Duration::from_secs(15),
+        )
+        .await
+        .map(|_| ())
     }
 
     /// TERM or KILL to a spawned child.
@@ -568,12 +871,12 @@ impl Link {
         .map(|_| ())
     }
 
-    /// A delivery marker in a session file on the worker.
+    /// A delivery marker in a session file on the worker: its whole-file budget plus the round trip.
     pub(crate) async fn find(&self, path: &str, marker: &str) -> Result<Value, String> {
         self.call(
             method::FIND,
             json!({ "path": path, "marker": marker }),
-            Duration::from_secs(10),
+            crate::omp::transcript::MARKER_BUDGET + Duration::from_secs(10),
         )
         .await
     }
@@ -645,6 +948,9 @@ pub(crate) struct View {
     pub(crate) reason: Option<String>,
     #[serde(default)]
     pub(crate) version: Option<String>,
+    /// The worker protocol its last `hello` spoke.
+    #[serde(default)]
+    pub(crate) protocol: Option<u32>,
     #[serde(default)]
     pub(crate) os: Option<String>,
     #[serde(default)]
@@ -660,6 +966,65 @@ pub(crate) struct View {
     pub(crate) tailscale: bool,
 }
 
+/// A worker PC's Cataly against this hub's, as far as the hub knows it: the last `hello` it got,
+/// also one it refused. Nothing is asked of the worker for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Standing {
+    /// As new as the hub, or newer.
+    Current,
+    /// Older; `held` when it speaks an older worker protocol, whose lanes are held.
+    Behind { held: bool },
+    /// Unreachable, or never reached: its version is not known.
+    Unknown,
+}
+
+impl View {
+    /// This worker against the hub running `hub` (its version).
+    pub(crate) fn standing(&self, hub: &str) -> Standing {
+        if matches!(self.state, State::Offline | State::Refused) {
+            return Standing::Unknown;
+        }
+        let Some(version) = &self.version else {
+            return Standing::Unknown;
+        };
+        let held = self.protocol.is_some_and(|p| p < PROTOCOL);
+        let parse = crate::sys::release::Version::parse;
+        let older = parse(version).zip(parse(hub)).is_some_and(|(w, h)| w < h);
+        if held || older {
+            Standing::Behind { held }
+        } else {
+            Standing::Current
+        }
+    }
+
+    /// What the owner is told about this worker PC against the hub running `hub`, in his
+    /// language; `None` when it is current.
+    pub(crate) fn standing_note(
+        &self,
+        hub: &str,
+        language: Language,
+    ) -> Option<(Standing, String)> {
+        let standing = self.standing(hub);
+        let (name, version) = (&self.display, self.version.as_deref().unwrap_or_default());
+        let note = match (standing, language) {
+            (Standing::Current, _) => return None,
+            (Standing::Behind { .. }, Language::Korean) => format!(
+                "다른 PC {name}는 아직 {version}이에요. 그 PC에서 `cataly update`를 실행하세요."
+            ),
+            (Standing::Behind { .. }, Language::English) => format!(
+                "The other PC {name} is still on {version}. Run `cataly update` on that PC."
+            ),
+            (Standing::Unknown, Language::Korean) => {
+                format!("다른 PC {name}에 연결되지 않아 버전을 알 수 없어요.")
+            }
+            (Standing::Unknown, Language::English) => {
+                format!("The other PC {name} is not connected, so its version is unknown.")
+            }
+        };
+        Some((standing, note))
+    }
+}
+
 /// What a bridge channel a worker opens is handed to: the hub's bridge.
 pub(crate) type ChannelHook = Arc<dyn Fn(String, Accepted) + Send + Sync>;
 
@@ -672,6 +1037,25 @@ pub(crate) async fn connect(name: &str) -> Result<Arc<Link>, String> {
         .get()
         .ok_or("no worker table: workers run only under the hub")?;
     workers.connect(name).await
+}
+
+/// What worker `name` knows of attempt `token`, connecting when needed: running, reaped with its
+/// exit, or unknown. A connection or answer that fails is unknown: never taken for an exit.
+pub(crate) async fn reconcile(name: &str, token: &str) -> AttemptState {
+    let answered = match connect(name).await {
+        Ok(link) => link.attempts(&[token]).await,
+        Err(e) => Err(e),
+    };
+    match answered {
+        Ok(mut states) => states
+            .remove(token)
+            .unwrap_or_else(|| AttemptState::Unknown {
+                reason: "the worker did not answer for it".into(),
+            }),
+        Err(e) => AttemptState::Unknown {
+            reason: format!("{name}: {e}"),
+        },
+    }
 }
 
 /// The hub's worker table.
@@ -930,17 +1314,19 @@ impl Workers {
                 Ok(link)
             }
             Err(e) => {
-                let state = match &e {
-                    ConnectError::Incompatible(_) => State::Incompatible,
-                    e if e.refused() => State::Refused,
-                    _ => State::Offline,
+                let (state, hello) = match &e {
+                    ConnectError::Incompatible(_, hello) => {
+                        (State::Incompatible, Some(Hello::clone(hello)))
+                    }
+                    e if e.refused() => (State::Refused, None),
+                    _ => (State::Offline, None),
                 };
                 let text = e.to_string();
                 log::warn(
                     "worker connection failed",
                     &[("worker", &name), ("reason", &text)],
                 );
-                self.set(name, state, Some(text.clone()), None).await;
+                self.set(name, state, Some(text.clone()), hello).await;
                 Err(format!("{name}: {text}"))
             }
         }
@@ -952,18 +1338,10 @@ impl Workers {
         loop {
             tokio::select! {
                 got = accepted.recv() => match got {
-                    Some(channel) => match channel.header.get("kind").and_then(Value::as_str) {
-                        Some("spawn") => {
-                            link.spawned
-                                .lock()
-                                .unwrap_or_else(PoisonError::into_inner)
-                                .insert(channel.channel, channel.stream);
-                            link.spawned_ready.notify_waiters();
-                        }
-                        _ => match self.hook.get() {
-                            Some(hook) => hook(link.name.clone(), channel),
-                            None => drop(channel),
-                        },
+                    Some(channel) => match (link.accept(channel), self.hook.get()) {
+                        (Some(other), Some(hook)) => hook(link.name.clone(), other),
+                        (Some(other), None) => drop(other),
+                        (None, _) => {}
                     },
                     None => break,
                 },
@@ -1032,6 +1410,7 @@ impl Workers {
                     },
                     reason: if link.is_some() { None } else { record.reason },
                     version: hello.as_ref().map(|h| h.version.clone()),
+                    protocol: hello.as_ref().map(|h| h.protocol),
                     os: hello.as_ref().map(|h| h.os.clone()),
                     arch: hello.as_ref().map(|h| h.arch.clone()),
                     omp: hello.as_ref().and_then(|h| h.omp.version.clone()),
@@ -1146,8 +1525,8 @@ impl Workers {
     }
 
     /// `worker remove`: refused while lanes live; asks the worker to forget this hub's line when it
-    /// answers; drops the key, the pin and the config section. Returns what the owner still has to
-    /// do on the worker, if anything.
+    /// answers; drops the key and config section, and the pin if no other worker uses it. Returns
+    /// what the owner still has to do on the worker, if anything.
     pub(crate) async fn remove(
         self: &Arc<Self>,
         name: &str,
@@ -1174,7 +1553,7 @@ impl Workers {
         };
         self.disconnect(name).await;
         let dest = Destination::parse(&format!("{}:{}", settings.destination, settings.port))?;
-        remove_files(&self.config_dir, name, &dest)?;
+        remove_files(&self.config_dir, name, &dest, &config)?;
         crate::config::file::edit(config_file, "", |text| {
             Ok(crate::config::file::remove_section(
                 text,
@@ -1200,11 +1579,12 @@ impl Workers {
     }
 }
 
-/// Drops a worker's key pair and its host-key pin.
+/// Drops a worker's key pair and its host-key pin unless another configured worker uses the pin.
 pub(crate) fn remove_files(
     config_dir: &Path,
     name: &str,
     dest: &Destination,
+    config: &Config,
 ) -> Result<(), String> {
     let key = enrol::key_path(config_dir, name);
     for path in [key.clone(), PathBuf::from(format!("{}.pub", key.display()))] {
@@ -1213,6 +1593,15 @@ pub(crate) fn remove_files(
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(format!("{}: {e}", path.display())),
         }
+    }
+    // Pins identify hosts and ports, not remote users.
+    if config.workers.iter().any(|(other_name, other)| {
+        other_name != name
+            && other.port == dest.port
+            && Destination::parse(&other.destination)
+                .is_ok_and(|other| other.host.eq_ignore_ascii_case(&dest.host))
+    }) {
+        return Ok(());
     }
     let pins = enrol::known_hosts(config_dir);
     if let Ok(text) = std::fs::read_to_string(&pins) {
@@ -1251,7 +1640,9 @@ impl Check {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    use std::task::{Context, Waker};
+
     use super::*;
 
     #[test]
@@ -1282,6 +1673,101 @@ mod tests {
         }
         assert!(line.ends_with("-- dev@100.101.102.103 cataly-worker-v1"));
         assert!(!line.contains("ProxyJump") && !line.contains("ControlMaster"));
+    }
+
+    #[test]
+    fn removing_workers_keeps_a_shared_host_pin_until_the_last_user() {
+        for port in [22, 2222] {
+            let dir = crate::sys::fs::tests::scratch("worker-shared-pin");
+            let mut config = crate::config::parse(&format!(
+                "[workers.alice]\ndestination = \"alice@box\"\nport = {port}\n\
+                 [workers.bob]\ndestination = \"bob@box\"\nport = {port}\n\
+                 [workers.other-port]\ndestination = \"alice@box\"\nport = 2200\n\
+                 [workers.other-host]\ndestination = \"alice@elsewhere\"\nport = {port}\n"
+            ))
+            .unwrap();
+            let dest = Destination::parse(&format!("alice@box:{port}")).unwrap();
+            let pins = enrol::known_hosts(&dir);
+            let unrelated = format!(
+                "[box]:2200 ssh-ed25519 OTHERPORT\n{} ssh-ed25519 OTHERHOST\n",
+                Destination::parse(&format!("alice@elsewhere:{port}"))
+                    .unwrap()
+                    .pin_name()
+            );
+            let all_pins = enrol::set_pin(&unrelated, &dest.pin_name(), "SHARED");
+            crate::sys::fs::write_atomic(&pins, all_pins.as_bytes()).unwrap();
+            crate::sys::fs::ensure_private_dir(&dir.join("secrets")).unwrap();
+            for name in config.workers.keys() {
+                let key = enrol::key_path(&dir, name);
+                std::fs::write(&key, "private").unwrap();
+                std::fs::write(key.with_extension("pub"), "public").unwrap();
+            }
+
+            remove_files(&dir, "alice", &dest, &config).unwrap();
+            let key = enrol::key_path(&dir, "alice");
+            assert!(!key.exists() && !key.with_extension("pub").exists());
+            assert_eq!(std::fs::read_to_string(&pins).unwrap(), all_pins);
+            config.workers.remove("alice");
+            for name in config.workers.keys() {
+                let key = enrol::key_path(&dir, name);
+                assert!(key.exists() && key.with_extension("pub").exists());
+            }
+
+            let dest = Destination::parse(&format!("bob@box:{port}")).unwrap();
+            remove_files(&dir, "bob", &dest, &config).unwrap();
+            let key = enrol::key_path(&dir, "bob");
+            assert!(!key.exists() && !key.with_extension("pub").exists());
+            assert_eq!(std::fs::read_to_string(&pins).unwrap(), unrelated);
+        }
+    }
+
+    #[test]
+    fn removing_workers_keeps_a_shared_host_pin_with_mixed_case_hosts() {
+        for port in [22, 2222] {
+            let config = crate::config::parse(&format!(
+                "[workers.alice]\ndestination = \"alice@BoX\"\nport = {port}\n\
+                 [workers.bob]\ndestination = \"bob@bOx\"\nport = {port}\n"
+            ))
+            .unwrap();
+            for (name, destination) in [("alice", "alice@BoX"), ("bob", "bob@bOx")] {
+                let dir = crate::sys::fs::tests::scratch("worker-shared-pin-case");
+                let dest = Destination::parse(&format!("{destination}:{port}")).unwrap();
+                let pins = enrol::known_hosts(&dir);
+                let all_pins = enrol::set_pin("", &dest.pin_name(), "SHARED");
+                crate::sys::fs::write_atomic(&pins, all_pins.as_bytes()).unwrap();
+
+                remove_files(&dir, name, &dest, &config).unwrap();
+                assert_eq!(std::fs::read_to_string(&pins).unwrap(), all_pins);
+            }
+        }
+    }
+
+    #[test]
+    fn removing_workers_drops_all_shared_host_pin_case_variants() {
+        for port in [22, 2222] {
+            let dir = crate::sys::fs::tests::scratch("worker-shared-pin-variants");
+            let mut config = crate::config::parse(&format!(
+                "[workers.alice]\ndestination = \"alice@BoX\"\nport = {port}\n\
+                 [workers.bob]\ndestination = \"bob@bOx\"\nport = {port}\n"
+            ))
+            .unwrap();
+            let alice = Destination::parse(&format!("alice@BoX:{port}")).unwrap();
+            let bob = Destination::parse(&format!("bob@bOx:{port}")).unwrap();
+            let pins = enrol::known_hosts(&dir);
+            // Older enrolments can leave one pin for each host-name spelling.
+            let all_pins = format!(
+                "{} ssh-ed25519 SHARED\n{} ssh-ed25519 SHARED\n",
+                alice.pin_name(),
+                bob.pin_name()
+            );
+            crate::sys::fs::write_atomic(&pins, all_pins.as_bytes()).unwrap();
+
+            remove_files(&dir, "alice", &alice, &config).unwrap();
+            assert_eq!(std::fs::read_to_string(&pins).unwrap(), all_pins);
+            config.workers.remove("alice");
+            remove_files(&dir, "bob", &bob, &config).unwrap();
+            assert_eq!(std::fs::read_to_string(&pins).unwrap(), "");
+        }
     }
 
     #[test]
@@ -1350,6 +1836,63 @@ mod tests {
         assert!(finished_of(&json!({"exit": {"code": 0}})).is_err());
     }
 
+    /// A worker PC is named when it speaks an older protocol or runs an older version than the
+    /// hub; a current or newer one is not; an unreachable or never-reached one is unknown, not
+    /// outdated, even with an old `hello` on record.
+    #[test]
+    fn older_worker_pcs_are_named_and_unreachable_ones_unknown() {
+        let view = |state: State, version: Option<&str>, protocol: Option<u32>| View {
+            name: "box".into(),
+            display: "box".into(),
+            destination: "dev@box".into(),
+            port: 22,
+            state,
+            reason: None,
+            version: version.map(str::to_string),
+            protocol,
+            os: None,
+            arch: None,
+            omp: None,
+            lanes: 0,
+            lanes_max: 1,
+            seen_ms: None,
+            repos: Vec::new(),
+            tailscale: false,
+        };
+        let ko = Language::Korean;
+        let old = view(State::Incompatible, Some("0.2.6"), Some(1));
+        assert_eq!(old.standing("0.2.8"), Standing::Behind { held: true });
+        assert_eq!(
+            old.standing_note("0.2.8", ko).unwrap().1,
+            "다른 PC box는 아직 0.2.6이에요. 그 PC에서 `cataly update`를 실행하세요."
+        );
+        assert_eq!(
+            old.standing_note("0.2.8", Language::English).unwrap().1,
+            "The other PC box is still on 0.2.6. Run `cataly update` on that PC."
+        );
+        let behind = view(State::Idle, Some("0.2.7"), Some(PROTOCOL));
+        assert_eq!(behind.standing("0.2.8"), Standing::Behind { held: false });
+        for current in [
+            view(State::Online, Some("0.2.8"), Some(PROTOCOL)),
+            view(State::Online, Some("0.2.9"), Some(PROTOCOL)),
+        ] {
+            assert_eq!(current.standing_note("0.2.8", ko), None);
+        }
+        for unknown in [
+            view(State::Offline, Some("0.2.6"), Some(1)),
+            view(State::Refused, None, None),
+            view(State::Idle, None, None),
+        ] {
+            assert_eq!(
+                unknown.standing_note("0.2.8", ko).unwrap(),
+                (
+                    Standing::Unknown,
+                    "다른 PC box에 연결되지 않아 버전을 알 수 없어요.".to_string()
+                )
+            );
+        }
+    }
+
     #[test]
     fn compatibility_needs_both_protocols() {
         let hello = Hello {
@@ -1358,8 +1901,19 @@ mod tests {
             ..Hello::default()
         };
         assert_eq!(hello.incompatible("box"), None);
+        // A worker on protocol 1 has no attempt tokens or exit acknowledgements: refused, never
+        // misread.
+        let older = Hello {
+            protocol: 1,
+            ..hello.clone()
+        };
+        assert_eq!(
+            older.incompatible("box").unwrap(),
+            "incompatible: the cataly on box speaks worker protocol 1 where this hub speaks 2; run \
+             cataly update on box"
+        );
         let newer = Hello {
-            protocol: 2,
+            protocol: 3,
             ..hello.clone()
         };
         assert!(
@@ -1375,5 +1929,213 @@ mod tests {
                 .unwrap()
                 .contains("bridge protocol 2")
         );
+    }
+
+    /// A connected link whose peer leaves requests unanswered.
+    fn unanswered() -> (Arc<Link>, DuplexStream) {
+        let (hub, worker) = tokio::io::duplex(256 * 1024);
+        let (read, write) = tokio::io::split(hub);
+        let (mux, control, _) = Mux::start(read, write, Timing::STANDARD);
+        (
+            Link::assemble("box", Hello::default(), mux, Client::start(control), None),
+            worker,
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_requests_release_the_link() {
+        let (link, _worker) = unanswered();
+        let mut cx = Context::from_waker(Waker::noop());
+        {
+            let request = link.request(method::STATUS, json!({}), Duration::from_secs(30));
+            tokio::pin!(request);
+            assert!(request.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(link.pending.load(Ordering::Acquire), 1);
+            assert!(!link.idle_for(Duration::ZERO));
+        }
+        assert_eq!(link.pending.load(Ordering::Acquire), 0);
+        assert!(link.idle_for(Duration::ZERO));
+        link.mux.close();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_spawns_close_unclaimed_channels() {
+        use tokio::io::AsyncReadExt as _;
+
+        // Cancel before the reply, with the channel already accepted or still to arrive, and
+        // after the reply while waiting for its channel. None may keep the child's input open.
+        for (channel_first, reply_first) in [(false, false), (true, false), (false, true)] {
+            let (link, _worker) = unanswered();
+            let mut cx = Context::from_waker(Waker::noop());
+            let argv = ["omp".to_string()];
+            let (stream, mut input) = tokio::io::duplex(64);
+            let (_exit, exit) = oneshot::channel();
+            let mut channel = Some(Accepted {
+                channel: 1,
+                header: json!({"kind": "spawn", "attempt": "cancelled"}),
+                stream,
+                exit,
+            });
+            {
+                let spawning = link.spawn(&argv, "/", &[], "cancelled", None);
+                tokio::pin!(spawning);
+                assert!(spawning.as_mut().poll(&mut cx).is_pending());
+                assert_eq!(link.pending.load(Ordering::Acquire), 1);
+                if channel_first {
+                    assert!(link.accept(channel.take().unwrap()).is_none());
+                }
+                if reply_first {
+                    // Deliver the fake worker's reply before polling the channel wait.
+                    link.client
+                        .pending
+                        .lock()
+                        .unwrap()
+                        .remove(&1)
+                        .unwrap()
+                        .send(Response::ok(
+                            1,
+                            json!({"channel": 1, "attempt": "cancelled"}),
+                        ))
+                        .unwrap();
+                    assert!(spawning.as_mut().poll(&mut cx).is_pending());
+                    assert_eq!(link.pending.load(Ordering::Acquire), 0);
+                }
+            }
+            if let Some(channel) = channel {
+                assert!(link.accept(channel).is_none());
+            }
+            assert!(link.spawned.lock().unwrap().is_empty());
+            let mut byte = [0];
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(1), input.read(&mut byte))
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                0,
+                "channel_first={channel_first}, reply_first={reply_first}"
+            );
+            assert_eq!(link.pending.load(Ordering::Acquire), 0);
+            assert!(link.idle_for(Duration::ZERO));
+            link.mux.close();
+        }
+    }
+
+    /// The real `serve` in this process over an in-memory stream, with `/bin/sh` as its OMP, and
+    /// the hub's link to it.
+    pub(crate) fn served(root: &Path) -> (Arc<Link>, tokio::task::JoinHandle<u8>) {
+        let worker = Arc::new(super::super::serve::Worker {
+            hub: "123456".into(),
+            root: root.to_path_buf(),
+            socket: root.join("w.sock"),
+            omp: "/bin/sh".into(),
+            path: None,
+            attempts: super::super::attempt::Attempts::new(root),
+            children: Mutex::new(HashMap::new()),
+        });
+        crate::sys::fs::ensure_private_dir(worker.attempts.dir()).unwrap();
+        crate::sys::fs::ensure_private_dir(&root.join("logs")).unwrap();
+        let (hub_end, worker_end) = tokio::io::duplex(256 * 1024);
+        let (wr, ww) = tokio::io::split(worker_end);
+        let serving = tokio::spawn(super::super::serve::serve(
+            worker,
+            wr,
+            ww,
+            Timing::STANDARD,
+            std::future::pending(),
+        ));
+        let (hr, hw) = tokio::io::split(hub_end);
+        let (mux, control, mut accepted) = Mux::start(hr, hw, Timing::STANDARD);
+        let hello = Hello {
+            protocol: super::super::PROTOCOL,
+            bridge: crate::hub::bridge::PROTOCOL,
+            ..Hello::default()
+        };
+        let link = Link::assemble("box", hello, mux, Client::start(control), None);
+        let router = Arc::clone(&link);
+        tokio::spawn(async move {
+            while let Some(channel) = accepted.recv().await {
+                drop(router.accept(channel));
+            }
+        });
+        (link, serving)
+    }
+
+    /// Each attempt is acknowledged once its OMP is reaped, with its exit code or signal; a drop
+    /// before the acknowledgement is unknown until the reconnected worker answers for the token.
+    #[tokio::test]
+    async fn attempts_are_acknowledged_once_reaped_and_reconciled_after_a_drop() {
+        use crate::host::lead::Lease;
+        use crate::worker::attempt::Reaped;
+        use tokio::io::AsyncReadExt as _;
+        let root = crate::sys::fs::tests::scratch("worker-ack");
+        let cwd = root.display().to_string();
+        let sh = |script: &str| vec!["omp".to_string(), "-c".into(), script.into()];
+        let reaped = |exit| AttemptState::Reaped {
+            exit,
+            lease: Lease::Unknown,
+        };
+        let (link, serving) = served(&root);
+
+        let mut normal = link
+            .spawn(
+                &sh("echo ready; exec cat >/dev/null"),
+                &cwd,
+                &[],
+                "a1",
+                None,
+            )
+            .await
+            .unwrap();
+        let mut first = [0u8; 6];
+        normal.stream.read_exact(&mut first).await.unwrap();
+        assert_eq!(&first, b"ready\n");
+        normal.stream.shutdown().await.unwrap();
+        assert_eq!(normal.exit.attempt(), "a1");
+        assert_eq!(normal.exit.wait().await, reaped(Reaped::Code(0)));
+        assert_eq!(normal.exit.wait().await, reaped(Reaped::Code(0)));
+        let reused = link.spawn(&sh("true"), &cwd, &[], "a1", None).await;
+        assert!(
+            matches!(&reused, Err(SpawnError::Refused(e)) if e.contains("already recorded")),
+            "{:?}",
+            reused.err()
+        );
+        let tokenless = link.spawn(&sh("true"), &cwd, &[], "", None).await;
+        assert!(matches!(tokenless, Err(SpawnError::Refused(_))));
+
+        let mut killed = link
+            .spawn(&sh("exec sleep 30"), &cwd, &[], "a2", None)
+            .await
+            .unwrap();
+        link.signal(killed.channel, "KILL").await.unwrap();
+        assert_eq!(killed.exit.wait().await, reaped(Reaped::Signal(9)));
+
+        // `cat` keeps its output open: the worker ends a child whose output ended, so a child that
+        // closed it (`>/dev/null`) would be reaped and acknowledged before the drop.
+        let mut dropped = link
+            .spawn(&sh("exec cat"), &cwd, &[], "a3", None)
+            .await
+            .unwrap();
+        let live = link.attempts(&["a3"]).await.unwrap();
+        assert!(
+            matches!(live["a3"], AttemptState::Running { .. }),
+            "{live:?}"
+        );
+        link.mux.close();
+        assert!(matches!(
+            dropped.exit.wait().await,
+            AttemptState::Unknown { reason } if reason.contains("ended before")
+        ));
+        // The worker closed the child by the HOST-20 rule and recorded how it ended.
+        assert_eq!(serving.await.unwrap(), crate::cli::exit::OK);
+        let (again, _serving) = served(&root);
+        let states = again.attempts(&["a1", "a2", "a3", "never"]).await.unwrap();
+        assert_eq!(states["a1"], reaped(Reaped::Code(0)));
+        assert_eq!(states["a2"], reaped(Reaped::Signal(9)));
+        assert_eq!(states["a3"], reaped(Reaped::Code(0)));
+        assert!(matches!(
+            &states["never"],
+            AttemptState::Unknown { reason } if reason.contains("no record")
+        ));
+        again.mux.close();
     }
 }

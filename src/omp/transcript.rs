@@ -1,9 +1,11 @@
 //! OMP session-file reader (DESIGN 3.3, 7.1; PATCH-01 rules 8-10, HOST req. 9-10): whether a saved
-//! session file may be resumed exactly and which model OMP will restore from it, and the bounded search
-//! for a delivery marker in a user entry. Session files belong to OMP; the hub only reads them, with
-//! no symlink followed, no FIFO opened, a 64 KiB header (1 MiB for a reopen check), the last 8 MiB and
-//! 2 s for a search, and nothing over 64 MiB. Every read here blocks; callers use the async wrappers,
-//! which run on the blocking pool.
+//! session file may be resumed exactly and which model OMP will restore from it, and the search for
+//! a delivery marker in a user entry. Session files belong to OMP; the hub only reads them, with
+//! no symlink followed, no FIFO opened, a 64 KiB header (1 MiB for a reopen check), and 2 s for a
+//! reply read from retained request/search offsets or the last 8 MiB. Missing tags resume beyond
+//! searched prefixes; a spent head-search budget leaves complete tail results usable. Marker searches
+//! read the whole file within 10 s. Nothing over 64 MiB is read. Every read here blocks; callers use
+//! the async wrappers, which run on the blocking pool.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -11,6 +13,7 @@ use std::fs::{self, File};
 use std::io::{BufRead as _, BufReader, Read as _, Seek as _, SeekFrom};
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -21,10 +24,12 @@ const HEADER_BYTES: u64 = 64 * 1024;
 const REOPEN_HEADER_BYTES: u64 = 1024 * 1024;
 /// Largest session file read at all.
 const FILE_LIMIT: u64 = 64 * 1024 * 1024;
-/// A delivery search reads at most this much from the end of the file.
+/// The initial reply-search window and the longest entry a reply or marker search parses.
 const SEARCH_TAIL: u64 = 8 * 1024 * 1024;
-/// And takes at most this long.
+/// The total reply-read budget, including a search outside the tail.
 const SEARCH_BUDGET: Duration = Duration::from_secs(2);
+/// A marker search reads the whole file within this time, or proves nothing.
+pub(crate) const MARKER_BUDGET: Duration = Duration::from_secs(10);
 
 /// A session file could not be read safely.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,6 +39,23 @@ pub(crate) enum TranscriptError {
     TooLarge,
     /// Not valid JSON lines.
     Malformed,
+    Verification(VerificationCheck),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VerificationCheck {
+    Path,
+    FileNameIdentity,
+    CanonicalLocation,
+    DirectorySafety,
+    FileSafety,
+    Header,
+    WorkingDirectory,
+    HeaderIdentity,
+    SiblingSafety,
+    Continuation,
+    Departed,
+    RemoteUnverified,
 }
 
 impl fmt::Display for TranscriptError {
@@ -42,6 +64,7 @@ impl fmt::Display for TranscriptError {
             Self::Io(e) => write!(f, "session file: {e}"),
             Self::TooLarge => f.write_str("session file exceeds 64 MiB"),
             Self::Malformed => f.write_str("session file is not valid JSON lines"),
+            Self::Verification(check) => write!(f, "exact resume check failed: {check:?}"),
         }
     }
 }
@@ -239,6 +262,77 @@ fn real(path: &Path) -> Result<PathBuf> {
     Ok(fs::canonicalize(path)?)
 }
 
+/// A canonical alias or OMP moveTo's header trace identifies the same transcript, not a copy.
+/// The old file may be gone; its existing parent still resolves directory aliases.
+pub(crate) fn moved_from(path: &Path, session: &str, previous: &Path) -> Result<bool> {
+    let canonical = crate::sys::fs::canonical_file(previous).ok();
+    let previous = canonical.as_deref().unwrap_or(previous);
+    if path == previous {
+        return Ok(true);
+    }
+    let mut file = read_only(path)?;
+    let info = file.metadata()?;
+    if !info.is_file()
+        || info.uid() != rustix::process::getuid().as_raw()
+        || info.nlink() != 1
+        || info.mode() & 0o002 != 0
+    {
+        return Err(TranscriptError::Verification(VerificationCheck::FileSafety));
+    }
+    if info.len() > FILE_LIMIT {
+        return Err(TranscriptError::TooLarge);
+    }
+    let Some(head) = header(&mut file, REOPEN_HEADER_BYTES)? else {
+        return Ok(false);
+    };
+    if head.get("id").and_then(Value::as_str) != Some(session) {
+        return Ok(false);
+    }
+    Ok(head
+        .get("previousSessionFiles")
+        .and_then(Value::as_array)
+        .is_some_and(|files| {
+            files
+                .iter()
+                .filter_map(Value::as_str)
+                .map(Path::new)
+                .any(|old| {
+                    old == previous
+                        || (old.is_absolute()
+                            && crate::sys::fs::canonical_file(old).is_ok_and(|old| old == previous))
+                })
+        }))
+}
+
+/// Checks a relocation on the file's machine and returns its canonical destination, if proven.
+pub(crate) async fn verify_move(
+    path: PathBuf,
+    session: String,
+    previous: PathBuf,
+) -> Result<Option<PathBuf>> {
+    if let Some((worker, file)) = crate::worker::split_remote(&path) {
+        let previous = crate::worker::split_remote(&previous)
+            .map_or(previous.as_path(), |(_, file)| Path::new(file));
+        let link = crate::worker::link::connect(worker)
+            .await
+            .map_err(TranscriptError::Io)?;
+        let answer = link
+            .verify(serde_json::json!({"path":file, "session":session, "previous":previous}))
+            .await
+            .map_err(TranscriptError::Io)?;
+        return Ok(answer
+            .get("file")
+            .and_then(Value::as_str)
+            .map(PathBuf::from));
+    }
+    tokio::task::spawn_blocking(move || {
+        let path = real(&path)?;
+        Ok(moved_from(&path, &session, &previous)?.then_some(path))
+    })
+    .await
+    .map_err(|e| TranscriptError::Io(format!("move verification task: {e}")))?
+}
+
 /// `file` lies below `root` (not equal to it) without `..` or root components.
 fn strictly_inside(root: &Path, file: &Path) -> bool {
     file.strip_prefix(root).is_ok_and(|rel| {
@@ -256,20 +350,32 @@ pub(crate) fn exact(
     session: &str,
     folder: &Folder,
 ) -> Result<Option<Transcript>> {
+    match exact_checked(path, root, session, folder) {
+        Ok(transcript) => Ok(Some(transcript)),
+        Err(TranscriptError::Verification(_)) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn exact_checked(path: &Path, root: &Path, session: &str, folder: &Folder) -> Result<Transcript> {
     let name = path
         .file_name()
         .and_then(std::ffi::OsStr::to_str)
         .unwrap_or_default();
-    if !path.is_absolute()
-        || path.to_string_lossy().chars().any(char::is_control)
-        || session_file_id(name) != Some(session)
-    {
-        return Ok(None);
+    if !path.is_absolute() || path.to_string_lossy().chars().any(char::is_control) {
+        return Err(TranscriptError::Verification(VerificationCheck::Path));
+    }
+    if session_file_id(name) != Some(session) {
+        return Err(TranscriptError::Verification(
+            VerificationCheck::FileNameIdentity,
+        ));
     }
     let file = real(path)?;
     let root = real(root)?;
     if file != path || !strictly_inside(&root, &file) {
-        return Ok(None);
+        return Err(TranscriptError::Verification(
+            VerificationCheck::CanonicalLocation,
+        ));
     }
     let uid = rustix::process::getuid().as_raw();
     let parent = root.parent().map(fs::metadata).transpose()?;
@@ -284,7 +390,9 @@ pub(crate) fn exact(
     while let Some(at) = dir {
         let info = fs::metadata(&at)?;
         if !info.is_dir() || info.uid() != uid || info.mode() & write_mask != 0 {
-            return Ok(None);
+            return Err(TranscriptError::Verification(
+                VerificationCheck::DirectorySafety,
+            ));
         }
         if at == root {
             break;
@@ -294,17 +402,19 @@ pub(crate) fn exact(
     let mut handle = read_only(&file)?;
     let info = handle.metadata()?;
     if !info.is_file() || info.uid() != uid || info.nlink() != 1 || info.mode() & write_mask != 0 {
-        return Ok(None);
+        return Err(TranscriptError::Verification(VerificationCheck::FileSafety));
     }
     if info.len() > FILE_LIMIT {
         return Err(TranscriptError::TooLarge);
     }
     let Some(head) = header(&mut handle, REOPEN_HEADER_BYTES)? else {
-        return Ok(None);
+        return Err(TranscriptError::Verification(VerificationCheck::Header));
     };
     let header_cwd = head.get("cwd").and_then(Value::as_str).map(Path::new);
     let Some(recorded) = header_cwd.filter(|c| c.is_absolute()) else {
-        return Ok(None);
+        return Err(TranscriptError::Verification(
+            VerificationCheck::WorkingDirectory,
+        ));
     };
     let recorded = real(recorded)?;
     let allowed = match folder {
@@ -314,38 +424,56 @@ pub(crate) fn exact(
                 || fs::metadata(&recorded).is_ok_and(|m| m.is_dir() && m.uid() == uid)
         }
     };
-    if head.get("id").and_then(Value::as_str) != Some(session) || !allowed {
-        return Ok(None);
+    if head.get("id").and_then(Value::as_str) != Some(session) {
+        return Err(TranscriptError::Verification(
+            VerificationCheck::HeaderIdentity,
+        ));
     }
-    // Only generated sibling headers can redirect OMP's resume target.
-    let dir = file.parent().unwrap_or(root.as_path());
+    if !allowed {
+        return Err(TranscriptError::Verification(
+            VerificationCheck::WorkingDirectory,
+        ));
+    }
+    check_siblings(&file, session, write_mask)?;
+    handle.seek(SeekFrom::Start(0))?;
+    read_branch(handle, recorded)
+}
+/// Generated sibling headers can redirect OMP's target; every such sibling must be readable.
+fn check_siblings(file: &Path, session: &str, write_mask: u32) -> Result<()> {
+    let dir = file.parent().ok_or(TranscriptError::Verification(
+        VerificationCheck::CanonicalLocation,
+    ))?;
+    let uid = rustix::process::getuid().as_raw();
     for sibling in fs::read_dir(dir)? {
         let sibling = sibling?;
-        let sibling_name = sibling.file_name();
-        let Some(sibling_name) = sibling_name.to_str() else {
-            continue;
-        };
-        if sibling_name == name || session_file_id(sibling_name).is_none() {
+        let name = sibling.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if Some(std::ffi::OsStr::new(name)) == file.file_name() || session_file_id(name).is_none() {
             continue;
         }
         let mut other = read_only(&sibling.path())?;
         let entry = other.metadata()?;
         if !entry.is_file() || entry.uid() != uid || entry.mode() & write_mask != 0 {
-            return Ok(None);
+            return Err(TranscriptError::Verification(
+                VerificationCheck::SiblingSafety,
+            ));
         }
         match header(&mut other, HEADER_BYTES)? {
             Some(candidate)
                 if candidate.get("continuationOf").and_then(Value::as_str) != Some(session) => {}
-            _ => return Ok(None),
+            _ => {
+                return Err(TranscriptError::Verification(
+                    VerificationCheck::Continuation,
+                ));
+            }
         }
     }
-    handle.seek(SeekFrom::Start(0))?;
-    read_branch(handle, recorded)
+    Ok(())
 }
 
 /// Reads every entry for the saved model; `None` when the transcript departed or holds a non-object
 /// line.
-fn read_branch(handle: File, cwd: PathBuf) -> Result<Option<Transcript>> {
+fn read_branch(handle: File, cwd: PathBuf) -> Result<Transcript> {
     let mut reader = BufReader::new(handle);
     let mut entries: HashMap<String, BranchEntry> = HashMap::new();
     let mut leaf: Option<String> = None;
@@ -366,7 +494,7 @@ fn read_branch(handle: File, cwd: PathBuf) -> Result<Option<Transcript>> {
         trim_newline(&mut line);
         let entry: Value = serde_json::from_slice(&line).map_err(|_| TranscriptError::Malformed)?;
         if !entry.is_object() {
-            return Ok(None);
+            return Err(TranscriptError::Malformed);
         }
         if entry.get("type").and_then(Value::as_str) == Some("custom_message")
             && entry.get("customType").and_then(Value::as_str) == Some("session-transfer")
@@ -374,7 +502,7 @@ fn read_branch(handle: File, cwd: PathBuf) -> Result<Option<Transcript>> {
                 .get("details")
                 .is_some_and(|d| d.get("kind").and_then(Value::as_str) == Some("departed"))
         {
-            return Ok(None);
+            return Err(TranscriptError::Verification(VerificationCheck::Departed));
         }
         let Some(id) = entry.get("id").and_then(Value::as_str).map(str::to_owned) else {
             continue;
@@ -400,10 +528,10 @@ fn read_branch(handle: File, cwd: PathBuf) -> Result<Option<Transcript>> {
         Some(at) if entries.contains_key(at) => Some(at.as_str()),
         Some(_) => last_self_selected.as_deref(),
     };
-    Ok(Some(Transcript {
+    Ok(Transcript {
         model: saved_model(&entries, start),
         cwd,
-    }))
+    })
 }
 
 fn trim_newline(line: &mut Vec<u8>) {
@@ -415,21 +543,24 @@ fn trim_newline(line: &mut Vec<u8>) {
     }
 }
 
-/// What a delivery search found (PATCH-01 rule 10).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What a delivery search proved (PATCH-01 rule 10). Only `Yes` and `Absent` are evidence: anything
+/// the search could not read completely is `Unknown`, never absence.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Found {
     /// A user message entry carries the marker.
     Yes,
-    /// The searched part of the file has no such entry.
-    No,
+    /// Every entry of the whole file was read and parsed, and none carries the marker.
+    Absent,
     /// The file does not exist (yet).
     Missing,
-    /// The search ran out of its 2 s budget.
-    OutOfTime,
+    /// Part of the file could not be checked (a partial or unparsable entry, an entry longer than
+    /// 8 MiB, the time budget): whether it holds the marker is not known.
+    Unknown(String),
 }
 
-/// Looks for `marker` in the text of a user `message` entry within the last 8 MiB of `path`. A marker
-/// quoted by the assistant or a tool does not count.
+/// Looks for `marker` in the text of a user `message` entry anywhere in `path`: the newest 8 MiB
+/// first, where a delivery usually is, then the rest. A marker quoted by the assistant or a tool
+/// does not count. Absence needs every line of the file read and parsed within [`MARKER_BUDGET`].
 pub(crate) fn find_marker(path: &Path, marker: &str) -> Result<Found> {
     let started = Instant::now();
     let mut file = match read_only(path) {
@@ -446,37 +577,93 @@ pub(crate) fn find_marker(path: &Path, marker: &str) -> Result<Found> {
     }
     let start = info.len().saturating_sub(SEARCH_TAIL);
     file.seek(SeekFrom::Start(start))?;
-    let mut reader = BufReader::new(file);
-    let mut line = Vec::new();
-    let mut first = start > 0;
-    loop {
-        if started.elapsed() > SEARCH_BUDGET {
-            return Ok(Found::OutOfTime);
+    let mut tail = BufReader::new(file);
+    // A tail that starts mid-file begins inside a line; the head part reads that line whole.
+    let boundary = if start > 0 {
+        start + u64::try_from(tail.skip_until(b'\n')?).unwrap_or(u64::MAX)
+    } else {
+        0
+    };
+    let mut scan = MarkerScan {
+        marker: marker.as_bytes(),
+        text: marker,
+        started,
+        doubt: None,
+    };
+    if let Some(found) = scan.lines(&mut tail)? {
+        return Ok(found);
+    }
+    if boundary > 0 {
+        let mut file = tail.into_inner();
+        file.seek(SeekFrom::Start(0))?;
+        if let Some(found) = scan.lines(&mut BufReader::new(file.take(boundary)))? {
+            return Ok(found);
         }
-        line.clear();
-        if reader
-            .by_ref()
-            .take(SEARCH_TAIL + 1)
-            .read_until(b'\n', &mut line)?
-            == 0
-        {
-            return Ok(Found::No);
+    }
+    Ok(scan.doubt.map_or(Found::Absent, Found::Unknown))
+}
+
+/// One marker search: the first doubt is kept while the search goes on, since a later entry may
+/// still prove the marker there.
+struct MarkerScan<'a> {
+    marker: &'a [u8],
+    text: &'a str,
+    started: Instant,
+    doubt: Option<String>,
+}
+
+impl MarkerScan<'_> {
+    /// Reads `reader` to its end: `Some` for a found marker or a spent budget.
+    fn lines(&mut self, reader: &mut impl std::io::BufRead) -> Result<Option<Found>> {
+        let limit = usize::try_from(SEARCH_TAIL).unwrap_or(usize::MAX);
+        let mut line = Vec::new();
+        loop {
+            if self.started.elapsed() > MARKER_BUDGET {
+                return Ok(Some(Found::Unknown(format!(
+                    "the search ran out of its {} s budget",
+                    MARKER_BUDGET.as_secs()
+                ))));
+            }
+            line.clear();
+            if reader
+                .by_ref()
+                .take(SEARCH_TAIL + 1)
+                .read_until(b'\n', &mut line)?
+                == 0
+            {
+                return Ok(None);
+            }
+            let complete = line.last() == Some(&b'\n');
+            if !complete && line.len() > limit {
+                reader.skip_until(b'\n')?;
+                self.doubt("an entry is longer than 8 MiB and was not checked");
+                continue;
+            }
+            trim_newline(&mut line);
+            if line.iter().all(u8::is_ascii_whitespace) {
+                continue;
+            }
+            if contains(&line, self.marker) {
+                match serde_json::from_slice::<Value>(&line) {
+                    Ok(entry) if user_text_has(&entry, self.text) => return Ok(Some(Found::Yes)),
+                    Ok(_) => {}
+                    Err(_) if complete => {
+                        self.doubt("an entry carrying the marker is not valid JSON");
+                    }
+                    Err(_) => self.doubt("the file ends inside an entry carrying the marker"),
+                }
+            } else if serde_json::from_slice::<serde::de::IgnoredAny>(&line).is_err() {
+                self.doubt(if complete {
+                    "an entry is not valid JSON"
+                } else {
+                    "the file ends inside an unfinished entry"
+                });
+            }
         }
-        // A tail that starts mid-file begins inside a line; that partial line is skipped.
-        if std::mem::take(&mut first) {
-            continue;
-        }
-        if !contains(&line, marker.as_bytes()) {
-            continue;
-        }
-        trim_newline(&mut line);
-        let Ok(entry) = serde_json::from_slice::<Value>(&line) else {
-            // The last line may still be being written.
-            continue;
-        };
-        if user_text_has(&entry, marker) {
-            return Ok(Found::Yes);
-        }
+    }
+
+    fn doubt(&mut self, why: &str) {
+        self.doubt.get_or_insert_with(|| why.to_string());
     }
 }
 
@@ -519,14 +706,33 @@ pub(crate) enum Reply {
     NotFound,
     /// The turn has not ended yet.
     Pending,
-    /// The final assistant text of the turn the request started.
-    Answer(String),
+    /// `text` is the final assistant text of the turn the request started; `more` the final text
+    /// of each later turn OMP started by itself (a background job's result) before another input,
+    /// in order. `open` while no input followed, so more such turns may come.
+    Answer {
+        text: String,
+        more: Vec<String>,
+        open: bool,
+    },
     /// Another input entered the transcript before an answer: the answer would belong to mixed work.
     Abandoned,
+    /// The request was handed for an answer with the lead's tool (a line of its text is its
+    /// [`tool_request`]): no turn text answers it.
+    Tool,
+}
+
+/// The line a request handed for an answer with the lead's tool carries (`[lead] answers =
+/// "tool"`, DISC-OUT req. 21a), naming it as `<relay>:<room>/<message>` (`id`: `<room>/<message>`).
+pub(crate) fn tool_request(relay: &str, id: &str) -> String {
+    format!(
+        "[answer] Your final message is not posted: answer with cataly_lead op answer, message \
+         \"{relay}:{id}\"."
+    )
 }
 
 /// One message entry: role, visible text, whether it calls a tool, and the stop reason.
 struct Said {
+    offset: u64,
     user: bool,
     text: String,
     tool_call: bool,
@@ -538,7 +744,7 @@ const DELIVERY_TYPE: &str = "cataly-delivery";
 
 /// A message entry, or a delivery of the terminal runtime's bridge, which is an input like a user
 /// message.
-fn said(entry: &Value) -> Option<Said> {
+fn said(entry: &Value, offset: u64) -> Option<Said> {
     let (user, content, stop) = match entry.get("type").and_then(Value::as_str)? {
         "custom_message"
             if entry.get("customType").and_then(Value::as_str) == Some(DELIVERY_TYPE) =>
@@ -582,6 +788,7 @@ fn said(entry: &Value) -> Option<Said> {
         _ => {}
     }
     Some(Said {
+        offset,
         user,
         text,
         tool_call,
@@ -589,13 +796,80 @@ fn said(entry: &Value) -> Option<Said> {
     })
 }
 
-/// Reads the message entries of the last 8 MiB of `path` (2 s budget). `None` when the file is
-/// missing or the budget ran out.
-fn message_entries(path: &Path) -> Result<Option<Vec<Said>>> {
+/// Request positions and searched prefixes for one relay's current session file. Only tags still
+/// being read are kept; a replaced or shortened file discards all positions. No text is cached.
+#[derive(Debug, Default)]
+pub(crate) struct ReplyOffsets {
+    identity: Option<(u64, u64)>,
+    length: u64,
+    tags: HashMap<String, ReplyPosition>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReplyPosition {
+    Request(u64),
+    /// No complete entry through this offset carries the tag; `complete` means the rest of the
+    /// current file was checked too, apart from an unfinished last line.
+    Searched {
+        through: u64,
+        complete: bool,
+    },
+}
+
+impl ReplyPosition {
+    fn start(self, tail: u64) -> u64 {
+        match self {
+            Self::Request(at) => at,
+            Self::Searched { through, complete } => {
+                if complete {
+                    through
+                } else {
+                    through.max(tail)
+                }
+            }
+        }
+    }
+
+    fn through(self) -> u64 {
+        match self {
+            Self::Request(_) => 0,
+            Self::Searched { through, .. } => through,
+        }
+    }
+}
+
+impl ReplyOffsets {
+    fn remember(&mut self, tag: &str, position: ReplyPosition) {
+        if let Some(old) = self.tags.get_mut(tag) {
+            *old = position;
+        } else {
+            self.tags.insert(tag.to_string(), position);
+        }
+    }
+}
+
+struct MessageScan {
+    entries: Vec<Said>,
+    /// The first byte of an unfinished last entry, or the end of the scanned range.
+    through: u64,
+    complete: bool,
+}
+
+/// Reads from retained request/search positions or the newest 8 MiB, then searches unread prefixes
+/// for missing tags. Both parts share the 2 s budget and the file's bounded length. `None` means the
+/// file is missing or the initial read ran out of time; a head timeout holds only unresolved tags.
+fn message_entries(
+    path: &Path,
+    tags: &[String],
+    offsets: &mut ReplyOffsets,
+) -> Result<Option<Vec<Said>>> {
     let started = Instant::now();
-    let mut file = match read_only(path) {
+    let file = match read_only(path) {
         Ok(f) => f,
-        Err(TranscriptError::Io(_)) if !path.exists() => return Ok(None),
+        Err(TranscriptError::Io(_)) if !path.exists() => {
+            *offsets = ReplyOffsets::default();
+            return Ok(None);
+        }
         Err(e) => return Err(e),
     };
     let info = file.metadata()?;
@@ -605,87 +879,269 @@ fn message_entries(path: &Path) -> Result<Option<Vec<Said>>> {
     if info.len() > FILE_LIMIT {
         return Err(TranscriptError::TooLarge);
     }
-    let start = info.len().saturating_sub(SEARCH_TAIL);
-    file.seek(SeekFrom::Start(start))?;
+    let identity = (info.dev(), info.ino());
+    if offsets.identity != Some(identity) || info.len() < offsets.length {
+        offsets.tags.clear();
+        offsets.identity = Some(identity);
+    }
+    offsets.length = info.len();
+    offsets.tags.retain(|tag, _| tags.contains(tag));
+    let tail = info.len().saturating_sub(SEARCH_TAIL);
+    let mut start = tags
+        .iter()
+        .map(|tag| offsets.tags.get(tag).map_or(tail, |p| p.start(tail)))
+        .min()
+        .unwrap_or(tail);
     let mut reader = BufReader::new(file);
+    if start > 0 {
+        // Include a line beginning exactly at the offset, even at the tail boundary. If a cached
+        // offset moved inside a line, the head search below still covers that entire line.
+        reader.seek(SeekFrom::Start(start - 1))?;
+        start = start - 1
+            + reader
+                .by_ref()
+                .take(info.len() - start + 1)
+                .skip_until(b'\n')? as u64;
+    }
+    let tail = message_lines(
+        &mut reader.by_ref().take(info.len() - start),
+        start,
+        started,
+        None,
+    )?;
+    if !tail.complete {
+        return Ok(None);
+    }
+    finish_messages(&mut reader, start, tail, tags, offsets, started).map(Some)
+}
+
+/// A head search may be incomplete without invalidating any complete tail results. Keep only a
+/// matching request and its following entries, and retain search progress for every missing tag.
+fn finish_messages(
+    reader: &mut (impl std::io::BufRead + std::io::Seek),
+    start: u64,
+    mut tail: MessageScan,
+    tags: &[String],
+    offsets: &mut ReplyOffsets,
+    started: Instant,
+) -> Result<Vec<Said>> {
+    let missing: Vec<&str> = tags
+        .iter()
+        .filter(|tag| {
+            !tail
+                .entries
+                .iter()
+                .any(|entry| entry.user && entry.text.contains(tag.as_str()))
+        })
+        .map(String::as_str)
+        .collect();
+    if missing.is_empty() {
+        return Ok(tail.entries);
+    }
+    let from = missing
+        .iter()
+        .map(|tag| offsets.tags.get(*tag).map_or(0, |p| p.through()))
+        .min()
+        .unwrap_or(start)
+        .min(start);
+    let mut head = if from < start {
+        reader.seek(SeekFrom::Start(from))?;
+        message_lines(
+            &mut reader.take(start - from),
+            from,
+            started,
+            Some(&missing),
+        )?
+    } else {
+        MessageScan {
+            entries: Vec::new(),
+            through: start,
+            complete: true,
+        }
+    };
+    for tag in missing {
+        let position = if let Some(request) = head
+            .entries
+            .iter()
+            .rfind(|entry| entry.user && entry.text.contains(tag))
+        {
+            ReplyPosition::Request(request.offset)
+        } else {
+            let previous = offsets.tags.get(tag).map_or(0, |p| p.through());
+            let complete = head.complete || previous >= start;
+            ReplyPosition::Searched {
+                through: if complete {
+                    tail.through
+                } else {
+                    previous.max(head.through)
+                },
+                complete,
+            }
+        };
+        offsets.remember(tag, position);
+    }
+    if head.complete {
+        head.entries.append(&mut tail.entries);
+        Ok(head.entries)
+    } else {
+        Ok(tail.entries)
+    }
+}
+
+fn message_lines(
+    reader: &mut impl std::io::BufRead,
+    mut offset: u64,
+    started: Instant,
+    after: Option<&[&str]>,
+) -> Result<MessageScan> {
     let mut line = Vec::new();
-    let mut first = start > 0;
-    let mut out = Vec::new();
+    let mut out = MessageScan {
+        entries: Vec::new(),
+        through: offset,
+        complete: false,
+    };
+    let mut keeping = after.is_none();
     loop {
         if started.elapsed() > SEARCH_BUDGET {
-            return Ok(None);
+            return Ok(out);
         }
         line.clear();
-        if reader
+        let n = reader
             .by_ref()
             .take(SEARCH_TAIL + 1)
-            .read_until(b'\n', &mut line)?
-            == 0
-        {
-            return Ok(Some(out));
+            .read_until(b'\n', &mut line)? as u64;
+        if n == 0 {
+            out.complete = true;
+            return Ok(out);
         }
-        if std::mem::take(&mut first) {
-            continue;
-        }
-        // An unfinished last line is skipped; it is read again next time.
+        let at = offset;
+        offset += n;
+        // Do not advance the searched prefix past an unfinished entry: an append may complete it.
         if line.last() != Some(&b'\n') {
+            offset += reader.skip_until(b'\n')? as u64;
             continue;
         }
+        out.through = offset;
         trim_newline(&mut line);
         if let Ok(entry) = serde_json::from_slice::<Value>(&line)
-            && let Some(s) = said(&entry)
+            && let Some(s) = said(&entry, at)
         {
-            out.push(s);
+            if !keeping {
+                keeping = s.user
+                    && after.is_some_and(|tags| tags.iter().any(|tag| s.text.contains(*tag)));
+            }
+            if keeping {
+                out.entries.push(s);
+            }
         }
     }
 }
 
 /// The answer to each request tag. `prefix` starts every request tag, so a later request in the same
 /// user entry (one batch) takes the answer; `settled` means the session is idle, so a final message
-/// at the end of the file is the answer rather than a step of a turn still running.
+/// at the end of the file has ended its turn rather than being a step of one still running.
+///
+/// A turn ends with its final message, so the first final message after the request ends the turn
+/// the request started. Every later final message before the next input ends a turn OMP started by
+/// itself (a background job's result): it never replaces the answer. A request handed for an answer
+/// with the lead's tool takes none of them.
 pub(crate) fn replies(
     path: &Path,
     tags: &[String],
     prefix: &str,
     settled: bool,
+    offsets: &mut ReplyOffsets,
 ) -> Result<Vec<Reply>> {
-    let Some(entries) = message_entries(path)? else {
+    if tags.is_empty() {
+        offsets.tags.clear();
+        return Ok(Vec::new());
+    }
+    let Some(entries) = message_entries(path, tags, offsets)? else {
         return Ok(vec![Reply::Pending; tags.len()]);
     };
-    Ok(tags
-        .iter()
+    Ok(replies_from_entries(
+        &entries, tags, prefix, settled, offsets,
+    ))
+}
+
+fn replies_from_entries(
+    entries: &[Said],
+    tags: &[String],
+    prefix: &str,
+    settled: bool,
+    offsets: &mut ReplyOffsets,
+) -> Vec<Reply> {
+    tags.iter()
         .map(|tag| {
-            let Some(at) = entries
+            let Some((at, request)) = entries
                 .iter()
-                .rposition(|e| e.user && e.text.contains(tag.as_str()))
+                .enumerate()
+                .rev()
+                .find(|(_, e)| e.user && e.text.contains(tag.as_str()))
             else {
-                return Reply::NotFound;
+                return match offsets.tags.get(tag) {
+                    Some(
+                        ReplyPosition::Request(_)
+                        | ReplyPosition::Searched {
+                            complete: false, ..
+                        },
+                    ) => Reply::Pending,
+                    _ => Reply::NotFound,
+                };
             };
-            let later_request = entries.get(at).is_some_and(|e| {
-                e.text
-                    .find(tag.as_str())
-                    .and_then(|i| e.text.get(i + tag.len()..))
-                    .is_some_and(|rest| rest.contains(prefix))
-            });
-            if later_request {
+            let rest = request
+                .text
+                .find(tag.as_str())
+                .and_then(|i| request.text.get(i + tag.len()..))
+                .unwrap_or_default();
+            if rest.contains(prefix) {
+                offsets.tags.remove(tag);
                 return Reply::Abandoned;
             }
-            let mut answer: Option<&str> = None;
-            for e in entries.iter().skip(at + 1) {
-                if e.user {
-                    return answer.map_or(Reply::Abandoned, |a| Reply::Answer(a.to_string()));
-                }
-                answer = (e.stop.as_deref() == Some("stop")
-                    && !e.tool_call
-                    && !e.text.trim().is_empty())
-                .then_some(e.text.as_str());
+            let span = entries.get(at + 1..).unwrap_or_default();
+            let end = span.iter().position(|e| e.user);
+            if end.is_some() {
+                offsets.tags.remove(tag);
+            } else {
+                offsets.remember(tag, ReplyPosition::Request(request.offset));
             }
-            match answer {
-                Some(a) if settled => Reply::Answer(a.to_string()),
-                _ => Reply::Pending,
+            // Its own line, never a quote of it (the owner's text is quoted line by line).
+            let tool = tag
+                .strip_prefix('[')
+                .and_then(|t| t.strip_suffix(']'))
+                .and_then(|t| t.split_once(' '))
+                .map(|(relay, id)| tool_request(relay, id));
+            if tool.is_some_and(|line| rest.lines().any(|l| l.trim_end() == line)) {
+                return Reply::Tool;
+            }
+            let turns = span.get(..end.unwrap_or(span.len())).unwrap_or_default();
+            // A final message counts once anything follows it or the session is idle.
+            let mut finals: Vec<String> = turns
+                .iter()
+                .enumerate()
+                .filter(|(i, e)| {
+                    e.stop.as_deref() == Some("stop")
+                        && !e.tool_call
+                        && !e.text.trim().is_empty()
+                        && (settled || end.is_some() || i + 1 < turns.len())
+                })
+                .map(|(_, e)| e.text.clone())
+                .collect();
+            if finals.is_empty() {
+                return if end.is_some() {
+                    Reply::Abandoned
+                } else {
+                    Reply::Pending
+                };
+            }
+            let text = finals.remove(0);
+            Reply::Answer {
+                text,
+                more: finals,
+                open: end.is_none(),
             }
         })
-        .collect())
+        .collect()
 }
 
 /// [`replies`] on the blocking pool.
@@ -694,10 +1150,19 @@ pub(crate) async fn read_replies(
     tags: Vec<String>,
     prefix: String,
     settled: bool,
+    offsets: Arc<Mutex<ReplyOffsets>>,
 ) -> Result<Vec<Reply>> {
-    tokio::task::spawn_blocking(move || replies(&path, &tags, &prefix, settled))
-        .await
-        .map_err(|e| TranscriptError::Io(format!("reply task: {e}")))?
+    tokio::task::spawn_blocking(move || {
+        replies(
+            &path,
+            &tags,
+            &prefix,
+            settled,
+            &mut offsets.lock().unwrap_or_else(PoisonError::into_inner),
+        )
+    })
+    .await
+    .map_err(|e| TranscriptError::Io(format!("reply task: {e}")))?
 }
 
 /// [`find_marker`] on the blocking pool; a worker's session file is searched on the worker.
@@ -710,11 +1175,18 @@ pub(crate) async fn search(path: PathBuf, marker: String) -> Result<Found> {
             .find(file, &marker)
             .await
             .map_err(TranscriptError::Io)?;
+        let reason = || {
+            answer
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("the worker could not read the whole file")
+                .to_string()
+        };
         return match answer.get("found").and_then(Value::as_str) {
             Some("yes") => Ok(Found::Yes),
-            Some("no") => Ok(Found::No),
+            Some("absent") => Ok(Found::Absent),
             Some("missing") => Ok(Found::Missing),
-            Some("out_of_time") => Ok(Found::OutOfTime),
+            Some("unknown") => Ok(Found::Unknown(reason())),
             _ => Err(TranscriptError::Io(
                 "the worker's search answer is unknown".into(),
             )),
@@ -768,6 +1240,25 @@ pub(crate) async fn verify(
         }));
     }
     tokio::task::spawn_blocking(move || exact(&path, &root, &session, &folder))
+        .await
+        .map_err(|e| TranscriptError::Io(format!("verify task: {e}")))?
+}
+
+/// Exact resume with a diagnostic for the precise failed verification gate.
+pub(crate) async fn verify_exact(
+    path: PathBuf,
+    root: PathBuf,
+    session: String,
+    folder: Folder,
+) -> Result<Transcript> {
+    if crate::worker::split_remote(&path).is_some() {
+        return verify(path, root, session, folder)
+            .await?
+            .ok_or(TranscriptError::Verification(
+                VerificationCheck::RemoteUnverified,
+            ));
+    }
+    tokio::task::spawn_blocking(move || exact_checked(&path, &root, &session, &folder))
         .await
         .map_err(|e| TranscriptError::Io(format!("verify task: {e}")))?
 }
@@ -968,6 +1459,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_move_trace_names_both_the_session_and_previous_file() {
+        let scratch = crate::sys::fs::tests::scratch("move-trace");
+        let dir = fs::canonicalize(&scratch).unwrap();
+        let previous = dir.join("old.jsonl");
+        let path = dir.join("new.jsonl");
+        for (head, expected) in [
+            (serde_json::json!({"type":"session", "id":"same"}), false),
+            (
+                serde_json::json!({"type":"session", "id":"other", "previousSessionFiles":[previous]}),
+                false,
+            ),
+            (
+                serde_json::json!({"type":"session", "id":"same", "previousSessionFiles":["/unrelated.jsonl"]}),
+                false,
+            ),
+            (
+                serde_json::json!({"type":"session", "id":"same", "previousSessionFiles":previous}),
+                false,
+            ),
+            (
+                serde_json::json!({"type":"message", "id":"same", "previousSessionFiles":[previous]}),
+                false,
+            ),
+            (
+                serde_json::json!({"type":"session", "id":"same", "previousSessionFiles":[previous]}),
+                true,
+            ),
+        ] {
+            fs::write(&path, format!("{{\"type\":\"title\"}}\n{head}\n")).unwrap();
+            assert_eq!(
+                moved_from(&path, "same", &previous).unwrap(),
+                expected,
+                "{head}"
+            );
+        }
+    }
+
+    #[test]
     fn replies_follow_the_turn_a_request_started() {
         let dir = crate::sys::fs::tests::scratch("replies");
         let path = dir.join("s.jsonl");
@@ -1002,8 +1531,14 @@ mod tests {
         let tags: Vec<String> = ["[d a]", "[d b]", "[d c]", "[d e]", "[d z]"]
             .map(String::from)
             .to_vec();
-        let got = replies(&path, &tags, "[d ", false).unwrap();
-        assert_eq!(got[0], Reply::Answer("first answer".into()));
+        let answer = |text: &str, open: bool| Reply::Answer {
+            text: text.into(),
+            more: Vec::new(),
+            open,
+        };
+        let mut offsets = ReplyOffsets::default();
+        let got = replies(&path, &tags, "[d ", false, &mut offsets).unwrap();
+        assert_eq!(got[0], answer("first answer", false));
         assert_eq!(got[1], Reply::Abandoned, "steered before an answer");
         assert_eq!(
             got[2],
@@ -1012,8 +1547,397 @@ mod tests {
         );
         assert_eq!(got[3], Reply::Pending, "the session still works");
         assert_eq!(got[4], Reply::NotFound);
-        let got = replies(&path, &tags, "[d ", true).unwrap();
-        assert_eq!(got[3], Reply::Answer("done".into()));
+        let got = replies(&path, &tags, "[d ", true, &mut offsets).unwrap();
+        assert_eq!(got[3], answer("done", true));
+    }
+
+    #[test]
+    fn a_reply_tag_outside_the_newest_8_mib_keeps_its_answer() {
+        use std::io::{Seek as _, Write as _};
+
+        let dir = crate::sys::fs::tests::scratch("reply-old-tag");
+        let path = dir.join("s.jsonl");
+        let mut file = std::io::BufWriter::new(File::create(&path).unwrap());
+        writeln!(file, r#"{{"type":"session","id":"x"}}"#).unwrap();
+        writeln!(
+            file,
+            r#"{{"type":"message","message":{{"role":"user","content":"earlier input"}}}}"#
+        )
+        .unwrap();
+        let request_at = file.stream_position().unwrap();
+        writeln!(
+            file,
+            r#"{{"type":"message","message":{{"role":"user","content":"[d old] request"}}}}"#
+        )
+        .unwrap();
+        let filler = serde_json::json!({
+            "type": "message",
+            "message": {"role": "toolResult", "content": "x".repeat(64 * 1024)}
+        })
+        .to_string();
+        for _ in 0..144 {
+            writeln!(file, "{filler}").unwrap();
+        }
+        writeln!(
+            file,
+            r#"{{"type":"message","message":{{"role":"assistant","content":"the answer","stopReason":"stop"}}}}"#
+        )
+        .unwrap();
+        file.flush().unwrap();
+        let tags = ["[d old]".into()];
+        let mut offsets = ReplyOffsets::default();
+        assert_eq!(
+            replies(&path, &tags, "[d ", true, &mut offsets).unwrap(),
+            vec![Reply::Answer {
+                text: "the answer".into(),
+                more: Vec::new(),
+                open: true,
+            }]
+        );
+        assert_eq!(
+            offsets.tags.get("[d old]"),
+            Some(&ReplyPosition::Request(request_at))
+        );
+        let entries = message_entries(&path, &tags, &mut offsets)
+            .unwrap()
+            .unwrap();
+        assert_eq!(entries[0].offset, request_at, "the head is not read again");
+        assert_eq!(entries[0].text, "[d old] request");
+
+        writeln!(
+            file,
+            r#"{{"type":"custom_message","customType":"cataly-delivery","content":"[d new] next"}}"#
+        )
+        .unwrap();
+        file.flush().unwrap();
+        let mut cold = ReplyOffsets::default();
+        assert_eq!(
+            replies(
+                &path,
+                &["[d old]".into(), "[d new]".into()],
+                "[d ",
+                false,
+                &mut cold,
+            )
+            .unwrap(),
+            vec![
+                Reply::Answer {
+                    text: "the answer".into(),
+                    more: Vec::new(),
+                    open: false,
+                },
+                Reply::Pending,
+            ],
+            "head and tail entries keep their order"
+        );
+        assert_eq!(cold.tags.len(), 1, "a closed request leaves the cache");
+        assert!(cold.tags.contains_key("[d new]"));
+    }
+
+    #[test]
+    fn reply_search_resumes_after_absence() {
+        use std::io::Write as _;
+
+        let dir = crate::sys::fs::tests::scratch("reply-missing-tag");
+        let path = dir.join("s.jsonl");
+        let mut file = std::io::BufWriter::new(File::create(&path).unwrap());
+        let filler = serde_json::json!({
+            "type": "message",
+            "message": {"role": "toolResult", "content": "x".repeat(64 * 1024)}
+        })
+        .to_string();
+        for _ in 0..144 {
+            writeln!(file, "{filler}").unwrap();
+        }
+        writeln!(
+            file,
+            r#"{{"type":"message","message":{{"role":"assistant","content":"earlier answer","stopReason":"stop"}}}}"#
+        )
+        .unwrap();
+        file.flush().unwrap();
+        let tags = ["[d queued]".into()];
+        let mut offsets = ReplyOffsets::default();
+        assert_eq!(
+            replies(&path, &tags, "[d ", true, &mut offsets).unwrap(),
+            vec![Reply::NotFound]
+        );
+        assert!(
+            message_entries(&path, &tags, &mut offsets)
+                .unwrap()
+                .unwrap()
+                .is_empty(),
+            "an unchanged transcript is not searched again for an absent tag"
+        );
+        file.write_all(
+            b"{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"[d que",
+        )
+        .unwrap();
+        file.flush().unwrap();
+        assert_eq!(
+            replies(&path, &tags, "[d ", true, &mut offsets).unwrap(),
+            vec![Reply::NotFound]
+        );
+        file.write_all(b"ued] request\"}}\n").unwrap();
+        writeln!(
+            file,
+            r#"{{"type":"message","message":{{"role":"assistant","content":"new answer","stopReason":"stop"}}}}"#
+        )
+        .unwrap();
+        file.flush().unwrap();
+        assert_eq!(
+            replies(&path, &tags, "[d ", true, &mut offsets).unwrap(),
+            vec![Reply::Answer {
+                text: "new answer".into(),
+                more: Vec::new(),
+                open: true,
+            }],
+            "a partial entry is searched again after it is completed"
+        );
+    }
+
+    #[test]
+    fn reply_search_keeps_tail_answers_when_head_budget_expires() {
+        let head =
+            "{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"[d old]\"}}\n";
+        let tail = concat!(
+            "{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"[d ready]\"}}\n",
+            "{\"type\":\"message\",\"message\":{\"role\":\"assistant\",\"content\":\"ready answer\",\"stopReason\":\"stop\"}}\n"
+        );
+        let text = format!("{head}{tail}");
+        let mut reader = std::io::Cursor::new(text.as_bytes());
+        let start = head.len() as u64;
+        reader.set_position(start);
+        let tail = message_lines(&mut reader, start, Instant::now(), None).unwrap();
+        assert!(tail.complete);
+        let tags = ["[d old]".into(), "[d ready]".into(), "[d absent]".into()];
+        let mut offsets = ReplyOffsets::default();
+        offsets.remember(
+            "[d absent]",
+            ReplyPosition::Searched {
+                through: text.len() as u64,
+                complete: true,
+            },
+        );
+        let expired = Instant::now()
+            .checked_sub(SEARCH_BUDGET + Duration::from_millis(1))
+            .unwrap();
+        let entries =
+            finish_messages(&mut reader, start, tail, &tags, &mut offsets, expired).unwrap();
+        assert_eq!(
+            replies_from_entries(&entries, &tags, "[d ", true, &mut offsets),
+            vec![
+                Reply::Pending,
+                Reply::Answer {
+                    text: "ready answer".into(),
+                    more: Vec::new(),
+                    open: true,
+                },
+                Reply::NotFound,
+            ],
+            "only the tag whose head search is unfinished waits"
+        );
+        assert_eq!(
+            offsets.tags.get("[d old]"),
+            Some(&ReplyPosition::Searched {
+                through: 0,
+                complete: false,
+            })
+        );
+    }
+
+    #[test]
+    fn reply_search_keeps_only_matched_head_entries() {
+        let text = concat!(
+            "{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"unrelated request\"}}\n",
+            "{\"type\":\"message\",\"message\":{\"role\":\"assistant\",\"content\":\"unrelated answer\"}}\n",
+            "{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"[d wanted]\"}}\n",
+            "{\"type\":\"message\",\"message\":{\"role\":\"assistant\",\"content\":\"wanted answer\"}}\n"
+        );
+        let mut reader = std::io::Cursor::new(text);
+        let scan = message_lines(&mut reader, 0, Instant::now(), Some(&["[d wanted]"])).unwrap();
+        assert!(scan.complete);
+        assert_eq!(scan.through, text.len() as u64);
+        assert_eq!(scan.entries.len(), 2);
+        assert_eq!(scan.entries[0].text, "[d wanted]");
+        assert_eq!(scan.entries[1].text, "wanted answer");
+    }
+
+    #[test]
+    fn reply_offsets_reset_when_the_file_changes_or_requests_leave() {
+        let dir = crate::sys::fs::tests::scratch("reply-offsets");
+        let path = dir.join("s.jsonl");
+        let user = "{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"[d a] request\"}}\n";
+        let header = "{\"type\":\"session\",\"id\":\"x\"}\n";
+        let tags = ["[d a]".into()];
+        let mut offsets = ReplyOffsets::default();
+        fs::write(&path, format!("{header}{user}")).unwrap();
+        assert_eq!(
+            replies(&path, &tags, "[d ", false, &mut offsets).unwrap(),
+            vec![Reply::Pending]
+        );
+        assert_eq!(
+            offsets.tags.get("[d a]"),
+            Some(&ReplyPosition::Request(header.len() as u64))
+        );
+
+        fs::write(&path, user).unwrap();
+        let entries = message_entries(&path, &tags, &mut offsets)
+            .unwrap()
+            .unwrap();
+        assert!(
+            offsets.tags.is_empty(),
+            "truncation invalidates the offsets"
+        );
+        assert_eq!(entries[0].offset, 0);
+        replies(&path, &tags, "[d ", false, &mut offsets).unwrap();
+        let identity = offsets.identity;
+
+        let replacement = dir.join("replacement.jsonl");
+        fs::write(&replacement, format!("{header}{user}")).unwrap();
+        fs::rename(&replacement, &path).unwrap();
+        let entries = message_entries(&path, &tags, &mut offsets)
+            .unwrap()
+            .unwrap();
+        assert_ne!(offsets.identity, identity);
+        assert!(
+            offsets.tags.is_empty(),
+            "replacement invalidates the offsets"
+        );
+        assert_eq!(entries[0].offset, header.len() as u64);
+        replies(&path, &tags, "[d ", false, &mut offsets).unwrap();
+        assert_eq!(offsets.tags.len(), 1);
+        assert_eq!(
+            replies(&path, &[], "[d ", false, &mut offsets).unwrap(),
+            Vec::<Reply>::new()
+        );
+        assert!(offsets.tags.is_empty(), "unrequested tags are not retained");
+    }
+
+    #[test]
+    fn reply_reads_keep_the_file_and_time_bounds() {
+        let dir = crate::sys::fs::tests::scratch("reply-bounds");
+        let path = dir.join("s.jsonl");
+        File::create(&path)
+            .unwrap()
+            .set_len(FILE_LIMIT + 1)
+            .unwrap();
+        assert_eq!(
+            replies(
+                &path,
+                &["[d a]".into()],
+                "[d ",
+                true,
+                &mut ReplyOffsets::default(),
+            ),
+            Err(TranscriptError::TooLarge)
+        );
+        let mut input = std::io::Cursor::new(b"{}\n");
+        let started = Instant::now()
+            .checked_sub(SEARCH_BUDGET + Duration::from_millis(1))
+            .unwrap();
+        assert!(
+            !message_lines(&mut input, 0, started, None)
+                .unwrap()
+                .complete
+        );
+    }
+
+    #[test]
+    fn a_turn_omp_starts_itself_never_replaces_the_answer() {
+        let dir = crate::sys::fs::tests::scratch("continuations");
+        let path = dir.join("s.jsonl");
+        let said = |t: &str, stop: &str, tool: bool| {
+            let tool = if tool {
+                r#",{"type":"toolCall","id":"c","name":"bash","arguments":{}}"#
+            } else {
+                ""
+            };
+            format!(
+                r#"{{"type":"message","message":{{"role":"assistant","content":[{{"type":"text","text":"{t}"}}{tool}],"stopReason":"{stop}"}}}}"#
+            )
+        };
+        let result = r#"{"type":"custom_message","customType":"async-result","content":"done","display":true}"#;
+        let mut lines = vec![
+            r#"{"type":"session","id":"x"}"#.to_string(),
+            r#"{"type":"message","message":{"role":"user","content":"[d a] back up"}}"#.to_string(),
+            said("started the backup", "stop", false),
+            result.to_string(),
+            said("checking", "toolUse", true),
+            said("the backup finished", "stop", false),
+            result.to_string(),
+            said("cleaned up", "stop", false),
+        ];
+        let mut offsets = ReplyOffsets::default();
+        let mut read = |lines: &[String], settled| {
+            std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+            replies(&path, &["[d a]".to_string()], "[d ", settled, &mut offsets)
+                .unwrap()
+                .remove(0)
+        };
+        let reply = |more: &[&str], open| Reply::Answer {
+            text: "started the backup".into(),
+            more: more.iter().map(|m| (*m).to_string()).collect(),
+            open,
+        };
+        assert_eq!(
+            read(&lines, false),
+            reply(&["the backup finished"], true),
+            "the last turn may still run"
+        );
+        assert_eq!(
+            read(&lines, true),
+            reply(&["the backup finished", "cleaned up"], true)
+        );
+        lines.push(r#"{"type":"message","message":{"role":"user","content":"[d b] next"}}"#.into());
+        lines.push(said("next answer", "stop", false));
+        assert_eq!(
+            read(&lines, false),
+            reply(&["the backup finished", "cleaned up"], false),
+            "the next input closes the request's turns"
+        );
+    }
+
+    /// A request handed for an answer with the lead's tool takes no turn text; a quote of that
+    /// line in the owner's text, or the line naming another request, does not make one so.
+    #[test]
+    fn a_request_handed_for_a_tool_answer_takes_no_turn_text() {
+        let dir = crate::sys::fs::tests::scratch("tool-requests");
+        let path = dir.join("s.jsonl");
+        let user = |t: String| {
+            serde_json::json!({"type": "message", "message": {"role": "user", "content": t}})
+                .to_string()
+        };
+        let said = |t: &str| {
+            serde_json::json!({"type": "message", "message": {"role": "assistant",
+                "content": [{"type": "text", "text": t}], "stopReason": "stop"}})
+            .to_string()
+        };
+        let line = tool_request("d", "r/a");
+        let lines = [
+            serde_json::json!({"type": "session", "id": "x"}).to_string(),
+            user(format!("[d r/a] by tool\n{line}")),
+            said("not an answer"),
+            user(format!("[d r/b] what is this?\n> {line}")),
+            said("answer b"),
+            user(format!("[d r/c] another's line\n{line}")),
+            said("answer c"),
+        ];
+        std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+        let tags = ["[d r/a]", "[d r/b]", "[d r/c]"].map(String::from).to_vec();
+        let answer = |text: &str, open| Reply::Answer {
+            text: text.into(),
+            more: Vec::new(),
+            open,
+        };
+        let mut offsets = ReplyOffsets::default();
+        assert_eq!(
+            replies(&path, &tags, "[d ", true, &mut offsets).unwrap(),
+            vec![
+                Reply::Tool,
+                answer("answer b", false),
+                answer("answer c", true)
+            ]
+        );
     }
 
     #[test]
@@ -1074,10 +1998,98 @@ mod tests {
         )
         .unwrap();
         assert_eq!(find_marker(&path, "[cataly:aaa]").unwrap(), Found::Yes);
-        assert_eq!(find_marker(&path, "[cataly:bbb]").unwrap(), Found::No);
+        // A file that ends inside an entry proves nothing about a marker it does not show.
+        assert!(matches!(
+            find_marker(&path, "[cataly:bbb]").unwrap(),
+            Found::Unknown(_)
+        ));
+        let whole = fs::read_to_string(&path).unwrap();
+        let complete = &whole[..=whole.rfind('\n').unwrap()];
+        fs::write(&path, complete).unwrap();
+        assert_eq!(find_marker(&path, "[cataly:bbb]").unwrap(), Found::Absent);
         let string_content = serde_json::json!({"type": "message", "message": {"role": "user", "content": "[cataly:ccc] x"}});
         fs::write(&path, format!("{string_content}\n")).unwrap();
         assert_eq!(find_marker(&path, "[cataly:ccc]").unwrap(), Found::Yes);
+    }
+
+    /// A delivery marker older than the newest 8 MiB is found; absence is proved only by reading
+    /// the whole file, so a long transcript is not mistaken for one without the entry.
+    #[test]
+    fn a_marker_outside_the_newest_8_mib_is_found() {
+        let dir = crate::sys::fs::tests::scratch("transcript-old-marker");
+        let path = dir.join("s.jsonl");
+        let user = |text: &str| {
+            serde_json::json!({"type": "message", "message": {"role": "user", "content": [{"type": "text", "text": text}]}})
+                .to_string()
+        };
+        let filler = serde_json::json!({"type": "message", "message": {"role": "assistant", "content": [{"type": "text", "text": "x".repeat(64 * 1024)}]}}).to_string();
+        let mut text = format!(
+            "{{\"type\":\"session\",\"id\":\"x\"}}\n{}\n",
+            user("[cataly:old] owner\nhi")
+        );
+        while u64::try_from(text.len()).unwrap() < SEARCH_TAIL + 2 * 1024 * 1024 {
+            text.push_str(&filler);
+            text.push('\n');
+        }
+        text.push_str(&user("[cataly:new] owner\nlater"));
+        text.push('\n');
+        fs::write(&path, &text).unwrap();
+        assert_eq!(find_marker(&path, "[cataly:old]").unwrap(), Found::Yes);
+        assert_eq!(find_marker(&path, "[cataly:new]").unwrap(), Found::Yes);
+        assert_eq!(find_marker(&path, "[cataly:none]").unwrap(), Found::Absent);
+        // The entry the tail starts inside is read whole by the head part.
+        let edge = user(&format!("[cataly:edge] {}", "y".repeat(64)));
+        let assistant = |text: &str| {
+            serde_json::json!({"type": "message", "message": {"role": "assistant", "content": [{"type": "text", "text": text}]}})
+                .to_string()
+        };
+        let suffix = usize::try_from(SEARCH_TAIL).unwrap() - edge.len().div_ceil(2);
+        let pad = assistant(&"x".repeat(suffix - 1 - assistant("").len()));
+        assert_eq!(pad.len() + 1, suffix);
+        fs::write(
+            &path,
+            format!("{{\"type\":\"session\",\"id\":\"x\"}}\n{edge}\n{pad}\n"),
+        )
+        .unwrap();
+        assert_eq!(find_marker(&path, "[cataly:edge]").unwrap(), Found::Yes);
+        assert_eq!(find_marker(&path, "[cataly:none]").unwrap(), Found::Absent);
+    }
+
+    /// An unparsable line, an entry over 8 MiB or a partial last entry leaves absence unknown; a
+    /// marker found elsewhere is still found.
+    #[test]
+    fn unreadable_parts_leave_absence_unknown() {
+        let dir = crate::sys::fs::tests::scratch("transcript-unknown");
+        let path = dir.join("s.jsonl");
+        let user = |text: &str| {
+            serde_json::json!({"type": "message", "message": {"role": "user", "content": [{"type": "text", "text": text}]}})
+                .to_string()
+        };
+        fs::write(&path, format!("{}\nnot json\n", user("[cataly:a] x"))).unwrap();
+        assert_eq!(find_marker(&path, "[cataly:a]").unwrap(), Found::Yes);
+        assert!(
+            matches!(find_marker(&path, "[cataly:b]").unwrap(), Found::Unknown(r) if r.contains("not valid JSON"))
+        );
+        let long = format!(
+            "{}\n{}\n",
+            user("[cataly:a] x"),
+            user(&"z".repeat(usize::try_from(SEARCH_TAIL).unwrap() + 16))
+        );
+        fs::write(&path, long).unwrap();
+        assert!(
+            matches!(find_marker(&path, "[cataly:b]").unwrap(), Found::Unknown(r) if r.contains("8 MiB"))
+        );
+        fs::write(
+            &path,
+            format!(
+                "{}\n{{\"type\":\"message\",\"message\":{{\"content\":\"[cataly:b]",
+                user("x")
+            ),
+        )
+        .unwrap();
+        assert!(
+            matches!(find_marker(&path, "[cataly:b]").unwrap(), Found::Unknown(r) if r.contains("ends inside"))
+        );
     }
 
     /// The owner's layout after a 0.1.0 lead: a title line first, the header cwd `<home>/tmp` while the
