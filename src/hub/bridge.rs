@@ -38,37 +38,6 @@ const SILENT: Duration = Duration::from_secs(45);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// The guidance appended to the lead's system prompt (EXT req. 36-37, OPC list).
 pub(crate) const LEAD_GUIDANCE: &str = include_str!("../../assets/lead.md");
-/// How the lead's guidance says its answers are posted, and its wording with `[lead] answers =
-/// "tool"` (DISC-OUT req. 21).
-const FINAL_ANSWERS: &str =
-    "Cataly posts your final message of a turn as the reply, split as needed.";
-const TOOL_ANSWERS: &str = "Cataly does not post your final message. Answer each owner message with \
-cataly_lead op answer (message: the [<relay> <room>/<message>] tag of the request, text); it posts the reply, split \
-as needed, and a later call for the same message posts a follow-up.";
-
-/// The lead's guidance for the configured way of answering.
-fn lead_guidance(tool_answers: bool) -> String {
-    if tool_answers {
-        LEAD_GUIDANCE.replacen(FINAL_ANSWERS, TOOL_ANSWERS, 1)
-    } else {
-        LEAD_GUIDANCE.to_string()
-    }
-}
-
-/// The guidance a hello or switch gives `handle`: the lead's for its way of answering, the owner
-/// notes named only when they exist, never embedded (COORD req. 48). The lead's way of answering
-/// follows the guidance its session is given here, so a reload never changes it under a prompt
-/// that says otherwise (DISC-OUT req. 21a).
-fn lead_text(hub: &Hub, role: Role, sub: bool, handle: &str) -> String {
-    let tool_answers = role == Role::Lead && !sub && hub.lead.prompt_tool_answers(handle);
-    let mut guidance = lead_guidance(tool_answers);
-    if crate::jobs::notes::Notes::new(&hub.paths.state_dir).exists() {
-        guidance.push('\n');
-        guidance.push_str(NOTES_LINE);
-    }
-    guidance
-}
-
 /// Obligations listed in one stop notice (DISC-OUT req. 35).
 const STOP_LIST: usize = 5;
 /// What the lead sees when rule 0 refuses its shell command (DESIGN 9.2): what, why, what to say.
@@ -441,12 +410,8 @@ pub(crate) async fn serve<R, W>(
         hub.links.connect(&handle, role, &key, &hello.session);
     }
     let mut active = true;
-    let mut answer = welcome(
-        &key,
-        sub,
-        lane_pin.as_ref(),
-        &lead_text(&hub, role, sub, &handle),
-    );
+    let notes = crate::jobs::notes::Notes::new(&hub.paths.state_dir).exists();
+    let mut answer = welcome(&key, sub, lane_pin.as_ref(), notes);
     if let (Some(_), Some(map)) = (&port, answer.as_object_mut()) {
         map.insert("tern".into(), Value::Bool(true));
     }
@@ -597,8 +562,7 @@ pub(crate) async fn serve<R, W>(
                     if let Some(port) = &port {
                         port.event(&request.params);
                     }
-                    let guidance = lead_text(&hub, role, sub, &handle);
-                    let mut answer = welcome(&key, sub, pin.as_ref(), &guidance);
+                    let mut answer = welcome(&key, sub, pin.as_ref(), notes);
                     if let Some(map) = answer.as_object_mut() {
                         map.insert("tern".into(), json!(port.is_some()));
                     }
@@ -686,8 +650,8 @@ async fn pump<W: AsyncWrite + Unpin>(mut writer: W, mut rx: mpsc::Receiver<Respo
 }
 
 /// The hello answer: the role with its guidance and tools and, for a lane, its pin and shell rules.
-/// A worker in its own realm gets only the rules, no guidance and no tool. `guidance` is the lead's.
-fn welcome(key: &str, sub: bool, lane: Option<&(String, String)>, guidance: &str) -> Value {
+/// A worker in its own realm gets only the rules, no guidance and no tool.
+fn welcome(key: &str, sub: bool, lane: Option<&(String, String)>, notes: bool) -> Value {
     match lane {
         Some((lane_key, pin)) => json!({
             "role": "lane",
@@ -703,7 +667,12 @@ fn welcome(key: &str, sub: bool, lane: Option<&(String, String)>, guidance: &str
         None => json!({
             "role": "lead",
             "key": key,
-            "guidance": if sub { "" } else { guidance },
+            // The owner notes are named only when they exist, never embedded (COORD req. 48).
+            "guidance": match (sub, notes) {
+                (true, _) => String::new(),
+                (false, true) => format!("{LEAD_GUIDANCE}\n{NOTES_LINE}"),
+                (false, false) => LEAD_GUIDANCE.to_string(),
+            },
             "tools": if sub { json!([]) } else { json!([super::tool::definition()]) },
             // The hub judges the lead's shell calls by the built-in rule 0 (DESIGN 9.2).
             "shell": true,
@@ -767,7 +736,7 @@ fn answer_later(
             }
             (_, Some(_)) => json!({}),
             (_, None) => {
-                // A final message answers nothing when only `answer` calls post (DISC-OUT req. 21).
+                // A final message answers nothing when only `answer` calls post (DISC-OUT req. 21a).
                 let answered = request.params.get("answered").and_then(Value::as_bool)
                     == Some(true)
                     && !hub.lead.tool_answers();
@@ -978,7 +947,7 @@ mod tests {
     #[test]
     fn guidance_addresses_the_owner_as_master() {
         let guidance = |lane| {
-            welcome("k", false, lane, LEAD_GUIDANCE)["guidance"]
+            welcome("k", false, lane, false)["guidance"]
                 .as_str()
                 .map(str::to_string)
         };
@@ -989,14 +958,6 @@ mod tests {
         let lane = ("a".to_string(), "pin".to_string());
         let lane = guidance(Some(&lane)).unwrap();
         assert!(lane.contains("Address him as \"주인님\" in Korean and \"Master\" in English."));
-    }
-
-    #[test]
-    fn tool_answers_change_how_the_guidance_says_answers_are_posted() {
-        assert!(LEAD_GUIDANCE.contains(FINAL_ANSWERS));
-        let tool = lead_guidance(true);
-        assert!(tool.contains(TOOL_ANSWERS) && !tool.contains(FINAL_ANSWERS));
-        assert_eq!(lead_guidance(false), LEAD_GUIDANCE);
     }
 
     #[test]

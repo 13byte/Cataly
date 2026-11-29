@@ -1312,15 +1312,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
             // the session file: that entry is the confirmation itself.
             .filter(|h| h.answer == "waiting" && matches!(h.state.as_str(), "delivered" | "handed"))
             .collect();
-        if self.lead.transcript_tool_answers() {
-            let worked = self.lead.snapshot().and_then(|snap| {
-                let settled = turn_over || snap.status == Status::Idle;
-                let file = snap.session_file.as_ref();
-                let metadata = file.and_then(|f| std::fs::metadata(f).ok());
-                last_work(&snap, settled, metadata.as_ref())
-            });
-            self.let_go_unanswered(&waiting, worked).await?;
-        } else if let Some(snap) = self.lead.snapshot()
+        if let Some(snap) = self.lead.snapshot()
             && let Some(file) = snap.session_file.clone()
         {
             let settled = turn_over || snap.status == Status::Idle;
@@ -1386,32 +1378,6 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
             if !self.post_parts(h, &h.message).await? {
                 break;
             }
-        }
-        Ok(())
-    }
-
-    /// With `[lead] answers = "tool"` only the lead's `answer` calls post (DISC-OUT req. 21): no
-    /// turn text is read, so neither an answer nor a later turn is taken from it. A request still
-    /// unanswered is let go, as without an answer, once both its hand-off and the lead's last work
-    /// (`worked`) are older than the owed window (rule 22).
-    async fn let_go_unanswered(
-        &self,
-        waiting: &[&HandoffRow],
-        worked: Option<i64>,
-    ) -> Result<(), String> {
-        for h in waiting.iter().filter(|h| {
-            let since = worked.map_or(h.created_ms, |w| w.max(h.created_ms));
-            now_ms() - since > OWED_WINDOW_MS
-        }) {
-            self.store
-                .relay(RelayWrite::Answer {
-                    relay: R::NAME.into(),
-                    room: h.room.clone(),
-                    message: h.message.clone(),
-                    answer: "abandoned".into(),
-                })
-                .await
-                .map_err(|e| e.to_string())?;
         }
         Ok(())
     }

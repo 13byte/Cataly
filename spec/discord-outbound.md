@@ -159,19 +159,15 @@ Totals: KEEP 12, SIMPLIFY 8, MERGE 4, DROP 4.
     onboarding runs (read-only) an
     answer in place, as the reply to the owner's message, still goes out (it carries onboarding's
     questions); one that would go to another room, named now or inherited from an earlier answer,
-    is refused. The request text the lead receives says that its final message is not posted.
-    The operation is also available with the default `"final"`; an answer posted with it replaces
-    the automatic one. It works for Discord, Telegram and Slack alike. While a lead session runs,
-    the setting in force is the one its bridge's guidance was first given with (from the config,
-    when the session started or was resumed by hand while not running); every later hello for it
-    while it runs gets the same guidance. With none running, or before that hello, the config. The
-    lead's transcript is read under the latest session's setting, also once it has ended. So a
-    reload takes effect at the lead's next start and never changes how its answers are taken,
-    nor what its requests, reminders and notices say, under a prompt that says otherwise. The
-    turn text of a request handed with `"tool"` (its request text says its final message is not
-    posted) is never taken, neither as its answer nor as later turns, also once the lead runs with
-    `"final"` again; a request handed with `"final"` still open when the lead starts with `"tool"`
-    waits for an `answer` call.
+    is refused. The request text the lead receives says, on a line of its own, that its final
+    message is not posted and names the request for the call; the lead's guidance says only such a
+    request is answered this way. The operation is also available with the default `"final"`; an
+    answer posted with it replaces the automatic one. It works for Discord, Telegram and Slack
+    alike. The setting is read when a request is handed to the lead, so a reload applies from the
+    next owner message: the turn text of a request handed with `"tool"` (that line, never a quote
+    of it) is never taken, neither as its answer nor as later turns, also once the setting is
+    `"final"` again, and a request handed with `"final"` keeps its automatic answer after a reload
+    to `"tool"`.
 22. If, before that turn ends, another user input or request enters the same transcript, the pending
     reply is abandoned (the answer would belong to mixed work) and the obligation stays open.
     While a turn of the session runs or waits on a dialog, a pending reply waits however long that

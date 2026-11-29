@@ -4418,8 +4418,7 @@ fn with_tool_answers_only_the_answer_call_posts() {
     let (mut lead, hello) = LeadBridge::connect(&hub);
     let guidance = hello["guidance"].as_str().unwrap();
     assert!(
-        guidance.contains("Cataly does not post your final message.")
-            && !guidance.contains("Cataly posts your final message"),
+        guidance.contains("unless the request says to answer with `cataly_lead` op `answer`"),
         "{guidance}"
     );
     let (said, error) = lead.tool(&json!({
@@ -4850,12 +4849,11 @@ fn lead_idle(hub: &TestHub) {
     });
 }
 
-/// A reload that sets `answers = "tool"` changes nothing under the running lead, whose guidance
-/// still says its final message is posted: that final is posted as the reply, and a reconnect of
-/// its bridge gets the same guidance. The lead's next start carries the new setting, and from
-/// then on its final is not posted.
+/// A reload that sets `answers = "tool"` applies from the next owner message: a request handed
+/// before it, still in its turn, keeps its automatic answer; the next request says to answer with
+/// the tool, and its final is not posted. Neither waits for the lead's next start.
 #[test]
-fn a_reload_changes_how_answers_are_taken_at_the_next_lead_start() {
+fn a_reload_changes_how_the_next_message_is_answered() {
     let fake = FakeDiscord::start();
     let mut hub = relay_hub(&fake, &[], "");
     hub.fixture(
@@ -4863,49 +4861,22 @@ fn a_reload_changes_how_answers_are_taken_at_the_next_lead_start() {
         "answer.json",
         Some(&json!("final text A").to_string()),
     );
+    hub.fixture("omp", "hold", Some("in flight"));
     hub.start();
     ready(&hub);
-    // The lead's bridge got its guidance (it wrote its reconnect key after the hello).
-    let session = hub.json(&["lead", "status", "--json"])["session"]["session_id"].clone();
-    let key = hub
-        .root
-        .join(format!("bin/omp-data/bridge-{}", session.as_str().unwrap()));
-    hub.until(WAIT, || key.exists().then_some(()));
+    let first = ask_tool_lead(&hub, &fake, 800_000_000_000_000_347, "in flight");
+    assert!(!requests(&hub)[0].contains("cataly_lead op answer"));
     hub.tool_answers();
     assert!(hub.cli(&["config", "reload"]).status.success());
-    let source = ask_tool_lead(&hub, &fake, 800_000_000_000_000_347, "after the reload");
+    hub.fixture("omp", "release", Some(""));
     let posted = fake.wait(WAIT, |f| {
         let posted = f.bot_messages(CH);
         (!posted.is_empty()).then_some(posted)
     });
     assert_eq!(posted[0]["content"], "final text A");
-    assert_eq!(
-        posted[0]["message_reference"]["message_id"],
-        source.as_str()
-    );
-    assert!(!requests(&hub)[0].contains("cataly_lead op answer"));
+    assert_eq!(posted[0]["message_reference"]["message_id"], first.as_str());
     settled(&hub);
-    let (lead, hello) = LeadBridge::connect(&hub);
-    let guidance = hello["guidance"].as_str().unwrap();
-    assert!(
-        guidance.contains("Cataly posts your final message"),
-        "{guidance}"
-    );
-    drop(lead);
-    // The next start (the same session resumed) is given the new guidance.
-    lead_idle(&hub);
-    assert!(hub.cli(&["lead", "stop"]).status.success());
-    std::fs::remove_file(&key).unwrap();
-    assert!(hub.cli(&["lead", "start"]).status.success());
-    ready(&hub);
-    hub.until(WAIT, || key.exists().then_some(()));
-    let (_lead, hello) = LeadBridge::connect(&hub);
-    let guidance = hello["guidance"].as_str().unwrap();
-    assert!(
-        guidance.contains("Cataly does not post your final message."),
-        "{guidance}"
-    );
-    let second = ask_tool_lead(&hub, &fake, 800_000_000_000_000_348, "after the start");
+    let second = ask_tool_lead(&hub, &fake, 800_000_000_000_000_348, "after the reload");
     assert!(requests(&hub)[1].contains(&format!(
         "cataly_lead op answer, message \"discord:{CH}/{second}\""
     )));
