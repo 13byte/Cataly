@@ -1,7 +1,5 @@
-//! The board post (EVR-30; EVR req. 51-53): one status message per configured destination, rebuilt
-//! when lanes change, edited at most once a minute and only when its body changed. The creation is
-//! recorded as pending first; an uncertain creation is never repeated, and the destination stays in
-//! doubt until the lead supplies the message ID it found.
+//! Ops panel publication and lane status reads for the panel and voice. An uncertain creation
+//! stays in doubt until the lead supplies the found message ID; it is never created twice.
 
 use std::fmt::Write as _;
 
@@ -14,11 +12,6 @@ use super::{BoxFut, Lanes};
 use crate::host::{Control, Runtime, Status};
 use crate::params as p;
 use crate::store::Store;
-use crate::sys::now_ms;
-
-/// Discord's 2000 characters with a margin (EVR req. 51).
-const BODY_MAX: usize = 1900;
-const REPORT_MAX: usize = 240;
 pub(crate) const EVERY_MS: i64 = 60_000;
 
 /// What the board needs from a messenger.
@@ -193,13 +186,6 @@ pub(crate) async fn publish<B: Board + ?Sized>(
     None
 }
 
-/// A lane's latest report under its board line (EVR req. 51): cleaned as thread text (EVR req. 20:
-/// home as `~`, other local paths removed, links without query), then cut to `REPORT_MAX`.
-fn report_line(kind: &str, text: &str, home: Option<&str>) -> String {
-    let text = super::evidence::thread_text(text, home);
-    format!("\n  {kind}: {}", super::evidence::cut(&text, REPORT_MAX))
-}
-
 /// The lanes as the ops panel counts them.
 #[derive(Debug, Default)]
 pub(crate) struct OpsCounts {
@@ -252,73 +238,6 @@ impl<R: Runtime> Lanes<R> {
             })
             .collect();
         counts
-    }
-
-    /// The body (EVR req. 51), without the update time when `stamp` is false.
-    async fn board_body(&self, now: i64) -> String {
-        let rows = self
-            .env
-            .store
-            .read(|r| r.lanes(true))
-            .await
-            .unwrap_or_default();
-        let questions = self
-            .env
-            .store
-            .read(|r| r.questions(true))
-            .await
-            .map_or(0, |q| q.len());
-        let home = std::env::var("HOME").ok();
-        let mut lines = Vec::new();
-        for row in &rows {
-            let Ok(rec) = serde_json::from_str::<Record>(&row.record) else {
-                lines.push(format!("{}: record damaged", row.key));
-                continue;
-            };
-            let snap = self.session(&rec.key).map(|s| s.snapshot());
-            let agent = snap.as_ref().map_or("gone".to_string(), |s| {
-                format!("{:?}", s.status).to_lowercase()
-            });
-            let approvals = snap.as_ref().map_or(0, |s| s.dialogs.len());
-            let (k, run) = (rec.key.clone(), rec.run_id.clone());
-            let last = self
-                .env
-                .store
-                .read(move |r| r.reports(&k, Some(&run), 1))
-                .await
-                .ok()
-                .and_then(|v| v.into_iter().next());
-            let mut line = format!(
-                "{} | {} | {agent}{}",
-                rec.key,
-                rec.status(),
-                if approvals > 0 {
-                    " | approval pending"
-                } else {
-                    ""
-                }
-            );
-            if let Some(r) = last {
-                line.push_str(&report_line(&r.kind, &r.text, home.as_deref()));
-            }
-            lines.push(line);
-        }
-        let mut body = format!("{} lane(s), {questions} open question(s)\n", rows.len());
-        let stamp = format!("updated {}", crate::jobs::instant_text(now));
-        let mut shown = 0;
-        for line in &lines {
-            if body.len() + line.len() + stamp.len() + 24 > BODY_MAX {
-                break;
-            }
-            body.push_str(line);
-            body.push('\n');
-            shown += 1;
-        }
-        if shown < lines.len() {
-            let _ = writeln!(body, "{} more", lines.len() - shown);
-        }
-        body.push_str(&stamp);
-        body
     }
 
     /// Voice's lane status read (VOICE req. 69): every open lane with its live state and since
@@ -408,35 +327,6 @@ impl<R: Runtime> Lanes<R> {
         } else {
             lines.join("\n")
         })
-    }
-
-    /// One board pass over every destination; returns the next time one is due.
-    pub(super) async fn board_tick(&self) -> Option<i64> {
-        let destinations = self.cfg().coord.board.clone();
-        if destinations.is_empty() {
-            return None;
-        }
-        let now = now_ms();
-        let body = self.board_body(now).await;
-        let mut next: Option<i64> = None;
-        for dest in destinations {
-            // Discord channels go through the thread client; Telegram and Slack through the chat
-            // boards, which take the whole destination.
-            let (board, channel): (&dyn Board, &str) =
-                if let Some(c) = dest.strip_prefix("discord:") {
-                    (self.env.threads.as_ref(), c)
-                } else if dest.starts_with("telegram:") || dest.starts_with("slack:") {
-                    (self.env.boards.as_ref(), dest.as_str())
-                } else {
-                    continue;
-                };
-            if let Some(due) =
-                publish(&self.env.store, board, &dest, channel, &body, now, false).await
-            {
-                next = Some(next.map_or(due, |n| n.min(due)));
-            }
-        }
-        next
     }
 
     /// The lead found the message of an uncertain creation (EVR req. 53).
@@ -558,23 +448,5 @@ mod tests {
             .is_none()
         );
         assert!(fake.calls.lock().unwrap().is_empty());
-    }
-
-    /// The board's report line is cleaned as a thread post is (EVR req. 51, 20): home as `~`,
-    /// other local paths removed, links without their query, then cut.
-    #[test]
-    fn report_lines_are_cleaned_like_thread_posts() {
-        let line = report_line(
-            "stuck",
-            "blocked on /home/me/notes.txt and /srv/x/r.txt, see https://h/r?token=S",
-            Some("/home/me"),
-        );
-        assert_eq!(
-            line,
-            "\n  stuck: blocked on ~/notes.txt and [path removed], see https://h/r"
-        );
-        let long = report_line("progress", &"x".repeat(300), None);
-        assert!(long.ends_with(" (truncated)"), "{long}");
-        assert_eq!(long.matches('x').count(), REPORT_MAX);
     }
 }

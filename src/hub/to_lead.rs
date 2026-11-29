@@ -21,7 +21,7 @@ use crate::sys::now_ms;
 /// Event kinds the lead hears (WS req. 3, A24, OJ req. 7, 52). A held room is told to the lead once
 /// (DESIGN 9.3, COORD-13), besides the reply the relay posts in the room; intake stops are the
 /// owner's to fix and stay with him.
-const TO_LEAD: [EventKind; 27] = [
+const TO_LEAD: [EventKind; 25] = [
     EventKind::ModelFallback,
     EventKind::ModelRestored,
     EventKind::ModelUnexpected,
@@ -45,8 +45,6 @@ const TO_LEAD: [EventKind; 27] = [
     EventKind::LaneQueued,
     EventKind::WorkerOffline,
     EventKind::WorkerOnline,
-    EventKind::PlannerRun,
-    EventKind::ItemQuestion,
     EventKind::QuestionAnswered,
     EventKind::NotesRefresh,
 ];
@@ -73,8 +71,7 @@ fn wakes_lead(e: &EventRecord) -> bool {
 /// subject, so an undelivered earlier one is retired instead of piling up while no lead runs; every
 /// other event is once-only by its ID.
 fn identity_of(e: &EventRecord) -> String {
-    const LATEST: [EventKind; 4] = [
-        EventKind::PlannerRun,
+    const LATEST: [EventKind; 3] = [
         EventKind::LaneRecap,
         EventKind::NotesRefresh,
         EventKind::Digest,

@@ -46,8 +46,6 @@ The specs use neutral words. Cataly uses the words below, and only these, in cod
 | Job / job kind | One configured instance / the built-in Rust code that runs it. | watcher, timer, monitor |
 | Tick | One run of a job. Compares conditions with **transition memory** and emits events only on change. | pass, sample |
 | Oversight | The per-lane watch: reminders, stall alert, stuck verdict, ceilings. | supervisor, lane loop |
-| Planner | The hourly pass that starts backlog items and asks their questions. | planner |
-| Backlog item | A piece of later work the planner may start as a lane. | work item |
 | Slot | A named, priority-ordered exclusive right to run a heavy command. | heavy-work slot, named slot |
 | Question | An owner question recorded by the lead, bound to the posted message. | owner question ledger entry |
 | Form / approval / dialog | OMP's `ask` form / a tool-approval prompt / any `extension_ui_request` awaiting an answer. | owner question (OMP), permission request |
@@ -74,7 +72,7 @@ The specs use neutral words. Cataly uses the words below, and only these, in cod
 | OMP children | Started by the hub, one per headless session, over pipes. | The agent. |
 | Job children | Bounded subprocesses: `gh`, `git`, `omp usage --json`, `omp session lease --json`, owner-configured argv. | Inputs for jobs. Never resident helpers (OJ requirement 14). |
 
-No other process exists. Supervisor, planner, watchers, presence, intake and the job runner are tasks inside
+No other process exists. Supervisor, watchers, presence, intake and the job runner are tasks inside
 the hub (**light**: the old product ran a dozen resident processes).
 
 ### 2.2 Inside the hub
@@ -253,7 +251,7 @@ time with immediate "busy" refusal; delivery receipts keyed by request ID (HOST-
   environment variable above `--config` and fills an unset or empty one from `.env` files (the working
   tree's included), so the table also lists every stock variable bound to a pinned setting (`PI_PY`,
   `PI_JS` in 19.1.1 and 19.2.1) and each launch sets it to the overlay's value (`PI_PY=0`, `PI_JS=0`),
-  last: headless and reviewer environments, the Tern block's `/usr/bin/env` assignments (the tab otherwise
+  last: headless environments, the Tern block's `/usr/bin/env` assignments (the tab otherwise
   inherits the terminal's environment) and a worker's spawn. Removing the variable would not do: `.env`
   would refill it. `contract_hosted_env` fails when stock OMP binds a pinned setting the table omits.
   Debug and LSP remain offered when owner-enabled; offered tools retain owner approvals.
@@ -380,8 +378,8 @@ Every timed or watching behaviour is a row in one `jobs` table plus a built-in *
 | `unanswered` | OJ-22 | 5 min | new item by age |
 | `oversight` (per lane) | WS-10 to WS-22, COORD-06 | deadline-driven + 5 min sweep | state difference |
 | `pressure` (host) | LANE-09 | 60 s | state difference |
-| `planner` | COORD-19 to COORD-36 | 1 h | — |
-| `board` (board posts) | EVR-30, OPC-25 | on change, ≤ 1 per 60 s per destination | body difference |
+| `notes` (owner-notes refresh) | COORD-36 | once a day at `notes_hour` | — |
+| Ops panel publication | Ops room | on change, ≤ 1 per 60 s per destination | body difference; lane-only board removed in 0.2.9 |
 | `update` (release notice) | IR-21, IR-22 | 24 h | new version |
 
 **Model watch with fallback on (owner decision 7).** A session on a different model than requested is now
@@ -431,7 +429,7 @@ relay destinations, or kept locally. Messenger posts never mention anyone and pa
 | Secrets (relay tokens, voice key) | One file each in `<config>/secrets/`, 0600 | Read only by the hub; never in config, env of children, or logs (OPC-87). |
 | Job run output, spill bodies over 64 KiB, stderr logs of children (1 MiB cap), digest bodies | Files under `<state>/files/`, 0600 | Large opaque blobs; the store keeps paths and hashes. |
 | Event log for the owner | Rotating JSON-lines file, 10 MiB | Readable with ordinary tools (WS requirement 7). |
-| Profile, published-file registry roots | Owner's files | The lead edits the profile; the hub only checks, snapshots and reverts it. |
+| Profile | Owner's files | The lead edits the profile; the hub only checks, snapshots and reverts it. |
 | Transcripts | OMP's session files | Owned by OMP; the hub only reads them. |
 
 ### 7.2 Rules
@@ -446,7 +444,7 @@ relay destinations, or kept locally. Messenger posts never mention anyone and pa
 - **Owner-only files.** State and config directories 0700, files 0600; symlinks, foreign owners and loose modes
   are refused (HOST-37).
 - **Bounds.** Every growing table has a retention rule from its spec (7 days of delivered hand-offs, 512 receipts
-  per session, 1,000 backlog events or 7 days, 168 planner runs, 30 days of once-only identities, ...) applied by
+  per session, 1,000 backlog events or 7 days, 30 days of once-only identities, ...) applied by
   a daily maintenance job; page cache capped at 2 MiB.
 - **Migrations.** Ordered SQL files embedded in the binary; `PRAGMA user_version` is the schema version. Before
   a migration the hub writes `VACUUM INTO <state>/backup/cataly-v<N>.db`. Each migration declares whether it is
@@ -515,6 +513,10 @@ relay destinations, or kept locally. Messenger posts never mention anyone and pa
 - Lane tools cannot open, close, merge, post to the owner or grant themselves exceptions (OPC-57, LANE req. 74).
 - The lead's goal tool may not create goals (the lead idles without one, OPC-36); lane goals are set by the hub
   from the brief and done checks. OMP itself refuses a second goal (docs).
+- Lane overrides use the same `hub::owner::word` and `once`: close despite unsent work or failed
+  checks, open past counts or pressure, restart a live lane, and raise/remove its cost cap.
+  The new cost cap and restart intent are saved together before stopping the old process;
+  worktree preservation, session identity, spending and proven writer-exit boundaries still hold.
 
 The shell veto is an accidental-command guard, not a sandbox. It inspects submitted shell lines for
 recognizable spend commands (rule 0, `hub::shell_rule`: the command word past shell keywords, the
@@ -631,8 +633,8 @@ path. The values come from the specs; the main ones:
 | Discord REST / Gateway | 5 s connect, 10 s total, 2 MiB / connect 10 s, HELLO 10 s, READY 20 s, frame write 3 s, frame 1 MiB |
 | Telegram long poll / Slack calls | 25 s wait + 10 s / 15 s |
 | `gh` / git local / git push | 60 s (GitHub reads in done checks 120 s) / 60 s / 300 s |
-| Job commands / event commands | per job (default 30 s, max 1 day) / 30 s, 4 at a time |
-| Bridge: connect / report tool / job tool (`lane.review`) / shell veto / stop gate | 1 s / 10 s / 5 s (review limit + 4 GitHub reads + 1 min, about 40 min) / 2 s / 1 s |
+| Job commands | per job (default 30 s, max 1 day) |
+| Bridge: connect / report tool / job tool / shell veto / stop gate | 1 s / 10 s / 5 s / 2 s / 1 s |
 | Session file reads | header 64 KiB (1 MiB for reopen); replies start at retained request/search offsets or the last 8 MiB, searching the unread prefix within 2 s; a spent head-search budget holds only unresolved tags; delivery-marker search whole file within 10 s; file ≤ 64 MiB |
 | Release check / install downloads | 15 s, 1 MiB / connect 10 s, 120 s per asset, binary ≤ 128 MiB |
 
@@ -656,7 +658,7 @@ privacy (`pub(crate)` at most) rather than by packages.
 
 | Crate | Contents | Why it is its own crate |
 | --- | --- | --- |
-| `cataly` (one package, `lib` + `bin` targets) | Modules: `cli`, `hub` (start-up, supervision, socket, dispatcher), `proto` (control and bridge messages), `sys` (paths, modes, atomic writes, locks, peer credentials, host readers, signals, sd_notify, stall detector), `log`, `store`, `omp` (rpc-ui client, launch, overlay, probe, session-file reader, usage and lease parsers), `host` (`Runtime` trait, headless, tern, session actors, deliveries, inboxes), `relay` (trait, pipeline, `http`, `text`, `discord`, `telegram`, `slack`), `jobs` (scheduler, events, routing, job kinds), `lanes` (lifecycle, reports, evidence, done checks, oversight, planner, slots, questions, grants, review gate, profile) | The product. The `lib` target exists only so integration tests and the contract suite can call modules directly. |
+| `cataly` (one package, `lib` + `bin` targets) | Modules: `cli`, `hub` (start-up, supervision, socket, dispatcher), `proto` (control and bridge messages), `sys` (paths, modes, atomic writes, locks, peer credentials, host readers, signals, sd_notify, stall detector), `log`, `store`, `omp` (rpc-ui client, launch, overlay, probe, session-file reader, usage and lease parsers), `host` (`Runtime` trait, headless, tern, session actors, deliveries, inboxes), `relay` (trait, pipeline, `http`, `text`, `discord`, `telegram`, `slack`), `jobs` (scheduler, events, routing, job kinds), `lanes` (lifecycle, reports, evidence, done checks, oversight, slots, questions, profile) | The product. The `lib` target exists only so integration tests and the contract suite can call modules directly. |
 | `cataly-voice` (optional dependency behind the `voice` feature) | Discord voice connection, DAVE, Opus, resampling and pacing, realtime model over WebSocket and WebRTC, usage ledger, reply playback queue | (1) **Dependency kept out:** libopus (C), the DAVE/MLS stack and the WebRTC stack compile and link only in voice builds. (2) **Feature gate:** a build without voice contains none of it. (3) **Test seam:** the crate defines a small `VoiceHost` trait (lead delivery with receipt, status read, note post, Gateway voice events in); `cataly` implements it, and voice tests run against a fake host and a fake realtime server. Cargo forbids a dependency cycle, so the narrow trait is enforced by construction. |
 | `extension/cataly.ts` | The bridge, at most 600 code lines (non-blank, non-comment), with its own tests | Not Rust; OMP loads TypeScript. |
 
@@ -676,7 +678,7 @@ with the largest share is split out then, along a module line that already exist
 | Text splitting, table rendering, width and cuts | `relay::text` | all relays, board, CLI output |
 | Delivery into a session (inbox, batching, in doubt, receipts) | `host::inbox` | relay hand-off, job events, oversight, lead-to-lane messages, voice pass-to-lead |
 | Transition memory and once-per-change emission | `jobs::memory` | every job kind, pressure notices, oversight |
-| Bounded subprocess (argv, timeout, cap, TERM then KILL) | `sys::command` | `omp --version`, usage, lease, `gh`, `git`, job and event commands, done checks |
+| Bounded subprocess (argv, timeout, cap, TERM then KILL) | `sys::command` | `omp --version`, usage, lease, `gh`, `git`, job commands, done checks |
 | Atomic owner-only file write | `sys::fs` | overlay, spill files, config setup, install |
 | Secret-shape masking | `sys::secrets` | backup scan, outbound posts, recall store, profile check |
 
@@ -938,7 +940,7 @@ numbers are kept from the first draft so references stay stable; decided rows mo
 | C15 | Owner notes (COORD-34 to 37) vs owner profile (OPC-79) | One profile file with COORD format, checker, snapshots and OPC-79's evidence rule | Two files if the owner wants them separate. |
 | C16 | Request log: lead adds (EVR req. 44) vs hub opens on admission (OPC-80) | Hub opens an entry per admitted request; lead keeps next step and closes | None. |
 | C17 | Thread status: lead-set check-mark prefix (DISC-OUT-12) vs hub-set status words from lane state, no emoji (OPC-25, OPC-03) | Hub sets `[working]`, `[waiting]`, `[done]` from lane state and archives on close; the lead may set the same words by hand; `done` refused while a lane is open | A different prefix style is configuration. |
-| C18 | Board post per destination (EVR-30) vs one status line per work thread (OPC-06, OPC-25) | One `board` job with two renderers (all lanes, one lane) and one create/edit rule (EVR req. 53) | None. |
+| C18 | Lane board vs ops panel | Lane-only board removed in 0.2.9; the panel retains the shared create/edit and uncertain-create recovery rule | None. |
 | C19 | Extension loading: `-e <path>` (HOST req. 19) vs global link (IR-23, EXT-01) | Global link only; a missing link fails health and start | Passing `-e` with `--no-extensions` would disable the owner's other extensions. |
 | C20 | TELE-15 merges into a "recall spec" that does not exist | Telegram turns feed the earlier-conversation store of DISC-IN-18 | None. |
 | C21 | Voice spends money; the spend rules of decision 7 | Those rules cover OMP resets, credits and overage; voice is a separate owner-capped budget (VOICE-19) | — |
@@ -951,7 +953,7 @@ numbers are kept from the first draft so references stay stable; decided rows mo
 | A10 | Queued launches (LANE Q4), auto close after 5 min (LANE Q7) | Kept; 5-minute window kept | Config. |
 | A11 | systemd scopes per lane (LANE Q5) | Not in the first release | Linux-only addition in the `sys` module. |
 | A12 | Worktrees without a list (LANE Q6) | No migration exists (IR-43), so unrecorded worktrees are always kept | — |
-| A13 | Hosted tools and approval mode (HOST-05) | Owner decision 19 (`docs/decisions.md`): approvals follow the owner's OMP settings, with no forced `--approval-mode` or `bash.patterns`. One hosted-tool policy table hides and denies `eval` in every hub-launched session (both kernels disabled, `archive.enabled: false`), removing unavailable helper guidance; the same rendering sets the stock variables bound to those pins (`PI_PY=0`, `PI_JS=0`) last in every launch environment, headless, Tern, worker and reviewer, because they outrank `--config` and `.env` files refill an unset one. Debug and LSP remain offered when owner-enabled, without overriding approvals. Owner-installed MCP and extensions are trusted and their live non-stock tools reported at startup. Cataly's tools remain `loadMode: essential`, `policy: allow`; shell misuse points to direct calls. The shell veto is an accidental-command guard, not a sandbox; `NO_REDEEM` stops only OMP's automatic redemption. Hard no-spend needs credential isolation, which is not built (9.2). Dialogs go to the lead (LANE-31) and, when enabled, owner-only approval cards. Print reviewers keep `always-ask`. Latest-stock-OMP contracts gate PRs and releases alongside the minimum. | Forcing approvals duplicates the owner's OMP configuration; hostile-code containment requires a separate credential and OS boundary, not more tool bans. |
+| A13 | Hosted tools and approval mode (HOST-05) | Owner decision 19 (`docs/decisions.md`): approvals follow the owner's OMP settings, with no forced `--approval-mode` or `bash.patterns`. One hosted-tool policy table hides and denies `eval` in every hub-launched session (both kernels disabled, `archive.enabled: false`), removing unavailable helper guidance; the same rendering sets the stock variables bound to those pins (`PI_PY=0`, `PI_JS=0`) last in every launch environment, headless, Tern and worker, because they outrank `--config` and `.env` files refill an unset one. Debug and LSP remain offered when owner-enabled, without overriding approvals. Owner-installed MCP and extensions are trusted and their live non-stock tools reported at startup. Cataly's tools remain `loadMode: essential`, `policy: allow`; shell misuse points to direct calls. The shell veto is an accidental-command guard, not a sandbox; `NO_REDEEM` stops only OMP's automatic redemption. Hard no-spend needs credential isolation, which is not built (9.2). Dialogs go to the lead (LANE-31) and, when enabled, owner-only approval cards. Print reviewers keep `always-ask`. Latest-stock-OMP contracts gate PRs and releases alongside the minimum. | Forcing approvals duplicates the owner's OMP configuration; hostile-code containment requires a separate credential and OS boundary, not more tool bans. |
 | A14 | OMP's automatic rotation between the owner's own logged-in accounts | Not controlled by Cataly (no documented switch); allowed like a configured fallback | If the owner counts it as "switching account", keep one login per provider. |
 | A15 | Discord: all-channels mode, lookup, auto resend, busy lead, rejected intents (DISC-IN Q1-5) | Dropped; lookup opt-in and off; auto resend when the file is final; follow-up while busy; intake stays down | Each is a small switch except REST polling, which stays out. |
 | A16 | Hub posts final answers (DISC-OUT Q1) | Yes, lead and lanes | Model-driven replies need the stop-gate machinery as the main path. |
@@ -963,7 +965,7 @@ numbers are kept from the first draft so references stay stable; decided rows mo
 | A23 | Ceilings hold the lane (WS Q1) | Yes, plus `--max-cost` as an OMP-session backstop for metered fallback; not a provider billing firewall (9.2) | Advisory only. |
 | A24 | Auto report posting, PR events to threads, limit alerts, broken-off cron (WS Q2, Q4-6) | As C7; PR events to the lead only; quota job alerts on bands; broken-off jobs stay held until acknowledged | Config. |
 | A25 | Personal watch scripts (WS Q3) | Covered by the job kinds of 6.1 plus `probe` and `stream` | A new kind if a script needs carried state. |
-| A26 | Coordination questions (COORD Q2-5) | No usage counts or telemetry at all (owner, 2026-11-26); event commands kept; planner defaults kept; profile kept | Each of the rest is one feature. |
+| A26 | Coordination questions (COORD Q2-5) | No usage counts or telemetry at all (owner, 2026-11-26); event commands kept (removed in 0.2.9, owner 2026-11-28); planner defaults kept; profile kept | Each of the rest is one feature. |
 | A27 | Evidence questions (EVR Q1-5) | Published files kept; progress reports do not wake; PR policy check kept; caps as specified; request log kept | Each is one feature flag or one constant. |
 | A28 | Release questions (IR Q1, Q3-5, Q7, Q8) | Signed checksum list; `--restart` never stops busy sessions; static musl; XDG paths on macOS; no OMP skill file (guidance comes from the hub); no notarisation | Unsigned releases drop 11.4's signature step; notarisation adds a macOS signing job. |
 | A29 | Operating contract (OPC Q1-5) | Short neutral voice; the hub only wakes the lead after 60 s, never posts a holding line itself; lead may settle routine reversible choices; onboarding reads titles and metadata unless allowed more; profile distillation kept, simplified | Each changes guidance text or one rule. |

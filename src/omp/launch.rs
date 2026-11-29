@@ -150,7 +150,6 @@ pub(crate) fn overlay_path(state: &Path, role: Role) -> PathBuf {
         Role::Lead => "omp-overlay.yml",
         Role::Lane | Role::Subagent => "omp-overlay-lane.yml",
         Role::LookOnly => "omp-overlay-look-only.yml",
-        Role::Reviewer => "omp-overlay-reviewer.yml",
     })
 }
 
@@ -306,13 +305,7 @@ mod tests {
     #[test]
     /// #300: hiding and denial must agree for every role, without forcing offered tools on.
     fn overlay_disables_and_denies_eval_in_every_session() {
-        for role in [
-            Role::Lead,
-            Role::Lane,
-            Role::Subagent,
-            Role::Reviewer,
-            Role::LookOnly,
-        ] {
+        for role in [Role::Lead, Role::Lane, Role::Subagent, Role::LookOnly] {
             let o = overlay(&FallbackSettings::default(), role);
             assert_eq!(o["eval"], json!({ "py": false, "js": false }), "{role:?}");
             assert_eq!(o["tools"]["approval"]["eval"], "deny", "{role:?}");
@@ -340,13 +333,7 @@ mod tests {
         }
     }
 
-    const ROLES: [Role; 5] = [
-        Role::Lead,
-        Role::Lane,
-        Role::Subagent,
-        Role::Reviewer,
-        Role::LookOnly,
-    ];
+    const ROLES: [Role; 4] = [Role::Lead, Role::Lane, Role::Subagent, Role::LookOnly];
 
     #[test]
     /// Finding 7: denial alone leaves a tool advertised, so a hidden row must have a feature gate.

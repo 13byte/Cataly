@@ -153,7 +153,7 @@ Additional surfaces, not extra builtin names:
 
 Terminal lanes and remote-worker lanes use the same role launch/overlay design, but their optional tools depend
 on the destination installation/profile. Only local Tern lead was measured; remote workers were not contacted.
-Look-only/reviewer `--tools` is not an exhaustive security boundary: special tools are added, and enabled memory,
+Look-only `--tools` is not an exhaustive security boundary: special tools are added, and enabled memory,
 AST or extension features can widen a requested list. Subagent kinds/depth/output schemas also alter availability.
 There is no finite truthful list of *all owner-configured* MCP/extension tools without enumerating that profile.
 

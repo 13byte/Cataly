@@ -312,39 +312,6 @@ pub(crate) async fn send(
     Sent::Confirmed(done)
 }
 
-/// Edits one message in place; over 4096 units is refused before any request (TELE req. 32-33).
-pub(crate) async fn edit(
-    api: &Api,
-    scope: &Scope,
-    chat: i64,
-    message: i64,
-    text: &str,
-    html: bool,
-) -> Result<(), ApiError> {
-    let refuse = |why: String| ApiError {
-        status: None,
-        why,
-        retry_after: None,
-        uncertain: false,
-    };
-    scope.check(chat, None).or_else(|e| {
-        // A group topic message is edited by chat and ID; the topic does not matter.
-        if Some(chat) == scope.group {
-            Ok(())
-        } else {
-            Err(refuse(e))
-        }
-    })?;
-    if text::utf16_len(text) > LIMIT {
-        return Err(refuse("an edit over 4096 units is never split".into()));
-    }
-    let mut body = json!({"chat_id": chat, "message_id": message, "text": text});
-    if let (true, Some(map)) = (html, body.as_object_mut()) {
-        map.insert("parse_mode".into(), json!("HTML"));
-    }
-    api.write("editMessageText", &body).await.map(drop)
-}
-
 /// A room: the chat, or `<chat>:<topic>` in a forum.
 pub(crate) fn room_of(room: &str) -> Option<(i64, Option<i64>)> {
     match room.split_once(':') {
@@ -382,15 +349,6 @@ impl TelegramRelay {
             .map(drop)
             .map_err(|e| e.to_string())
     }
-}
-
-/// A board destination after `telegram:`: `<chat>` or `<chat>/<topic>`.
-pub(crate) fn board_target(target: &str) -> Option<(i64, Option<i64>)> {
-    let (chat, topic) = match target.split_once('/') {
-        Some((c, t)) => (c, Some(t.parse::<i64>().ok().filter(|t| *t > 0)?)),
-        None => (target, None),
-    };
-    Some((chat.parse::<i64>().ok().filter(|c| *c != 0)?, topic))
 }
 
 impl Relay for TelegramRelay {

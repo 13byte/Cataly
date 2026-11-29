@@ -1141,15 +1141,15 @@ fn telegram_offset_and_replay_guard_hold_across_restarts() {
 }
 
 /// Check 2: live-location edits are dropped, topic and General are told apart, and sends outside
-/// the owner's DM and the configured group and topic are refused before any request. Job and board
-/// posts reach Telegram and Slack destinations.
+/// the owner's DM and the configured group and topic are refused before any request. Job posts
+/// reach Telegram and Slack destinations.
 #[test]
 fn telegram_scope_topics_and_destinations() {
     let tg = FakeTelegram::start();
     let slack = FakeSlack::start();
     let extra = format!(
         "[destinations.tgok]\nkind = \"telegram\"\nchat = \"7\"\n[destinations.tgbad]\nkind = \"telegram\"\nchat = \"999\"\n\
-         [destinations.sl]\nkind = \"slack\"\nchannel = \"{team}/{GEN}\"\n{}[coord]\nboard = [\"telegram:-100/5\", \"slack:{team}/{GEN}\"]\n",
+         [destinations.sl]\nkind = \"slack\"\nchannel = \"{team}/{GEN}\"\n{}",
         support::probe(
             "say",
             r#"["printf", "%s", "job says hi"]"#,
@@ -1177,19 +1177,6 @@ fn telegram_scope_topics_and_destinations() {
                     .as_str()
                     .unwrap_or("")
                     .contains("job says hi")
-        })
-    });
-    // The board posts in the configured topic and the Slack channel.
-    tg.wait(WAIT, |f| {
-        f.calls("sendMessage").into_iter().find(|s| {
-            s.body["chat_id"] == -100
-                && s.body["message_thread_id"] == 5
-                && s.body["text"].as_str().unwrap_or("").contains("lane(s)")
-        })
-    });
-    slack.wait(WAIT, |f| {
-        f.calls("chat.postMessage").into_iter().find(|s| {
-            s.body["channel"] == GEN && s.body["text"].as_str().unwrap_or("").contains("lane(s)")
         })
     });
     let mut live = FakeTelegram::message(31, FakeTelegram::dm(), 7, "");

@@ -15,18 +15,13 @@ pub(crate) mod evidence;
 mod git;
 mod life;
 pub(crate) mod oversight;
-mod plan;
 mod preservation;
-mod publish;
 mod queue;
 pub(crate) mod record;
 mod recovery;
 mod remote;
 mod reopen;
 mod replies;
-mod review;
-pub(crate) use review::REVIEW_WAIT;
-pub(crate) mod shell;
 pub(crate) mod slots;
 mod starts;
 mod startup;
@@ -76,8 +71,8 @@ pub(crate) enum Posted {
     Uncertain(String),
 }
 
-/// What lanes need from the relay for their threads (DISC-OUT-11 to 13, EVR-14) and the board.
-pub(crate) trait Threads: board::Board + Send + Sync {
+/// What lanes need from the relay for their threads (DISC-OUT-11 to 13, EVR-14).
+pub(crate) trait Threads: Send + Sync {
     /// Posts `text` once (the seed makes the nonce) into a thread.
     fn post<'a>(&'a self, thread: &'a str, text: &'a str, seed: &'a str) -> BoxFut<'a, Posted>;
     /// Puts the status word in front of the thread's title, read fresh; archives when asked.
@@ -111,8 +106,6 @@ pub(crate) struct Env<R: Runtime> {
     /// Has the lead deliver a notice stored in its inbox.
     pub(crate) lead_nudge: Arc<dyn Fn() + Send + Sync>,
     pub(crate) threads: Arc<dyn Threads>,
-    /// Board posts on Telegram and Slack (`telegram:…`, `slack:…` destinations).
-    pub(crate) boards: Arc<dyn board::Board>,
 }
 
 /// Who calls (DESIGN 9.1).
@@ -142,8 +135,6 @@ pub(crate) struct Lanes<R: Runtime> {
     pub(crate) start_latency: Latency,
     /// Named slots for heavy commands (LANE-10).
     pub(crate) slots: Arc<slots::Slots>,
-    /// One planner pass at a time (COORD req. 35).
-    planning: AsyncMutex<()>,
     /// The lanes live once start-up recovery finished, by name (DESIGN decision 9); unset before.
     pub(crate) resumed: OnceLock<Vec<String>>,
     /// Set at hub stop: no lane is reattached or started by itself any more.
@@ -188,7 +179,6 @@ impl<R: Runtime> Lanes<R> {
             nudge: Notify::new(),
             start_latency: Latency::default(),
             slots,
-            planning: AsyncMutex::new(()),
             resumed: OnceLock::new(),
             starts: starts::Starts::default(),
         })
@@ -232,7 +222,6 @@ impl<R: Runtime> Lanes<R> {
     }
 
     fn emit(&self, emit: Emit) {
-        self.lane_event(emit.kind, &emit.values);
         (self.env.events)(emit);
     }
 
@@ -480,9 +469,10 @@ impl<R: Runtime> Lanes<R> {
         config: &Config,
         cwd: &Path,
         worker: Option<&str>,
+        owner: bool,
     ) -> Result<PathBuf, String> {
         if let Some(worker) = worker {
-            return self.remote_admission(config, worker).await;
+            return self.remote_admission(config, worker, owner).await;
         }
         let report = self.env.omp.report().ok_or("OMP has not been probed yet")?;
         report.sessions()?;
@@ -497,15 +487,19 @@ impl<R: Runtime> Lanes<R> {
         // keeps the lead from starting or waking (plan §7); the lead's own start counts no lanes.
         let lead = config.lead.is_some() || (self.env.lead_live)();
         let sessions = live + usize::from(lead);
-        if sessions >= usize::try_from(config.sessions.cap).unwrap_or(usize::MAX) {
+        if !owner && sessions >= usize::try_from(config.sessions.cap).unwrap_or(usize::MAX) {
             return Err(format!(
                 "the session cap of {} is reached",
                 config.sessions.cap
             ));
         }
         let max = usize::try_from(config.lanes.max).unwrap_or(usize::MAX);
-        if max > 0 && live >= max {
+        if !owner && max > 0 && live >= max {
             return Err(format!("{live} live lanes reach the maximum of {max}"));
+        }
+        if owner {
+            self.overlay(config)?;
+            return Ok(exe);
         }
         let pressure = config
             .jobs
@@ -598,10 +592,19 @@ impl<R: Runtime> Lanes<R> {
                     key()?,
                     p::NOTE.text(input).unwrap_or("closed by the lead"),
                     p::LESSON.text(input),
+                    self.owner_word(input).await?,
                 )
                 .await?,
             ),
-            "reopen" => text(self.reopen(key()?, p::NOTE.text(input)).await?),
+            "reopen" => text(
+                self.reopen(
+                    key()?,
+                    p::NOTE.text(input),
+                    self.owner_word(input).await?.map(reopen::Override::Restart),
+                )
+                .await?,
+            ),
+            "ceiling" => text(self.raise_cost(input).await?),
             "send" => text(
                 self.send(
                     key()?,
@@ -635,18 +638,6 @@ impl<R: Runtime> Lanes<R> {
                 )
                 .await
                 .map(|()| json!("answered")),
-            "grant" => {
-                let rule = p::RULE.uint(input);
-                let rule = rule.ok_or("rule is required")?;
-                text(
-                    self.grant(
-                        key()?,
-                        usize::try_from(rule).unwrap_or(0),
-                        p::REASON.some(input)?,
-                    )
-                    .await?,
-                )
-            }
             "drift" => self.drift().await,
             "spend" => self.spend_view(p::KEY.text(input)).await,
             other => self.coord_op(&caller, other, input).await,
@@ -667,13 +658,6 @@ impl<R: Runtime> Lanes<R> {
             "queued" => self.queued(input).await,
             "start" => self.start_queued(key()?).await,
             "cancel" => text(self.cancel_queued(key()?).await?),
-            "item-add" | "items" | "item-answer" | "item-drop" | "item-import" | "plan"
-            | "plan-status" | "plan-stop" | "plan-resume" => self.item_op(op, input).await,
-            "review" => self.review(input).await,
-            "merge" => self.merge(input).await,
-            "publish" => self.publish(input, None).await,
-            "files" => self.files(p::KEY.text(input)).await,
-            "rule-add" | "rule-retire" | "rules" => self.rule_op(op, input, None).await,
             "board-found" => self.board_found(input).await,
             "admission" => {
                 let config = self.cfg();
@@ -683,7 +667,10 @@ impl<R: Runtime> Lanes<R> {
                     .or_else(|| config.lanes.cwd.clone())
                     .unwrap_or_else(|| PathBuf::from("/"));
                 Ok(
-                    match self.admission(&config, &cwd, p::WORKER.text(input)).await {
+                    match self
+                        .admission(&config, &cwd, p::WORKER.text(input), false)
+                        .await
+                    {
                         Ok(_) => json!({ "admit": true, "detail": "a start may go ahead now" }),
                         Err(e) => json!({ "admit": false, "detail": e }),
                     },
@@ -698,12 +685,53 @@ impl<R: Runtime> Lanes<R> {
             }
             other => Err(format!(
                 "unknown lane op '{other}'; ops: open, list, board, history, reports, pause, resume, park, \
-                 abandon, claim, object, close, reopen, send, release, read, interrupt, model, answer, grant, \
-                 drift, spend, priority, queued, start, cancel, item-add, items, item-answer, item-drop, \
-                 item-import, plan, plan-status, plan-stop, plan-resume, review, merge, publish, files, \
-                 rule-add, rule-retire, rules, board-found, admission, slots, profile-create, profile-show, \
-                 profile-check, profile-revert, profile-list (owner)"
+                 abandon, claim, object, close, reopen, ceiling, send, release, read, interrupt, model, answer, \
+                 drift, spend, priority, queued, start, cancel, board-found, admission, slots, \
+                 profile-create, profile-show, profile-check, \
+                 profile-revert, profile-list (owner)"
             )),
+        }
+    }
+
+    /// Changes an open lane's priority (COORD req. 41).
+    async fn set_priority(&self, key: &str, input: &Value) -> Result<String, String> {
+        let priority = p::PRIORITY
+            .uint(input)
+            .and_then(|p| u8::try_from(p).ok())
+            .filter(|p| (1..=9).contains(p))
+            .ok_or("priority must be 1 to 9")?;
+        let _turn = self.turn(key).await?;
+        let (mut rec, rev) = self.load(key).await?;
+        if !rec.open() {
+            return Err(format!("lane {key} is closed"));
+        }
+        rec.priority = priority;
+        self.save(&rec, Some(rev), None).await?;
+        Ok(format!("lane {key} has priority {priority}"))
+    }
+
+    /// A lane's recorded priority, for slot waiters (COORD req. 43).
+    pub(crate) async fn priority_of(&self, key: &str) -> Option<u8> {
+        self.load(key).await.ok().map(|(rec, _)| rec.priority)
+    }
+
+    /// The owner's notes commands (COORD req. 47-52).
+    fn notes_op(&self, op: &str, input: &Value) -> Result<Value, String> {
+        let notes = crate::jobs::notes::Notes::new(&self.env.state_dir);
+        let today = crate::jobs::notes::Notes::today();
+        match op {
+            "profile-create" => notes.create(None).map(Value::String),
+            "profile-show" => notes.show().map(Value::String),
+            "profile-check" => {
+                let problems = notes.check_file(today)?;
+                if problems.is_empty() {
+                    Ok(json!("the check passes"))
+                } else {
+                    Err(problems.join("\n"))
+                }
+            }
+            "profile-revert" => notes.revert(p::NAME.some(input)?).map(Value::String),
+            _ => Ok(json!(notes.list())),
         }
     }
 
@@ -796,16 +824,8 @@ impl<R: Runtime> Lanes<R> {
                 }
                 Ok(json!(receipt))
             }
-            "publish" => {
-                if !current {
-                    return Err(crate::store::lanes::MOVED_ON.into());
-                }
-                self.publish(input, Some(&key)).await
-            }
-            "rule-add" | "rule-retire" | "rules" => self.rule_op(op, input, Some(&rec)).await,
             other => Err(format!(
-                "unknown op '{other}'; ops: report, step, steps, claim, worktree, publish, rule-add, \
-                 rule-retire, rules"
+                "unknown op '{other}'; ops: report, step, steps, claim, worktree"
             )),
         }
     }
@@ -934,16 +954,12 @@ impl<R: Runtime> Lanes<R> {
                 "Blocked: this session belongs to no open lane. No command ran.".into(),
             );
         };
-        let Ok(_turn) = self.turn(&key).await else {
+        // Read-only veto: no lane turn is needed, so a concurrent lifecycle operation cannot
+        // bounce a model's shell command with "busy".
+        let Ok((rec, _)) = self.load(&key).await else {
             return (
                 false,
-                "Blocked: the lane is busy; no command ran. Retry shortly.".into(),
-            );
-        };
-        let Ok((mut rec, rev)) = self.load(&key).await else {
-            return (
-                false,
-                "Blocked: the lane's shell rules are unreadable. No command ran.".into(),
+                "Blocked: the lane record is unreadable. No command ran.".into(),
             );
         };
         // A closed lane's run holds no shell rights; its handle may outlive it (fail closed).
@@ -953,64 +969,21 @@ impl<R: Runtime> Lanes<R> {
                 "Blocked: this session belongs to no open lane. No command ran.".into(),
             );
         }
-        let compile = |list: &[String]| {
-            list.iter()
-                .map(|p| regex::Regex::new(p))
-                .collect::<Result<Vec<_>, _>>()
-        };
-        let (Ok(deny), Ok(allow)) = (compile(&rec.deny), compile(&rec.allow)) else {
-            return (
-                false,
-                "Blocked: the lane's shell rules are unreadable. No command ran.".into(),
-            );
-        };
-        let verdict = shell::judge(command, &deny, &allow, &mut rec.grants);
-        if verdict.allowed && verdict.used.is_empty() {
-            return (true, String::new());
-        }
-        if !verdict.allowed {
-            rec.last_block = Some((verdict.digest.clone(), verdict.rules.clone()));
-        }
-        if let Err(e) = self.save(&rec, Some(rev), None).await {
-            return (
-                false,
-                format!("Blocked: the verdict was not recorded ({e}). No command ran."),
-            );
-        }
-        if verdict.allowed {
-            log::info(
-                "lane shell grant used",
-                &[("lane", &key), ("rules", &format!("{:?}", verdict.used))],
-            );
-            (true, String::new())
+        if crate::hub::shell_rule::rule_zero(command) {
+            (false, "No command ran: built-in shell rule 0 refuses spending through omp usage reset. Only an owner-bound op can spend.".into())
         } else {
-            (false, shell::blocker(&verdict))
+            (true, String::new())
         }
     }
 
-    /// One attempt for one rule of the lane's most recently blocked command (LANE req. 75).
-    async fn grant(&self, key: &str, rule: usize, reason: &str) -> Result<String, String> {
-        let _turn = self.turn(key).await?;
-        let (mut rec, rev) = self.load(key).await?;
-        let (digest, rules) = rec
-            .last_block
-            .clone()
-            .ok_or("the lane has no blocked command")?;
-        if rule == 0 || !rules.contains(&rule) {
-            return Err(format!(
-                "rule {rule} did not block the latest command (rules {rules:?}; rule 0 is never granted)"
-            ));
+    /// Optional authenticated owner authority, shared with the lead's owner-only operations.
+    async fn owner_word(&self, input: &Value) -> Result<Option<crate::hub::owner::Word>, String> {
+        if p::MESSAGE.raw(input).is_none() {
+            return Ok(None);
         }
-        rec.grants.push(record::Grant {
-            rule,
-            digest,
-            reason: reason.to_string(),
-            used: false,
-        });
-        self.save(&rec, Some(rev), None).await?;
-        Ok(format!(
-            "one attempt of the latest blocked command granted for rule {rule}; the lane must retry it"
-        ))
+        crate::hub::owner::word(&self.env.store, input)
+            .await
+            .map(Some)
     }
 
     /// Validation, preview, dedupe, then the start (LANE req. 1-16).
@@ -1024,24 +997,19 @@ impl<R: Runtime> Lanes<R> {
         let mut stored = input.clone();
         p::THREAD_FROM.clear(&mut stored);
         p::KICKOFF.clear(&mut stored);
+        p::MESSAGE.clear(&mut stored);
         let open: OpenInput = p::parse::<OpenInput>(&stored).map_err(|e| format!("open: {e}"))?;
         let config = self.cfg();
-        let valid = record::validate(&open, &config.lanes)?;
+        let mut valid = record::validate(&open, &config.lanes)?;
+        valid.owner_word = self.owner_word(input).await?;
         remote::placement(&config, &valid)?;
         let preview_rec = Self::build(&valid, &config, String::new());
         if open.preview {
-            let (rules, _) = self.rules_for(&preview_rec).await;
             return Ok(json!({
                 "preview": true,
-                "brief": record::kickoff(&preview_rec, &rules, &[]),
+                "brief": record::kickoff(&preview_rec, &[]),
                 "warnings": valid.warnings,
             }));
-        }
-        if !open.after.is_empty() {
-            if thread_from.is_some() {
-                return Err("a queued launch takes thread, not thread_from".into());
-            }
-            return self.queue(&open, &valid, stored, None).await;
         }
         if let Some(queued) = self
             .wait_for_worker(
@@ -1107,13 +1075,6 @@ impl<R: Runtime> Lanes<R> {
     }
 
     fn build(v: &record::Validated, config: &Config, run_id: String) -> Record {
-        let allow = config
-            .lanes
-            .allow
-            .iter()
-            .filter(|a| shell::glob(&a.lanes, &v.key))
-            .flat_map(|a| a.patterns.iter().map(|p| p.as_str().to_string()))
-            .collect();
         let now = now_ms();
         Record {
             key: v.key.clone(),
@@ -1152,13 +1113,8 @@ impl<R: Runtime> Lanes<R> {
             intent: None,
             receipt: Vec::new(),
             lost: None,
-            deny: config
-                .lanes
-                .deny
-                .iter()
-                .map(|r| r.as_str().to_string())
-                .collect(),
-            allow,
+            deny: Vec::new(),
+            allow: Vec::new(),
             grants: Vec::new(),
             last_block: None,
             doubt: None,
@@ -1187,10 +1143,19 @@ impl<R: Runtime> Lanes<R> {
         }
         let config = self.cfg();
         let exe = self
-            .admission(&config, &valid.cwd, valid.worker.as_deref())
+            .admission(
+                &config,
+                &valid.cwd,
+                valid.worker.as_deref(),
+                valid.owner_word.is_some(),
+            )
             .await?;
         let mut rec = Self::build(&valid, &config, crate::host::random_hex(8));
         self.tern_spend(&config, &rec).await?;
+        if let Some(word) = &valid.owner_word {
+            crate::hub::owner::once(&self.env.store, word, &format!("lane.open:{}", valid.key))
+                .await?;
+        }
         if let Some(source) = thread_from {
             rec.thread = Some(self.thread_for(&rec.key, &rec.title, &source).await?);
         }
@@ -2076,11 +2041,20 @@ mod tests {
             bridge_link: Arc::new(|| panic!("registration does not start a bridge")),
             lead_live: Arc::new(|| false),
             lead_nudge: Arc::new(|| panic!("registration does not nudge the lead")),
-            threads: threads.clone(),
-            boards: threads,
+            threads,
         });
         lanes.save(&rec, None, Some("opened".into())).await.unwrap();
         (lanes, rec)
+    }
+
+    #[tokio::test]
+    async fn shell_veto_does_not_need_the_busy_lane_turn() {
+        let (store, _writer, dir) = crate::store::tests::open_temp("shell-no-turn");
+        let (lanes, rec) = registration_lane(store, &dir).await;
+        let _turn = lanes.turn(&rec.key).await.unwrap();
+        assert!(lanes.shell("handle", "git push origin main").await.0);
+        assert!(!lanes.shell("handle", "omp usage reset").await.0);
+        assert!(!lanes.shell("unknown", "ls").await.0);
     }
 
     #[tokio::test]

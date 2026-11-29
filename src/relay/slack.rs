@@ -387,32 +387,6 @@ impl Api {
     }
 }
 
-/// Edits one message (SLACK req. 46): a bad target is refused before any request.
-pub(crate) async fn edit(
-    api: &Api,
-    store: &Store,
-    target: &str,
-    ts: &str,
-    text: &str,
-) -> Result<(), ApiError> {
-    let channel = resolve(api, store, target).await?;
-    if !valid_ts(ts) {
-        return Err(ApiError {
-            status: None,
-            why: "the edit target is not a channel and digits.digits timestamp".into(),
-            uncertain: false,
-        });
-    }
-    api.call(
-        "chat.update",
-        &json!({"channel": channel, "ts": ts, "text": text}),
-        Kind::Idempotent,
-        false,
-    )
-    .await
-    .map(drop)
-}
-
 /// Records a thread the account posted in (SLACK req. 40): its room's position starts at the post;
 /// a thread already recorded keeps its older position.
 async fn remember(store: &Store, channel: &str, root: &str, posted: &str) -> Result<(), String> {
@@ -1386,8 +1360,7 @@ mod tests {
             bridge_link: Arc::new(crate::omp::extension::check),
             lead_live: Arc::new(move || live.snapshot().is_some()),
             lead_nudge: Arc::new(|| panic!("socket tests must not nudge the lead")),
-            threads: threads.clone(),
-            boards: threads,
+            threads,
         });
         let api = Arc::new(Api {
             base,

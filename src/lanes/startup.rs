@@ -60,21 +60,6 @@ impl<R: Runtime> Lanes<R> {
         })
     }
 
-    /// The kickoff with the learned rules; the lead hears which eligible rules were left out
-    /// (EVR req. 47).
-    async fn kickoff_text(&self, rec: &Record) -> String {
-        let (rules, left) = self.rules_for(rec).await;
-        if !left.is_empty() {
-            self.alert(
-                &rec.key,
-                "learned rules left out",
-                &format!("over the limit at launch: {}", left.join(", ")),
-                false,
-            );
-        }
-        record::kickoff(rec, &rules, &[])
-    }
-
     /// The start sequence after the record exists (LANE req. 15-16; HOST-19). Returns the outcome
     /// line: `started`, `start held: model`, `unconfirmed: ...` or `failed: ...`.
     pub(super) async fn start(
@@ -201,7 +186,7 @@ impl<R: Runtime> Lanes<R> {
         if goal_first && let Err(why) = self.set_goal(rec, session).await {
             return self.unconfirmed(rec, rev, &why).await;
         }
-        let kickoff = self.kickoff_text(rec).await;
+        let kickoff = record::kickoff(rec, &[]);
         let delivered = self
             .deliver_wait(
                 &rec.key,

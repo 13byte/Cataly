@@ -360,12 +360,12 @@ params! {
     OP: "op", Type::Text, "the operation", [Lead, Lane], true;
     /// Include closed, retired and inactive ones.
     ALL: "all", Type::Flag, "include closed and inactive ones", [Lead], false;
-    /// An item, question or rule ID.
-    ID: "id", Type::Text, "an item, question or rule ID", [Lead, Lane], false;
+    /// A question or message ID.
+    ID: "id", Type::Text, "a question or message ID", [Lead], false;
     /// The text of the operation.
-    TEXT: "text", Type::Text, "the text: next step, note, result, question, answer or rule", [Lead, Lane], false;
+    TEXT: "text", Type::Text, "the text: next step, note, result, question or answer", [Lead, Lane], false;
     /// One line.
-    TITLE: "title", Type::Text, "one line", [Lead, Lane], false;
+    TITLE: "title", Type::Text, "one line", [Lead], false;
     /// Where the item came from.
     SOURCE: "source", Type::Text, "where it came from, such as discord:<room>:<message>", [Lead], false;
     /// The thread or room.
@@ -411,7 +411,7 @@ params! {
     /// Reopening onboarding.
     REOPEN: "reopen", Type::Flag, "onboarding.start after the owner raised it again", [Lead], false;
     /// The lane's key.
-    KEY: "key", Type::Text, "the lane's key", [Lead, Lane], false;
+    KEY: "key", Type::Text, "the lane's key", [Lead], false;
     /// The brief.
     BRIEF: "brief", Type::Text, "the brief: the request, the evidence and the constraints", [Lead], false;
     /// A brief file.
@@ -438,24 +438,18 @@ params! {
     WORKER: "worker", Type::Text, "a configured worker from lane.workers, only on evidence", [Lead], false;
     /// The lane's priority.
     PRIORITY: "priority", Type::Int, "1 runs first, 9 last (default 5)", [Lead], false;
-    /// The lanes to wait for.
-    AFTER: "after", Type::Texts, "predecessor keys: the open is queued until they closed completed", [Lead], false;
     /// How long a queued launch waits.
     EXPIRES_HOURS: "expires_hours", Type::Number, "a queued launch expires after this many hours", [Lead], false;
     /// A dry open.
     PREVIEW: "preview", Type::Flag, "check and show the brief without starting", [Lead], false;
     /// The request ID.
     REQUEST_ID: "request_id", Type::Text, "a request ID: one open per ID", [Lead], false;
-    /// A pull request.
-    PR: "pr", Type::Text, "the pull request, as owner/name#N", [Lead], false;
-    /// A dry merge.
-    DRY_RUN: "dry_run", Type::Flag, "check without merging", [Lead], false;
     /// A board's destination.
     DESTINATION: "destination", Type::Text, "the thread or channel the message was found in", [Lead], false;
     /// A repository.
     REPO: "repo", Type::Text, "the repository, as owner/name; worker.add: its origins, comma-separated", [Lead], false;
-    /// An import label.
-    LABEL: "label", Type::Text, "a label to filter issues by", [Lead], false;
+    /// A pull request.
+    PR: "pr", Type::Text, "the pull request, as owner/name#N", [Lead], false;
     /// An objection's condition.
     CONDITION: "condition", Type::Text, "the condition that lifts the objection", [Lead], false;
     /// A close note.
@@ -472,16 +466,10 @@ params! {
     DIALOG: "dialog", Type::Text, "the dialog ID", [Lead], false;
     /// The answer to a dialog.
     ANSWER: "answer", Type::Open, "the answer, in the shape the dialog asks for", [Lead], false;
-    /// A rule to grant.
-    RULE: "rule", Type::Int, "the rule number that blocked the command", [Lead], false;
-    /// A rule's evidence.
+    /// A claim's or step's evidence.
     EVIDENCE: "evidence", Type::Text, "a link or path that shows it", [Lead, Lane], false;
-    /// A rule's scope.
-    SCOPE: "scope", Type::Choice(&["global", "repo"]), "global (the lead only) or repo", [Lead, Lane], false;
-    /// A published file's visibility.
-    VISIBILITY: "visibility", Type::Choice(&["private", "public"]), "private (default) or public", [Lead, Lane], false;
-    /// A file path.
-    PATH: "path", Type::Text, "a file or worktree path", [Lead, Lane], false;
+    /// A worktree path.
+    PATH: "path", Type::Text, "a worktree path", [Lane], false;
     /// The report's kind.
     KIND: "kind", Type::Choice(&crate::config::lanes::KINDS), "the report kind", [Lane], false;
     /// A one-line summary.
@@ -579,11 +567,8 @@ mod tests {
         "src/lanes/board.rs",
         "src/lanes/mod.rs",
         "src/lanes/oversight.rs",
-        "src/lanes/plan.rs",
-        "src/lanes/publish.rs",
         "src/lanes/queue.rs",
         "src/lanes/remote.rs",
-        "src/lanes/review.rs",
     ];
 
     /// The functions each tool's input enters through.

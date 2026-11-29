@@ -579,7 +579,6 @@ impl Board for Embeds {
         Box::pin(async move {
             let channel = channel_id(channel).map_err(|e| (false, e))?;
             let mut body = self.body(text).map_err(|e| (false, e))?;
-            // Apart from the lanes' board nonces in the same channel.
             render::set(&mut body, "nonce", json!(nonce(&format!("ops:{seed}"), 0)));
             let mut files = Vec::new();
             for (name, bytes) in [

@@ -27,8 +27,6 @@ pub(crate) fn definition() -> Value {
     json!({
         "name": crate::omp::tools::LEAD_BRIDGE.name,
         "label": "Cataly",
-        // lane.review answers when the review ends; a shorter wait would invite a second paid run.
-        "op_timeout_ms": { "lane.review": crate::lanes::REVIEW_WAIT.as_millis() },
         "description": "Cataly's records and watches. op is one of: requests (all?), request.add (title, source, thread?), \
     request.next (id, text), request.note (id, text), request.close (id, text); questions, question.ask (text, source, \
     options? (none: a free answer), recommended?, settle owner|lead, thread?, request?, room?), question.answer (id, text, message), \
@@ -53,17 +51,15 @@ pub(crate) fn definition() -> Value {
     kickoff? (with thread_from: one line posted first in the new thread), cwd?, model?, origin?, look_only?, ceilings?, \
     worktree? {path, branch, base} (the lane works there), worker? (a configured worker from lane.workers, only on \
     evidence: the owner named it or a platform only it has, or the repository is listed for it), \
-    priority? 1-9, after? [predecessor keys: queued], expires_hours?, preview?), lane.list (all?), lane.board (key?), \
+    priority? 1-9, expires_hours? (worker-offline wait), preview?, message?: owner's word to bypass count/pressure holds), lane.list (all?), lane.board (key?), \
     lane.pause|resume (key, reason?), lane.park|abandon (key, reason, condition?), lane.object (key, reason), \
-    lane.close (key, note?, lesson?), lane.reopen (key, note?), lane.send (key, text, id?, steer?), lane.release \
-    (key, note), lane.read (key, count?), lane.answer (key, dialog, answer), lane.grant (key, rule, reason), \
+    lane.close (key, note?, lesson?, message?: close on owner's word despite unsent work or failing checks), \
+    lane.reopen (key, note?, message?: restart now even while live, keeping the session and work), \
+    lane.ceiling (key, ceilings: {cost: higher number or \"off\"}, message: owner's word; reopens with OMP's new cost cap), \
+    lane.send (key, text, id?, steer?), lane.release \
+    (key, note), lane.read (key, count?), lane.answer (key, dialog, answer), \
     lane.drift, lane.spend (key?), lane.priority (key, priority). Queued launches: lane.queued (key?), lane.start \
-    (key), lane.cancel (key). Items and planner: lane.item-add (id, title?, brief or brief_file, checks, cwd?, \
-    priority?), lane.items (all?), lane.item-answer (id, text), lane.item-drop (id, reason), lane.item-import (repo, \
-    checks, label?, cwd?), lane.plan, lane.plan-status, lane.plan-stop (reason?), lane.plan-resume. Review: \
-    lane.review (pr owner/name#N, model?), lane.merge (pr, dry_run?; only with the owner's authorisation). Files and \
-    rules: lane.publish (key, path, title?, visibility private|public), lane.files (key?), lane.rule-add (text, \
-    evidence, scope global|repo, key?), lane.rule-retire (id), lane.rules, lane.board-found (destination, message). \
+    (key), lane.cancel (key). Ops panel: lane.board-found (destination, message). \
     Host: lane.admission (cwd?, worker?), lane.slots, lane.workers (name, OS and arch, state, lanes in use, repos). \
     Onboarding (it only reads the owner's tools; other work runs meanwhile): onboarding (state), onboarding.start \
     (reopen?, message?: only when the owner raised it again), \
@@ -615,15 +611,6 @@ pub(crate) async fn recap(hub: &Hub) -> String {
 mod tests {
     use super::*;
     use crate::store::tests::open_temp;
-
-    #[test]
-    fn the_bridge_waits_for_a_review_past_its_limit() {
-        let wait = definition()["op_timeout_ms"]["lane.review"]
-            .as_u64()
-            .unwrap();
-        assert!(wait > 30 * 60 * 1000, "{wait}");
-        assert_eq!(definition()["op_timeout_ms"].as_object().unwrap().len(), 1);
-    }
 
     #[tokio::test]
     async fn open_lists_and_recap_count_all_items() {
