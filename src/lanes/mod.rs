@@ -226,14 +226,16 @@ impl<R: Runtime> Lanes<R> {
         (self.env.events)(emit);
     }
 
-    /// A lane alert reaches the lead and, unless `[lanes] owner_alerts` is off, the owner's home room.
-    /// The setting changes only where it goes, not its wording.
+    /// A lane alert reaches the lead and the owner's home room. With `[lanes] owner_alerts` off,
+    /// only an urgent one (a hold, a ceiling, a dialog waiting, a delivery in doubt, a stall) still
+    /// posts there, so the owner learns of a held lane even while no lead runs; the rest reach him
+    /// through the lead. The setting changes only where an alert goes, not its wording.
     fn alert(&self, key: &str, what: &str, detail: &str, urgent: bool) {
         let emit = Emit::new(EventKind::LaneAlert, Severity::Warning, urgent, key)
             .with("lane", key)
             .with("what", what)
             .with("detail", detail);
-        self.emit(if self.cfg().lanes.owner_alerts {
+        self.emit(if urgent || self.cfg().lanes.owner_alerts {
             emit.for_owner()
         } else {
             emit.for_owner_via_lead()

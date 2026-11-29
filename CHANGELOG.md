@@ -108,9 +108,9 @@ pasting a token and inviting the bot. The lead's and lanes' instructions now say
 
 ### Options
 
-- `[lanes] owner_alerts` (default `true`) chooses whether lane alerts also post to the owner's home
-  room. With `false` they reach only the lead, in the same wording, and the lead decides what to
-  pass on; lane recaps still go to the owner.
+- `[lanes] owner_alerts` (default `true`) chooses whether every lane alert also posts to your home
+  room. With `false` only urgent ones do (held starts and turns, reached ceilings, waiting dialogs,
+  deliveries in doubt, stalls); the rest reach only the lead, which decides what to pass on.
 
 ### Removed
 
