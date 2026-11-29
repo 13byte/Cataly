@@ -1,14 +1,5 @@
 # Changelog
 
-## Unreleased
-
-- Stopping the hub no longer starts new Discord, Telegram or Slack posts. A post already under
-  way finishes, and the rest of an answer goes out after the next start, instead of being cut off
-  by the exit and left "may already be posted".
-- The hub no longer stops with "store: database is locked" when something else touches its
-  database for a moment: its own readers, a checkpoint, or you reading it with `sqlite3`. It
-  waits up to 5 seconds for the lock, as SQLite expects; a lock held longer still stops it.
-
 ## 0.2.9 (2026-11-29)
 
 ### Upgrade notes
@@ -239,6 +230,12 @@ them.
 
 #### Delivery and relays
 
+- The hub no longer stops with "store: database is locked" when something else touches its
+  database for a moment: its own readers, a checkpoint, or you reading it with `sqlite3`. It
+  waits up to 5 seconds for the lock, as SQLite expects; a lock held longer still stops it.
+- Stopping the hub no longer starts new Discord, Telegram or Slack posts. A post already under
+  way finishes, and the rest of an answer goes out after the next start, instead of being cut off
+  by the exit and left "may already be posted".
 - A background job's result that arrived after the lead's answer was posted could be lost when the
   lead's turn for it was still being written. Cataly now waits for that turn and posts the result
   after the answer, also after a restart.
