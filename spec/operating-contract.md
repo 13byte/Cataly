@@ -73,7 +73,7 @@ supervision timers, delivery locks) are referenced, not repeated.
 | OPC-49 | Hold an unauthorised act and keep doing independent authorised work | all | KEEP | [prompt] |
 | OPC-50 | Bring to the owner only hand-needed steps, missing authority, material requirement changes and product choices, with numbered options and a recommendation | lead | KEEP | [prompt] |
 | OPC-51 | Every question put to the owner is recorded; a reply binds to it only by reply reference; silence never answers; recommendations are not choices | lead | KEEP | [code] Daemon question ledger. |
-| OPC-52 | Lead may settle a routine choice among already-named reversible options, posting its pick and reason in the thread; reserved categories stay with the owner | lead | SIMPLIFY | [both] Code enforces options, thread and posting; category is model judgement. |
+| OPC-52 | Lead may settle a routine choice among already-named reversible options, posting its pick and reason in the thread; reserved categories stay with the owner | lead | SIMPLIFY | [both] Code enforces options, thread and posting; category is model judgement. On the owner's "you decide", naming his message, the lead settles an owner-only question too (0.2.9). |
 | OPC-53 | Native tool approvals are answered only at their own prompt, never by a recorded decision | all | KEEP | [code] |
 | OPC-54 | Destructive actions bound to an exact target, done once, never retried; re-read state on error | all | KEEP | [both] |
 | OPC-55 | Messages never pass through a shell string | lead | SIMPLIFY | [code] Daemon API takes structured text; no prompt rule needed. |
@@ -84,7 +84,7 @@ supervision timers, delivery locks) are referenced, not repeated.
 | OPC-60 | Worker brief content: source references, relevant facts only, allowed repo and branch, acceptance, things to preserve, unfinished external effects with receipts, resume point, real deadline only | lead | KEEP | [both] Daemon brief has typed fields; model fills them. |
 | OPC-61 | Follow-ups keep the original scope; paths in a brief grant nothing; conflicts go back to the lead | lanes | KEEP | [prompt] |
 | OPC-62 | Check an uncertain external effect by its receipt before repeating it | all | KEEP | [prompt] |
-| OPC-63 | No usage-reset coupon, credit, top-up or paid overage without the owner's explicit permission for that use and amount | all | KEEP | [code] Daemon has no such capability; one prompt line. |
+| OPC-63 | No usage-reset coupon, credit, top-up or paid overage without the owner's explicit permission for that use and amount | all | KEEP | [code] The only path is `omp.reset` on the owner's word naming that reset, once per owner message (0.2.9); the shell refuses `omp usage reset` from every session. |
 | OPC-64 | Quota exhausted: stop model work, keep progress, report, wait; no switching account, provider or model, no retry | all | KEEP | [code] Daemon detects it and suppresses all nudges and reminders. |
 | OPC-65 | The spending paragraph repeated in every prompt and reminder | all | SIMPLIFY | Once in the shared skill, enforced by OPC-63/64. |
 | OPC-66 | Onboarding: one consent question before reading anything; a no is recorded and not asked again unless the owner raises it | lead | KEEP | [code] Consent state stored by daemon. |

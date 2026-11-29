@@ -759,6 +759,33 @@ per line as a stream filter does, best of seven; and the secret pairs pattern of
 Without `perf` a filter costs at most about 4 µs a line: a stream job printing 1,000 lines a second
 costs about 0.4 % of one core, and masking a 2,000-character Discord message about 0.1 ms.
 
+### Correction: the shipped features (`std`, `unicode-perl`, `unicode-case`)
+
+The "no `perf`" figures above were measured with `std` alone. The release ships `std`,
+`unicode-perl` and `unicode-case` (`Cargo.toml`), which `\b`, `\w` and case-insensitive patterns in
+owner filters need. Re-measured at `prog/docs` `5ec825f4` on the same machine (rustc 1.100.0, fat
+LTO, `strip = "symbols"`), with the same benchmark and both feature sets built and run back to back
+in one session (load average 3-5 from other builds, so single figures vary by about ±10 %):
+
+| Binary (bytes) | shipped features | `std` alone (above) | Change |
+| --- | ---: | ---: | ---: |
+| default | 16,835,704 | 16,829,176 | +6,528 |
+| voice | 25,851,768 | 25,842,552 | +9,216 |
+
+| Work | shipped features | `std` alone, same session |
+| --- | ---: | ---: |
+| Filter `.` | 75 ns/line | 91 ns/line |
+| Filter `ERROR\|panic` | 2.3 µs/line | 2.5 µs/line |
+| Filter `(?i-u)error\|fail` | 4.0 µs/line | 4.2 µs/line |
+| Filter `worker\[[0-9]+\] (WARN\|ERROR)` | 3.0 µs/line | 3.1 µs/line |
+| Filter `git push --force.*` (no match) | 2.5 µs/line | 2.5 µs/line |
+| Secret pairs, `replace_all` over 1.8 MB | 108 ms | 109 ms |
+| Secret pairs, compile x100 | 19.0 ms | 18.1 ms |
+
+The two Unicode tables add about 6-9 KB and change matching speed by no more than the noise. The
+conclusion holds: a filter costs at most about 4 µs a line (0.4 % of one core at 1,000 lines a
+second), and masking a 2,000-character Discord message about 0.1 ms.
+
 # Ops panel edits per hour (R2, 0.2.9, 2026-11-29)
 
 The 0.2.7 hub edited its panel about 44 times an hour (about 2,567 edits, final plan §1); the

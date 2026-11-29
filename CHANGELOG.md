@@ -425,6 +425,10 @@
 - "Show it as is": the lead masks secrets in replies; when you ask to see one unmasked, it sends
   it to you alone in a Discord direct message, never in a shared room. Only your own message
   counts; a forwarded text or someone else's request does not.
+- The lead's and lanes' instructions now say one thing: your word does it, without asking again,
+  and on their own they never spend, delete, publish, merge or deploy. A refusal names what was
+  blocked, why, and what to say. The lead no longer sends you to a terminal except for the Discord
+  portal, pasting a token and inviting the bot; the actions it can take on your word are listed.
 - macOS: free memory and load are read straight from the kernel instead of running `sysctl`
   each time. On a busy Mac that command could miss its two-second limit, so free memory showed as
   unknown and lane starts were held.

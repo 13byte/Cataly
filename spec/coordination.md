@@ -82,21 +82,21 @@ client) plus the lead's OMP session, and every record has one writer.
 ### Roles and the one-daemon shape (COORD-01, COORD-02, COORD-09)
 
 1. One daemon runs per Cataly home. It hosts the lead's OMP session (headless by default, the terminal runtime
-   when chosen), all lane sessions, the supervisor timer, the planner timer, the mailboxes and the slot service.
+   when chosen), all lane sessions, the supervisor timer, the mailboxes and the slot service.
    The CLI talks to it over a local socket owned by the user (mode 0600); every CLI command is one request.
 2. Starting coordination (one command) refuses when a lead is already registered for the home. It brings up the
-   lead (resume and fresh start are the session host's rules) and enables supervisor and planner. Installing or
-   updating Cataly never enables them.
+   lead (resume and fresh start are the session host's rules) and enables the supervisor. Installing or
+   updating Cataly never enables it.
 3. The lead is the only session that addresses the owner. Notices reach it as prompts that begin with a short tag
-   naming the kind: lane started, lane report, lane finished, lane dead, stall alert, planner summary, item
-   question, owner-notes refresh, in-doubt delivery.
-4. Supervisor and planner each have a switch: stop (with an optional free-text reason), resume,
-   and status (running, or stopped with reason; for the planner also minutes since its last run and that run's
-   summary). Lead and owner may use them; lanes may not. The switch state survives restarts. While stopped, the
-   supervisor does nothing at all and the planner records nothing; work items stay editable.
+   naming the kind: lane started, lane report, lane finished, lane dead, stall alert, owner-notes refresh,
+   in-doubt delivery.
+4. The supervisor has a switch: stop (with an optional free-text reason), resume, and status (running, or
+   stopped with reason). Lead and owner may use it; lanes may not. The switch state survives restarts. While
+   stopped, the supervisor does nothing at all. (The planner and its switch were removed in 0.2.9.)
 5. Authority: lanes may report on their own key, message the lead, and request slots. Only the lead or the owner
-   may open or close lanes, answer or drop items, run the merge check, release in-doubt messages and flip switches.
-   The supervisor and planner act with the daemon's own authority but only within the limits in 6-13 and 26-35.
+   may open or close lanes, release in-doubt messages and flip the switch; the lead's lane overrides and other
+   owner-bound ops need the owner's word (DESIGN 9.1). The supervisor acts with the daemon's own authority but
+   only within the limits in 6-13.
 
 ### Supervisor (COORD-06, COORD-07)
 
