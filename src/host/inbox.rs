@@ -3,15 +3,16 @@
 //!
 //! A message is stored first, then delivered when its target can read: idle gets a wake (`prompt`),
 //! working gets a follow-up, anything else waits. Quiet notes never wake a session; they go out with
-//! the next wake. Several pending messages go out as one numbered batch. Every batch is a delivery
-//! whose text starts with the marker `[cataly:<id>]`; it is delivered only when a user entry carrying
-//! the marker is found in the target session file. OMP sends a user message's event before it
-//! appends the entry, so the session's owner checks the batch again 100, 300 and 700 ms after that
-//! event ([`Rechecks`]), and every 5 s while it is unconfirmed. While a written batch is unconfirmed
-//! nothing else is sent to that target. With the same OMP process still running, a busy session (in
-//! a turn or a dialog) writes a follow-up's entry only when its tool call or dialog is over, so the
-//! batch waits (at most 6 h); once the session is idle, 30 s without the entry (counted from the end
-//! of the turn the batch waited behind) make the batch in doubt: never resent, the lead told once,
+//! the next wake. Pending messages go out in arrival-ordered batches of at most 256 KiB, including
+//! the envelope. Every batch is a delivery whose text starts with the marker `[cataly:<id>]`; it is
+//! delivered only when a user entry carrying the marker is found in the target session file. OMP
+//! sends a user message's event before it appends the entry, so the session's owner checks the
+//! batch again 100, 300 and 700 ms after that event ([`Rechecks`]), and every 5 s while it is
+//! unconfirmed. While a written batch is unconfirmed nothing else is sent to that target. With the
+//! same OMP process still running, a busy session (in a turn or a dialog) writes a follow-up's
+//! entry only when its tool call or dialog is over, so the batch waits (at most 6 h); once the
+//! session is idle, 30 s without the entry (counted from the end of the turn the batch waited
+//! behind) make the batch in doubt: never resent, the lead told once,
 //! the owner alerted. When the process that held it is gone and the file lacks the entry, it is
 //! resent once with the same ID into the same session, except on a worker: there the process ends
 //! with the connection, out of the hub's sight, so the batch is in doubt (docs/design/workers.md
@@ -53,8 +54,10 @@ pub(crate) const HUB_SENDER: &str = "cataly";
 const IN_DOUBT_PREFIX: &str = "in-doubt:";
 /// Identity prefix of notes that may reach a quota-blocked lead.
 pub(crate) const QUOTA_PREFIX: &str = "quota-blocked:";
-/// Largest message text.
+/// Largest delivered text, including its envelope.
 const TEXT_MAX: usize = 256 * 1024;
+/// A delivery ID as wide as every real one: random and early-wake IDs are 16 hex digits.
+const ID_WIDTH: &str = "0000000000000000";
 
 /// A message for a target's inbox.
 #[derive(Clone, Debug)]
@@ -171,34 +174,90 @@ pub(crate) fn wake_id(target: &str, request_id: &str) -> String {
         .collect()
 }
 
-fn clock(ms: i64) -> String {
-    jiff::Timestamp::from_millisecond(ms)
-        .map_or_else(|_| String::new(), |t| t.strftime("%H:%M UTC").to_string())
+/// An arrival time as `HH:MM UTC`, or nothing when out of range, written in place.
+struct Clock(i64);
+
+impl std::fmt::Display for Clock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match jiff::Timestamp::from_millisecond(self.0) {
+            Ok(t) => write!(f, "{}", t.strftime("%H:%M UTC")),
+            Err(_) => Ok(()),
+        }
+    }
+}
+
+/// Counts the bytes written to it: a text's length without building the text.
+struct Size(usize);
+
+impl std::fmt::Write for Size {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        self.0 += s.len();
+        Ok(())
+    }
 }
 
 /// One message as its text; several as one prompt that says how many arrived while the agent was
 /// busy, then each numbered with its sender, in arrival order (COORD req. 17). Each part is sender,
-/// arrival time and text.
-pub(crate) fn batch_text(delivery_id: &str, parts: &[(&str, i64, &str)]) -> String {
-    let head = marker(delivery_id);
+/// arrival time and text. The one builder of a batch's text: into a `String` to send, or into a
+/// [`Size`] to measure.
+fn write_batch(
+    out: &mut impl std::fmt::Write,
+    head: &str,
+    parts: &[(&str, i64, &str)],
+) -> std::fmt::Result {
     match parts {
-        [(sender, _, text)] => format!("{head} from {sender}\n{text}"),
+        [(sender, _, text)] => write!(out, "{head} from {sender}\n{text}"),
         many => {
-            let mut text = format!(
+            write!(
+                out,
                 "{head} {} messages arrived while you were busy:",
                 many.len()
-            );
+            )?;
             for (n, (sender, at_ms, body)) in many.iter().enumerate() {
-                let _ = write!(
-                    text,
+                write!(
+                    out,
                     "\n\n{}. from {sender} at {}:\n{body}",
                     n + 1,
-                    clock(*at_ms),
-                );
+                    Clock(*at_ms),
+                )?;
             }
-            text
+            Ok(())
         }
     }
+}
+
+/// A batch's text (see [`write_batch`]).
+pub(crate) fn batch_text(delivery_id: &str, parts: &[(&str, i64, &str)]) -> String {
+    let mut text = String::new();
+    let _ = write_batch(&mut text, &marker(delivery_id), parts);
+    text
+}
+
+/// Whether the text of a batch under `head` fits the delivery limit.
+fn batch_fits(head: &str, parts: &[(&str, i64, &str)]) -> bool {
+    let mut size = Size(0);
+    let _ = write_batch(&mut size, head, parts);
+    size.0 <= TEXT_MAX
+}
+
+/// The longest arrival-ordered prefix that fits. An oversized first row from an older hub goes
+/// alone, so its size refusal can end it as failed.
+fn batch_prefix(delivery_id: &str, parts: &[(&str, i64, &str)]) -> usize {
+    let head = marker(delivery_id);
+    let (mut fits, mut over) = (1, parts.len());
+    if batch_fits(&head, parts) {
+        return over;
+    }
+    // Every part lengthens the text: bisect for the last prefix that fits.
+    while over - fits > 1 {
+        let mid = fits + (over - fits) / 2;
+        if parts.get(..mid).is_some_and(|p| batch_fits(&head, p)) {
+            fits = mid;
+        } else {
+            over = mid;
+        }
+    }
+    fits
 }
 
 /// The first 60 characters, escaped, with an ellipsis when longer (COORD req. 21).
@@ -567,8 +626,8 @@ impl Mailbox {
         if req.text.trim().is_empty() {
             return Err("the text is blank".into());
         }
-        if req.text.len() > TEXT_MAX {
-            return Err("the text is over 256 KiB".into());
+        if !batch_fits(&marker(ID_WIDTH), &[(&req.sender, 0, &req.text)]) {
+            return Err("the text and its envelope are over 256 KiB".into());
         }
         Ok(Admit {
             target: self.target.clone(),
@@ -951,7 +1010,9 @@ impl Mailbox {
             .await;
         match outcome {
             DeliverOutcome::Delivered { written, .. } => Ok(Some(Note::Sent { written })),
-            DeliverOutcome::NotReady(..) | DeliverOutcome::Refused(_) => {
+            DeliverOutcome::NotReady(..)
+            | DeliverOutcome::Refused(_)
+            | DeliverOutcome::TooLarge(_) => {
                 self.store
                     .host(record(d.handle.clone(), d.sent_ms, false))
                     .await?;
@@ -1030,13 +1091,15 @@ impl Mailbox {
             return Ok(None);
         }
         let now = now_ms();
-        let parts: Vec<(&str, i64, &str)> = rows
+        let mut parts: Vec<(&str, i64, &str)> = rows
             .iter()
             .map(|r| (r.sender.as_str(), r.created_ms, r.text.as_str()))
             .chain(extra.map(|m| (m.sender.as_str(), now, m.text.as_str())))
             .collect();
         let early = early.filter(|_| rows.is_empty() && extra.is_some());
         let id = early.map_or_else(|| super::random_hex(8), str::to_string);
+        let count = batch_prefix(&id, &parts);
+        parts.truncate(count);
         let text = batch_text(&id, &parts);
         Ok(Some(Batch {
             delivery: DeliveryRow {
@@ -1053,9 +1116,9 @@ impl Mailbox {
                 sent_ms: now,
                 detail: None,
             },
-            inbox: rows.iter().map(|r| r.id).collect(),
+            inbox: rows.iter().take(count).map(|r| r.id).collect(),
             timing,
-            extra: extra.is_some(),
+            extra: extra.is_some() && count > rows.len(),
             early: early.is_some(),
         }))
     }
@@ -1077,6 +1140,14 @@ impl Mailbox {
         id: &str,
         outcome: DeliverOutcome,
     ) -> Result<Option<Note>, StoreError> {
+        // A row alone that is too large to write can never be delivered: it fails, not retries.
+        let alone = matches!(outcome, DeliverOutcome::TooLarge(_)) && {
+            let owned = id.to_string();
+            self.store
+                .read(move |r| Ok(r.inbox_rows_of(&owned)?.len()))
+                .await?
+                == 1
+        };
         match outcome {
             DeliverOutcome::Delivered { written, .. } => Ok(Some(Note::Sent { written })),
             DeliverOutcome::NotReady(_, why) => {
@@ -1084,11 +1155,19 @@ impl Mailbox {
                     .await?;
                 Ok(None)
             }
-            DeliverOutcome::Refused(reason) => {
+            DeliverOutcome::Refused(reason) | DeliverOutcome::TooLarge(reason) => {
                 crate::log::warn(
                     "delivery refused by the session",
                     &[("target", &self.target), ("reason", &reason)],
                 );
+                if alone {
+                    self.resolve(id, "failed", Some(reason.clone())).await?;
+                    return Ok(Some(Note::Failed {
+                        delivery: id.to_string(),
+                        rows: 1,
+                        reason,
+                    }));
+                }
                 self.resolve(id, "superseded", Some(reason)).await?;
                 Ok(None)
             }
@@ -1131,7 +1210,7 @@ pub(crate) fn in_doubt_notice(target: &str, rows: &[InboxRow], reason: &str) -> 
             text,
             "\n- from {} queued {}: {}",
             row.sender,
-            clock(row.created_ms),
+            Clock(row.created_ms),
             preview(&row.text)
         );
     }
@@ -1164,7 +1243,7 @@ pub(crate) fn lane_in_doubt_notice(lane: &str, rows: &[InboxRow], reason: &str) 
         let _ = write!(
             text,
             "\n- queued {}: {}",
-            clock(row.created_ms),
+            Clock(row.created_ms),
             preview(&row.text)
         );
     }
@@ -1960,6 +2039,189 @@ mod tests {
             !open.iter().any(|(_, r)| r.text == "note 0"),
             "the oldest went first"
         );
+    }
+
+    #[tokio::test]
+    async fn large_messages_are_delivered_in_separate_batches() {
+        for immediate in [false, true] {
+            let (mailbox, fake, session, _dir) = box_and_session("inbox-batch-size").await;
+            let mut events = session.subscribe();
+            let first = owner(&"a".repeat(140 * 1024), None);
+            let second = owner(&"b".repeat(140 * 1024), None);
+            let (_, first_id) = mailbox.admit(&first).await.unwrap();
+            let (second_id, notes) = if immediate {
+                let (_, id, notes) = mailbox
+                    .deliver(&second, Some(&*session), false)
+                    .await
+                    .unwrap();
+                (id, notes)
+            } else {
+                let (_, id) = mailbox.admit(&second).await.unwrap();
+                (id, mailbox.flush(Some(&*session), false).await.unwrap())
+            };
+            assert!(matches!(notes.as_slice(), [Note::Sent { .. }]), "{notes:?}");
+            assert_eq!(fake.seen("prompt").len(), 1);
+            assert_eq!(
+                mailbox.receipt(None, first_id.unwrap()).await.state,
+                ReceiptState::Sent
+            );
+            assert_eq!(
+                mailbox.receipt(None, second_id.unwrap()).await.state,
+                ReceiptState::Waiting
+            );
+            // The fake completes a turn; wait on its events and state, not the wall clock.
+            while !matches!(
+                events.recv().await.unwrap().1,
+                crate::host::SessionEvent::Quiet
+            ) {}
+            session
+                .states()
+                .wait_for(|s| s.status == Status::Idle && s.turn_started_ms.is_none())
+                .await
+                .unwrap();
+            let notes = mailbox.flush(Some(&*session), false).await.unwrap();
+            assert!(
+                matches!(
+                    notes.as_slice(),
+                    [Note::Confirmed { .. }, Note::Sent { .. }]
+                ),
+                "{notes:?}"
+            );
+            let prompts = fake.seen("prompt");
+            assert_eq!(prompts.len(), 2);
+            for (prompt, message) in prompts.iter().zip([&first, &second]) {
+                let text = prompt["message"].as_str().unwrap();
+                assert!(text.len() <= TEXT_MAX);
+                assert_eq!(text.split_once('\n').unwrap().1, message.text);
+            }
+            mailbox.flush(Some(&*session), false).await.unwrap();
+            for id in [first_id.unwrap(), second_id.unwrap()] {
+                assert_eq!(
+                    mailbox.receipt(None, id).await.state,
+                    ReceiptState::Delivered
+                );
+            }
+            assert!(mailbox.list().await.unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn admission_reserves_the_single_message_envelope() {
+        let (mailbox, fake, session, _dir) = box_and_session("inbox-admission-size").await;
+        let sender = "보낸이".repeat(32);
+        let envelope = batch_text("0123456789abcdef", &[(&sender, 0, "")]).len();
+        let mut message = Message {
+            sender,
+            ..owner(&"x".repeat(TEXT_MAX - envelope), None)
+        };
+        mailbox.admit(&message).await.unwrap();
+        message.text.push('x');
+        assert!(mailbox.admit(&message).await.is_err());
+        assert!(
+            mailbox
+                .admit(&owner(&"x".repeat(TEXT_MAX), None))
+                .await
+                .is_err()
+        );
+        let notes = mailbox.flush(Some(&*session), false).await.unwrap();
+        assert!(matches!(notes.as_slice(), [Note::Sent { .. }]), "{notes:?}");
+        let prompts = fake.seen("prompt");
+        assert_eq!(prompts.len(), 1);
+        assert_eq!(prompts[0]["message"].as_str().unwrap().len(), TEXT_MAX);
+        mailbox.flush(Some(&*session), false).await.unwrap();
+        assert!(mailbox.list().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn numbered_batch_envelopes_fit_at_the_byte_limit() {
+        let (mailbox, _fake, session, _dir) = box_and_session("inbox-numbered-size").await;
+        for count in [2, 9, 10] {
+            let mut rows: Vec<InboxRow> = (0..count)
+                .map(|n| InboxRow {
+                    id: n + 1,
+                    sender: "보낸이".into(),
+                    text: "x".into(),
+                    urgent: true,
+                    owner: true,
+                    identity: None,
+                    state: "pending".into(),
+                    delivery_id: None,
+                    created_ms: if n == 0 { i64::MAX } else { 0 },
+                })
+                .collect();
+            let parts: Vec<_> = rows
+                .iter()
+                .map(|r| (r.sender.as_str(), r.created_ms, r.text.as_str()))
+                .collect();
+            let size = batch_text("0123456789abcdef", &parts).len();
+            rows.last_mut()
+                .unwrap()
+                .text
+                .push_str(&"x".repeat(TEXT_MAX - size));
+            let batch = mailbox
+                .batch(&*session, false, None, None, Some(rows.clone()))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(batch.inbox.len(), rows.len());
+            assert_eq!(batch.delivery.text.len(), TEXT_MAX);
+            rows.last_mut().unwrap().text.push('x');
+            let batch = mailbox
+                .batch(&*session, false, None, None, Some(rows))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(batch.inbox.len(), usize::try_from(count - 1).unwrap());
+            assert!(batch.delivery.text.len() <= TEXT_MAX);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_oversized_stored_message_fails_without_blocking_later_rows() {
+        let (mailbox, fake, session, _dir) = box_and_session("inbox-legacy-size").await;
+        // A row admitted by an older hub, before admission reserved its envelope.
+        let done = mailbox
+            .store
+            .host(HostWrite::Admit(Admit {
+                target: LEAD.into(),
+                request_id: None,
+                digest: digest("prompt", &"x".repeat(TEXT_MAX)),
+                sender: "owner".into(),
+                text: "x".repeat(TEXT_MAX),
+                urgent: true,
+                owner: true,
+                identity: None,
+            }))
+            .await
+            .unwrap();
+        let HostDone::Admitted(Admitted::Stored(old_id)) = done else {
+            panic!("{done:?}");
+        };
+        let (_, next_id) = mailbox.admit(&owner("next", None)).await.unwrap();
+        let notes = mailbox.flush(Some(&*session), false).await.unwrap();
+        assert!(
+            matches!(notes.as_slice(), [Note::Failed { rows: 1, reason, .. }] if reason == "text over 256 KiB"),
+            "{notes:?}"
+        );
+        assert_eq!(
+            mailbox.receipt(None, old_id).await.state,
+            ReceiptState::Failed
+        );
+        assert_eq!(
+            mailbox.receipt(None, next_id.unwrap()).await.state,
+            ReceiptState::Waiting
+        );
+        assert_eq!(fake.seen("prompt").len(), 0);
+        mailbox.flush(Some(&*session), false).await.unwrap();
+        let prompts = fake.seen("prompt");
+        assert_eq!(prompts.len(), 1);
+        assert!(prompts[0]["message"].as_str().unwrap().ends_with("\nnext"));
+        mailbox.flush(Some(&*session), false).await.unwrap();
+        assert_eq!(
+            mailbox.receipt(None, next_id.unwrap()).await.state,
+            ReceiptState::Delivered
+        );
+        assert!(mailbox.list().await.unwrap().is_empty());
     }
 
     impl Message {
