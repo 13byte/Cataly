@@ -531,22 +531,50 @@ where
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
+    /// The requests a [`canned`] server received, each as its full text (head and body).
+    pub(crate) type Seen = Arc<Mutex<Vec<String>>>;
+
     /// A loopback server answering each connection with the next canned response.
-    pub(crate) async fn canned(responses: Vec<&'static str>) -> (Base, Arc<AtomicUsize>) {
+    pub(crate) async fn canned<S>(responses: Vec<S>) -> (Base, Seen)
+    where
+        S: AsRef<str> + Send + 'static,
+    {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let hits = Arc::new(AtomicUsize::new(0));
-        let seen = Arc::clone(&hits);
+        let seen = Seen::default();
+        let log = Arc::clone(&seen);
         tokio::spawn(async move {
             for raw in responses {
                 let (mut s, _) = listener.accept().await.unwrap();
-                let mut buf = vec![0u8; 65536];
-                let _ = s.read(&mut buf).await;
-                seen.fetch_add(1, Ordering::SeqCst);
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 8192];
+                loop {
+                    let n = s.read(&mut chunk).await.unwrap_or(0);
+                    buf.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&buf);
+                    let whole = text.find("\r\n\r\n").is_some_and(|end| {
+                        let len = text[..end]
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())?
+                            })
+                            .unwrap_or(0);
+                        buf.len() >= end + 4 + len
+                    });
+                    if whole || n == 0 {
+                        break;
+                    }
+                }
+                log.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buf).into_owned());
+                let raw = raw.as_ref();
                 if raw.is_empty() {
                     continue; // drop the connection without an answer
                 }
@@ -555,7 +583,7 @@ pub(crate) mod tests {
         });
         (
             Base::parse(&format!("http://127.0.0.1:{port}/api")).unwrap(),
-            hits,
+            seen,
         )
     }
 
@@ -609,13 +637,13 @@ pub(crate) mod tests {
             call(&base, &req(Kind::Once), FAST, |_| {}).await,
             Outcome::Done(_)
         ));
-        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert_eq!(hits.lock().unwrap().len(), 2);
         let (base, hits) = canned(vec![FIVE, OK]).await;
         assert!(matches!(
             call(&base, &req(Kind::Once), FAST, |_| {}).await,
             Outcome::Uncertain(_)
         ));
-        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(hits.lock().unwrap().len(), 1);
         let (base, _) = canned(vec![FIVE, OK]).await;
         assert!(matches!(
             call(&base, &req(Kind::Idempotent), FAST, |_| {}).await,
@@ -632,7 +660,7 @@ pub(crate) mod tests {
             call(&base, &req(Kind::Idempotent), FAST, |_| {}).await,
             Outcome::Uncertain(_)
         ));
-        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert_eq!(hits.lock().unwrap().len(), 2);
     }
 
     #[tokio::test]

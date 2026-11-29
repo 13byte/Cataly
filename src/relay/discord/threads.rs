@@ -42,6 +42,53 @@ pub(crate) fn titled(current: &str, word: &str) -> Option<String> {
     (!base.trim().is_empty() && title.chars().count() <= TITLE_MAX).then_some(title)
 }
 
+/// Where a lane thread from a message in `room` goes: `None` for a thread on the message itself in a
+/// listed channel, else the listed parent beside the source thread with the sibling thread type
+/// (`None` for a forum or media post).
+async fn beside(
+    rest: &Rest,
+    config: &Config,
+    room: Snowflake,
+) -> Result<Option<(Snowflake, Option<u64>)>, (bool, String)> {
+    // The source channel's type is always looked up, listed or not (DISC-OUT req. 49). A
+    // message inside a thread under a listed channel: Discord nests no threads, so the new
+    // thread starts beside it in that listed channel without a starter message; a forum or
+    // media parent takes a post with a starter message instead.
+    let channel = rest.channel(room).await.map_err(|e| (false, e.why))?;
+    let thread = matches!(channel.get("type").and_then(Value::as_u64), Some(10..=12));
+    if thread {
+        let parent = channel
+            .get("parent_id")
+            .and_then(Value::as_str)
+            .and_then(Snowflake::parse)
+            .filter(|p| config.discord.channels.contains(p))
+            .ok_or((
+                false,
+                "the source message's channel is not in scope".to_string(),
+            ))?;
+        let home = rest.channel(parent).await.map_err(|e| (false, e.why))?;
+        let kind = home.get("type").and_then(Value::as_u64);
+        let forum = matches!(kind, Some(15 | 16));
+        // REQUIRE_TAG (1 << 4): the product never picks a tag itself.
+        if forum && home.get("flags").and_then(Value::as_u64).unwrap_or(0) & (1 << 4) != 0 {
+            return Err((
+                false,
+                "the forum requires a tag on every post; no lane thread was made".into(),
+            ));
+        }
+        // An announcement channel takes announcement threads (10), others public threads (11).
+        let sibling = (!forum).then_some(if kind == Some(5) { 10 } else { 11 });
+        Ok(Some((parent, sibling)))
+    } else if config.discord.channels.contains(&room) {
+        Ok(None)
+    } else {
+        Err((
+            false,
+            "the source message's channel is not in scope".to_string(),
+        ))
+    }
+}
+
 impl DiscordThreads {
     fn client(&self) -> Result<(Arc<Rest>, Arc<Config>), String> {
         let config = Arc::clone(&self.config.borrow());
@@ -125,23 +172,7 @@ impl DiscordThreads {
             .discord
             .owner
             .ok_or((false, "no [discord] owner".to_string()))?;
-        // A message inside a thread under a listed channel: Discord nests no threads, so the new
-        // thread starts in that listed channel without a starter message.
-        let listed = if config.discord.channels.contains(&room) {
-            None
-        } else {
-            let channel = rest.channel(room).await.map_err(|e| (false, e.why))?;
-            let thread = matches!(channel.get("type").and_then(Value::as_u64), Some(11 | 12));
-            let parent = channel
-                .get("parent_id")
-                .and_then(Value::as_str)
-                .and_then(Snowflake::parse)
-                .filter(|p| thread && config.discord.channels.contains(p));
-            Some(parent.ok_or((
-                false,
-                "the source message's channel is not in scope".to_string(),
-            ))?)
-        };
+        let beside = beside(&rest, &config, room).await?;
         // Proof of source (DISC-IN req. 59): the exact message, written by the owner.
         let source = rest
             .message(room, message)
@@ -155,18 +186,26 @@ impl DiscordThreads {
         if author != Some(owner) || bot {
             return Err((false, "the source is not an owner message".into()));
         }
-        let (home, call, path, body) = match listed {
+        let (home, call, path, body) = match beside {
             None => (
                 room,
                 "POST channels/messages/threads",
                 format!("/channels/{room}/messages/{message}/threads"),
                 json!({ "name": title, "auto_archive_duration": 10080 }),
             ),
-            Some(p) => (
+            Some((p, None)) => (
                 p,
                 "POST channels/threads",
                 format!("/channels/{p}/threads"),
-                json!({ "name": title, "auto_archive_duration": 10080, "type": 11 }),
+                json!({ "name": title, "auto_archive_duration": 10080,
+                    "message": { "content": title,
+                    "allowed_mentions": { "parse": [], "replied_user": false } } }),
+            ),
+            Some((p, Some(sibling))) => (
+                p,
+                "POST channels/threads",
+                format!("/channels/{p}/threads"),
+                json!({ "name": title, "auto_archive_duration": 10080, "type": sibling }),
             ),
         };
         let created = rest
@@ -231,9 +270,129 @@ impl Threads for DiscordThreads {
         Box::pin(self.create_now(room, message, title))
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::relay::http::tests::canned;
+
+    /// A loopback Discord answering each request in turn with `answers` (JSON, 200); returns the
+    /// outcome and each request as its request line and JSON body.
+    async fn create(
+        channels: &[&str],
+        answers: &[Value],
+    ) -> (Result<String, (bool, String)>, Vec<(String, Value)>) {
+        let (base, seen) = canned(
+            answers
+                .iter()
+                .map(|v| {
+                    let v = v.to_string();
+                    format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{v}",
+                        v.len()
+                    )
+                })
+                .collect(),
+        )
+        .await;
+        let mut config = Config::default();
+        config.discord.owner = Snowflake::parse("2");
+        config.discord.channels = channels
+            .iter()
+            .filter_map(|c| Snowflake::parse(c))
+            .collect();
+        config.lanes.thread_member = false;
+        let (_tx, rx) = watch::channel(Arc::new(config));
+        let threads = DiscordThreads {
+            config: rx,
+            rest: Arc::new(move |_: &Config| Ok(Arc::new(Rest::new(base.clone(), "t", None)?))),
+        };
+        let made = threads.create_now("30", "40", "T").await;
+        let seen = seen.lock().unwrap();
+        let seen = seen.iter().map(|raw| {
+            let (head, body) = raw.split_once("\r\n\r\n").unwrap_or((raw, ""));
+            let line = head.lines().next().unwrap_or("").to_string();
+            (line, serde_json::from_str(body).unwrap_or(Value::Null))
+        });
+        (made, seen.collect())
+    }
+
+    fn owner_message() -> Value {
+        json!({ "id": "40", "author": { "id": "2" } })
+    }
+
+    #[tokio::test]
+    async fn a_lane_thread_from_a_listed_thread_sits_beside_it() {
+        let (made, seen) = create(
+            &["10", "30"],
+            &[
+                json!({ "id": "30", "type": 11, "parent_id": "10" }),
+                json!({ "id": "10", "type": 0 }),
+                owner_message(),
+                json!({ "id": "50", "parent_id": "10" }),
+            ],
+        )
+        .await;
+        assert_eq!(made, Ok("50".to_string()));
+        let (line, body) = &seen[3];
+        assert!(line.starts_with("POST /api/channels/10/threads "), "{line}");
+        assert_eq!(body["type"], 11);
+    }
+
+    #[tokio::test]
+    async fn a_lane_thread_in_an_announcement_channel_is_an_announcement_thread() {
+        let (made, seen) = create(
+            &["10"],
+            &[
+                json!({ "id": "30", "type": 10, "parent_id": "10" }),
+                json!({ "id": "10", "type": 5 }),
+                owner_message(),
+                json!({ "id": "50", "parent_id": "10" }),
+            ],
+        )
+        .await;
+        assert_eq!(made, Ok("50".to_string()));
+        let (line, body) = &seen[3];
+        assert!(line.starts_with("POST /api/channels/10/threads "), "{line}");
+        assert_eq!(body["type"], 10);
+    }
+
+    #[tokio::test]
+    async fn a_lane_thread_in_a_forum_is_a_post_with_a_starter_message() {
+        let (made, seen) = create(
+            &["15"],
+            &[
+                json!({ "id": "30", "type": 11, "parent_id": "15" }),
+                json!({ "id": "15", "type": 15, "flags": 0 }),
+                owner_message(),
+                json!({ "id": "50", "parent_id": "15" }),
+            ],
+        )
+        .await;
+        assert_eq!(made, Ok("50".to_string()));
+        let (line, body) = &seen[3];
+        assert!(line.starts_with("POST /api/channels/15/threads "), "{line}");
+        assert_eq!(body["message"]["content"], "T");
+        assert_eq!(body["message"]["allowed_mentions"]["parse"], json!([]));
+        assert!(body.get("type").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_forum_that_requires_tags_is_refused_before_any_write() {
+        let (made, seen) = create(
+            &["15"],
+            &[
+                json!({ "id": "30", "type": 11, "parent_id": "15" }),
+                json!({ "id": "15", "type": 15, "flags": 16 }),
+            ],
+        )
+        .await;
+        assert!(
+            matches!(&made, Err((false, why)) if why.contains("tag")),
+            "{made:?}"
+        );
+        assert!(seen.iter().all(|(line, _)| line.starts_with("GET ")));
+    }
 
     #[test]
     fn status_words_replace_each_other_and_never_overflow() {
