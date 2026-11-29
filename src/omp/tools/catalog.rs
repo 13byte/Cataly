@@ -111,6 +111,7 @@ pub(crate) const STOCK: &[Tool] = &[
     tool!("ask", "owner questions", off!("ask.enabled")),
     tool!("web_search", "research", off!("web_search.enabled")),
     tool!("github", "optional repository work", off!("github.enabled")),
+    tool!("gitlab", "optional repository work", off!("gitlab.enabled")),
     tool!(
         "checkpoint",
         "optional session recovery",

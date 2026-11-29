@@ -128,6 +128,9 @@
 
 ### Fixes
 
+- OMP 19.3.0 added a `gitlab` tool that Cataly did not know, so Cataly's checks against the newest
+  OMP failed. It is now known as an optional tool like `github`: off unless you turn it on in OMP.
+
 - A background job's result that arrived after the lead's answer was posted could be lost: if the
   lead's turn for it was still writing when Cataly looked, Cataly stopped following that answer.
   It now waits for that turn and posts the result after the answer, also after a restart.
