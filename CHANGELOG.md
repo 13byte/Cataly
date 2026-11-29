@@ -7,6 +7,8 @@
 - `cataly setup --service off` now writes `[setup] service = false`, so a later plain
   `cataly setup` leaves the service off until `--service on` or `cataly service enable` (#346).
   A 0.2.8 or older hub refuses a config with this key: before you roll back, delete the line.
+- `[lead] lane_threads` is new (#318). A 0.2.8 or older hub refuses a config with this key: before
+  you roll back, delete the line.
 - Stopping the hub's systemd user service now stops the hub alone first (`KillMode=mixed`, as
   launchd already did). The hub closes the lead, lanes, jobs and stream jobs itself; whatever is
   left once it exits is killed. Before, they all got the signal at once and could end before the
@@ -103,6 +105,16 @@ pasting a token and inviting the bot. The lead's and lanes' instructions now say
   turning on auto-redeem with `omp config set`), and only where the line really runs it: a `grep`,
   a commit message, `find` or an `if` that merely mentions it passes. Its refusal says why and
   what to tell the owner.
+
+### Options
+
+- `[lead] lane_threads = "lead"` (#318): your messages in a lane's Discord thread go to the lead
+  like any other message, with a line naming the lane, instead of straight to the lane. The lead
+  answers you there, the reply is owed like any other, and it passes the lane its part with
+  `lane.send`, so a lane busy with a long task no longer leaves you unanswered until its turn
+  ends. Two lanes claiming one thread no longer hold the message in this mode; the lead is told
+  both. Replies and presses answering the lead's questions go to the lead as before. The default,
+  `"lane"`, keeps today's routing.
 
 ### Removed
 

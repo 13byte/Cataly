@@ -795,7 +795,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
                 return Ok(Step::Held("an earlier hand-off failed".into()));
             }
         }
-        let text = self.spill(inbound, self.text_for(inbound).await);
+        let mut text = self.spill(inbound, self.text_for(inbound).await);
         self.remember(&inbound.room, &inbound.message, "owner", &inbound.text)
             .await;
         let request_id = Self::request_id(&row.room, &row.message);
@@ -830,11 +830,18 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
             }
             None => false,
         };
-        let route = if to_lead {
+        let mut route = if to_lead {
             None
         } else {
             self.lanes.route(R::NAME, &row.room).await
         };
+        // With `[lead] lane_threads = "lead"` the lead takes a lane's thread too, told whose it is
+        // (or which lanes claim it), and passes the lane its part with `lane.send`.
+        if self.config.borrow().lead_takes_lane_threads()
+            && let Some(owner) = route.take()
+        {
+            text.push_str(&lane_line(owner));
+        }
         if let Some(Err(why)) = &route {
             return self.hold(&row.room, &row.message, why).await;
         }
@@ -2277,6 +2284,18 @@ fn answered(parts: &[PartRow], idx: i64) -> bool {
     !parts
         .iter()
         .any(|p| p.idx > idx && p.state == "pending" && p.turn == 0)
+}
+
+/// With `[lead] lane_threads = "lead"`, the line added to the lead's request in a lane's thread:
+/// the lane that owns it, or why none does (the claimants).
+fn lane_line(owner: Result<String, String>) -> String {
+    match owner {
+        Ok(key) => format!(
+            "\n[lane] This room is the thread of lane {key}: answer the owner here and pass the \
+             lane its part with cataly_lead op lane.send."
+        ),
+        Err(why) => format!("\n[lane] In this room {why}."),
+    }
 }
 
 #[cfg(test)]
