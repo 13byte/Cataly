@@ -1,10 +1,11 @@
 //! The ops room (`[ops]`): one live panel message and a few alerts, in the owner's language.
 //!
 //! Events routed to the ops destination are not posted as lines: the router hands them here. The
-//! panel is the board post rule applied to an embed (created once with its banner and thumbnail,
+//! panel is the board post rule applied to a Components V2 message (created once with its banner,
 //! pinned when the bot may, edited in place at most once a minute when something it shows changed
 //! and at most once a quarter hour when only its moving numbers did, never recreated after an
-//! uncertain create). Alerts are separate small embeds for what is worth a ping:
+//! uncertain create). A panel an older Cataly posted as an embed is deleted once this one is up.
+//! Alerts are separate small embeds for what is worth a ping:
 //! the host over the alert level for five minutes, a usage level reached, a job failing twice in a
 //! row, a refused backup, GitHub news and new mail. An alert whose condition clears is edited to
 //! show it resolved. Each alert kind posts at most once an hour; the owner's mute silences new
@@ -263,7 +264,7 @@ impl<B: Board + ?Sized> Turn<'_, B> {
         }
         panel.recent.clone_from(&state.recent);
         panel.muted_until_ms = muted;
-        let key = format!("ops:{}", self.channel);
+        let key = panel_key(self.channel);
         let message = self.message(&key).await;
         if let Some(m) = &message {
             panel.pin_refused = self.keep_pin(m).await;
@@ -281,12 +282,38 @@ impl<B: Board + ?Sized> Turn<'_, B> {
             force,
         )
         .await;
-        if message.is_none()
-            && let Some(m) = self.message(&key).await
-        {
-            self.keep_pin(&m).await;
+        let posted = message.is_some()
+            || match self.message(&key).await {
+                Some(m) => {
+                    self.keep_pin(&m).await;
+                    true
+                }
+                None => false,
+            };
+        if posted {
+            self.retire_embed_panel().await;
         }
         due
+    }
+
+    /// Deletes the panel a Cataly before 0.2.9 posted as an embed, and its board record, once the
+    /// Components V2 panel is up. Discord never turns a V2 message back into an embed, so the old
+    /// panel keeps its own record (destination `ops:<channel id>`): a rolled-back hub finds none
+    /// and posts its panel again instead of editing the V2 one forever in vain.
+    async fn retire_embed_panel(&self) {
+        let key = format!("ops:{}", self.channel);
+        let Ok(Some((old, _))) = docs::get::<Post>(self.store, BOARD, &key).await else {
+            return;
+        };
+        if let Some(m) = &old.message
+            && let Err(e) = self.board.board_delete(self.channel, m).await
+        {
+            log::warn("old ops panel not deleted", &[("error", &e)]);
+            return;
+        }
+        if let Err(e) = docs::delete(self.store, BOARD, &key).await {
+            log::warn("old ops panel record not removed", &[("error", &e)]);
+        }
     }
 
     /// The panel's message, once created.
@@ -391,6 +418,18 @@ impl<B: Board + ?Sized> Board for NoPin<'_, B> {
     ) -> BoxFut<'a, Result<(), String>> {
         self.0.board_edit(channel, message, text)
     }
+    fn board_delete<'a>(
+        &'a self,
+        channel: &'a str,
+        message: &'a str,
+    ) -> BoxFut<'a, Result<(), String>> {
+        self.0.board_delete(channel, message)
+    }
+}
+
+/// The board destination of the panel in `channel`.
+fn panel_key(channel: impl std::fmt::Display) -> String {
+    format!("panel:{channel}")
 }
 
 impl<B: Board + ?Sized> Turn<'_, B> {
@@ -551,14 +590,15 @@ async fn muted_until(store: &Store, now: i64) -> Option<i64> {
     }
 }
 
-/// The panel's messenger: embeds on Discord, the images uploaded with a create.
-pub(crate) struct Embeds {
-    pub(crate) rest: Arc<Rest>,
+/// The ops room's messenger on Discord: the panel (Components V2) and the alerts (embeds), the
+/// images uploaded with a create.
+struct Messages {
+    rest: Arc<Rest>,
     /// The update time put on the panel.
-    pub(crate) now: i64,
+    now: i64,
 }
 
-impl Embeds {
+impl Messages {
     fn body(&self, text: &str) -> Result<Value, String> {
         let mut body: Value =
             serde_json::from_str(text).map_err(|e| format!("not a message body: {e}"))?;
@@ -571,7 +611,7 @@ fn channel_id(text: &str) -> Result<Snowflake, String> {
     Snowflake::parse(text).ok_or_else(|| format!("'{text}' is not a Discord ID"))
 }
 
-impl Board for Embeds {
+impl Board for Messages {
     fn board_create<'a>(
         &'a self,
         channel: &'a str,
@@ -621,6 +661,17 @@ impl Board for Embeds {
                 .edit(channel, message, self.body(text)?)
                 .await
                 .map_err(|e| e.why)
+        })
+    }
+
+    fn board_delete<'a>(
+        &'a self,
+        channel: &'a str,
+        message: &'a str,
+    ) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(async move {
+            let (channel, message) = (channel_id(channel)?, channel_id(message)?);
+            self.rest.delete(channel, message).await.map_err(|e| e.why)
         })
     }
 
@@ -714,7 +765,7 @@ async fn pass(ctx: &Arc<Ctx>) {
         }
     };
     let (panel, extra) = gather(ctx, &config, &jobs).await;
-    let board = Embeds { rest, now };
+    let board = Messages { rest, now };
     let channel = channel.to_string();
     let turn = Turn {
         store: &ctx.store,
@@ -889,7 +940,7 @@ impl Jobs {
         };
         match action {
             render::REFRESH => {
-                let key = format!("ops:{channel}");
+                let key = panel_key(channel);
                 let at = docs::get::<Post>(&ctx.store, BOARD, &key)
                     .await
                     .ok()

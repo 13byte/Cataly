@@ -726,39 +726,45 @@ lines; the panel words them, in `[hub] language`, and the event log keeps them a
 | `alerts.github` | boolean | `true` | | Post GitHub news: `github.pr`, `github.notification`, `pr.feedback`, `pr.check_failed`, `pr.merged`. |
 | `alerts.mail` | boolean | `true` | | Post new items of an `items` job, such as a mail watch (`items.new`). |
 
-**The panel** is one embed message: created once with Cataly's banner and thumbnail, pinned when
-the bot may pin (the Pin Messages or Manage Messages permission; without it the panel stays
-unpinned), and then edited in place: at most once a minute when something shown changed (a
-state, a reason, the colour, a count, a job, a recent event), and at most once every 15 minutes
-when only the moving numbers did (load, free memory and disk, usage shares and reset times); 🔄
-shows them at once. It follows the [board](#coordination-coord) rule otherwise.
-After an uncertain create it is never posted again:
-it stays in doubt until the lead names the message it found (board destination
-`ops:<channel id>`).
-Its colour is the worst state: green when all is fine, amber when something is worth a look (host
-busy or recovering, a limit of a provider a live session uses at 90 % or more, a job with a
-failure, the lead in error), red when it needs you (host in alert, the lead held by OMP's usage
-limit or for the owner, a job failing twice or waiting for your ack). A spent limit of a provider
-no live session uses does not change the colour. Amber and red name every reason after the
-summary, the most serious first (`🔴 확인이 필요해요: 디스크 여유 3 GB · 작업 실패 (github)`,
-`🟡 Worth a look: anthropic limit 100%`). It shows:
+**The panel** is one Discord [Components V2](https://discord.com/developers/docs/components/reference)
+message: created once with Cataly's banner, pinned when the bot may pin (the Pin Messages or
+Manage Messages permission; without it the panel stays unpinned and its last line says so), and
+then edited in place: at most once a minute when something shown changed (a state, a reason, the
+colour, a count, a job, a recent event), and at most once every 15 minutes when only the moving
+numbers did (load, free memory and disk, usage shares and reset times); 🔄 shows them at once. It
+follows the [board](#coordination-coord) rule otherwise. After an uncertain create it is never
+posted again: it stays in doubt until the lead names the message it found (board destination
+`panel:<channel id>`). A panel an earlier Cataly posted as an embed is deleted once the new one is
+up, with its record (destination `ops:<channel id>`), so a rolled-back hub posts its own panel
+again; the new panel it leaves behind can be deleted by hand.
+The accent colour of its container is the worst state: green when all is fine, amber when
+something is worth a look (host busy or recovering, a limit of a provider a live session uses at
+90 % or more, a job with a failure, the lead in error or recovering), red when it needs you (host
+in alert, the lead held by OMP's usage limit or for the owner, a job failing twice or waiting for
+your ack). A spent limit of a provider no live session uses does not change the colour. From the
+top it shows:
 
+- the banner;
+- a small "Cataly status" line with the last update as a relative time, then the state as a
+  headline (🟢 All fine, 🟡 Worth a look, 🔴 Needs you); amber and red name every reason on the
+  line below, the most serious first (`디스크 여유 3 GB · 작업 실패 (github)`,
+  `anthropic limit 100%`), then the mute while alerts are muted;
 - 🖥️ host: load bar and per cent with the host's state (ready, busy, or in alert for its cause:
   overloaded, low memory, low disk; recovering once the checks pass again until the pressure
   job's next tick clears the alert), free memory and disk, live sessions (the lead and the lanes)
   of `max_sessions` (load and memory rounded to 5 %);
+- 👥 lead and lanes: the lead's state and model, lanes running and waiting, and workers;
 - 🔋 usage: one line per provider, by the name OMP reports, with its most used limit, a bar, the
-  per cent and the reset time;
-- 👥 sessions: the lead's state and model, lanes running and waiting;
+  per cent and the reset time, and the 📊 details button beside it;
 - 🛠️ jobs: all fine, or which jobs need attention;
 - 📮 recent: the last three events routed here (busy and ready changes left out), with relative
   times;
-- the last update as a relative time under the summary, and the version in the footer with the
-  update time beside it.
+- 🎙️ voice, with Discord voice on;
+- the buttons, then the version in small print.
 
-Buttons, for the owner only (anyone else gets a private refusal): 🔄 refresh (once a minute at
-most), 📊 usage details (a private reply with every limit), 🔕 mute (silences new alerts for
-`mute`; press again to unmute; the panel keeps updating), 📡 watched channels.
+Buttons, for the owner only (anyone else gets a private refusal): 📊 details (a private reply
+with every limit), 🔄 refresh (once a minute at most), 🔕 mute (silences new alerts for `mute`;
+while muted it turns green and unmutes; the panel keeps updating), 📡 watched channels.
 
 **📡 Watched channels** opens a private channel picker (text and forum channels, up to 25) with
 the watched channels already chosen. On submit the hub first asks Discord, once per newly picked
