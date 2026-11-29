@@ -30,11 +30,6 @@ pub(crate) enum CoordWrite {
         kind: String,
         id: String,
     },
-    /// Keeps the newest `keep` documents of a kind by id order (ids sort by time where kept).
-    Trim {
-        kind: String,
-        keep: i64,
-    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,14 +73,6 @@ pub(crate) fn write(tx: &Transaction<'_>, w: &CoordWrite, now: i64) -> rusqlite:
             tx.execute(
                 "DELETE FROM coord WHERE kind = ?1 AND id = ?2",
                 params![kind, id],
-            )?;
-            Ok(CoordDone::Done)
-        }
-        CoordWrite::Trim { kind, keep } => {
-            tx.execute(
-                "DELETE FROM coord WHERE kind = ?1 AND id NOT IN
-                 (SELECT id FROM coord WHERE kind = ?1 ORDER BY id DESC LIMIT ?2)",
-                params![kind, keep],
             )?;
             Ok(CoordDone::Done)
         }
@@ -163,16 +150,9 @@ mod tests {
         for id in ["b", "c", "d"] {
             store.coord(put(id, None)).await.unwrap();
         }
-        store
-            .coord(CoordWrite::Trim {
-                kind: "item".into(),
-                keep: 2,
-            })
-            .await
-            .unwrap();
         let all = store.read(|r| r.coord_all("item")).await.unwrap();
         let ids: Vec<&str> = all.iter().map(|d| d.id.as_str()).collect();
-        assert_eq!(ids, ["c", "d"]);
+        assert_eq!(ids, ["a", "b", "c", "d"]);
         let one = store.read(|r| r.coord("item", "d")).await.unwrap().unwrap();
         assert_eq!(one.version, 1);
     }

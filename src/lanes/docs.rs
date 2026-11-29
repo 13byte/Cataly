@@ -9,12 +9,8 @@ use crate::store::coord::{CoordDone, CoordWrite};
 
 /// Record kinds.
 pub(crate) const QUEUED: &str = "queued";
-pub(crate) const ITEM: &str = "item";
-pub(crate) const PLANNER: &str = "planner";
-pub(crate) const PLAN_RUN: &str = "plan_run";
-pub(crate) const VERDICT: &str = "verdict";
+/// Files published before 0.2.9; read only by the close guard.
 pub(crate) const FILE: &str = "file";
-pub(crate) const RULE: &str = "rule";
 pub(crate) const BOARD: &str = "board";
 pub(crate) const POST: &str = "post";
 
@@ -88,17 +84,6 @@ pub(crate) async fn delete(store: &Store, kind: &str, id: &str) -> Result<(), St
         .coord(CoordWrite::Delete {
             kind: kind.into(),
             id: id.into(),
-        })
-        .await
-        .map(drop)
-        .map_err(|e| e.to_string())
-}
-
-pub(crate) async fn trim(store: &Store, kind: &str, keep: i64) -> Result<(), String> {
-    store
-        .coord(CoordWrite::Trim {
-            kind: kind.into(),
-            keep,
         })
         .await
         .map(drop)

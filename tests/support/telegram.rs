@@ -1,6 +1,7 @@
 //! A fake Telegram Bot API on loopback only: identity, webhook info, long-poll updates with offsets,
-//! scripted poll statuses (409, 429, 401), a hang switch, message send and edit with message IDs,
-//! reactions, bot name and chat lookups. Every request is recorded with its time.
+//! scripted poll statuses (409, 429, 401), a hang switch, message send (with scripted statuses) and
+//! edit with message IDs, reactions, bot name and chat lookups. Every request is recorded with its
+//! time.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -32,11 +33,34 @@ struct State {
     next_message: i64,
     /// Statuses and bodies for the next polls.
     scripted: VecDeque<(u16, Value)>,
+    /// Statuses for the next sends; the message is created all the same (an uncertain outcome).
+    send_scripted: VecDeque<u16>,
     hang: bool,
     not_bot: bool,
     webhook: String,
     /// Polls answer every update from this ID on, whatever the offset (a replay).
     replay_from: Option<i64>,
+    /// Long polls open now, and the most ever open at once.
+    polling: usize,
+    peak_polling: usize,
+}
+
+/// Counts one open long poll until its handler ends or the client goes away.
+struct Polling(Arc<Mutex<State>>);
+
+impl Polling {
+    fn open(state: &Arc<Mutex<State>>) -> Self {
+        let mut s = state.lock().unwrap();
+        s.polling += 1;
+        s.peak_polling = s.peak_polling.max(s.polling);
+        Self(Arc::clone(state))
+    }
+}
+
+impl Drop for Polling {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().polling -= 1;
+    }
 }
 
 pub struct FakeTelegram {
@@ -103,12 +127,22 @@ impl FakeTelegram {
             .collect()
     }
 
+    /// The most long polls ever open at once.
+    pub fn peak_polling(&self) -> usize {
+        self.state.lock().unwrap().peak_polling
+    }
+
     pub fn script(&self, status: u16, body: Value) {
         self.state
             .lock()
             .unwrap()
             .scripted
             .push_back((status, body));
+    }
+
+    /// The next send creates its message but answers `status`, as a reply lost on the way.
+    pub fn script_send(&self, status: u16) {
+        self.state.lock().unwrap().send_scripted.push_back(status);
     }
 
     pub fn set_hang(&self, on: bool) {
@@ -233,12 +267,17 @@ async fn answer(
         "setMyName" | "setMessageReaction" | "editMessageText" => ok(json!(true)),
         "getChat" => ok(json!({"id": body["chat_id"], "type": "private"})),
         "sendMessage" => {
-            let id = {
+            let (id, scripted) = {
                 let mut s = state.lock().unwrap();
                 s.next_message += 1;
-                s.next_message
+                (s.next_message, s.send_scripted.pop_front())
             };
-            ok(json!({"message_id": id, "chat": {"id": body["chat_id"]}, "text": body["text"]}))
+            match scripted {
+                Some(status) => reply(status, &json!({"ok": false, "description": "scripted"})),
+                None => ok(
+                    json!({"message_id": id, "chat": {"id": body["chat_id"]}, "text": body["text"]}),
+                ),
+            }
         }
         "getUpdates" => poll(&state, &body).await,
         _ => reply(404, &json!({"ok": false, "description": "Not Found"})),
@@ -249,6 +288,7 @@ async fn poll(state: &Arc<Mutex<State>>, body: &Value) -> Response<Full<Bytes>> 
     if let Some((status, b)) = state.lock().unwrap().scripted.pop_front() {
         return reply(status, &b);
     }
+    let _open = Polling::open(state);
     let offset = body["offset"].as_i64().unwrap_or(0);
     let wait = Duration::from_secs(body["timeout"].as_u64().unwrap_or(0));
     let limit = usize::try_from(body["limit"].as_u64().unwrap_or(100)).unwrap();

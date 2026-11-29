@@ -10,41 +10,44 @@
 pub(crate) mod attach;
 pub(crate) mod board;
 pub(crate) mod checks;
+mod cleanup;
 pub(crate) mod docs;
 pub(crate) mod evidence;
 mod git;
 mod life;
 pub(crate) mod oversight;
-mod plan;
-mod publish;
+mod preservation;
 mod queue;
 pub(crate) mod record;
+mod recovery;
 mod remote;
-mod review;
-pub(crate) mod shell;
+mod reopen;
+mod replies;
 pub(crate) mod slots;
+mod starts;
+mod startup;
+mod status;
+mod supervisor;
 
 use std::collections::HashMap;
-use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedMutexGuard, watch};
+use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedMutexGuard, RwLock, watch};
 
 use crate::config::Config;
-use crate::host::inbox::{HUB_SENDER, Mailbox, Message, Note, ReceiptState};
+use crate::host::inbox::{HUB_SENDER, LEAD, Mailbox, Message, Note, Receipt, ReceiptState};
 use crate::host::lead::{Events, Factory};
-use crate::host::{Control, Role, Runtime, StartSpec, Status};
+use crate::host::{Control, Runtime, Status};
 use crate::jobs::event::{Emit, EventKind, Severity};
 use crate::log;
 use crate::omp::Omp;
-use crate::omp::launch::Target;
 use crate::params as p;
-use crate::store::Store;
 use crate::store::lanes::{LaneDone, LaneRow, LaneWrite, Revision};
+use crate::store::{Store, StoreError};
 use crate::sys::latency::Latency;
 use crate::sys::now_ms;
 use record::{OpenInput, Record, State};
@@ -54,15 +57,10 @@ const TURN_WAIT: Duration = Duration::from_secs(30);
 /// Transcript entries a read returns by default and at most (LANE req. 33).
 const READ_DEFAULT: usize = 20;
 const READ_MAX: usize = 40;
-/// Answers to a lane's dialog are refused above this size (LANE req. 34).
-const ANSWER_MAX: usize = 64 * 1024;
 /// Report text in the lead's wake line (EVR req. 17).
 const WAKE_TEXT: usize = 500;
 /// The kickoff line the lead gives a new thread, in characters.
 const KICKOFF_MAX: usize = 1000;
-/// The look-only tool set (OPC-46), also the reviewer's. OMP 19.1.1 refuses `--tools` naming an
-/// unknown tool (`ls`) or one unavailable in the session (`find` needs a native judge model).
-const LOOK_ONLY: &str = "read,grep,glob";
 
 pub(crate) type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -74,10 +72,10 @@ pub(crate) enum Posted {
     Uncertain(String),
 }
 
-/// What lanes need from the relay for their threads (DISC-OUT-11 to 13, EVR-14) and the board.
-pub(crate) trait Threads: board::Board + Send + Sync {
-    /// Posts `text` once (the seed makes the nonce) into a thread or channel, with `files` attached
-    /// to its last part.
+/// What lanes need from the relay for their threads (DISC-OUT-11 to 13, EVR-14).
+pub(crate) trait Threads: Send + Sync {
+    /// Posts `text` once (the seed makes the nonce) into a thread, with `files` attached to its
+    /// last part.
     fn post<'a>(
         &'a self,
         thread: &'a str,
@@ -113,9 +111,9 @@ pub(crate) struct Env<R: Runtime> {
     pub(crate) bridge_link: Arc<dyn Fn() -> Result<(), String> + Send + Sync>,
     /// Whether the lead's session is live (it counts toward the session cap).
     pub(crate) lead_live: Arc<dyn Fn() -> bool + Send + Sync>,
+    /// Has the lead deliver a notice stored in its inbox.
+    pub(crate) lead_nudge: Arc<dyn Fn() + Send + Sync>,
     pub(crate) threads: Arc<dyn Threads>,
-    /// Board posts on Telegram and Slack (`telegram:…`, `slack:…` destinations).
-    pub(crate) boards: Arc<dyn board::Board>,
 }
 
 /// Who calls (DESIGN 9.1).
@@ -130,10 +128,15 @@ pub(crate) struct Lanes<R: Runtime> {
     env: Env<R>,
     live: Mutex<HashMap<String, Arc<R::Session>>>,
     turns: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
+    inboxes: Inboxes,
     opening: Mutex<Vec<String>>,
     /// Closes on threads are serialised so two last lanes cannot both skip the hook (LANE req. 42).
     closing: AsyncMutex<()>,
-    overlay: OnceLock<PathBuf>,
+    /// Path reservations (open, reopen, registration) share this lock; a worktree removal takes
+    /// it alone, so no path is reserved while a removal checks and removes it, and reservations
+    /// never wait on each other. When both locks are needed, acquire the lane's turn first.
+    worktree_use: RwLock<()>,
+    overlay: OnceLock<()>,
     spend: Mutex<HashMap<String, crate::omp::transcript::SpendTree>>,
     /// Wakes oversight early (a report, a state change, a claim).
     pub(crate) nudge: Notify,
@@ -141,12 +144,10 @@ pub(crate) struct Lanes<R: Runtime> {
     pub(crate) start_latency: Latency,
     /// Named slots for heavy commands (LANE-10).
     pub(crate) slots: Arc<slots::Slots>,
-    /// One planner pass at a time (COORD req. 35).
-    planning: AsyncMutex<()>,
     /// The lanes live once start-up recovery finished, by name (DESIGN decision 9); unset before.
     pub(crate) resumed: OnceLock<Vec<String>>,
     /// Set at hub stop: no lane is reattached or started by itself any more.
-    stopping: std::sync::atomic::AtomicBool,
+    starts: starts::Starts,
 }
 
 fn s<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
@@ -178,16 +179,17 @@ impl<R: Runtime> Lanes<R> {
             env,
             live: Mutex::new(HashMap::new()),
             turns: Mutex::new(HashMap::new()),
+            inboxes: Inboxes::default(),
             opening: Mutex::new(Vec::new()),
             closing: AsyncMutex::new(()),
+            worktree_use: RwLock::new(()),
             overlay: OnceLock::new(),
             spend: Mutex::new(HashMap::new()),
             nudge: Notify::new(),
             start_latency: Latency::default(),
             slots,
-            planning: AsyncMutex::new(()),
             resumed: OnceLock::new(),
-            stopping: std::sync::atomic::AtomicBool::new(false),
+            starts: starts::Starts::default(),
         })
     }
 
@@ -213,7 +215,7 @@ impl<R: Runtime> Lanes<R> {
     }
 
     /// Live lanes that may not be stopped now, with the reason.
-    pub(crate) fn busy(&self) -> Vec<(String, &'static str)> {
+    pub(crate) fn busy(&self) -> Vec<(String, crate::host::Busy)> {
         self.live_map()
             .iter()
             .filter(|(_, s)| s.alive())
@@ -229,17 +231,23 @@ impl<R: Runtime> Lanes<R> {
     }
 
     fn emit(&self, emit: Emit) {
-        self.lane_event(emit.kind, &emit.values);
         (self.env.events)(emit);
     }
 
+    /// A lane alert reaches the lead and the owner's home room. With `[lanes] owner_alerts` off,
+    /// only an urgent one (a hold, a ceiling, a dialog waiting, a delivery in doubt, a stall) still
+    /// posts there, so the owner learns of a held lane even while no lead runs; the rest reach him
+    /// through the lead. The setting changes only where an alert goes, not its wording.
     fn alert(&self, key: &str, what: &str, detail: &str, urgent: bool) {
-        self.emit(
-            Emit::new(EventKind::LaneAlert, Severity::Warning, urgent, key)
-                .with("lane", key)
-                .with("what", what)
-                .with("detail", detail),
-        );
+        let emit = Emit::new(EventKind::LaneAlert, Severity::Warning, urgent, key)
+            .with("lane", key)
+            .with("what", what)
+            .with("detail", detail);
+        self.emit(if urgent || self.cfg().lanes.owner_alerts {
+            emit.for_owner()
+        } else {
+            emit.for_owner_via_lead()
+        });
     }
 
     /// The lane's turn: actions on one lane run one at a time (LANE req. 31).
@@ -337,15 +345,36 @@ impl<R: Runtime> Lanes<R> {
         }
     }
 
-    /// Flushes the lane's inbox and acts on what it found ([`Lanes::noted`]). `locked`: the
-    /// caller holds the lane's turn.
+    /// Flushes the lane's inbox and acts on what it found ([`Lanes::noted`]); a goal the lane
+    /// paused itself is resumed first when the owner's or the lead's message waits
+    /// ([`Lanes::resume_for_answer`]). `locked`: the caller holds the lane's turn.
     async fn flush_inbox(&self, key: &str, session: &R::Session, locked: bool) {
+        self.resume_for_answer(key, session, false, locked).await;
         let notes = self
-            .mailbox(key)
-            .flush(Some(session), false)
+            .inboxes
+            .flush(&self.mailbox(key), Some(session))
             .await
             .unwrap_or_default();
         self.noted(key, notes, locked).await;
+    }
+
+    /// A batch to lane `key` a relay found in doubt, handled as when the lane's inbox finds it (a
+    /// stop, or a caller that dropped what its flush found, may have left that undone): the fence,
+    /// then the lead told, unless the fence already names the batch.
+    pub(crate) async fn relay_doubt(
+        &self,
+        key: &str,
+        delivery: String,
+        rows: Vec<crate::store::host::InboxRow>,
+        reason: String,
+    ) {
+        let note = Note::InDoubt {
+            delivery,
+            rows,
+            reason,
+            notify: true,
+        };
+        self.noted(key, vec![note], false).await;
     }
 
     /// Acts on what a flush or a delivery of the lane's inbox found. A batch in doubt is never
@@ -381,32 +410,71 @@ impl<R: Runtime> Lanes<R> {
             if !fresh {
                 continue;
             }
-            self.emit(
-                Emit::new(EventKind::DeliveryInDoubt, Severity::Warning, true, key)
-                    .with("target", key)
-                    .with("count", rows.len())
-                    .with("reason", &reason),
-            );
-            self.alert(
-                key,
-                "delivery in doubt",
-                &format!(
-                    "a message to the lane may or may not have reached it ({reason}); it is not \
-                     resent. Read the lane, then lane.release it; lane.send waits until then"
-                ),
-                true,
-            );
+            // Owner messages a relay handed on: the lead's notice names each, after the fence. The
+            // relay stores the same notice under the same identity before it lets them go, so it is
+            // made once.
+            if !rows.is_empty() && rows.iter().all(crate::host::inbox::relayed) {
+                self.doubt_event(key, rows.len(), &reason);
+                let notice = Message {
+                    sender: HUB_SENDER.into(),
+                    text: crate::host::inbox::lane_in_doubt_notice(key, &rows, &reason),
+                    urgent: true,
+                    owner: false,
+                    identity: Some(crate::host::inbox::in_doubt_identity(&delivery)),
+                    request_id: None,
+                };
+                let lead = Mailbox {
+                    target: crate::host::inbox::LEAD.into(),
+                    store: self.env.store.clone(),
+                };
+                match lead.admit(&notice).await {
+                    Ok(_) => (self.env.lead_nudge)(),
+                    Err(e) => log::warn("in-doubt notice not stored", &[("error", &e)]),
+                }
+                continue;
+            }
+            self.alert_doubt(key, rows.len(), &reason);
         }
     }
 
-    /// The lanes' overlay, written once per hub run (DESIGN 4.2): goal mode on (decision 5).
-    fn overlay(&self, config: &Config) -> Result<PathBuf, String> {
-        if let Some(path) = self.overlay.get() {
-            return Ok(path.clone());
+    /// Records a newly uncertain delivery after its fence has been stored.
+    fn doubt_event(&self, key: &str, count: usize, reason: &str) {
+        self.emit(
+            Emit::new(EventKind::DeliveryInDoubt, Severity::Warning, true, key)
+                .with("target", key)
+                .with("count", count)
+                .with("reason", reason),
+        );
+    }
+
+    /// Reports a newly uncertain delivery after its fence has been stored, and raises a lane alert.
+    fn alert_doubt(&self, key: &str, count: usize, reason: &str) {
+        self.doubt_event(key, count, reason);
+        self.alert(
+            key,
+            "delivery in doubt",
+            &format!(
+                "a message to the lane may or may not have reached it ({reason}); it is not \
+                 resent. Read the lane, then lane.release it; lane.send waits until then"
+            ),
+            true,
+        );
+    }
+
+    /// Both lane profiles, written once per hub run; workers use these same files.
+    fn overlay(&self, config: &Config) -> Result<(), String> {
+        if self.overlay.get().is_some() {
+            return Ok(());
         }
-        let path = crate::omp::launch::write_overlay(&self.env.state_dir, &config.fallback, true)
-            .map_err(|e| e.to_string())?;
-        Ok(self.overlay.get_or_init(|| path).clone())
+        for role in [
+            crate::omp::tools::Role::Lane,
+            crate::omp::tools::Role::LookOnly,
+        ] {
+            crate::omp::launch::write_overlay(&self.env.state_dir, &config.fallback, role)
+                .map_err(|e| e.to_string())?;
+        }
+        self.overlay.get_or_init(|| ());
+        Ok(())
     }
 
     /// Admission for every open, reopen and restart (LANE req. 18; C14). A lane on a worker is
@@ -416,9 +484,10 @@ impl<R: Runtime> Lanes<R> {
         config: &Config,
         cwd: &Path,
         worker: Option<&str>,
+        owner: bool,
     ) -> Result<PathBuf, String> {
         if let Some(worker) = worker {
-            return self.remote_admission(config, worker).await;
+            return self.remote_admission(config, worker, owner).await;
         }
         let report = self.env.omp.report().ok_or("OMP has not been probed yet")?;
         report.sessions()?;
@@ -429,16 +498,23 @@ impl<R: Runtime> Lanes<R> {
             .ok_or("the OMP executable was not found")?;
         (self.env.bridge_link)()?;
         let live = self.live_map().values().filter(|s| s.alive()).count();
-        let sessions = live + usize::from((self.env.lead_live)());
-        if sessions >= usize::try_from(config.sessions.cap).unwrap_or(usize::MAX) {
+        // The lead's slot is reserved while a lead is configured, running or not, so the cap never
+        // keeps the lead from starting or waking (plan §7); the lead's own start counts no lanes.
+        let lead = config.lead.is_some() || (self.env.lead_live)();
+        let sessions = live + usize::from(lead);
+        if !owner && sessions >= usize::try_from(config.sessions.cap).unwrap_or(usize::MAX) {
             return Err(format!(
                 "the session cap of {} is reached",
                 config.sessions.cap
             ));
         }
         let max = usize::try_from(config.lanes.max).unwrap_or(usize::MAX);
-        if max > 0 && live >= max {
+        if !owner && max > 0 && live >= max {
             return Err(format!("{live} live lanes reach the maximum of {max}"));
+        }
+        if owner {
+            self.overlay(config)?;
+            return Ok(exe);
         }
         let pressure = config
             .jobs
@@ -531,10 +607,19 @@ impl<R: Runtime> Lanes<R> {
                     key()?,
                     p::NOTE.text(input).unwrap_or("closed by the lead"),
                     p::LESSON.text(input),
+                    self.owner_word(input).await?,
                 )
                 .await?,
             ),
-            "reopen" => text(self.reopen(key()?, p::NOTE.text(input)).await?),
+            "reopen" => text(
+                self.reopen(
+                    key()?,
+                    p::NOTE.text(input),
+                    self.owner_word(input).await?.map(reopen::Override::Restart),
+                )
+                .await?,
+            ),
+            "ceiling" => text(self.raise_cost(input).await?),
             "send" => text(
                 self.send(
                     key()?,
@@ -568,18 +653,6 @@ impl<R: Runtime> Lanes<R> {
                 )
                 .await
                 .map(|()| json!("answered")),
-            "grant" => {
-                let rule = p::RULE.uint(input);
-                let rule = rule.ok_or("rule is required")?;
-                text(
-                    self.grant(
-                        key()?,
-                        usize::try_from(rule).unwrap_or(0),
-                        p::REASON.some(input)?,
-                    )
-                    .await?,
-                )
-            }
             "drift" => self.drift().await,
             "spend" => self.spend_view(p::KEY.text(input)).await,
             other => self.coord_op(&caller, other, input).await,
@@ -600,13 +673,6 @@ impl<R: Runtime> Lanes<R> {
             "queued" => self.queued(input).await,
             "start" => self.start_queued(key()?).await,
             "cancel" => text(self.cancel_queued(key()?).await?),
-            "item-add" | "items" | "item-answer" | "item-drop" | "item-import" | "plan"
-            | "plan-status" | "plan-stop" | "plan-resume" => self.item_op(op, input).await,
-            "review" => self.review(input).await,
-            "merge" => self.merge(input).await,
-            "publish" => self.publish(input, None).await,
-            "files" => self.files(p::KEY.text(input)).await,
-            "rule-add" | "rule-retire" | "rules" => self.rule_op(op, input, None).await,
             "board-found" => self.board_found(input).await,
             "admission" => {
                 let config = self.cfg();
@@ -616,7 +682,10 @@ impl<R: Runtime> Lanes<R> {
                     .or_else(|| config.lanes.cwd.clone())
                     .unwrap_or_else(|| PathBuf::from("/"));
                 Ok(
-                    match self.admission(&config, &cwd, p::WORKER.text(input)).await {
+                    match self
+                        .admission(&config, &cwd, p::WORKER.text(input), false)
+                        .await
+                    {
                         Ok(_) => json!({ "admit": true, "detail": "a start may go ahead now" }),
                         Err(e) => json!({ "admit": false, "detail": e }),
                     },
@@ -631,12 +700,53 @@ impl<R: Runtime> Lanes<R> {
             }
             other => Err(format!(
                 "unknown lane op '{other}'; ops: open, list, board, history, reports, pause, resume, park, \
-                 abandon, claim, object, close, reopen, send, release, read, interrupt, model, answer, grant, \
-                 drift, spend, priority, queued, start, cancel, item-add, items, item-answer, item-drop, \
-                 item-import, plan, plan-status, plan-stop, plan-resume, review, merge, publish, files, \
-                 rule-add, rule-retire, rules, board-found, admission, slots, profile-create, profile-show, \
-                 profile-check, profile-revert, profile-list (owner)"
+                 abandon, claim, object, close, reopen, ceiling, send, release, read, interrupt, model, answer, \
+                 drift, spend, priority, queued, start, cancel, board-found, admission, slots, \
+                 profile-create, profile-show, profile-check, \
+                 profile-revert, profile-list (owner)"
             )),
+        }
+    }
+
+    /// Changes an open lane's priority (COORD req. 41).
+    async fn set_priority(&self, key: &str, input: &Value) -> Result<String, String> {
+        let priority = p::PRIORITY
+            .uint(input)
+            .and_then(|p| u8::try_from(p).ok())
+            .filter(|p| (1..=9).contains(p))
+            .ok_or("priority must be 1 to 9")?;
+        let _turn = self.turn(key).await?;
+        let (mut rec, rev) = self.load(key).await?;
+        if !rec.open() {
+            return Err(format!("lane {key} is closed"));
+        }
+        rec.priority = priority;
+        self.save(&rec, Some(rev), None).await?;
+        Ok(format!("lane {key} has priority {priority}"))
+    }
+
+    /// A lane's recorded priority, for slot waiters (COORD req. 43).
+    pub(crate) async fn priority_of(&self, key: &str) -> Option<u8> {
+        self.load(key).await.ok().map(|(rec, _)| rec.priority)
+    }
+
+    /// The owner's notes commands (COORD req. 47-52).
+    fn notes_op(&self, op: &str, input: &Value) -> Result<Value, String> {
+        let notes = crate::jobs::notes::Notes::new(&self.env.state_dir);
+        let today = crate::jobs::notes::Notes::today();
+        match op {
+            "profile-create" => notes.create(None).map(Value::String),
+            "profile-show" => notes.show().map(Value::String),
+            "profile-check" => {
+                let problems = notes.check_file(today)?;
+                if problems.is_empty() {
+                    Ok(json!("the check passes"))
+                } else {
+                    Err(problems.join("\n"))
+                }
+            }
+            "profile-revert" => notes.revert(p::NAME.some(input)?).map(Value::String),
+            _ => Ok(json!(notes.list())),
         }
     }
 
@@ -707,27 +817,30 @@ impl<R: Runtime> Lanes<R> {
                 if !current {
                     return Err(crate::store::lanes::MOVED_ON.into());
                 }
-                let path = p::PATH.some(input)?.to_string();
-                let real = std::fs::canonicalize(&path).map_err(|e| format!("{path}: {e}"))?;
-                let real = real.display().to_string();
-                self.keep(&key, |r| {
-                    if !r.worktrees.contains(&real) {
-                        r.worktrees.push(real.clone());
-                    }
-                })
-                .await;
-                Ok(json!(format!("worktree {real} registered for lane {key}")))
-            }
-            "publish" => {
-                if !current {
+                let path = p::PATH.some(input)?;
+                drop(rec);
+                let _turn = self.turn(&key).await?;
+                let (mut rec, rev) = self.load(&key).await?;
+                if !rec.open()
+                    || rec.intent.is_some()
+                    || run.as_deref() != Some(rec.run_id.as_str())
+                    || rec.handle.as_deref() != Some(handle)
+                    || rec.session_id.as_deref() != Some(session)
+                {
                     return Err(crate::store::lanes::MOVED_ON.into());
                 }
-                self.publish(input, Some(&key)).await
+                let _worktree_use = self.worktree_use.read().await;
+                let real = std::fs::canonicalize(path).map_err(|e| format!("{path}: {e}"))?;
+                let real = real.display().to_string();
+                let receipt = format!("worktree {real} registered for lane {key}");
+                if !rec.worktrees.contains(&real) {
+                    rec.worktrees.push(real);
+                    self.save(&rec, Some(rev), None).await?;
+                }
+                Ok(json!(receipt))
             }
-            "rule-add" | "rule-retire" | "rules" => self.rule_op(op, input, Some(&rec)).await,
             other => Err(format!(
-                "unknown op '{other}'; ops: report, step, steps, claim, worktree, publish, rule-add, \
-                 rule-retire, rules"
+                "unknown op '{other}'; ops: report, step, steps, claim, worktree"
             )),
         }
     }
@@ -739,6 +852,37 @@ impl<R: Runtime> Lanes<R> {
             let rec: Record = serde_json::from_str(&row.record).ok()?;
             (rec.handle.as_deref() == Some(handle)).then_some(rec.key)
         })
+    }
+
+    /// Persist the continuing conversation before the bridge acknowledges its switch (EXT req. 8).
+    pub(crate) async fn continue_session(
+        &self,
+        handle: &str,
+        session: &str,
+        file: &str,
+    ) -> Result<(), String> {
+        let key = self
+            .key_of(handle)
+            .await
+            .ok_or("no lane holds this session")?;
+        let _turn = self.turn(&key).await?;
+        let (mut rec, rev) = self.load(&key).await?;
+        if !rec.open() || rec.handle.as_deref() != Some(handle) {
+            return Err("no open lane holds this session".into());
+        }
+        let file = if rec.worker.is_none() {
+            crate::sys::fs::canonical_file(std::path::Path::new(file))
+                .map_err(|error| error.to_string())?
+                .into_os_string()
+                .into_string()
+                .map_err(|_| "session transcript path is not UTF-8")?
+        } else {
+            file.into()
+        };
+        rec.session_id = Some(session.into());
+        rec.session_file = Some(file);
+        self.save(&rec, Some(rev), None).await?;
+        Ok(())
     }
 
     /// The handle of the open lane whose session this is (a worker's parent, EXT req. 9).
@@ -757,8 +901,15 @@ impl<R: Runtime> Lanes<R> {
 
     /// The model barrier's judgement for a lane's main agent (EXT req. 38-39). The bridge reports
     /// the model OMP runs, its thinking level and the fallback OMP announced; the pin or that
-    /// fallback (decision 7) passes, anything else holds the turn and the lead hears it.
-    pub(crate) async fn model_check(&self, handle: &str, facts: &Value) -> (bool, String) {
+    /// fallback (decision 7) passes, anything else holds the turn and the lead hears it. The pin
+    /// is what OMP resolved the lane's selector to (`resolved`, HOST req. 27); before the bridge
+    /// proved one, the record's model and thinking as written.
+    pub(crate) async fn model_check(
+        &self,
+        handle: &str,
+        facts: &Value,
+        resolved: Option<crate::host::model::Resolution>,
+    ) -> (bool, String) {
         let found = match self.key_of(handle).await {
             Some(key) => self.load(&key).await.ok().filter(|(r, _)| r.open()),
             None => None,
@@ -771,11 +922,12 @@ impl<R: Runtime> Lanes<R> {
         let same = |m: &str| !m.is_empty() && crate::host::dialogs::same_model(now, m);
         // OMP names a fallback with its thinking suffix (`provider/model:level`).
         let fell_back = same(fallback) || fallback.rsplit_once(':').is_some_and(|(m, _)| same(m));
-        let thinking_ok = rec
-            .thinking
-            .as_deref()
-            .is_none_or(|t| fact("thinking") == t);
-        if (same(&rec.model) || fell_back) && thinking_ok {
+        let (model, thinking) = resolved.map_or_else(
+            || (rec.model.clone(), rec.thinking.clone()),
+            |r| (r.model(), r.requested),
+        );
+        let thinking_ok = thinking.as_deref().is_none_or(|t| fact("thinking") == t);
+        if (same(&model) || fell_back) && thinking_ok {
             return (true, String::new());
         }
         let pin = rec
@@ -848,16 +1000,12 @@ impl<R: Runtime> Lanes<R> {
                 "Blocked: this session belongs to no open lane. No command ran.".into(),
             );
         };
-        let Ok(_turn) = self.turn(&key).await else {
+        // Read-only veto: no lane turn is needed, so a concurrent lifecycle operation cannot
+        // bounce a model's shell command with "busy".
+        let Ok((rec, _)) = self.load(&key).await else {
             return (
                 false,
-                "Blocked: the lane is busy; no command ran. Retry shortly.".into(),
-            );
-        };
-        let Ok((mut rec, rev)) = self.load(&key).await else {
-            return (
-                false,
-                "Blocked: the lane's shell rules are unreadable. No command ran.".into(),
+                "Blocked: the lane record is unreadable. No command ran.".into(),
             );
         };
         // A closed lane's run holds no shell rights; its handle may outlive it (fail closed).
@@ -867,64 +1015,21 @@ impl<R: Runtime> Lanes<R> {
                 "Blocked: this session belongs to no open lane. No command ran.".into(),
             );
         }
-        let compile = |list: &[String]| {
-            list.iter()
-                .map(|p| regex::Regex::new(p))
-                .collect::<Result<Vec<_>, _>>()
-        };
-        let (Ok(deny), Ok(allow)) = (compile(&rec.deny), compile(&rec.allow)) else {
-            return (
-                false,
-                "Blocked: the lane's shell rules are unreadable. No command ran.".into(),
-            );
-        };
-        let verdict = shell::judge(command, &deny, &allow, &mut rec.grants);
-        if verdict.allowed && verdict.used.is_empty() {
-            return (true, String::new());
-        }
-        if !verdict.allowed {
-            rec.last_block = Some((verdict.digest.clone(), verdict.rules.clone()));
-        }
-        if let Err(e) = self.save(&rec, Some(rev), None).await {
-            return (
-                false,
-                format!("Blocked: the verdict was not recorded ({e}). No command ran."),
-            );
-        }
-        if verdict.allowed {
-            log::info(
-                "lane shell grant used",
-                &[("lane", &key), ("rules", &format!("{:?}", verdict.used))],
-            );
-            (true, String::new())
+        if crate::hub::shell_rule::rule_zero(command) {
+            (false, "No command ran: built-in shell rule 0 refuses spending through omp usage reset. Only an owner-bound op can spend.".into())
         } else {
-            (false, shell::blocker(&verdict))
+            (true, String::new())
         }
     }
 
-    /// One attempt for one rule of the lane's most recently blocked command (LANE req. 75).
-    async fn grant(&self, key: &str, rule: usize, reason: &str) -> Result<String, String> {
-        let _turn = self.turn(key).await?;
-        let (mut rec, rev) = self.load(key).await?;
-        let (digest, rules) = rec
-            .last_block
-            .clone()
-            .ok_or("the lane has no blocked command")?;
-        if rule == 0 || !rules.contains(&rule) {
-            return Err(format!(
-                "rule {rule} did not block the latest command (rules {rules:?}; rule 0 is never granted)"
-            ));
+    /// Optional authenticated owner authority, shared with the lead's owner-only operations.
+    async fn owner_word(&self, input: &Value) -> Result<Option<crate::hub::owner::Word>, String> {
+        if p::MESSAGE.raw(input).is_none() {
+            return Ok(None);
         }
-        rec.grants.push(record::Grant {
-            rule,
-            digest,
-            reason: reason.to_string(),
-            used: false,
-        });
-        self.save(&rec, Some(rev), None).await?;
-        Ok(format!(
-            "one attempt of the latest blocked command granted for rule {rule}; the lane must retry it"
-        ))
+        crate::hub::owner::word(&self.env.store, input)
+            .await
+            .map(Some)
     }
 
     /// Validation, preview, dedupe, then the start (LANE req. 1-16).
@@ -938,24 +1043,19 @@ impl<R: Runtime> Lanes<R> {
         let mut stored = input.clone();
         p::THREAD_FROM.clear(&mut stored);
         p::KICKOFF.clear(&mut stored);
+        p::MESSAGE.clear(&mut stored);
         let open: OpenInput = p::parse::<OpenInput>(&stored).map_err(|e| format!("open: {e}"))?;
         let config = self.cfg();
-        let valid = record::validate(&open, &config.lanes)?;
+        let mut valid = record::validate(&open, &config.lanes)?;
+        valid.owner_word = self.owner_word(input).await?;
         remote::placement(&config, &valid)?;
         let preview_rec = Self::build(&valid, &config, String::new());
         if open.preview {
-            let (rules, _) = self.rules_for(&preview_rec).await;
             return Ok(json!({
                 "preview": true,
-                "brief": record::kickoff(&preview_rec, &rules, &[]),
+                "brief": record::kickoff(&preview_rec, &[]),
                 "warnings": valid.warnings,
             }));
-        }
-        if !open.after.is_empty() {
-            if thread_from.is_some() {
-                return Err("a queued launch takes thread, not thread_from".into());
-            }
-            return self.queue(&open, &valid, stored, None).await;
         }
         if let Some(queued) = self
             .wait_for_worker(
@@ -1021,13 +1121,6 @@ impl<R: Runtime> Lanes<R> {
     }
 
     fn build(v: &record::Validated, config: &Config, run_id: String) -> Record {
-        let allow = config
-            .lanes
-            .allow
-            .iter()
-            .filter(|a| shell::glob(&a.lanes, &v.key))
-            .flat_map(|a| a.patterns.iter().map(|p| p.as_str().to_string()))
-            .collect();
         let now = now_ms();
         Record {
             key: v.key.clone(),
@@ -1057,6 +1150,8 @@ impl<R: Runtime> Lanes<R> {
             earlier_ids: Vec::new(),
             pid: None,
             start_note: None,
+            startup_cleanup: Some(crate::host::startup::Cleanup::Unknown),
+            pending_reopen: None,
             held_by: None,
             hold_reason: None,
             claim: None,
@@ -1064,13 +1159,8 @@ impl<R: Runtime> Lanes<R> {
             intent: None,
             receipt: Vec::new(),
             lost: None,
-            deny: config
-                .lanes
-                .deny
-                .iter()
-                .map(|r| r.as_str().to_string())
-                .collect(),
-            allow,
+            deny: Vec::new(),
+            allow: Vec::new(),
             grants: Vec::new(),
             last_block: None,
             doubt: None,
@@ -1099,14 +1189,28 @@ impl<R: Runtime> Lanes<R> {
         }
         let config = self.cfg();
         let exe = self
-            .admission(&config, &valid.cwd, valid.worker.as_deref())
+            .admission(
+                &config,
+                &valid.cwd,
+                valid.worker.as_deref(),
+                valid.owner_word.is_some(),
+            )
             .await?;
         let mut rec = Self::build(&valid, &config, crate::host::random_hex(8));
         self.tern_spend(&config, &rec).await?;
+        if let Some(word) = &valid.owner_word {
+            crate::hub::owner::once(&self.env.store, word, &format!("lane.open:{}", valid.key))
+                .await?;
+        }
         if let Some(source) = thread_from {
             rec.thread = Some(self.thread_for(&rec.key, &rec.title, &source).await?);
         }
         let mut note = None;
+        let worktree_use = self.worktree_use.read().await;
+        // Validation preceded the lock; a close may have removed this directory since then.
+        if valid.worker.is_none() && !valid.cwd.is_dir() {
+            return Err(format!("{} is not a directory", valid.cwd.display()));
+        }
         if let Some(worker) = &valid.worker {
             let prepared = self.prepare(&valid, worker).await?;
             rec.cwd.clone_from(&prepared.cwd);
@@ -1114,8 +1218,9 @@ impl<R: Runtime> Lanes<R> {
             note = Some(prepared.note());
         } else if let Some(w) = &valid.worktree {
             git::add_worktree(&valid.cwd, &w.path, &w.branch, &w.base).await?;
+            // Ownership keeps the path as given; checks resolve it where it is used. The lane works
+            // in its own worktree, stored canonical like any working directory.
             rec.worktrees.push(w.path.clone());
-            // The lane works in its own worktree, stored canonical like any working directory.
             if let Ok(real) = std::fs::canonicalize(&w.path) {
                 rec.cwd = real.display().to_string();
             }
@@ -1124,12 +1229,14 @@ impl<R: Runtime> Lanes<R> {
         let rev = match self.save(&rec, None, Some("opened".into())).await {
             Ok(rev) => rev,
             Err(e) => {
-                for w in &rec.worktrees {
-                    let _ = git::remove_worktree(&rec.place(), w).await;
-                }
-                return Err(e);
+                // No durable authority exists: retain the allocation, never guess it disposable.
+                return Err(format!(
+                    "{e}; worktrees retained: {}",
+                    rec.worktrees.join(", ")
+                ));
             }
         };
+        drop(worktree_use);
         if let Some(rid) = &request_id {
             let _ = self
                 .env
@@ -1142,7 +1249,16 @@ impl<R: Runtime> Lanes<R> {
                 .await;
         }
         let (key, thread) = (rec.key.clone(), rec.thread.clone());
-        let outcome = self.start(rec, rev, exe, &config, None).await;
+        let outcome = self
+            .start(
+                rec,
+                rev,
+                exe,
+                &config,
+                startup::Ownership::FreshAttempt,
+                &mut replies::Reply::default(),
+            )
+            .await;
         if let Some(rid) = request_id
             && outcome != "unconfirmed"
         {
@@ -1271,220 +1387,49 @@ impl<R: Runtime> Lanes<R> {
         }
     }
 
-    /// The session directory, made private, and the start spec for a fresh or resumed session.
-    fn start_spec(
-        &self,
-        rec: &Record,
-        handle: String,
-        resume: Option<&(String, PathBuf)>,
-    ) -> Result<StartSpec, crate::sys::fs::FsError> {
-        let sessions = self.env.state_dir.join("sessions");
-        let dir = sessions.join("lanes").join(&rec.key);
-        crate::sys::fs::ensure_private_dir(&sessions)?;
-        crate::sys::fs::ensure_private_dir(&sessions.join("lanes"))?;
-        crate::sys::fs::ensure_private_dir(&dir)?;
-        let (target, expected) = match resume {
-            Some((id, file)) => (Target::Resume(file.clone()), Some(id.clone())),
-            None => (Target::Fresh(dir), None),
-        };
-        Ok(StartSpec {
-            handle,
-            role: Role::Lane,
-            cwd: PathBuf::from(&rec.cwd),
-            model: rec.model.clone(),
-            thinking: rec.thinking.clone(),
-            target,
-            expected_id: expected,
-            instructions: None,
-            max_cost: rec.ceilings.cost,
-            tools: rec.look_only.then(|| LOOK_ONLY.to_string()),
-            worker: rec.worker.clone(),
-        })
-    }
-
-    /// The kickoff with the learned rules; the lead hears which eligible rules were left out
-    /// (EVR req. 47).
-    async fn kickoff_text(&self, rec: &Record) -> String {
-        let (rules, left) = self.rules_for(rec).await;
-        if !left.is_empty() {
-            self.alert(
-                &rec.key,
-                "learned rules left out",
-                &format!("over the limit at launch: {}", left.join(", ")),
-                false,
-            );
-        }
-        record::kickoff(rec, &rules, &[])
-    }
-
-    /// The start sequence after the record exists (LANE req. 15-16; HOST-19). Returns the outcome
-    /// line: `started`, `start held: model`, `unconfirmed: ...` or `failed: ...`.
-    async fn start(
-        self: &Arc<Self>,
-        mut rec: Record,
-        mut rev: Revision,
-        exe: PathBuf,
-        config: &Config,
-        resume: Option<(String, PathBuf)>,
-    ) -> String {
-        let began = Instant::now();
-        let handle = crate::host::random_hex(8);
-        rec.handle = Some(handle.clone());
-        let spec = match self.start_spec(&rec, handle, resume.as_ref()) {
-            Ok(spec) => spec,
-            Err(e) => return self.start_failed(rec, rev, None, &e.to_string()).await,
-        };
-        // The bridge says hello while OMP starts; its handle must already name this lane.
-        match self.save(&rec, Some(rev), None).await {
-            Ok(r) => rev = r,
-            Err(e) => return self.start_failed(rec, rev, None, &e).await,
-        }
-        let runtime = (self.env.make)(config, &exe, rec.runtime);
-        let budget = config.lanes.start_budget;
-        let started = tokio::time::timeout(budget, runtime.start(spec)).await;
-        let (session, started) = match started {
-            Ok(Ok(pair)) => pair,
-            Ok(Err(e)) => return self.start_failed(rec, rev, None, &e.to_string()).await,
-            Err(_) => {
-                return self
-                    .start_failed(rec, rev, None, "the start deadline passed")
-                    .await;
-            }
-        };
-        self.live_map()
-            .insert(rec.key.clone(), Arc::clone(&session));
-        rec.session_id = Some(started.session_id.clone());
-        rec.session_file = Some(started.file.clone());
-        rec.pid = started.pid;
-        tokio::spawn(Arc::clone(self).watch(rec.key.clone(), Arc::clone(&session)));
-        if let Some(reason) = started.held {
-            // Never substitute a model; keep the process for inspection (LANE req. 15f).
-            rec.state = State::Held;
-            rec.held_by = Some("hub".into());
-            rec.hold_reason = Some(reason.clone());
-            rec.start_note = Some("start held: model".into());
-            let _ = self
-                .save(&rec, Some(rev), Some(format!("start held: {reason}")))
-                .await;
-            self.alert(&rec.key, "start held: model", &reason, true);
-            return "start held: model".into();
-        }
-        match self.save(&rec, Some(rev), None).await {
-            Ok(r) => rev = r,
-            Err(e) => return self.start_failed(rec, rev, Some(&session), &e).await,
-        }
-        if resume.is_some() {
-            return "started".into();
-        }
-        // OMP's TUI (tern) takes a goal only between turns and starts no turn for it, so a tern
-        // lane's goal comes before the kickoff; over rpc (headless) a goal set while idle starts a
-        // turn of its own, so it follows the kickoff, whose turn is then running.
-        let goal_first = rec.runtime == crate::config::session::RuntimeKind::Tern;
-        if goal_first && let Err(why) = Self::set_goal(&rec, &session).await {
-            return self.unconfirmed(rec, rev, &why).await;
-        }
-        let deadline = began + budget;
-        let kickoff = self.kickoff_text(&rec).await;
-        let delivered = self
-            .deliver_wait(
-                &rec.key,
-                &session,
-                &kickoff,
-                &format!("kickoff:{}", rec.run_id),
-                deadline,
-            )
-            .await;
-        if delivered != ReceiptState::Delivered {
-            return self
-                .unconfirmed(
-                    rec,
-                    rev,
-                    "the kickoff was not confirmed in the session file",
-                )
-                .await;
-        }
-        self.start_latency.record(began.elapsed());
-        if !goal_first && let Err(why) = Self::set_goal(&rec, &session).await {
-            return self.unconfirmed(rec, rev, &why).await;
-        }
-        rec.state = State::Running;
-        let note = "started".to_string();
-        if let Err(e) = self.save(&rec, Some(rev), Some(note)).await {
-            return self.unconfirmed(rec, rev, &e).await;
-        }
-        self.status_word(&rec).await;
-        self.emit(
-            Emit::new(EventKind::LaneStarted, Severity::Info, false, &rec.key)
-                .with("lane", &rec.key)
-                .with("detail", format!("started on {} in {}", rec.model, rec.cwd)),
-        );
-        self.nudge.notify_one();
-        "started".into()
-    }
-
-    /// Nothing reached the agent: stop the process, remove a created worktree, delete the record
-    /// (LANE req. 16).
-    async fn start_failed(
-        &self,
-        rec: Record,
-        rev: Revision,
-        session: Option<&Arc<R::Session>>,
-        why: &str,
-    ) -> String {
-        if let Some(s) = session {
-            let _ = s.close(true).await;
-        }
-        self.drop_session(&rec.key);
-        for w in &rec.worktrees {
-            let _ = git::remove_worktree(&rec.place(), w).await;
-        }
-        if let Err(e) = self
-            .env
-            .store
-            .lanes(LaneWrite::Delete {
-                key: rec.key.clone(),
-                expect: rev,
-            })
-            .await
-        {
-            log::warn(
-                "failed lane record not deleted",
-                &[("lane", &rec.key), ("error", &e)],
-            );
-        }
-        format!("failed: {why}")
-    }
-
     /// The kickoff may have reached the agent: keep record and process, mark it for inspection.
-    async fn unconfirmed(&self, mut rec: Record, rev: Revision, why: &str) -> String {
+    async fn unconfirmed(&self, rec: &mut Record, rev: Revision, why: &str) -> String {
         rec.state = State::Held;
         rec.held_by = Some("hub".into());
         rec.hold_reason = Some(why.to_string());
         rec.start_note = Some("unconfirmed".into());
         let _ = self
-            .save(&rec, Some(rev), Some(format!("start unconfirmed: {why}")))
+            .save(rec, Some(rev), Some(format!("start unconfirmed: {why}")))
             .await;
         self.alert(&rec.key, "start unconfirmed", why, true);
         format!("unconfirmed: {why}")
     }
 
-    /// Sets the lane's goal (HOST-19) and checks it reads back set in the same session; `Err` is
-    /// why not.
-    async fn set_goal(rec: &Record, session: &Arc<R::Session>) -> Result<(), String> {
+    /// Sets the lane's goal (HOST-19) and checks it reads back set in the same session. OMP refusing
+    /// the goal is a warning, and the lane runs without one (plan §7); `Err` only when the session
+    /// changed during the start.
+    async fn set_goal(&self, rec: &Record, session: &Arc<R::Session>) -> Result<(), String> {
         let goal = session.goal("create", Some(&record::objective(rec))).await;
-        let goal_ok = matches!(
-            goal.as_ref().map(|g| g.status),
-            Ok(crate::host::dialogs::GoalStatus::Active
-                | crate::host::dialogs::GoalStatus::Complete)
-        );
-        let same = session.alive()
-            && session.snapshot().session_id.as_deref() == rec.session_id.as_deref();
-        match goal {
-            _ if goal_ok && same => Ok(()),
-            Err(e) => Err(format!("goal not set: {e}")),
-            Ok(g) if !goal_ok => Err(format!("goal reads back {:?}", g.status)),
-            Ok(_) => Err("the session changed during the start".into()),
+        if !(session.alive()
+            && session.snapshot().session_id.as_deref() == rec.session_id.as_deref())
+        {
+            return Err("the session changed during the start".into());
         }
+        let refused = match goal {
+            Ok(g)
+                if matches!(
+                    g.status,
+                    crate::host::dialogs::GoalStatus::Active
+                        | crate::host::dialogs::GoalStatus::Complete
+                ) =>
+            {
+                return Ok(());
+            }
+            Ok(g) => format!("goal reads back {:?}", g.status),
+            Err(e) => format!("goal not set: {e}"),
+        };
+        self.alert(
+            &rec.key,
+            "goal not set",
+            &format!("{refused}; the lane runs without a goal"),
+            false,
+        );
+        Ok(())
     }
 
     /// Stores a message in the lane's inbox and waits until its entry is in the session file, it is
@@ -1496,7 +1441,7 @@ impl<R: Runtime> Lanes<R> {
         text: &str,
         identity: &str,
         deadline: Instant,
-    ) -> ReceiptState {
+    ) -> Result<ReceiptState, String> {
         let mailbox = self.mailbox(key);
         let message = Message {
             sender: HUB_SENDER.into(),
@@ -1504,23 +1449,24 @@ impl<R: Runtime> Lanes<R> {
             urgent: true,
             owner: false,
             identity: Some(identity.to_string()),
-            request_id: None,
+            request_id: Some(identity.to_string()),
         };
-        let Ok((receipt, id, _)) = mailbox.deliver(&message, Some(&**session), false).await else {
-            return ReceiptState::Failed;
-        };
+        let (receipt, id, _) = self
+            .inboxes
+            .deliver(&mailbox, &message, Some(&**session))
+            .await?;
         let Some(id) = id else {
-            return receipt.state;
+            return Ok(receipt.state);
         };
         loop {
             let state = mailbox.receipt(None, id).await.state;
             if !matches!(state, ReceiptState::Waiting | ReceiptState::Sent)
                 || Instant::now() >= deadline
             {
-                return state;
+                return Ok(state);
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
-            let _ = mailbox.flush(Some(&**session), false).await;
+            let _ = self.inboxes.flush(&mailbox, Some(&**session)).await;
         }
     }
 
@@ -1537,14 +1483,23 @@ impl<R: Runtime> Lanes<R> {
         let mailbox = self.mailbox(key);
         let session = self.session(key);
         let message = Message {
-            sender: "lead".into(),
+            sender: LEAD.into(),
             text,
             urgent,
             owner: false,
             identity,
             request_id: None,
         };
-        match mailbox.deliver(&message, session.as_deref(), false).await {
+        if let Some(s) = &session
+            && life::is_answer(LEAD, urgent, false, message.identity.as_deref())
+        {
+            self.resume_for_answer(key, s, true, locked).await;
+        }
+        match self
+            .inboxes
+            .deliver(&mailbox, &message, session.as_deref())
+            .await
+        {
             Ok((_, _, notes)) => self.noted(key, notes, locked).await,
             Err(e) => log::warn("lane notice not stored", &[("lane", &key), ("error", &e)]),
         }
@@ -1585,11 +1540,17 @@ impl<R: Runtime> Lanes<R> {
                 self.env.store.read(move |r| r.receipt(&t, &i)).await
             }
         {
+            if steer && found.digest != crate::host::inbox::digest("steer", text) {
+                return Err("this request ID was used before with different text".into());
+            }
             let state = match found.inbox_id {
                 Some(row) => mailbox.receipt(Some(id.to_string()), row).await.state,
                 None => ReceiptState::Duplicate,
             };
             return Ok(format!("message {id} earlier: {state:?}"));
+        }
+        if steer {
+            return self.steer(&rec, session.as_ref(), text, id).await;
         }
         let message = Message {
             sender: "lead".into(),
@@ -1599,23 +1560,11 @@ impl<R: Runtime> Lanes<R> {
             identity: None,
             request_id: id.map(str::to_string),
         };
-        if steer {
-            let snap = session.snapshot();
-            if snap.status != Status::Working {
-                return Err("steering needs a running turn".into());
-            }
-            let out = session
-                .deliver(crate::host::Delivery {
-                    expected_session: rec.session_id.clone().unwrap_or_default(),
-                    text: text.to_string(),
-                    timing: crate::host::Timing::Working,
-                    steer: true,
-                    fresh: false,
-                })
-                .await;
-            return Ok(format!("{out:?}"));
-        }
-        let (receipt, _, notes) = mailbox.deliver(&message, Some(&*session), false).await?;
+        self.resume_for_answer(key, &session, true, true).await;
+        let (receipt, _, notes) = self
+            .inboxes
+            .deliver(&mailbox, &message, Some(&*session))
+            .await?;
         drop(turn);
         self.noted(key, notes, false).await;
         let state = match receipt.inbox_id {
@@ -1624,6 +1573,68 @@ impl<R: Runtime> Lanes<R> {
         };
         self.nudge.notify_one();
         Ok(format!("{state:?}").to_lowercase())
+    }
+
+    /// Steers once with a durable receipt. The caller holds the lane's turn (LANE req. 33).
+    async fn steer(
+        &self,
+        rec: &Record,
+        session: &R::Session,
+        text: &str,
+        id: Option<&str>,
+    ) -> Result<String, String> {
+        use crate::host::DeliverOutcome;
+        use crate::store::host::HostWrite;
+
+        let key = rec.key.as_str();
+        let snap = session.snapshot();
+        if snap.status != Status::Working {
+            return Err("steering needs a running turn".into());
+        }
+        let delivery = id.map_or_else(|| crate::host::random_hex(16), str::to_string);
+        let fence = format!("steering {delivery}: outcome not yet confirmed");
+        // The receipt and fence commit together, including when the caller gave no ID.
+        self.env
+            .store
+            .host(HostWrite::SteerReceipt {
+                target: key.to_string(),
+                request_id: delivery.clone(),
+                digest: crate::host::inbox::digest("steer", text),
+                session: snap.handle.clone(),
+                fence: fence.clone(),
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        #[cfg(debug_assertions)]
+        crate::sys::fault::point("steer_reserved");
+        let out = session
+            .deliver(crate::host::Delivery {
+                expected_session: rec.session_id.clone().unwrap_or_default(),
+                text: text.to_string(),
+                timing: crate::host::Timing::Working,
+                steer: true,
+                fresh: false,
+            })
+            .await;
+        #[cfg(debug_assertions)]
+        crate::sys::fault::point("steer_written");
+        match &out {
+            DeliverOutcome::InDoubt(reason) => self.alert_doubt(key, 1, reason),
+            definite => {
+                self.env
+                    .store
+                    .host(HostWrite::SettleSteer {
+                        target: key.to_string(),
+                        request_id: delivery,
+                        session: snap.handle.clone(),
+                        fence,
+                        refused: !matches!(definite, DeliverOutcome::Delivered { .. }),
+                    })
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(format!("{out:?}"))
     }
 
     /// Lifts the in-doubt fence; never resends, never decides what happened (EVR req. 62).
@@ -1657,12 +1668,12 @@ impl<R: Runtime> Lanes<R> {
     }
 
     /// A control that names the revision it saw (LANE req. 33).
-    async fn control(
+    async fn control<T>(
         &self,
         key: &str,
         revision: Option<&str>,
-        f: impl FnOnce(Arc<R::Session>) -> BoxFut<'static, Result<String, String>>,
-    ) -> Result<String, String> {
+        f: impl FnOnce(Arc<R::Session>) -> BoxFut<'static, Result<T, String>>,
+    ) -> Result<T, String> {
         let _turn = self.turn(key).await?;
         let (rec, rev) = self.load(key).await?;
         if revision.is_some_and(|r| r != revision_text(rev)) || !rec.open() {
@@ -1675,7 +1686,8 @@ impl<R: Runtime> Lanes<R> {
         f(session).await
     }
 
-    /// A lead-approved model change: the pin moves with it (EXT req. 39).
+    /// A lead-approved model change: the pin moves with it (EXT req. 39), to what OMP resolved
+    /// the selector to: a literal colon ID stays whole and a level suffix stays the thinking level.
     async fn set_model(
         &self,
         key: &str,
@@ -1686,21 +1698,23 @@ impl<R: Runtime> Lanes<R> {
             return Err(e);
         }
         let m = model.to_string();
-        let done = self
+        let resolved = self
             .control(key, revision, move |s| {
                 Box::pin(async move { s.set_model(&m).await })
             })
             .await?;
-        let base = model.split(':').next().unwrap_or(model).to_string();
-        self.keep(key, |r| r.model = base).await;
+        let (model, thinking) = (resolved.model(), resolved.requested);
+        let done = model.clone();
+        self.keep(key, |r| {
+            r.model = model;
+            r.thinking = thinking;
+        })
+        .await;
         Ok(done)
     }
 
     /// Answers the lane's pending dialog (LANE req. 34).
     async fn answer(&self, key: &str, dialog: &str, answer: &Value) -> Result<(), String> {
-        if answer.to_string().len() > ANSWER_MAX {
-            return Err("answers over 64 KiB are refused".into());
-        }
         let session = self.session(key).ok_or("the lane has no live session")?;
         let (rec, _) = self.load(key).await?;
         if !rec.open() || rec.intent.is_some() || session.snapshot().session_id != rec.session_id {
@@ -1730,6 +1744,7 @@ impl<R: Runtime> Lanes<R> {
                 "thread": rec.thread,
                 "worker": rec.worker,
                 "cwd": rec.cwd,
+                "worktrees": rec.worktrees,
                 "state": rec.state.name(),
                 "status": rec.status(),
                 "outcome": rec.outcome,
@@ -1744,6 +1759,7 @@ impl<R: Runtime> Lanes<R> {
                 "reason": rec.hold_reason.as_ref().or(rec.intent.as_ref().map(|i| &i.note)),
                 "resume_condition": rec.intent.as_ref().and_then(|i| i.condition.clone()),
                 "continue_with": match (rec.state, &rec.intent) {
+                    (State::Held, None) if rec.lost.is_some() => Some("reopen"),
                     (State::Held, None) => Some("resume"),
                     (State::Closed, _) | (State::Held, Some(_)) => Some("reopen"),
                     _ => None,
@@ -1757,64 +1773,6 @@ impl<R: Runtime> Lanes<R> {
             }));
         }
         Ok(Value::Array(out))
-    }
-
-    /// The status view (EVR-29, COORD-45): one line per open lane, or one named lane.
-    async fn board(&self, key: Option<&str>) -> Result<String, String> {
-        let rows = match key {
-            Some(k) => self.row(k).await?.into_iter().collect(),
-            None => self
-                .env
-                .store
-                .read(|r| r.lanes(true))
-                .await
-                .map_err(|e| e.to_string())?,
-        };
-        let now = now_ms();
-        let mut text = format!("{} lane(s)\n", rows.len());
-        for row in rows {
-            let Ok(rec) = serde_json::from_str::<Record>(&row.record) else {
-                let _ = writeln!(text, "{}  unknown (record damaged)", row.key);
-                continue;
-            };
-            let snap = self.session(&rec.key).map(|s| s.snapshot());
-            let agent = snap.as_ref().map_or("gone".to_string(), |s| {
-                format!("{:?}", s.status).to_lowercase()
-            });
-            let goal = snap
-                .as_ref()
-                .and_then(|s| s.goal.as_ref())
-                .map_or("unknown".into(), |g| {
-                    format!("{:?}", g.status).to_lowercase()
-                });
-            let approvals = snap.as_ref().map_or(0, |s| s.dialogs.len());
-            let (k, run) = (rec.key.clone(), rec.run_id.clone());
-            let last = self
-                .env
-                .store
-                .read(move |r| r.reports(&k, Some(&run), 1))
-                .await
-                .ok()
-                .and_then(|v| v.into_iter().next());
-            let report = last.map_or("no report".into(), |r| {
-                format!(
-                    "{} {}: {}",
-                    crate::jobs::instant_text(r.at_ms),
-                    r.kind,
-                    evidence::cut(&evidence::display(&r.text), 120)
-                )
-            });
-            let _ = writeln!(
-                text,
-                "{} [{}] {} | {}m | agent {agent} | goal {goal} | approvals {approvals} | {}",
-                rec.key,
-                rec.thread.as_deref().unwrap_or("-"),
-                rec.status(),
-                (now - rec.opened_ms) / 60_000,
-                report
-            );
-        }
-        Ok(text)
     }
 
     /// The drift report (LANE req. 71); changes nothing.
@@ -1871,6 +1829,30 @@ impl<R: Runtime> Lanes<R> {
         }
     }
 
+    /// Whether thread `room` of `relay`, started from the message `source` in `parent`, is a
+    /// lane's: an open lane names it, or a lane being opened (or queued for its worker) created it.
+    /// The open journals the creation before it saves the lane record, which waits for the worktree
+    /// (on a worker, after a push) or for the worker, so the record alone would let the lead's answer
+    /// into the thread before the kickoff. Each read sees the store as it is then, and the open can
+    /// save the record between two of them, so they follow the open's own order: the journal, then
+    /// the record it names (none yet: being opened), then the open lanes, which hold a record saved
+    /// since.
+    pub(crate) async fn claims_thread(
+        &self,
+        relay: &str,
+        room: &str,
+        parent: &str,
+        source: &str,
+    ) -> bool {
+        let origin = format!("{relay}:{parent}/{source}");
+        if let Ok(Some(journal)) = self.env.store.read(move |r| r.journal(&origin)).await
+            && matches!(self.row(&journal.lane).await, Ok(None))
+        {
+            return true;
+        }
+        self.route(relay, room).await.is_some()
+    }
+
     /// Hands an owner message from a lane's thread to that lane (DISC-IN req. 42).
     pub(crate) async fn hand_off(
         &self,
@@ -1888,8 +1870,21 @@ impl<R: Runtime> Lanes<R> {
         {
             return Err("the lane's session identity cannot be verified".into());
         }
+        if let Some(s) = &session
+            && life::is_answer(
+                &message.sender,
+                message.urgent,
+                message.owner,
+                message.identity.as_deref(),
+            )
+        {
+            self.resume_for_answer(key, s, true, false).await;
+        }
         let mailbox = self.mailbox(key);
-        let (receipt, _, notes) = mailbox.deliver(&message, session.as_deref(), false).await?;
+        let (receipt, _, notes) = self
+            .inboxes
+            .deliver(&mailbox, &message, session.as_deref())
+            .await?;
         self.noted(key, notes, false).await;
         Ok(receipt)
     }
@@ -1915,19 +1910,33 @@ impl<R: Runtime> Lanes<R> {
         )
     }
 
-    /// The thread title word from lane state (DESIGN 12.2 C17).
+    /// The thread title word from lane state (DESIGN 12.2 C17). A closed lane leaves the thread
+    /// alone while another lane on it is open: `done` and the archive would end that lane's thread
+    /// (LANE req. 42). That check and the change run under `closing`, like the thread-finished hook.
     async fn status_word(&self, rec: &Record) {
-        let Some(thread) = rec
-            .thread
-            .as_deref()
-            .and_then(|t| t.strip_prefix("discord:"))
-        else {
+        let Some(full) = rec.thread.as_deref() else {
             return;
         };
-        let (word, archive) = match rec.state {
-            State::Running | State::Rejected | State::Starting => ("working", false),
-            State::Held | State::Claimed | State::Closing => ("waiting", false),
-            State::Closed => ("done", rec.outcome.as_deref() == Some("completed")),
+        let Some(thread) = full.strip_prefix("discord:") else {
+            return;
+        };
+        let (_one, others) = if rec.state == State::Closed {
+            let one = self.closing.lock().await;
+            match self.others_open(rec, full).await {
+                Ok(n) => (Some(one), n),
+                Err(e) => {
+                    log::info(
+                        "thread status not set",
+                        &[("lane", &rec.key), ("error", &e)],
+                    );
+                    return;
+                }
+            }
+        } else {
+            (None, 0)
+        };
+        let Some((word, archive)) = thread_word(rec.state, rec.outcome.as_deref(), others) else {
+            return;
         };
         if let Err(e) = self.env.threads.status(thread, word, archive).await {
             log::info(
@@ -1987,6 +1996,18 @@ impl<R: Runtime> Lanes<R> {
     }
 }
 
+/// The thread title word for a lane in `state` and whether to archive the thread (DESIGN 12.2
+/// C17); `others` is how many other lanes on the thread are open. `None` for a closed lane that
+/// shares its thread with an open one: `done` is refused while a lane is open.
+fn thread_word(state: State, outcome: Option<&str>, others: usize) -> Option<(&'static str, bool)> {
+    match state {
+        State::Running | State::Rejected | State::Starting => Some(("working", false)),
+        State::Held | State::Claimed | State::Closing => Some(("waiting", false)),
+        State::Closed if others > 0 => None,
+        State::Closed => Some(("done", outcome == Some("completed"))),
+    }
+}
+
 /// The turn lock of `key`. Locks that nobody holds or waits for are dropped first (a new one is
 /// made when their key is used again), so the map holds only locks in use and the one returned.
 fn turn_lock(
@@ -1998,9 +2019,152 @@ fn turn_lock(
     Arc::clone(map.entry(key.to_string()).or_default())
 }
 
+/// One flush or delivery of a lane's inbox at a time, as the lead's inbox has one: two at once
+/// read the same pending rows, or the same batch to resend, and both write them to the lane
+/// (PATCH-01 rules 4 and 11). A lock is held only around the store and session calls of one flush
+/// or delivery, never while its notes are acted on ([`Lanes::noted`]), so the lock order is always
+/// the lane's turn, then its inbox.
+#[derive(Default)]
+struct Inboxes(Mutex<HashMap<String, Arc<AsyncMutex<()>>>>);
+
+impl Inboxes {
+    async fn flush<S: Control>(
+        &self,
+        mailbox: &Mailbox,
+        session: Option<&S>,
+    ) -> Result<Vec<Note>, StoreError> {
+        let _one = turn_lock(&self.0, &mailbox.target).lock_owned().await;
+        mailbox.flush(session, false).await
+    }
+
+    async fn deliver<S: Control>(
+        &self,
+        mailbox: &Mailbox,
+        message: &Message,
+        session: Option<&S>,
+    ) -> Result<(Receipt, Option<i64>, Vec<Note>), String> {
+        let _one = turn_lock(&self.0, &mailbox.target).lock_owned().await;
+        mailbox.deliver(message, session, false).await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn registration_lane(
+        store: Store,
+        dir: &Path,
+    ) -> (Arc<Lanes<crate::host::headless::Headless>>, Record) {
+        let config = Config::default();
+        let input = OpenInput {
+            key: "registration".into(),
+            title: "Register work".into(),
+            brief: Some("Keep this worktree".into()),
+            model: Some("fake/primary".into()),
+            cwd: Some(dir.display().to_string()),
+            checks: json!([{ "kind": "command", "argv": ["true"] }]),
+            ..OpenInput::default()
+        };
+        let valid = record::validate(&input, &config.lanes).unwrap();
+        let mut rec =
+            Lanes::<crate::host::headless::Headless>::build(&valid, &config, "run".into());
+        rec.state = State::Running;
+        rec.handle = Some("handle".into());
+        rec.session_id = Some("session".into());
+        let (_, config) = watch::channel(Arc::new(config));
+        let threads = Arc::new(crate::relay::discord::threads::DiscordThreads {
+            config: config.clone(),
+            rest: Arc::new(|_| panic!("registration does not contact Discord")),
+        });
+        let lanes = Lanes::new(Env {
+            config,
+            omp: Omp::new(),
+            store,
+            state_dir: dir.to_path_buf(),
+            events: Arc::new(|_| panic!("registration does not emit lifecycle events")),
+            make: Box::new(|_, _, _| panic!("registration does not start sessions")),
+            bridge_link: Arc::new(|| panic!("registration does not start a bridge")),
+            lead_live: Arc::new(|| false),
+            lead_nudge: Arc::new(|| panic!("registration does not nudge the lead")),
+            threads,
+        });
+        lanes.save(&rec, None, Some("opened".into())).await.unwrap();
+        (lanes, rec)
+    }
+
+    #[tokio::test]
+    async fn shell_veto_does_not_need_the_busy_lane_turn() {
+        let (store, _writer, dir) = crate::store::tests::open_temp("shell-no-turn");
+        let (lanes, rec) = registration_lane(store, &dir).await;
+        let _turn = lanes.turn(&rec.key).await.unwrap();
+        assert!(lanes.shell("handle", "git push origin main").await.0);
+        assert!(!lanes.shell("handle", "omp usage reset").await.0);
+        assert!(!lanes.shell("unknown", "ls").await.0);
+    }
+
+    #[tokio::test]
+    async fn worktree_registration_waits_for_the_turn_before_reserving_paths() {
+        let (store, _writer, dir) = crate::store::tests::open_temp("registration-order");
+        let (lanes, mut rec) = registration_lane(store, &dir).await;
+        let lock = turn_lock(&lanes.turns, &rec.key);
+        let held = lock.clone().lock_owned().await;
+        let input = json!({ "op": "worktree", "path": dir.display().to_string() });
+        let mut registration = std::pin::pin!(lanes.lane_call("handle", "session", &input));
+        std::future::poll_fn(|cx| {
+            assert!(registration.as_mut().poll(cx).is_pending());
+            // Map, this handle, held turn, and the registration waiting for that turn.
+            if Arc::strong_count(&lock) == 4 {
+                std::task::Poll::Ready(())
+            } else {
+                std::task::Poll::Pending
+            }
+        })
+        .await;
+        let paths = lanes
+            .worktree_use
+            .try_write()
+            .expect("a registration waiting for its turn must not reserve paths");
+        let (_, rev) = lanes.load(&rec.key).await.unwrap();
+        rec.state = State::Closed;
+        rec.closed_ms = Some(now_ms());
+        rec.outcome = Some("completed".into());
+        lanes.save(&rec, Some(rev), None).await.unwrap();
+        drop(paths);
+        drop(held);
+        assert_eq!(
+            registration.await.unwrap_err(),
+            crate::store::lanes::MOVED_ON
+        );
+        assert_eq!(
+            lanes.load(&rec.key).await.unwrap().0.worktrees,
+            Vec::<String>::new()
+        );
+    }
+
+    #[tokio::test]
+    async fn worktree_registration_reports_store_refusal() {
+        let (store, _writer, dir) = crate::store::tests::open_temp("registration-store");
+        let (lanes, rec) = registration_lane(store, &dir).await;
+        let db = rusqlite::Connection::open(dir.join("cataly.db")).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER refuse_registration BEFORE UPDATE ON lanes
+             BEGIN SELECT RAISE(FAIL, 'registration denied'); END;",
+        )
+        .unwrap();
+        let result = lanes
+            .lane_call(
+                "handle",
+                "session",
+                &json!({ "op": "worktree", "path": dir.display().to_string() }),
+            )
+            .await;
+        assert!(result.unwrap_err().contains("registration denied"));
+        assert_eq!(
+            lanes.load(&rec.key).await.unwrap().0.worktrees,
+            Vec::<String>::new()
+        );
+    }
 
     /// Closed lanes leave no turn lock behind, and a lock in use is never replaced.
     #[tokio::test]
@@ -2025,5 +2189,96 @@ mod tests {
         );
         drop(held);
         assert!(again.try_lock().is_ok());
+    }
+
+    /// A closed lane marks its thread done (and archives it when completed) only when no other
+    /// lane on the thread is open (DESIGN C17, LANE req. 42).
+    #[test]
+    fn a_closed_lane_leaves_a_shared_thread_open() {
+        assert_eq!(
+            thread_word(State::Closed, Some("completed"), 0),
+            Some(("done", true))
+        );
+        assert_eq!(
+            thread_word(State::Closed, Some("abandoned"), 0),
+            Some(("done", false))
+        );
+        for outcome in ["completed", "abandoned", "parked"] {
+            assert_eq!(
+                thread_word(State::Closed, Some(outcome), 1),
+                None,
+                "{outcome}"
+            );
+        }
+        assert_eq!(
+            thread_word(State::Running, None, 1),
+            Some(("working", false))
+        );
+        assert_eq!(thread_word(State::Held, None, 1), Some(("waiting", false)));
+    }
+
+    /// Two flushes of one lane's inbox at once (a turn end and the confirmation beat, a lead's
+    /// message and `deliver_wait`'s poll) read the same pending rows, or the same batch to resend:
+    /// the lane must get them once, not once per flush.
+    #[tokio::test]
+    async fn concurrent_lane_flushes_write_a_batch_once() {
+        use crate::host::testing::{Fake, spec};
+        use crate::store::tests::open_temp;
+
+        let writes = |fake: &Fake| fake.seen("prompt").len() + fake.seen("follow_up").len();
+        let message = Message {
+            sender: LEAD.into(),
+            text: "one".into(),
+            urgent: true,
+            owner: false,
+            identity: None,
+            request_id: None,
+        };
+        let inboxes = Inboxes::default();
+
+        // Pending rows: one batch carries them.
+        let (store, _writer, _dir) = open_temp("lane-inbox-pending");
+        let mailbox = Mailbox {
+            target: "lane-1".into(),
+            store,
+        };
+        let fake = Fake::start();
+        let (session, _) = fake.bind(spec("h1", None)).await.unwrap();
+        mailbox.admit(&message).await.unwrap();
+        let (a, b) = tokio::join!(
+            inboxes.flush(&mailbox, Some(&*session)),
+            inboxes.flush(&mailbox, Some(&*session))
+        );
+        a.unwrap();
+        b.unwrap();
+        assert_eq!(writes(&fake), 1, "the pending row was written twice");
+
+        // A batch to resend: its process gone, the same session bound again without its entry.
+        let (store, _writer, _dir) = open_temp("lane-inbox-resend");
+        let mailbox = Mailbox {
+            target: "lane-2".into(),
+            store,
+        };
+        let fake = Fake::start();
+        fake.set(|s| s.write_entries = false);
+        std::fs::write(fake.file(), "{\"type\":\"session\"}\n").unwrap();
+        let (session, _) = fake.bind(spec("h1", None)).await.unwrap();
+        mailbox.admit(&message).await.unwrap();
+        inboxes.flush(&mailbox, Some(&*session)).await.unwrap();
+        assert_eq!(writes(&fake), 1);
+        session.close(false).await.unwrap();
+        let next = Fake::start();
+        next.set(|s| {
+            s.file = fake.file();
+            s.write_entries = false;
+        });
+        let (resumed, _) = next.bind(spec("h2", None)).await.unwrap();
+        let (a, b) = tokio::join!(
+            inboxes.flush(&mailbox, Some(&*resumed)),
+            inboxes.flush(&mailbox, Some(&*resumed))
+        );
+        a.unwrap();
+        b.unwrap();
+        assert_eq!(writes(&next), 1, "the batch was resent twice");
     }
 }

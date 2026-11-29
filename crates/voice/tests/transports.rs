@@ -119,6 +119,56 @@ async fn harness(
     }
 }
 
+/// No timer is armed while there is no call; control and shutdown still wake the loop.
+#[tokio::test]
+async fn a_waiting_call_wakes_only_for_input() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Wake, Waker};
+
+    #[derive(Default)]
+    struct Wakes(AtomicUsize);
+    impl Wake for Wakes {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    let counter = Arc::new(Wakes::default());
+    let waker = Waker::from(Arc::clone(&counter));
+    let (_owner, owner) = mpsc::channel(1);
+    let (play, _play) = mpsc::channel(1);
+    let (_presence, presence) = watch::channel(false);
+    let (control_tx, control) = mpsc::channel(1);
+    let (stop, shutdown) = watch::channel(false);
+    let call = cataly_voice::run_with_audio(
+        Arc::new(settings("http://127.0.0.1:1", Transport::WebSocket)),
+        "sk-test".into(),
+        FakeHost::new(),
+        CallAudio { owner, play },
+        presence,
+        control,
+        shutdown,
+    );
+    tokio::pin!(call);
+    assert!(
+        call.as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(counter.0.load(Ordering::Relaxed), 0, "no idle timer");
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    control_tx.send(Control::Status(tx)).await.unwrap();
+    assert!(counter.0.load(Ordering::Relaxed) > 0);
+    assert!(
+        call.as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
+    assert_eq!(rx.await.unwrap().state, "waiting");
+    stop.send(true).unwrap();
+    assert!(call.await.is_ok());
+}
+
 impl Harness {
     /// Feeds `ms` of the recording, one 20 ms frame every `step`.
     async fn feed(&mut self, ms: u32, loud: bool, step: Duration) {

@@ -69,6 +69,10 @@ pub(crate) enum EventKind {
     PressureBusy,
     LeadStarted,
     LeadNotStarted,
+    /// The lead's start passed the 15 s notice; told to the owner directly, never only the lead.
+    LeadSlow,
+    /// The lead is held until the owner acts; told to the owner directly, once per hold.
+    LeadHeld,
     SessionStopped,
     SessionFenced,
     SpendOffer,
@@ -103,10 +107,6 @@ pub(crate) enum EventKind {
     WorkerOffline,
     /// A worker answers again after it was offline; once per change.
     WorkerOnline,
-    /// A planner pass summary (COORD req. 34).
-    PlannerRun,
-    /// An item question for the owner, through the lead (COORD req. 32).
-    ItemQuestion,
     /// The owner answered a question the lead recorded by pressing one of its buttons (EVR req. 37).
     QuestionAnswered,
     /// The daily owner-notes refresh request (COORD req. 49).
@@ -117,6 +117,10 @@ pub(crate) enum EventKind {
     UpdateDone,
     /// The hub runs an older version than its previous run.
     UpdateRolledBack,
+    /// The final state of the sessions after an update whose first message said they recover.
+    UpdateSessions,
+    /// The lead ran an owner-bound op on the owner's message, or it ended later (plan §7).
+    OwnerOp,
 }
 
 /// Kind, wire name, template fields and default wording.
@@ -127,7 +131,7 @@ type KindRow = (
     &'static str,
 );
 
-const KINDS: [KindRow; 69] = [
+const KINDS: [KindRow; 71] = [
     (
         EventKind::HubStarted,
         "hub.started",
@@ -322,7 +326,7 @@ const KINDS: [KindRow; 69] = [
     (
         EventKind::PressureAlert,
         "pressure.alert",
-        &["reasons"],
+        &["reasons", "cause"],
         "host under pressure: {reasons}",
     ),
     (
@@ -354,6 +358,18 @@ const KINDS: [KindRow; 69] = [
         "lead.refused",
         &["reason"],
         "lead not started: {reason}",
+    ),
+    (
+        EventKind::LeadSlow,
+        "lead.slow",
+        &["notice", "session"],
+        "{notice}",
+    ),
+    (
+        EventKind::LeadHeld,
+        "lead.held",
+        &["notice", "reason", "session"],
+        "{notice}",
     ),
     (
         EventKind::SessionStopped,
@@ -512,18 +528,6 @@ const KINDS: [KindRow; 69] = [
         "worker {worker} is back online",
     ),
     (
-        EventKind::PlannerRun,
-        "planner.run",
-        &["summary"],
-        "{summary}",
-    ),
-    (
-        EventKind::ItemQuestion,
-        "item.question",
-        &["item", "question"],
-        "item {item}: {question}",
-    ),
-    (
         EventKind::QuestionAnswered,
         "question.answered",
         &["question", "text", "outcome"],
@@ -539,19 +543,31 @@ const KINDS: [KindRow; 69] = [
         EventKind::UpdateAvailable,
         "update.available",
         &["current", "latest", "url"],
-        "A new version is out, boss. Run `cataly update` in a terminal. {current} -> {latest} {url}",
+        "A new version is out, Master. Say \"update\" and I will install it. {current} -> {latest} {url}",
     ),
     (
         EventKind::UpdateDone,
         "update.done",
         &["previous", "latest", "sessions"],
-        "Updated to {latest}. Thanks, boss! {previous} -> {latest} {sessions}",
+        "Updated to {latest}. Thank you, Master! {previous} -> {latest} {sessions}",
     ),
     (
         EventKind::UpdateRolledBack,
         "update.rolled_back",
         &["previous", "latest", "sessions"],
         "Rolled back to {latest}. {previous} -> {latest} {sessions}",
+    ),
+    (
+        EventKind::UpdateSessions,
+        "update.sessions",
+        &["latest", "sessions"],
+        "After the update to {latest}: {sessions}",
+    ),
+    (
+        EventKind::OwnerOp,
+        "owner.op",
+        &["op", "message", "result"],
+        "{op} on your message {message}: {result}",
     ),
 ];
 
@@ -576,6 +592,12 @@ impl EventKind {
 
     fn default_template(self) -> &'static str {
         self.row().3
+    }
+
+    /// The default wording, parsed; the table test proves every default parses.
+    pub(crate) fn default_wording(self) -> Template {
+        Template::parse(self.default_template(), self)
+            .unwrap_or_else(|_| Template(vec![Part::Text(self.default_template().into())]))
     }
 }
 
@@ -661,6 +683,11 @@ pub(crate) struct Emit {
     pub(crate) values: Vec<(&'static str, String)>,
     pub(crate) body: Option<String>,
     pub(crate) body_path: Option<String>,
+    /// A hub event worded for the owner, line breaks kept ([`owner_post`]).
+    pub(crate) owner: bool,
+    /// The owner's event also goes to his home room; else only the store, the event log and the
+    /// lead get it.
+    pub(crate) home: bool,
 }
 
 impl Emit {
@@ -673,7 +700,23 @@ impl Emit {
             values: Vec::new(),
             body: None,
             body_path: None,
+            owner: false,
+            home: false,
         }
+    }
+
+    /// Sends a hub event to the owner's home room too ([`owner_post`]).
+    pub(crate) fn for_owner(mut self) -> Self {
+        self.owner = true;
+        self.home = true;
+        self
+    }
+
+    /// Words a hub event for the owner as [`Emit::for_owner`] does, but posts it nowhere: the lead
+    /// hears it when its kind goes to the lead, and decides what to pass on.
+    pub(crate) fn for_owner_via_lead(mut self) -> Self {
+        self.owner = true;
+        self
     }
 
     /// Adds a template field. Taking the value by value lets callers pass numbers and strings alike.
@@ -717,6 +760,45 @@ pub(crate) fn build(
         } else {
             destinations.to_vec()
         },
+    }
+}
+
+/// A hub event for the owner in `template`'s wording, to `destinations`, else the owner's home
+/// room when a relay has one. The wording keeps its line breaks; each line is cleaned and bounded
+/// like any event text.
+pub(crate) fn owner_post(
+    emit: Emit,
+    template: &Template,
+    destinations: Option<Vec<String>>,
+    config: &crate::config::Config,
+    at_ms: i64,
+) -> NewEvent {
+    use crate::config::HOME_DESTINATION;
+    let text = template.render(&emit.values);
+    let destinations = destinations.unwrap_or_else(|| {
+        config
+            .destination(HOME_DESTINATION)
+            .map_or_else(Vec::new, |_| vec![HOME_DESTINATION.to_string()])
+    });
+    let mut event = build("hub", emit, &[], false, &destinations, at_ms);
+    event.text = text
+        .lines()
+        .map(|line| one_line(line, TEXT_MAX))
+        .collect::<Vec<_>>()
+        .join("\n");
+    event
+}
+
+/// A hub event: routed nowhere but the store and the event log, except one for the owner
+/// ([`Emit::for_owner`]), which also goes to his home room. One for the owner through the lead
+/// ([`Emit::for_owner_via_lead`]) keeps the owner's wording and goes nowhere.
+pub(crate) fn hub_post(emit: Emit, config: &crate::config::Config, at_ms: i64) -> NewEvent {
+    if emit.owner {
+        let template = emit.kind.default_wording();
+        let destinations = (!emit.home).then(Vec::new);
+        owner_post(emit, &template, destinations, config, at_ms)
+    } else {
+        build("hub", emit, &[], false, &[], at_ms)
     }
 }
 
@@ -809,5 +891,28 @@ mod tests {
         assert_eq!(long.chars().count(), TEXT_MAX);
         assert!(long.ends_with('…'));
         assert_eq!(one_line("a\u{202e}b", 10), "a b");
+    }
+
+    #[test]
+    fn hub_posts_reach_the_home_room_only_when_asked() {
+        let config = crate::config::parse(
+            "[discord]\nowner = \"100000000000000001\"\nchannels = [\"100000000000000010\"]\n",
+        )
+        .unwrap();
+        let alert = || {
+            Emit::new(EventKind::LaneAlert, Severity::Warning, true, "l")
+                .with("lane", "l")
+                .with("what", "stall")
+                .with("detail", "first\nsecond")
+        };
+        let home = hub_post(alert().for_owner(), &config, 5);
+        assert_eq!(home.destinations, [crate::config::HOME_DESTINATION]);
+        assert_eq!(home.text, "lane l stall: first\nsecond");
+        let lead = hub_post(alert().for_owner_via_lead(), &config, 5);
+        assert_eq!(lead.destinations, Vec::<String>::new());
+        assert_eq!(lead.text, home.text, "only the routing differs");
+        let plain = hub_post(alert(), &config, 5);
+        assert_eq!(plain.destinations, Vec::<String>::new());
+        assert_eq!(plain.text, "lane l stall: first second");
     }
 }

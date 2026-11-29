@@ -11,7 +11,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::docs::{self, POST};
-use super::publish::{ALLOWED, part_refused, read_stable};
 use super::record::Record;
 use super::{Lanes, Posted};
 use crate::host::Runtime;
@@ -27,6 +26,55 @@ const TOTAL_MAX: u64 = 24 * 1024 * 1024;
 const TEXT_KINDS: [&str; 11] = [
     "html", "htm", "css", "js", "mjs", "json", "svg", "md", "markdown", "txt", "csv",
 ];
+/// The file extensions a file may be attached with (EVR req. 50; kept from the removed publish).
+const ALLOWED: [&str; 31] = [
+    "html", "htm", "css", "js", "mjs", "json", "png", "jpg", "jpeg", "gif", "webp", "svg", "ico",
+    "woff", "woff2", "ttf", "otf", "md", "txt", "csv", "pdf", "mp3", "wav", "ogg", "m4a", "mp4",
+    "webm", "mov", "avif", "flac", "markdown",
+];
+const DEPENDENCY_DIRS: [&str; 6] = [
+    "node_modules",
+    "vendor",
+    "bower_components",
+    "site-packages",
+    "venv",
+    "__pycache__",
+];
+
+/// The parts below the root that refuse a file (EVR req. 50).
+fn part_refused(rel: &Path) -> Option<String> {
+    rel.components().find_map(|c| {
+        let part = c.as_os_str().to_string_lossy().to_string();
+        let low = part.to_ascii_lowercase();
+        let bad = part.starts_with('.')
+            || ["secret", "credential", "token", "private"]
+                .iter()
+                .any(|w| low.contains(w))
+            || DEPENDENCY_DIRS.contains(&low.as_str());
+        bad.then_some(part)
+    })
+}
+
+/// The bytes of a regular file of at most `max` bytes (`limit` names the size), refused when it
+/// changed while read.
+fn read_stable(path: &Path, max: u64, limit: &str) -> Result<Vec<u8>, String> {
+    let before = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if !before.is_file() {
+        return Err("not a regular file".into());
+    }
+    if before.len() > max {
+        return Err(format!("larger than {limit}"));
+    }
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let after = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if after.len() != before.len()
+        || after.modified().ok() != before.modified().ok()
+        || u64::try_from(bytes.len()).ok() != Some(after.len())
+    {
+        return Err("the file changed while it was read".into());
+    }
+    Ok(bytes)
+}
 
 /// One checked attachment as recorded.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -276,6 +324,25 @@ impl<R: Runtime> Lanes<R> {
                 .map_err(|e| format!("attach {}: {e}", a.name))?;
         }
         Ok(found)
+    }
+
+    /// Refuses a file inside a worktree of another open lane (EVR req. 26).
+    async fn outside_other_worktrees(&self, key: &str, real: &Path) -> Result<(), String> {
+        let rows = self
+            .env
+            .store
+            .read(|r| r.lanes(true))
+            .await
+            .map_err(|e| e.to_string())?;
+        for other in rows {
+            let Ok(o) = serde_json::from_str::<Record>(&other.record) else {
+                continue;
+            };
+            if o.key != key && o.worktrees.iter().any(|w| real.starts_with(w)) {
+                return Err(format!("the file lies in a worktree of lane {}", o.key));
+            }
+        }
+        Ok(())
     }
 
     /// The working directories and worktrees of the open lanes: where the lead may post files from,

@@ -360,28 +360,28 @@ params! {
     OP: "op", Type::Text, "the operation", [Lead, Lane], true;
     /// Include closed, retired and inactive ones.
     ALL: "all", Type::Flag, "include closed and inactive ones", [Lead], false;
-    /// An item, question or rule ID.
-    ID: "id", Type::Text, "an item, question or rule ID", [Lead, Lane], false;
+    /// A question or message ID.
+    ID: "id", Type::Text, "a question or message ID", [Lead], false;
     /// The text of the operation.
-    TEXT: "text", Type::Text, "the text: next step, note, result, question, answer or rule", [Lead, Lane], false;
+    TEXT: "text", Type::Text, "the text: next step, note, result, question or answer", [Lead, Lane], false;
     /// One line.
-    TITLE: "title", Type::Text, "one line", [Lead, Lane], false;
+    TITLE: "title", Type::Text, "one line", [Lead], false;
     /// Where the item came from.
     SOURCE: "source", Type::Text, "where it came from, such as discord:<room>:<message>", [Lead], false;
     /// The thread or room.
-    THREAD: "thread", Type::Text, "the thread or room it belongs to; question.ask and post use a discord:<id> thread when room is not given", [Lead], false;
-    /// The channel to ask or post in.
-    ROOM: "room", Type::Text, "the Discord channel ID to post a question or files in (default the discord:<id> thread, else the home channel)", [Lead], false;
+    THREAD: "thread", Type::Text, "the thread or room it belongs to; question.ask posts in a discord:<id> thread when room is not given", [Lead], false;
+    /// The channel to ask in.
+    ROOM: "room", Type::Text, "question.ask and post: the Discord channel ID to post in (default the discord:<id> thread, else the home channel); relay.release: the held room, <relay>:<id> or its ID; answer: another room to post in", [Lead], false;
     /// Files posted as Discord attachments.
     ATTACH: "attach", Type::Texts, "files to show as Discord attachments (images inline): at most 10, 24 MiB together; a lane's relative to its working directory", [Lead, Lane], false;
     /// A message ID.
-    MESSAGE: "message", Type::Text, "the owner's or the announcing message ID", [Lead], false;
+    MESSAGE: "message", Type::Text, "the owner's message as received (discord:<room>/<message>), or the announcing message ID", [Lead], false;
     /// Why.
     REASON: "reason", Type::Text, "why", [Lead], false;
     /// Why, as a list.
     REASONS: "reasons", Type::Texts, "every reason for the objection", [Lead], false;
     /// The question's options.
-    OPTIONS: "options", Type::Texts, "1 to 9 options, one line each", [Lead], false;
+    OPTIONS: "options", Type::Texts, "0 to 9 options, one line each; none asks for a free answer", [Lead], false;
     /// The recommended option.
     RECOMMENDED: "recommended", Type::Int, "the recommended option, from 1", [Lead], false;
     /// The chosen option.
@@ -391,7 +391,7 @@ params! {
     /// The request-log item a question belongs to.
     REQUEST: "request", Type::Int, "the request-log item the question belongs to", [Lead], false;
     /// A job or step name.
-    NAME: "name", Type::Text, "a name: the job's, the step's or the integration's", [Lead, Lane], false;
+    NAME: "name", Type::Text, "a name: the job's, the step's, the integration's or the worker's", [Lead, Lane], false;
     /// A job's command.
     ARGV: "argv", Type::Texts, "the command and its arguments, run without a shell", [Lead], false;
     /// A line filter.
@@ -413,7 +413,7 @@ params! {
     /// Reopening onboarding.
     REOPEN: "reopen", Type::Flag, "onboarding.start after the owner raised it again", [Lead], false;
     /// The lane's key.
-    KEY: "key", Type::Text, "the lane's key", [Lead, Lane], false;
+    KEY: "key", Type::Text, "the lane's key", [Lead], false;
     /// The brief.
     BRIEF: "brief", Type::Text, "the brief: the request, the evidence and the constraints", [Lead], false;
     /// A brief file.
@@ -440,24 +440,18 @@ params! {
     WORKER: "worker", Type::Text, "a configured worker from lane.workers, only on evidence", [Lead], false;
     /// The lane's priority.
     PRIORITY: "priority", Type::Int, "1 runs first, 9 last (default 5)", [Lead], false;
-    /// The lanes to wait for.
-    AFTER: "after", Type::Texts, "predecessor keys: the open is queued until they closed completed", [Lead], false;
     /// How long a queued launch waits.
     EXPIRES_HOURS: "expires_hours", Type::Number, "a queued launch expires after this many hours", [Lead], false;
     /// A dry open.
     PREVIEW: "preview", Type::Flag, "check and show the brief without starting", [Lead], false;
     /// The request ID.
     REQUEST_ID: "request_id", Type::Text, "a request ID: one open per ID", [Lead], false;
-    /// A pull request.
-    PR: "pr", Type::Text, "the pull request, as owner/name#N", [Lead], false;
-    /// A dry merge.
-    DRY_RUN: "dry_run", Type::Flag, "check without merging", [Lead], false;
     /// A board's destination.
     DESTINATION: "destination", Type::Text, "the thread or channel the message was found in", [Lead], false;
     /// A repository.
-    REPO: "repo", Type::Text, "the repository, as owner/name", [Lead], false;
-    /// An import label.
-    LABEL: "label", Type::Text, "a label to filter issues by", [Lead], false;
+    REPO: "repo", Type::Text, "the repository, as owner/name; worker.add: its origins, comma-separated", [Lead], false;
+    /// A pull request.
+    PR: "pr", Type::Text, "the pull request, as owner/name#N", [Lead], false;
     /// An objection's condition.
     CONDITION: "condition", Type::Text, "the condition that lifts the objection", [Lead], false;
     /// A close note.
@@ -474,16 +468,10 @@ params! {
     DIALOG: "dialog", Type::Text, "the dialog ID", [Lead], false;
     /// The answer to a dialog.
     ANSWER: "answer", Type::Open, "the answer, in the shape the dialog asks for", [Lead], false;
-    /// A rule to grant.
-    RULE: "rule", Type::Int, "the rule number that blocked the command", [Lead], false;
-    /// A rule's evidence.
+    /// A claim's or step's evidence.
     EVIDENCE: "evidence", Type::Text, "a link or path that shows it", [Lead, Lane], false;
-    /// A rule's scope.
-    SCOPE: "scope", Type::Choice(&["global", "repo"]), "global (the lead only) or repo", [Lead, Lane], false;
-    /// A published file's visibility.
-    VISIBILITY: "visibility", Type::Choice(&["private", "public"]), "private (default) or public", [Lead, Lane], false;
-    /// A file path.
-    PATH: "path", Type::Text, "a file or worktree path", [Lead, Lane], false;
+    /// A worktree path.
+    PATH: "path", Type::Text, "a worktree path", [Lane], false;
     /// The report's kind.
     KIND: "kind", Type::Choice(&crate::config::lanes::KINDS), "the report kind", [Lane], false;
     /// A one-line summary.
@@ -498,6 +486,22 @@ params! {
     RECEIPTS: "receipts", Type::Texts, "remote-effect receipts: push commit, merge link, deploy ID", [Lane], false;
     /// The bridge's facts about the calls a report names.
     FACTS: "facts", Type::Any, "the bridge's facts about the named calls", [Lane], false;
+    /// A voice request ID.
+    VOICE: "voice", Type::Text, "voice.reply: the ID in [voice request <id>]", [Lead], false;
+    /// The fallback models.
+    FALLBACK: "fallback", Type::Text, "model.set: the models to fall back to, in order, provider/id separated by commas", [Lead], false;
+    /// When to fall back.
+    FALLBACK_ON: "fallback_on", Type::Choice(&["any", "usage-limit", "except-usage-limit"]), "model.set: on which errors OMP falls back", [Lead], false;
+    /// A worker's address.
+    HOST: "host", Type::Text, "worker.add: user@host[:port]", [Lead], false;
+    /// A worker's host key.
+    HOST_KEY: "host_key", Type::Text, "worker.add: the SHA256:… fingerprint `worker init` printed there", [Lead], false;
+    /// A worker's lane count.
+    LANES: "lanes", Type::Int, "worker.add: lanes it runs at once, 1 to 8", [Lead], false;
+    /// Resolve the worker through Tailscale.
+    TAILSCALE: "tailscale", Type::Flag, "worker.add: resolve the host with tailscale ip", [Lead], false;
+    /// A saved reset.
+    RESET: "reset", Type::Text, "omp.reset: the saved reset to spend, <provider>/<credential id> as listed", [Lead], false;
 }
 
 /// The `parameters` object of one tool's schema.
@@ -559,15 +563,14 @@ mod tests {
     const OP_FILES: &[&str] = &[
         "src/hub/tool.rs",
         "src/hub/onboarding.rs",
+        "src/hub/owner.rs",
         "src/hub/streams.rs",
+        "src/hub/updater.rs",
         "src/lanes/board.rs",
         "src/lanes/mod.rs",
         "src/lanes/oversight.rs",
-        "src/lanes/plan.rs",
-        "src/lanes/publish.rs",
         "src/lanes/queue.rs",
         "src/lanes/remote.rs",
-        "src/lanes/review.rs",
     ];
 
     /// The functions each tool's input enters through.

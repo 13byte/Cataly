@@ -19,6 +19,7 @@ use crate::log;
 use crate::relay::intake::Health;
 use crate::relay::text::DISCORD_LIMIT;
 use crate::store::lead::{LeadDone, LeadWrite, QuestionRow, UNTOLD_PAGE};
+use crate::sys::secrets;
 
 /// The question as posted: its ID, text, numbered options with the recommended one marked, and how
 /// to answer it.
@@ -32,7 +33,11 @@ pub(crate) fn body(id: &str, text: &str, options: &[String], recommended: Option
         };
         let _ = write!(body, "\n{}. {}{mark}", n + 1, neutral(o));
     }
-    body.push_str("\nReply to this message with a number or your answer.");
+    body.push_str(if options.is_empty() {
+        "\nReply to this message with your answer."
+    } else {
+        "\nReply to this message with a number or your answer."
+    });
     body
 }
 
@@ -48,7 +53,12 @@ pub(crate) fn buttons(id: &str, options: &[String], recommended: Option<i64>) ->
     let labels: Vec<String> = options
         .iter()
         .enumerate()
-        .map(|(n, o)| format!("{}. {o}", n + 1).chars().take(LABEL_MAX).collect())
+        .map(|(n, o)| {
+            format!("{}. {}", n + 1, secrets::mask(o))
+                .chars()
+                .take(LABEL_MAX)
+                .collect()
+        })
         .collect();
     let recommended = recommended
         .and_then(|r| usize::try_from(r).ok())
@@ -169,7 +179,7 @@ impl<T: Runtime> Intake<T> {
             return false;
         };
         if !press.by_owner(self.application, self.owner) {
-            self.refuse(press, "Only the owner can answer this.").await;
+            self.refuse(press, "Only Master can answer this.").await;
             return true;
         }
         let Some(n) = press
@@ -228,9 +238,9 @@ impl<T: Runtime> Intake<T> {
                 .with("text", excerpt(&q.text)),
         );
         let status = if shown.is_empty() {
-            "Answered by the owner.".to_string()
+            "Answered by Master.".to_string()
         } else {
-            format!("Answered by the owner: {shown}")
+            format!("Answered by Master: {shown}")
         };
         close(Arc::clone(&self.rest), q, &status);
     }
@@ -299,7 +309,7 @@ mod tests {
     fn a_long_question_is_cut_so_its_status_shows() {
         let options = vec!["o".repeat(200); 4];
         let body = body("0a1b2c3d", &"q".repeat(1000), &options, Some(2));
-        let status = format!("Answered by the owner: 2. {}", "o".repeat(200));
+        let status = format!("Answered by Master: 2. {}", "o".repeat(200));
         let short = closed("short", &status);
         assert_eq!(short, format!("short\n\n{status}"));
         let cut = closed(&body, &status);

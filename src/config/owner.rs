@@ -579,6 +579,30 @@ kind = "pressure"
         );
     }
 
+    /// Owner patterns take the syntax people write: Perl classes (`\d`, `\w`, `\s`, `\b`) and
+    /// case folding (`(?i)`), Unicode-aware as the regex crate documents them.
+    #[test]
+    fn patterns_take_perl_classes_and_case_folding() {
+        let c = parse(
+            r#"
+[jobs.b]
+kind = "backup"
+dir = "/b"
+name = "n"
+email = "e"
+patterns = ['\d{4}-\d{2}', '(?i)secret', '\bkey\s*=\s*\w+']
+"#,
+        )
+        .unwrap();
+        let Work::Owner(super::Owner::Backup(b)) = &c.jobs["b"].work else {
+            panic!("backup kind");
+        };
+        let hit = |i: usize, text: &str| b.patterns[i].is_match(text);
+        assert!(hit(0, "card 2026-11") && !hit(0, "20x6-11"));
+        assert!(hit(1, "My SeCrEt") && !hit(1, "secrex"));
+        assert!(hit(2, "api key = 국가") && !hit(2, "monkey = x"));
+    }
+
     #[test]
     fn pressure_defaults_are_the_admission_rule_and_loads_are_ordered() {
         let c = parse("[jobs.host]\nkind = \"pressure\"\n").unwrap();

@@ -3,6 +3,7 @@
 # starts a model session.
 #   omp --version            -> "omp/<omp-data/version>" (19.1.1 when the file is absent)
 #   omp usage --json         -> omp-data/usage.json; exit 1 when absent (usage unavailable)
+#   omp usage reset [target]  -> the line appended to omp-data/resets; "spent <target>" or a list
 #   omp session lease --json -> omp-data/lease.json, else {"held":[],"unknown":[]}
 #   omp config get modelRoles --json -> omp-data/model-roles.json; exit 1 when absent
 #   rpc mode (--mode rpc-ui) -> exit 3 (no rpc-ui in this fake) unless omp-data/rpc exists; then a
@@ -16,18 +17,114 @@
 #                               prompt_result and session_settled. omp-data/slow makes the turn take 2 s
 #                               in the background (get_state then reports streaming, and a prompt or
 #                               follow-up meanwhile waits for the turn end, as OMP's follow-up does);
+#                               omp-data/followup (a JSON string) adds a background result after the
+#                               answer and a second turn ending with that text;
 #                               with omp-data/hold (a text) a message containing that text waits for
-#                               omp-data/release before its answer;
+#                               omp-data/release before its answer, and its session reports streaming
+#                               meanwhile (with omp-data/hold-busy that turn also queues later input,
+#                               as slow does); omp-data/hold-idle is consumed by a held turn to clear
+#                               streaming and emit session_settled without releasing its delayed final
+#                               answer;
 #                               omp-data/noentry answers the prompt and writes nothing; with omp-data/ask
 #                               a message containing ASK opens the HTML `form` dialog stock OMP's ask
-#                               tool sends, and the turn ends when it is answered: "picked <choice>";
+#                               tool sends (omp-data/ask.json overrides the dialog frame), and the
+#                               turn ends when it is answered: "picked <choice>";
 #                               with omp-data/approve a message containing APPROVE opens the approval
-#                               select stock OMP sends under always-ask, ended the same way.
+#                               select stock OMP sends under always-ask, ended the same way (after
+#                               omp-data/release when the message also matches omp-data/hold);
+#                               with omp-data/limit (a text) a message containing that text ends its
+#                               turn with no answer and a usage-limit error in prompt_result.
 #                               Every prompt, follow-up and steer line is appended to omp-data/prompts.
+#                               Every dialog response is appended to omp-data/responses.
+#                               omp-data/steer-result: refuse rejects steering; unknown emits a broken
+#                               frame after receiving it, leaving the outcome uncertain.
+#                               omp-data/goal-refuse makes every goal create fail, as OMP refusing it.
 #   with omp-data/slow-start     the first rpc-ui start answers nothing until its input closes, then
 #                               exits 1 (a start slower than the probe allows, as after an OMP update
 #                               under load); the fixture is used up and later starts are normal.
+#   model selectors              as stock OMP: `--model=p/id:<level>` runs p/id at that thinking level
+#                               (an explicit --thinking wins) unless omp-data/literal lists the whole
+#                               selector as a catalogue ID; omp-data/clamp (a level) is the level the
+#                               session then runs instead. get_state reports `thinkingLevel`;
+#                               set_model and set_thinking_level change what it reports.
+#   the bridge (read-only)       an rpc-ui session with a launch token says hello on CATALY_SOCKET as the
+#                               Cataly extension does, with model_resolution_version 1 (none with
+#                               omp-data/old-bridge), writes its reconnect key to omp-data/bridge-<id>,
+#                               and answers `model.resolve` as OMP's `ctx.models.resolve` would, or
+#                               `model_unverified` with omp-data/unresolvable. omp-data/no-bridge: none.
 dir=$(cd "$(dirname "$0")" && pwd)/omp-data
+
+# The fake bridge (python3, standard library only): argv socket token session file pid data
+# thinking. It ends with its OMP process (a zombie counts as gone) or when the hub closes the
+# connection.
+BRIDGE='
+import json, os, select, socket, subprocess, sys, time
+path, token, session, file, pid, data, thinking = sys.argv[1:8]
+LEVELS = {"off", "minimal", "low", "medium", "high", "xhigh", "max"}
+PROC = os.path.isdir("/proc/self")
+def alive():
+    if PROC:
+        try:
+            with open("/proc/%s/stat" % pid) as f:
+                return f.read().rsplit(")", 1)[1].split()[0] != "Z"
+        except OSError:
+            return False
+    # No /proc (macOS): the state column of ps, empty once the process is gone.
+    state = subprocess.run(["ps", "-o", "stat=", "-p", pid], stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL, text=True).stdout.strip()
+    return state != "" and "Z" not in state
+def literal(selector):
+    try:
+        with open(os.path.join(data, "literal")) as f:
+            return selector in f.read().split()
+    except OSError:
+        return False
+def resolve(cmd):
+    selector = str(cmd.get("selector") or "")
+    if os.path.exists(os.path.join(data, "unresolvable")) or "/" not in selector:
+        return {"model_unverified": "OMP does not know the model " + selector}
+    provider, ident = selector.split("/", 1)
+    level = None
+    base, _, suffix = ident.rpartition(":")
+    if base and suffix in LEVELS and not literal(selector):
+        ident, level = base, suffix
+    if cmd.get("thinking") is not None:
+        level = str(cmd["thinking"])
+    observed = thinking or None
+    return {"model_resolution": {"version": 1, "selector": selector, "provider": provider, "id": ident,
+            "thinking": {"requested": level, "observed": observed}}}
+sock = socket.socket(socket.AF_UNIX)
+sock.connect(path)
+def send(n, method, params):
+    sock.sendall((json.dumps({"v": 1, "id": n, "method": method, "params": params}) + "\n").encode())
+hello = {"ext": 1, "token": token, "session": session, "file": file, "pid": int(pid), "agent": "main",
+         "version": "fake", "idle": True}
+if not os.path.exists(os.path.join(data, "old-bridge")):
+    hello["model_resolution_version"] = 1
+send(1, "bridge.hello", hello)
+buf, beat = b"", time.time()
+while alive():
+    if time.time() - beat > 10:
+        send(0, "bridge.ping", {})
+        beat = time.time()
+    if not select.select([sock], [], [], 0.2)[0]:
+        continue
+    chunk = sock.recv(65536)
+    if not chunk:
+        break
+    buf += chunk
+    while b"\n" in buf:
+        line, buf = buf.split(b"\n", 1)
+        msg = json.loads(line)
+        if msg.get("id") == 1 and isinstance(msg.get("ok"), dict) and msg["ok"].get("key"):
+            with open(os.path.join(data, "bridge-" + session), "w") as f:
+                f.write(msg["ok"]["key"])
+        cmd = (msg.get("item") or {}).get("cmd")
+        if isinstance(cmd, dict) and cmd.get("op") == "model.resolve":
+            reply = resolve(cmd)
+            reply["n"] = cmd.get("n")
+            send(0, "bridge.reply", reply)
+'
 
 # One turn of the `turns` fixture for the command line $1 with ID $2.
 turn() {
@@ -37,10 +134,21 @@ turn() {
         return
     fi
     msg=$(printf '%s' "$1" | sed -nE 's/.*"message":("([^"\\]|\\.)*").*/\1/p')
+    held=
+    if [ -f "$dir/hold" ] && printf '%s' "$msg" | grep -qF "$(cat "$dir/hold")"; then
+        held=yes
+        # Before agent_start, so no readback during the held turn shows the session idle.
+        [ -f "$dir/hold-busy" ] && touch "$dir/busy"
+    fi
     printf '{"type":"message","message":{"role":"user","content":[{"type":"text","text":%s}]}}\n' "$msg" >> "$file"
     echo '{"type":"agent_start"}'
     if [ -f "$dir/ask" ] && printf '%s' "$msg" | grep -q ASK; then
         asked=$2
+        if [ -f "$dir/ask.json" ]; then
+            cat "$dir/ask.json"
+            printf '\n'
+            return
+        fi
         if [ -f "$dir/form2" ]; then
             echo '{"type":"extension_ui_request","id":"d2","method":"form","html":"<form><p>Release</p><fieldset><legend>Pick a color</legend><label><input type=\"radio\" name=\"color\" value=\"Red\"> Red</label><label><input type=\"radio\" name=\"color\" value=\"Blue\" checked> Blue</label></fieldset><label>Note <input type=\"text\" name=\"note\" maxlength=\"4\" required></label></form>"}'
             return
@@ -50,15 +158,46 @@ turn() {
     fi
     if [ -f "$dir/approve" ] && printf '%s' "$msg" | grep -q APPROVE; then
         asked=$2
-        echo '{"type":"extension_ui_request","id":"approval-1","method":"select","title":"Approve this fake write?","options":["Approve Once","Approve for this session","Deny"]}'
+        approval='{"type":"extension_ui_request","id":"approval-1","method":"select","title":"Approve this fake write?","options":["Approve Once","Approve for this session","Deny"]}'
+        if [ -n "$held" ]; then
+            (
+                while [ -d "$dir" ] && [ ! -f "$dir/release" ]; do sleep 0.1; done
+                [ -f "$dir/release" ] && echo "$approval"
+            ) &
+            return
+        fi
+        echo "$approval"
+        return
+    fi
+    if [ -f "$dir/limit" ] && printf '%s' "$msg" | grep -qF "$(cat "$dir/limit")"; then
+        echo '{"type":"agent_end"}'
+        printf '{"type":"prompt_result","id":"%s","agentInvoked":true,"status":"error","error":{"message":"You have hit your usage limit","retryable":false},"sessionSettled":true}\n' "$2"
+        echo '{"type":"session_settled"}'
         return
     fi
     answer='"ok"'
     [ -f "$dir/answer.json" ] && answer=$(cat "$dir/answer.json")
-    if [ -f "$dir/hold" ] && printf '%s' "$msg" | grep -qF "$(cat "$dir/hold")"; then
+    if [ -n "$held" ]; then
+        touch "$dir/held-$id"
         (
-            while [ -d "$dir" ] && [ ! -f "$dir/release" ]; do sleep 0.1; done
-            [ -f "$dir/release" ] && finish "$answer" "$2"
+            # Like the background-result poller below, a held turn ends with its session.
+            while [ -d "$dir" ] && [ ! -f "$dir/release" ] &&
+                s=$(ps -o stat= -p $$ 2>/dev/null) &&
+                case "$s" in *Z*) false ;; *) true ;; esac; do
+                if [ -f "$dir/hold-idle" ]; then
+                    rm -f "$dir/hold-idle" "$dir/busy" "$dir/held-$id"
+                    echo '{"type":"session_settled"}'
+                fi
+                sleep 0.1
+            done
+            [ -f "$dir/release" ] || exit 0
+            # Stock OMP stops streaming before it emits agent_end.
+            rm -f "$dir/held-$id"
+            if [ -f "$dir/hold-busy" ]; then
+                busy_end "$answer" "$2"
+            else
+                finish "$answer" "$2"
+            fi
         ) &
         return
     fi
@@ -66,28 +205,45 @@ turn() {
         touch "$dir/busy"
         (
             sleep 2
-            # Stock OMP stops streaming before it emits agent_end, so a readback the end events
-            # trigger shows the session idle, unless follow-ups wait to run next.
-            [ -f "$dir/queued" ] || rm -f "$dir/busy"
-            finish "$answer" "$2"
-            rm -f "$dir/busy"
-            if [ -f "$dir/queued" ]; then
-                mv "$dir/queued" "$dir/queued.run"
-                while IFS= read -r next; do
-                    nid=$(printf '%s' "$next" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
-                    turn "$next" "$nid"
-                done < "$dir/queued.run"
-                rm -f "$dir/queued.run"
-            fi
+            busy_end "$answer" "$2"
         ) &
         return
     fi
     finish "$answer" "$2"
 }
 
-# Ends a turn with the JSON string $1 as the final answer, for the prompt with ID $2.
+# Ends a turn that showed the session streaming (omp-data/busy) with the JSON string $1 for the
+# prompt with ID $2, then runs the inputs that waited behind it, in order.
+busy_end() {
+    # Stock OMP stops streaming before it emits agent_end, so a readback the end events trigger
+    # shows the session idle, unless follow-ups wait to run next.
+    [ -f "$dir/queued" ] || rm -f "$dir/busy"
+    finish "$1" "$2"
+    rm -f "$dir/busy"
+    if [ -f "$dir/queued" ]; then
+        mv "$dir/queued" "$dir/queued.run"
+        while IFS= read -r next; do
+            nid=$(printf '%s' "$next" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+            turn "$next" "$nid"
+        done < "$dir/queued.run"
+        rm -f "$dir/queued.run"
+    fi
+}
+
+# Ends a turn with the JSON string $1 as the final answer, for the prompt with ID $2. With
+# omp-data/followup (a JSON string) the turn ends awaiting async work, a background result is
+# injected as OMP's async-result message, and a second turn ends with that text.
 finish() {
-    finish_quiet "$1"
+    if [ -f "$dir/followup" ]; then
+        printf '{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":%s}],"stopReason":"stop"}}\n' "$1" >> "$file"
+        printf '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":%s}],"stopReason":"stop"}}\n' "$1"
+        echo '{"type":"agent_end","awaitingAsyncWork":true}'
+        printf '{"type":"custom_message","customType":"async-result","content":"Background job done.","display":true}\n' >> "$file"
+        echo '{"type":"agent_start"}'
+        finish_quiet "$(cat "$dir/followup")"
+    else
+        finish_quiet "$1"
+    fi
     printf '{"type":"prompt_result","id":"%s","agentInvoked":true,"status":"completed","sessionSettled":true}\n' "$2"
     echo '{"type":"session_settled"}'
 }
@@ -107,13 +263,31 @@ rpc() {
     model=fake/primary
     sessions=
     resume=
+    explicit=
     for arg in "$@"; do
         case "$arg" in
         --model=*) model=${arg#--model=} ;;
+        --thinking=*) explicit=${arg#--thinking=} ;;
         --session-dir=*) sessions=${arg#--session-dir=} ;;
         --resume=*) resume=${arg#--resume=} ;;
         esac
     done
+    # The selector as stock OMP reads it: a level suffix is the thinking level unless the whole
+    # selector is a catalogue ID; an explicit --thinking wins; omp-data/clamp is what OMP then runs.
+    thinking=
+    level=${model##*:}
+    if [ "$level" != "$model" ] && ! grep -qxF "$model" "$dir/literal" 2>/dev/null; then
+        case "$level" in off | minimal | low | medium | high | xhigh | max) thinking=$level model=${model%:*} ;; esac
+    fi
+    [ -n "$explicit" ] && thinking=$explicit
+    [ -f "$dir/clamp" ] && thinking=$(cat "$dir/clamp")
+    if [ -n "$resume" ]; then
+        echo $$ >> "$dir/resume-pids"
+        if mv "$dir/slow-resume" "$dir/slow-resume.used" 2>/dev/null; then
+            cat > /dev/null
+            exit 1
+        fi
+    fi
     umask 077
     if [ -n "$resume" ]; then
         file=$resume
@@ -128,6 +302,7 @@ rpc() {
         id=probe-session
         file=
     fi
+    rm -f "$dir/held-$id"
     echo $$ >> "$dir/pids"
     printf '%s\n' "$*" >> "$dir/argv"
     if [ -n "$file" ]; then
@@ -143,30 +318,40 @@ rpc() {
     fi
     # The launch token, so a test can speak for this session's bridge.
     [ -n "$CATALY_LAUNCH" ] && printf '%s %s %s\n' "$CATALY_LAUNCH" "$id" "$$" >> "$dir/launch"
+    # The session's bridge, as the Cataly extension connects once OMP is up (no stdout of its own).
+    if [ -n "$CATALY_LAUNCH" ] && [ -n "$CATALY_SOCKET" ] && [ -n "$file" ] && [ ! -f "$dir/no-bridge" ]; then
+        python3 -c "$BRIDGE" "$CATALY_SOCKET" "$CATALY_LAUNCH" "$id" "$file" "$$" "$dir" "$thinking" \
+            < /dev/null > /dev/null 2>> "$dir/bridge.err" &
+    fi
     # omp-data/child: a shell script a hosted session (one with a launch token) runs once as its own
     # child (a shell or test code inside the session); its output goes to omp-data/child.out.
     if [ -n "$CATALY_LAUNCH" ] && [ -f "$dir/child" ] && mv "$dir/child" "$dir/child.run" 2>/dev/null; then
         sh "$dir/child.run" < /dev/null > "$dir/child.out" 2>&1 &
     fi
     # omp-data/background-<id>: the session runs one turn by itself, as OMP does when a background
-    # job's result arrives (no prompt, no prompt_result). The poller ends with this process: a killed
-    # process stays a zombie until the hub reaps it, and the hub reaps only after this poller lets go
-    # of stdout, so a zombie counts as gone.
+    # job's result arrives: the async-result message, then a turn ending 0.3 s later (a model's
+    # answer always takes a while) with the file's JSON string (else "background result read"),
+    # with no prompt and no prompt_result. The poller ends with this process: a killed process
+    # stays a zombie until the hub reaps it, and the hub reaps only after this poller lets go of
+    # stdout, so a zombie counts as gone.
     if [ -n "$file" ]; then
         (
             while s=$(ps -o stat= -p $$ 2>/dev/null) && case "$s" in *Z*) false ;; *) true ;; esac; do
                 if [ -f "$dir/background-$id" ]; then
+                    said=$(cat "$dir/background-$id")
                     rm -f "$dir/background-$id"
+                    [ -n "$said" ] || said='"background result read"'
+                    printf '{"type":"custom_message","customType":"async-result","content":"Background job done.","display":true}\n' >> "$file"
                     echo '{"type":"agent_start"}'
-                    finish_quiet '"background result read"'
+                    sleep 0.3
+                    finish_quiet "$said"
                     echo '{"type":"session_settled"}'
                 fi
                 sleep 0.2
             done
         ) &
     fi
-    state=$(printf '%s,"isStreaming":false,"isCompacting":false,"queuedMessageCount":0,"isSettled":true,"goal":null,"model":{"provider":"%s","id":"%s"}' \
-        "$state" "${model%%/*}" "${model#*/}")
+    state=$(printf '%s,"isStreaming":false,"isCompacting":false,"queuedMessageCount":0,"isSettled":true,"goal":null' "$state")
     echo '{"type":"ready","protocolVersion":1,"supportedProtocolVersions":[1]}'
     while IFS= read -r line; do
         cid=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
@@ -176,15 +361,26 @@ rpc() {
         get_state)
             streaming=false
             [ -f "$dir/busy" ] && streaming=true
+            [ -f "$dir/held-$id" ] && streaming=true
             goal=null
             [ -s "$gfile" ] && goal=$(printf '{"goal":{"status":"%s","objective":"o"}}' "$(cat "$gfile")")
-            data=$(printf '{%s}' "$state" | sed "s/\"isStreaming\":false/\"isStreaming\":$streaming/; s/\"goal\":null/\"goal\":$goal/") ;;
+            current=$state
+            [ -n "$thinking" ] && current=$(printf '%s,"thinkingLevel":"%s"' "$current" "$thinking")
+            current=$(printf '%s,"model":{"provider":"%s","id":"%s"}' "$current" "${model%%/*}" "${model#*/}")
+            data=$(printf '{%s}' "$current" | sed "s/\"isStreaming\":false/\"isStreaming\":$streaming/; s/\"goal\":null/\"goal\":$goal/") ;;
+        set_model)
+            model=$(printf '%s' "$line" | sed -n 's/.*"provider":"\([^"]*\)".*/\1/p')/$(printf '%s' "$line" | sed -n 's/.*"modelId":"\([^"]*\)".*/\1/p')
+            data='{}' ;;
+        set_thinking_level)
+            thinking=$(printf '%s' "$line" | sed -n 's/.*"level":"\([^"]*\)".*/\1/p')
+            [ -f "$dir/clamp" ] && thinking=$(cat "$dir/clamp")
+            data='{}' ;;
         get_session_lease) data='{"held":[],"unknown":[]}' ;;
         goal)
             op=$(printf '%s' "$line" | sed -n 's/.*"op":"\([a-z]*\)".*/\1/p')
             now=$(cat "$gfile" 2>/dev/null)
             case "$op" in
-            create) if [ -z "$now" ]; then echo active > "$gfile"; else ok=false; fi ;;
+            create) if [ -z "$now" ] && [ ! -f "$dir/goal-refuse" ]; then echo active > "$gfile"; else ok=false; fi ;;
             pause) if [ "$now" = active ]; then echo paused > "$gfile"; else ok=false; fi ;;
             resume) if [ "$now" = paused ]; then echo active > "$gfile"; else ok=false; fi ;;
             drop) rm -f "$gfile" ;;
@@ -193,16 +389,25 @@ rpc() {
         *) data='{}' ;;
         esac
         if [ "$kind" = extension_ui_response ]; then
+            printf '%s\n' "$line" >> "$dir/responses"
             picked=$(printf '%s' "$line" | sed -nE 's/.*"color":"([^"]*)".*/\1/p')
             [ -n "$picked" ] || picked=cancelled
             finish "\"picked $picked\"" "$asked"
             continue
         fi
+        case "$kind" in
+        prompt | follow_up | steer) printf '%s\n' "$line" >> "$dir/prompts" ;;
+        esac
+        if [ "$kind" = steer ]; then
+            case "$(cat "$dir/steer-result" 2>/dev/null)" in
+            refuse) ok=false ;;
+            unknown) printf '{\n'; continue ;;
+            esac
+        fi
         printf '{"type":"response","id":"%s","command":"%s","success":%s,"data":%s}\n' "$cid" "$kind" "$ok" "$data"
         case "$kind" in
         prompt | follow_up | steer)
-            printf '%s\n' "$line" >> "$dir/prompts"
-            [ -f "$dir/turns" ] && turn "$line" "$cid" ;;
+            [ "$ok" = true ] && [ -f "$dir/turns" ] && turn "$line" "$cid" ;;
         esac
     done
 }
@@ -224,7 +429,10 @@ config)
     fi
     ;;
 usage)
-    if [ -f "$dir/usage.json" ]; then
+    if [ "$2" = reset ]; then
+        echo "$*" >> "$dir/resets"
+        if [ -n "$3" ]; then echo "spent $3"; else echo "fake/1 (1 saved)"; fi
+    elif [ -f "$dir/usage.json" ]; then
         cat "$dir/usage.json"
     else
         echo 'fake omp: usage unavailable' >&2

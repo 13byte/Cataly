@@ -18,14 +18,15 @@ no third-party source is included in this repository. Allowed by `DESIGN.md` 10.
 | http-body-util | 0.1 | MIT | https://crates.io/crates/http-body-util | defaults off: a full request body and a size-limited response body (2 MiB cap) |
 | tokio-rustls | 0.26 | MIT OR Apache-2.0 | https://crates.io/crates/tokio-rustls | `ring`, `tls12`: TLS on tokio streams through rustls with the ring provider (`DESIGN.md` 10.2); brings rustls 0.23 (Apache-2.0 OR ISC OR MIT), rustls-webpki (ISC), rustls-pki-types (MIT OR Apache-2.0) |
 | webpki-roots | 1.0 | CDLA-Permissive-2.0 | https://crates.io/crates/webpki-roots | defaults off: the Mozilla root set compiled in, so no system trust store is read |
-| regex | 1.13 | MIT OR Apache-2.0 | https://crates.io/crates/regex | `std`, `perf` only (no Unicode tables): owner secret patterns of the backup job, linear time. Unicode classes in a pattern are refused as a config error. |
+| regex | 1.13 | MIT OR Apache-2.0 | https://crates.io/crates/regex | `std`, `unicode-perl`, `unicode-case` (no `perf` engines, no other Unicode tables): owner patterns, shell rules, stream filters and secret masking, linear time. `\d`, `\w`, `\s`, `\b` and `(?i)` work; other Unicode classes such as `\p{L}` are refused as a config error. |
 | tokio-tungstenite | 0.30 | MIT | https://crates.io/crates/tokio-tungstenite | `handshake` only: WebSocket framing for the Discord Gateway (`DESIGN.md` 10.2). TLS comes from the existing tokio-rustls (ring) connector in `relay::http`, so no TLS feature is enabled. Brings tungstenite 0.30 (MIT OR Apache-2.0) with sha1, rand, data-encoding, thiserror, utf-8 |
 | futures-util | 0.3 | MIT OR Apache-2.0 | https://crates.io/crates/futures-util | `sink`: the stream and sink traits of the WebSocket stream; already a dependency of tokio-tungstenite |
 | unicode-width | 0.2 | MIT OR Apache-2.0 | https://crates.io/crates/unicode-width | defaults off: display width for table rendering in `relay::text` (DISC-OUT req. 43) |
+| sysctl | 0.7 | MIT | https://crates.io/crates/sysctl | macOS only, defaults off: host memory, memory level (`kern.memorystatus_level`) and load average read in process, so lane admission never waits on a spawned `sysctl`. Brings byteorder (Unlicense OR MIT), enum-as-inner and heck (MIT OR Apache-2.0); its thiserror, bitflags and libc are already in the tree |
 
 Transitive crates come only through these (for example `libsqlite3-sys`, `cc` at build time, `mio`,
 `bytes`, `pin-project-lite`, `winnow`, `serde_spanned`, `itoa`, `memchr`, `http`, `http-body`, `httparse`,
-`want`, `try-lock`, `atomic-waker`, `regex-automata`, `regex-syntax`, `aho-corasick`, `untrusted`,
+`want`, `try-lock`, `atomic-waker`, `regex-automata`, `regex-syntax`, `untrusted`,
 `subtle`, `zeroize`). Licences of all 94 locked crates (`cargo metadata --locked`): MIT, Apache-2.0,
 ISC, BSD-3-Clause, Zlib, Unlicense OR MIT, Unicode-3.0 (with MIT OR Apache-2.0), CDLA-Permissive-2.0
 and Apache-2.0 WITH LLVM-exception; all within the allow list of `DESIGN.md` 10.2. `cargo deny` itself

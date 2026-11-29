@@ -5,7 +5,7 @@ on:
     branches: [main]
   pull_request:
   schedule:
-    # Nightly: the contract tests against the latest stock OMP release (IR-38).
+    # Nightly: the same minimum/latest stock OMP contract gate as PRs and releases (IR-38).
     - cron: "17 3 * * *"
   workflow_dispatch:
     inputs:
@@ -36,13 +36,17 @@ env:
 jobs:
   # The release targets this run covers: every target, or with a manual dispatch the Linux or the
   # macOS ones. `patience` stretches the tests' waits (CATALY_TEST_PATIENCE) on the slower macOS
-  # runners; what a test checks is the same everywhere.
+  # runners; what a test checks is the same everywhere. `max_voice_bytes`, `max_bytes` and
+  # `max_idle_kb` are the release binary sizes (with and without voice) and the idle hub's resident
+  # memory the build job allows: about 2 % (sizes) and 8 % (memory, over the higher of two runs) above the 0.2.9 figures CI
+  # printed. A change that lowers a figure lowers its limit in the same pull request.
   targets:
     name: targets
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
       matrix: ${{ steps.pick.outputs.matrix }}
+      contract_matrix: ${{ steps.pick.outputs.contract_matrix }}
     steps:
       - id: pick
         shell: bash
@@ -51,14 +55,18 @@ jobs:
         run: |
           set -euo pipefail
           all='[
-            {"target": "linux-x64", "family": "linux", "os": "ubuntu-latest", "patience": 1, "format": "ELF 64-bit LSB.*x86-64"},
-            {"target": "linux-arm64", "family": "linux", "os": "ubuntu-24.04-arm", "patience": 1, "format": "ELF 64-bit LSB.*ARM aarch64"},
-            {"target": "darwin-arm64", "family": "macos", "os": "macos-latest", "patience": 3, "format": "Mach-O 64-bit.*arm64"},
-            {"target": "darwin-x64", "family": "macos", "os": "macos-15-intel", "patience": 3, "format": "Mach-O 64-bit.*x86_64"}
+            {"target": "linux-x64", "family": "linux", "os": "ubuntu-latest", "patience": 1, "format": "ELF 64-bit LSB.*x86-64", "max_voice_bytes": 26610000, "max_bytes": 17340000, "max_idle_kb": 17720},
+            {"target": "linux-arm64", "family": "linux", "os": "ubuntu-24.04-arm", "patience": 1, "format": "ELF 64-bit LSB.*ARM aarch64", "max_voice_bytes": 22150000, "max_bytes": 15070000, "max_idle_kb": 15900},
+            {"target": "darwin-arm64", "family": "macos", "os": "macos-latest", "patience": 3, "format": "Mach-O 64-bit.*arm64", "max_voice_bytes": 21640000, "max_bytes": 14520000, "max_idle_kb": 11300},
+            {"target": "darwin-x64", "family": "macos", "os": "macos-15-intel", "patience": 3, "format": "Mach-O 64-bit.*x86_64", "max_voice_bytes": 25110000, "max_bytes": 16200000, "max_idle_kb": 7930}
           ]'
           matrix=$(echo "$all" | jq -c --arg os "$OS" '{include: map(select($os == "all" or .family == $os))}')
           echo "$matrix"
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+          contract_matrix=$(echo "$matrix" | jq -c '{include: [.include[] |
+            . + {omp: "minimum", omp_name: "OMP"},
+            . + {omp: "latest", omp_name: "latest OMP"}]}')
+          echo "contract_matrix=$contract_matrix" >> "$GITHUB_OUTPUT"
 
   build:
     name: build (${{ matrix.target }})
@@ -109,7 +117,9 @@ jobs:
       - name: Binary size (voice)
         shell: bash
         run: |
-          echo "release binary bytes with voice: $(wc -c < target/release/cataly | tr -d ' ')"
+          n=$(wc -c < target/release/cataly | tr -d ' ')
+          echo "release binary bytes with voice: $n (limit ${{ matrix.max_voice_bytes }})"
+          [ "$n" -le ${{ matrix.max_voice_bytes }} ] || { echo "::error::the voice binary grew past its limit"; exit 1; }
       - name: Release build
         run: cargo build --locked --release
       - name: Binary size and idle memory
@@ -117,7 +127,9 @@ jobs:
         run: |
           set -euo pipefail
           B="$PWD/target/release/cataly"
-          echo "release binary bytes: $(wc -c < "$B" | tr -d ' ')"
+          n=$(wc -c < "$B" | tr -d ' ')
+          echo "release binary bytes: $n (limit ${{ matrix.max_bytes }})"
+          [ "$n" -le ${{ matrix.max_bytes }} ] || { echo "::error::the binary grew past its limit"; exit 1; }
           R=$(mktemp -d /tmp/cy.XXXXXX)
           mkdir -p "$R/home" "$R/config/cataly" "$R/state" "$R/run"
           : > "$R/config/cataly/config.toml"
@@ -127,9 +139,11 @@ jobs:
           P=$!
           for _ in $(seq 500); do "$B" status > /dev/null 2>&1 && break; sleep 0.02; done
           sleep 10
-          echo "hub idle resident memory kB: $(ps -o rss= -p "$P" | tr -d ' ')"
+          kb=$(ps -o rss= -p "$P" | tr -d ' ')
+          echo "hub idle resident memory kB: $kb (limit ${{ matrix.max_idle_kb }})"
           kill -TERM "$P"
           wait "$P"
+          [ "$kb" -le ${{ matrix.max_idle_kb }} ] || { echo "::error::the idle hub's memory grew past its limit"; exit 1; }
 
   deny:
     name: cargo deny
@@ -142,14 +156,14 @@ jobs:
         with:
           command: check
 
-  # Every contract binary against stock OMP: pull requests, pushes and release calls use the pinned
-  # OMP 19.1.1; the nightly run (and a manual dispatch) uses the latest OMP release (IR-38).
+  # Every contract binary against both minimum and latest stock OMP on every event, including
+  # workflow_call: release.yml requires this reusable workflow before building or publishing.
   contract:
-    name: contract against OMP (${{ matrix.target }})
+    name: contract against ${{ matrix.omp_name }} (${{ matrix.target }})
     needs: targets
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.targets.outputs.matrix) }}
+      matrix: ${{ fromJSON(needs.targets.outputs.contract_matrix) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     env:
@@ -163,7 +177,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          LATEST: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+          LATEST: ${{ matrix.omp == 'latest' }}
         run: |
           set -euo pipefail
           asset="omp-${{ matrix.target }}"

@@ -6,22 +6,28 @@ use rusqlite::{OptionalExtension, Row, Transaction, params};
 
 use super::Reads;
 
+pub(crate) mod anchor;
+pub(crate) mod episode;
+
 /// Receipts kept per session (HOST req. 59; decision 20). A receipt belongs to the session its
 /// message was written into. Beyond the cap the oldest settled receipts of that session are evicted;
 /// an open one (pending, sent, in doubt, failed, or still read by a relay hand-off) never is, and
 /// admission never refuses for the cap.
 const RECEIPT_CAP: i64 = 512;
 /// Which receipt (alias `r`) may be evicted: its message was delivered (or it stored none, or the
-/// row is gone) and no relay hand-off still reads it again.
+/// row is gone) and no relay hand-off still reads it again. No-inbox receipts stay while their
+/// lane is fenced: they may include the uncertain steering request.
 const SETTLED_RECEIPT: &str = "(r.inbox_id IS NULL OR NOT EXISTS (SELECT 1 FROM inbox i \
      WHERE i.id = r.inbox_id AND i.state <> 'delivered')) \
      AND NOT EXISTS (SELECT 1 FROM handoffs h WHERE h.target = r.target \
-     AND h.request_id = r.request_id AND h.state = 'handed')";
+     AND h.request_id = r.request_id AND h.state = 'handed') \
+     AND (r.inbox_id IS NOT NULL OR NOT EXISTS (SELECT 1 FROM lanes l \
+     WHERE l.key = r.target AND json_extract(l.record, '$.doubt') IS NOT NULL))";
 /// Once-only identities are remembered this long (COORD req. 19).
-const ONCE_KEEP_MS: i64 = 30 * 24 * 3600 * 1000;
+pub(super) const ONCE_KEEP_MS: i64 = 30 * 24 * 3600 * 1000;
 /// Finished inbox rows, deliveries and their receipts are kept this long (DESIGN 7.2).
 const FINISHED_KEEP_MS: i64 = 7 * 24 * 3600 * 1000;
-/// An identity with this prefix names the latest note of a recurring kind (planner summaries,
+/// An identity with this prefix names the latest note of a recurring kind (notes refreshes,
 /// recaps, digests): a new one retires the undelivered earlier one with the same identity instead of
 /// being refused as a repeat, and it may come again after delivery.
 pub(crate) const LATEST_PREFIX: &str = "latest:";
@@ -200,7 +206,29 @@ pub(crate) enum HostWrite {
     /// Inserts a new session record; an existing handle fails.
     Record(SessionRow),
     Session(SessionUpdate),
+    /// Validated lead binding and anchor advancement in one commit.
+    BindLead(SessionUpdate),
+    /// A new/fork/branch identity of the current lead, without creating another launch attempt.
+    ContinueLead(SessionUpdate),
+    LeadIntent(anchor::Intent),
+    Episode(episode::Change),
     Admit(Admit),
+    /// Reserves an ID and the lane's in-doubt fence atomically before steering (LANE req. 33).
+    SteerReceipt {
+        target: String,
+        request_id: String,
+        digest: String,
+        session: String,
+        fence: String,
+    },
+    /// Only a definite result lifts the reserved fence; refusal also forgets the receipt.
+    SettleSteer {
+        target: String,
+        request_id: String,
+        session: String,
+        fence: String,
+        refused: bool,
+    },
     /// Records a delivery as sent and moves its inbox rows to `sent`, before the write to OMP.
     Send {
         delivery: DeliveryRow,
@@ -213,8 +241,8 @@ pub(crate) enum HostWrite {
         delivery: DeliveryRow,
         inbox: Vec<i64>,
     },
-    /// Ends or re-opens a delivery: `delivered`, `in_doubt`, `failed`, `misdelivered`, `superseded`
-    /// (never written: its rows become pending again), or `sent` again for the one resend.
+    /// Ends or re-opens a delivery: `delivered`, `in_doubt`, `failed`, `misdelivered` or
+    /// `superseded` (never written: its rows become pending again).
     Resolve {
         id: String,
         state: String,
@@ -230,10 +258,14 @@ pub(crate) enum HostWrite {
     Retire {
         target: String,
     },
-    /// A resent delivery now belongs to the process it was resent into.
-    Rebind {
+    /// The one resend of a sent delivery, recorded before it is written: `resent`, sent at
+    /// `sent_ms`, into the process `handle`. When nothing was written after all, the same write
+    /// puts back what it was (`resent: false`, its earlier time and process).
+    Resend {
         id: String,
         handle: String,
+        sent_ms: i64,
+        resent: bool,
     },
     /// Tests: makes a target's written deliveries older.
     #[cfg(test)]
@@ -281,6 +313,13 @@ fn record(tx: &Transaction<'_>, row: &SessionRow) -> rusqlite::Result<HostDone> 
             row.fault
         ],
     )?;
+    if row.role == "lead" {
+        tx.execute(
+            "UPDATE lead_anchor SET ever_started = 1, \
+             intent = CASE WHEN ?1 = 'fresh' THEN 'fresh_failed' ELSE intent END WHERE singleton = 1",
+            [&row.mode],
+        )?;
+    }
     Ok(HostDone::Done)
 }
 
@@ -317,7 +356,25 @@ pub(super) fn write(
     match write {
         HostWrite::Record(row) => record(tx, row),
         HostWrite::Session(u) => update(tx, u, now),
+        HostWrite::BindLead(u) => anchor::bound(tx, u, now),
+        HostWrite::ContinueLead(u) => anchor::continued(tx, u, now),
+        HostWrite::LeadIntent(i) => anchor::intent(tx, *i),
+        HostWrite::Episode(change) => episode::write(tx, change, now),
         HostWrite::Admit(a) => admit(tx, a, now).map(HostDone::Admitted),
+        HostWrite::SteerReceipt {
+            target,
+            request_id,
+            digest,
+            session,
+            fence,
+        } => steer_receipt(tx, target, request_id, digest, session, fence, now),
+        HostWrite::SettleSteer {
+            target,
+            request_id,
+            session,
+            fence,
+            refused,
+        } => settle_steer(tx, target, request_id, session, fence, *refused),
         HostWrite::Send { delivery, inbox } => {
             send(tx, delivery, inbox, now)?;
             Ok(HostDone::Done)
@@ -364,15 +421,21 @@ pub(super) fn write(
                 params![target, now],
             )
             .map(HostDone::Rows),
-        HostWrite::Rebind { id, handle } => {
+        HostWrite::Resend {
+            id,
+            handle,
+            sent_ms,
+            resent,
+        } => {
             tx.execute(
                 "UPDATE receipts SET session = ?2 WHERE inbox_id IN \
                  (SELECT id FROM inbox WHERE delivery_id = ?1)",
                 params![id, handle],
             )?;
             tx.execute(
-                "UPDATE deliveries SET handle = ?2 WHERE id = ?1",
-                params![id, handle],
+                "UPDATE deliveries SET handle = ?2, sent_ms = ?3, resent = ?4 \
+                 WHERE id = ?1 AND state = 'sent'",
+                params![id, handle, sent_ms, resent],
             )
             .map(HostDone::Rows)
         }
@@ -384,6 +447,55 @@ pub(super) fn write(
             )
             .map(HostDone::Rows),
     }
+}
+
+fn steer_receipt(
+    tx: &Transaction<'_>,
+    target: &str,
+    request_id: &str,
+    digest: &str,
+    session: &str,
+    fence: &str,
+    now: i64,
+) -> rusqlite::Result<HostDone> {
+    tx.execute(
+        "INSERT INTO receipts (target, request_id, digest, inbox_id, created_ms, session) \
+         VALUES (?1, ?2, ?3, NULL, ?4, ?5)",
+        params![target, request_id, digest, now, session],
+    )?;
+    trim_receipts(tx, target, session, Some(request_id))?;
+    let changed = tx.execute(
+        "UPDATE lanes SET record = json_set(record, '$.doubt', ?2) \
+         WHERE key = ?1 AND json_extract(record, '$.doubt') IS NULL",
+        params![target, fence],
+    )?;
+    if changed != 1 {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    }
+    Ok(HostDone::Done)
+}
+
+fn settle_steer(
+    tx: &Transaction<'_>,
+    target: &str,
+    request_id: &str,
+    session: &str,
+    fence: &str,
+    refused: bool,
+) -> rusqlite::Result<HostDone> {
+    tx.execute(
+        "UPDATE lanes SET record = json_set(record, '$.doubt', NULL) \
+         WHERE key = ?1 AND json_extract(record, '$.doubt') = ?2",
+        params![target, fence],
+    )?;
+    if refused {
+        tx.execute(
+            "DELETE FROM receipts WHERE target = ?1 AND request_id = ?2 AND inbox_id IS NULL",
+            params![target, request_id],
+        )?;
+    }
+    trim_receipts(tx, target, session, None)?;
+    Ok(HostDone::Done)
 }
 
 fn send(tx: &Transaction<'_>, d: &DeliveryRow, inbox: &[i64], now: i64) -> rusqlite::Result<()> {
@@ -426,16 +538,28 @@ fn send_rows(
             params![id, d.handle],
         )?;
     }
+    trim_receipts(tx, &d.target, &d.handle, None)
+}
+
+/// The oldest settled receipts go first. `keep` is a steering reservation not yet fenced in this
+/// transaction; even when all older receipts are open, it must survive until its outcome is known.
+fn trim_receipts(
+    tx: &Transaction<'_>,
+    target: &str,
+    session: &str,
+    keep: Option<&str>,
+) -> rusqlite::Result<()> {
     tx.execute(
         &format!(
             "DELETE FROM receipts WHERE rowid IN (SELECT r.rowid FROM receipts AS r \
              WHERE r.target = ?1 AND r.session = ?2 AND {SETTLED_RECEIPT} \
+             AND (?4 IS NULL OR r.request_id <> ?4) \
              ORDER BY r.created_ms, r.rowid \
              LIMIT max(0, (SELECT COUNT(*) FROM receipts WHERE target = ?1 AND session = ?2) - ?3))"
         ),
-        params![d.target, d.handle, RECEIPT_CAP],
-    )?;
-    Ok(())
+        params![target, session, RECEIPT_CAP, keep],
+    )
+    .map(drop)
 }
 
 fn admit(tx: &Transaction<'_>, a: &Admit, now: i64) -> rusqlite::Result<Admitted> {
@@ -519,19 +643,16 @@ fn resolve(
     now: i64,
 ) -> rusqlite::Result<HostDone> {
     let confirmed = (state == "delivered").then_some(now);
-    let sent = (state == "sent").then_some(now);
     let rows = tx.execute(
         "UPDATE deliveries SET state = ?2, detail = COALESCE(?3, detail), \
-         confirmed_ms = COALESCE(?4, confirmed_ms), sent_ms = COALESCE(?5, sent_ms), \
-         resent = CASE WHEN ?2 = 'sent' THEN 1 ELSE resent END WHERE id = ?1",
-        params![id, state, detail, confirmed, sent],
+         confirmed_ms = COALESCE(?4, confirmed_ms) WHERE id = ?1",
+        params![id, state, detail, confirmed],
     )?;
     let inbox_state = match state {
         "delivered" => Some("delivered"),
         "in_doubt" | "misdelivered" => Some("in_doubt"),
         "failed" => Some("failed"),
         "superseded" => Some("pending"),
-        "sent" => Some("sent"),
         _ => None,
     };
     if let Some(to) = inbox_state {
@@ -559,8 +680,9 @@ fn resolve(
 }
 
 /// Retention (DESIGN 7.2): finished inbox rows, deliveries and receipts after 7 days; once-only
-/// identities after 30 days; stopped session records after 30 days except each role's newest.
+/// identities after 30 days; stopped attempts after 30 days, preserving current and pinnable bindings.
 pub(super) fn maintain(tx: &Transaction<'_>, now: i64) -> rusqlite::Result<()> {
+    anchor::maintain(tx)?;
     let finished = now - FINISHED_KEEP_MS;
     tx.execute(
         "DELETE FROM inbox WHERE state IN ('delivered', 'failed') AND updated_ms < ?1",
@@ -572,7 +694,10 @@ pub(super) fn maintain(tx: &Transaction<'_>, now: i64) -> rusqlite::Result<()> {
         [finished],
     )?;
     tx.execute(
-        "DELETE FROM receipts WHERE created_ms < ?1 AND (inbox_id IS NULL OR inbox_id NOT IN (SELECT id FROM inbox))",
+        &format!(
+            "DELETE FROM receipts AS r WHERE created_ms < ?1 \
+             AND (inbox_id IS NULL OR inbox_id NOT IN (SELECT id FROM inbox)) AND {SETTLED_RECEIPT}"
+        ),
         [finished],
     )?;
     tx.execute(
@@ -581,7 +706,8 @@ pub(super) fn maintain(tx: &Transaction<'_>, now: i64) -> rusqlite::Result<()> {
     )?;
     tx.execute(
         "DELETE FROM sessions AS s WHERE s.state IN ('stopped', 'failed') AND s.updated_ms < ?1 \
-         AND s.started_ms < (SELECT MAX(started_ms) FROM sessions WHERE role = s.role)",
+         AND s.started_ms < (SELECT MAX(started_ms) FROM sessions WHERE role = s.role) \
+         AND NOT EXISTS (SELECT 1 FROM lead_bindings b WHERE b.handle = s.handle)",
         [now - ONCE_KEEP_MS],
     )?;
     // Receipts go with their session record (HOST req. 60), unless still open.
@@ -596,24 +722,10 @@ pub(super) fn maintain(tx: &Transaction<'_>, now: i64) -> rusqlite::Result<()> {
 }
 
 impl Reads {
-    /// The newest session record of a role.
-    pub(crate) fn latest_session(&self, role: &str) -> rusqlite::Result<Option<SessionRow>> {
-        self.0
-            .query_row(
-                &format!(
-                    "SELECT {SESSION_COLUMNS} FROM sessions WHERE role = ?1 \
-                     ORDER BY started_ms DESC, rowid DESC LIMIT 1"
-                ),
-                [role],
-                session_from_row,
-            )
-            .optional()
-    }
-
     /// Records left starting or live (recovery, HOST req. 85).
     pub(crate) fn open_sessions(&self) -> rusqlite::Result<Vec<SessionRow>> {
         let mut stmt = self.0.prepare(&format!(
-            "SELECT {SESSION_COLUMNS} FROM sessions WHERE state IN ('starting', 'live') ORDER BY started_ms"
+            "SELECT {SESSION_COLUMNS} FROM sessions WHERE state IN ('starting', 'live') OR (session_id IS NULL AND state = 'held') ORDER BY started_ms"
         ))?;
         stmt.query_map([], session_from_row)?.collect()
     }
@@ -646,6 +758,25 @@ impl Reads {
         stmt.query_map([delivery], inbox_from_row)?.collect()
     }
 
+    /// Whether a once-only identity is known for a target: remembered, or on a row of its inbox.
+    pub(crate) fn identity_known(&self, target: &str, identity: &str) -> rusqlite::Result<bool> {
+        self.0.query_row(
+            "SELECT EXISTS (SELECT 1 FROM once_ids WHERE target = ?1 AND identity = ?2) \
+             OR EXISTS (SELECT 1 FROM inbox WHERE target = ?1 AND identity = ?2)",
+            params![target, identity],
+            |r| r.get(0),
+        )
+    }
+
+    /// Where one delivery stands, `None` for an unknown ID.
+    pub(crate) fn delivery_state(&self, id: &str) -> rusqlite::Result<Option<String>> {
+        self.0
+            .query_row("SELECT state FROM deliveries WHERE id = ?1", [id], |r| {
+                r.get(0)
+            })
+            .optional()
+    }
+
     /// The receipt a request ID left, `None` for an unknown ID.
     pub(crate) fn receipt(
         &self,
@@ -654,11 +785,12 @@ impl Reads {
     ) -> rusqlite::Result<Option<StoredReceipt>> {
         self.0
             .query_row(
-                "SELECT inbox_id FROM receipts WHERE target = ?1 AND request_id = ?2",
+                "SELECT inbox_id, digest FROM receipts WHERE target = ?1 AND request_id = ?2",
                 params![target, request_id],
                 |r| {
                     Ok(StoredReceipt {
                         inbox_id: r.get(0)?,
+                        digest: r.get(1)?,
                     })
                 },
             )
@@ -693,10 +825,11 @@ impl Reads {
     }
 }
 
-/// A stored receipt: the inbox row it stored, if it stored one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A stored receipt: its message digest and the inbox row it stored, if it stored one.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct StoredReceipt {
     pub(crate) inbox_id: Option<i64>,
+    pub(crate) digest: String,
 }
 
 impl Reads {
@@ -916,6 +1049,77 @@ mod receipt_cap {
         }
     }
 
+    /// Steering applies the same cap at reservation, without losing its current in-flight ID.
+    #[tokio::test]
+    async fn steering_receipts_are_capped_per_session() {
+        let (store, _writer, _dir) = open_temp("steering-receipt-cap");
+        store
+            .lanes(crate::store::lanes::LaneWrite::Save {
+                key: "lead".into(),
+                state: "running".into(),
+                outcome: None,
+                thread: None,
+                opened_ms: 1,
+                closed_ms: None,
+                record: "{\"doubt\":null}".into(),
+                expect: None,
+                note: None,
+                reopen: false,
+            })
+            .await
+            .unwrap();
+        let reserve = |session: &str, n: i64| HostWrite::SteerReceipt {
+            target: "lead".into(),
+            request_id: format!("{session}-{n}"),
+            digest: "same-text".into(),
+            session: session.into(),
+            fence: format!("steering {session}-{n}"),
+        };
+        let settle = |session: &str, n: i64| HostWrite::SettleSteer {
+            target: "lead".into(),
+            request_id: format!("{session}-{n}"),
+            session: session.into(),
+            fence: format!("steering {session}-{n}"),
+            refused: false,
+        };
+        // Filling to the cap evicts nothing. Each reservation and its settlement are queued in order
+        // at once, so the writer commits them as batches instead of one durable write each.
+        let fill = (0..RECEIPT_CAP).flat_map(|n| [reserve("h1", n), settle("h1", n)]);
+        host_all(&store, fill.collect()).await;
+        assert_eq!(store.read(|r| count(r, "h1")).await.unwrap(), RECEIPT_CAP);
+        for (session, from, to) in [("h1", RECEIPT_CAP, RECEIPT_CAP + 2), ("h2", 0, 1)] {
+            for n in from..to {
+                store.host(reserve(session, n)).await.unwrap();
+                if n >= RECEIPT_CAP {
+                    assert_eq!(
+                        store.read(move |r| count(r, session)).await.unwrap(),
+                        RECEIPT_CAP
+                    );
+                }
+                store.host(settle(session, n)).await.unwrap();
+            }
+        }
+        assert_eq!(store.read(|r| count(r, "h1")).await.unwrap(), RECEIPT_CAP);
+        assert_eq!(store.read(|r| count(r, "h2")).await.unwrap(), 1);
+        for (id, kept) in [
+            ("h1-0", false),
+            ("h1-1", false),
+            ("h1-2", true),
+            ("h1-513", true),
+            ("h2-0", true),
+        ] {
+            assert_eq!(
+                store
+                    .read(move |r| r.receipt("lead", id))
+                    .await
+                    .unwrap()
+                    .is_some(),
+                kept,
+                "{id}"
+            );
+        }
+    }
+
     /// Decision 20: 2,000 owner messages to one room within a week all go in (the old shared cap
     /// refused the 513th and held the room). The session keeps its newest 512 receipts, so a repeat
     /// of a recent one is still caught; an in-doubt one and one whose hand-off the relay has not
@@ -965,21 +1169,16 @@ mod receipt_cap {
             host_all(&store, resolved.collect()).await;
             let settled = ns.iter().filter(|&&n| n != unsettled).map(|&n| {
                 let (relay, room, message) = room(n);
-                if n == in_doubt {
-                    RelayWrite::Doubt {
-                        relay,
-                        room,
-                        message,
-                        state: "in_doubt".into(),
-                        reason: "no answer".into(),
-                    }
+                let state = if n == in_doubt {
+                    "in_doubt"
                 } else {
-                    RelayWrite::Finish {
-                        relay,
-                        room,
-                        message,
-                        state: Some("delivered".into()),
-                    }
+                    "delivered"
+                };
+                RelayWrite::Finish {
+                    relay,
+                    room,
+                    message,
+                    state: Some(state.into()),
                 }
             });
             relay_all(&store, settled.collect()).await;
@@ -993,7 +1192,7 @@ mod receipt_cap {
                 "{n}: {again:?}"
             );
         }
-        // The in-doubt one still reads in doubt, so its room stays held.
+        // The in-doubt one still reads in doubt: a repeat of it is never resent.
         let again = store.host(admit_send(in_doubt, "h1")).await.unwrap();
         let HostDone::Admitted(Admitted::Earlier(Some(id))) = again else {
             panic!("{again:?}")
