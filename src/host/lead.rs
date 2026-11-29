@@ -1639,6 +1639,7 @@ impl<R: Runtime> Lead<R> {
         let mut states_open = true;
         // Whether a kept quota block is in force: one this session started with, or its own.
         let mut quota = states.borrow().quota_blocked.is_some();
+        let mut rechecks = inbox::Rechecks::default();
         loop {
             let received = tokio::select! {
                 received = events.recv() => received,
@@ -1655,6 +1656,11 @@ impl<R: Runtime> Lead<R> {
                     }
                     continue;
                 }
+                // The batch a user-message event announced, checked again shortly after it.
+                () = rechecks.due() => {
+                    self.wake.notify_one();
+                    continue;
+                }
             };
             let event = match received {
                 Ok((_, event)) => event,
@@ -1665,6 +1671,7 @@ impl<R: Runtime> Lead<R> {
                 Err(broadcast::error::RecvError::Closed) => return,
             };
             self.forward(&event);
+            rechecks.follow(&event);
             match event {
                 SessionEvent::Settled { status, .. } => {
                     // A completed turn ends the block in the session, so in the store too.

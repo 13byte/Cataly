@@ -300,8 +300,9 @@ time with immediate "busy" refusal; delivery receipts keyed by request ID (HOST-
 - Bridge connections are channels of the worker stream, accepted only for that worker's lanes.
 - A drop ends the remote OMP; the lane is lost and comes back through the hub-restart path (decision 9) once
   the worker answers. A delivery the drop left unconfirmed is then found in the session file or ends in doubt
-  (9.3); unlike a local process, the remote one ended out of the hub's sight, so it is never resent. A lane for
-  an offline worker is queued and starts when the worker is reachable.
+  (9.3); unlike a local process, the remote one ended out of the hub's sight, so its file never proves it
+  absent: only a batch carrying a relayed owner message is resent, once, in doubt. A lane for an offline
+  worker is queued and starts when the worker is reachable.
 
 ## 5. Relays and voice
 
@@ -590,9 +591,10 @@ path, including remote workers and shared MCP/LSP brokers. This credential isola
 ### 9.3 Fail closed on uncertain delivery
 
 - Every outside write ends confirmed, rejected or in doubt. In doubt is never repeated automatically, with
-  three exceptions written in code: a Discord create carrying an enforced deterministic nonce; an owner
+  four exceptions written in code: a Discord create carrying an enforced deterministic nonce; an owner
   request whose target session file is final (process gone) and does not contain it (DISC-IN req. 50); a tern
-  delivery resent once with the same delivery ID, which the bridge deduplicates (PATCH-01 rule 11).
+  delivery resent once with the same delivery ID, which the bridge deduplicates (PATCH-01 rule 11); a batch
+  carrying an owner message a relay handed on, resent once in doubt (below).
 - Hub notices in doubt are never resent; the lead is told once and may confirm or release (COORD-13).
   Lead-to-lane messages in doubt fence the lane's inbox until the lead releases it (EVR req. 62).
 - A message found in another session's file is "misdelivered": never resent, owner told once.
@@ -600,17 +602,26 @@ path, including remote workers and shared MCP/LSP brokers. This credential isola
   follow-up's entry only when the running tool call is over. The 30 s for its entry run once the session is
   idle, from the end of the turn it waited behind; a session busy for 6 h without it ends it in doubt
   (PATCH-01 rule 10). The lead and each lane check an unconfirmed batch every 5 s; a lane only while one is
-  unconfirmed, re-armed by its session's next event. Each inbox takes one flush or delivery at a time, so two
-  never write the same rows; a lane's inbox lock is taken after its turn lock, never before.
-- An owner message a relay handed to the lead or a lane that ends in doubt never holds its room: it is never
-  handed again, its queue item is finished, nothing is posted in the room, and the room's next messages go on.
-  A lane batch in doubt still fences the lane as above. For the lead, and for a lane batch made only of relayed
-  owner messages, the lead hears of it from a notice stored before the queue item goes, under the batch's
-  once-only identity, so it is made once (the lead inbox's own in-doubt notice, or the lanes' notice of the
-  relayed messages). A lane batch that also carries other messages is told by the lanes' usual alert instead,
-  raised with the fence before the queue item goes, without that identity, so it may come more than once. A
-  failed hand-off still holds its room for the owner. Rooms an earlier version held for a hand-off in doubt lose
-  that hold when the hub starts; their messages are settled as above.
+  unconfirmed, re-armed by its session's next event. OMP sends a user message's event before it appends the
+  entry, so both also check again 100, 300 and 700 ms after that event. Each inbox takes one flush or
+  delivery at a time, so two never write the same rows; a lane's inbox lock is taken after its turn lock,
+  never before.
+- An owner message a relay handed to the lead or a lane never holds its room while its delivery is
+  uncertain (the owner's decision: an occasional duplicate is allowed, a loss is not). Its batch in doubt is
+  written once more, whole, with the same delivery ID into the same session, and its 30 s run again from that
+  resend; a write whose answer never came stays unconfirmed for that check. The other messages of the batch
+  may come twice too. The resend is recorded before it is written, so no stop leads to a third write; when
+  nothing was written the record is put back and the next check tries again. Still in doubt after its resend,
+  or in doubt where it cannot be resent (another session, a record that was not stored), it is never handed
+  again, its queue item is finished, nothing is posted in the room, and the room's next messages go on. A
+  lane batch in doubt then still fences the lane as above. For the lead, and for a lane batch made only of
+  relayed owner messages, the lead hears of it from a notice stored before the queue item goes, under the
+  batch's once-only identity, so it is made once (the lead inbox's own in-doubt notice, or the lanes' notice
+  of the relayed messages). A lane batch that also carries other messages is told by the lanes' usual alert
+  instead, raised with the fence before the queue item goes, without that identity, so it may come more than
+  once. A failed hand-off (refused, or proven absent after its resend) still holds its room for the owner.
+  Rooms an earlier version held for a hand-off in doubt lose that hold when the hub starts; their messages
+  are settled as above.
 - **Early wake (decision 15).** An owner request from a relay that goes to the lead alone is written before its
   records commit, under a delivery marker derived from its request ID; on Discord, whose Gateway never
   replays a message to a new session, a live message is also handed off while its arrival commits (the

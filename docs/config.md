@@ -281,7 +281,9 @@ Starting and resuming the lead. These limits are fixed, not settings:
   written to the lead just before its OMP stopped is looked up in the whole conversation file.
   It is written again, once at most and under its original ID, only when the complete file proves
   it never arrived; a file that ends mid-entry or cannot be read proves nothing, so the message is
-  reported in doubt instead (`cataly lead inbox` lists it, and you decide).
+  reported in doubt instead (`cataly lead inbox` lists it, and you decide). Your own messages from
+  Discord, Telegram or Slack are the exception: one in doubt is written once more under its
+  original ID, so it may reach the lead twice but is never lost, and its room never waits for it.
 
 ## `[fallback]`
 
