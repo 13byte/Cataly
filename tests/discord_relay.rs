@@ -1285,8 +1285,10 @@ fn with_lane_threads_to_the_lead_the_lead_takes_a_lane_thread() {
             .into_iter()
             .find(|r| r.contains(&format!("{source}/{}]", asked + 1)))
     });
+    // The question ledger decides first, as in `lane` mode: the lead's own question needs no line.
     assert!(
-        request.contains(&format!("this message answers question {id}")),
+        request.contains(&format!("this message answers question {id}"))
+            && !request.contains("[lane]"),
         "{request}"
     );
     assert_eq!(ledger(&hub, &id).0, "answered");

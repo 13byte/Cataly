@@ -215,14 +215,6 @@ struct Target {
     noted: bool,
 }
 
-/// Who takes an owner message ([`Pipeline::lane_for`]).
-enum Route {
-    /// The lane whose thread it is in.
-    Lane(String),
-    /// The lead; with `[lead] lane_threads = "lead"` in a lane's thread, the line that says whose.
-    Lead(Option<String>),
-}
-
 /// The answer room of one request, shared by typing and posting: a found room (or none) is kept,
 /// a failed one is tried again, [`LOOKUP_TRIES`] lookups in all.
 type Lookup = Arc<tokio::sync::Mutex<LookupState>>;
@@ -818,16 +810,42 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
                 })
                 .collect()
         };
-        let lane = match self.lane_for(row, inbound).await {
-            Ok(Route::Lane(key)) => Some(key),
-            Ok(Route::Lead(note)) => {
-                if let Some(note) = note {
-                    let _ = write!(text, "\n{note}");
+        // A thread one open lane names goes to that lane; two claimants hold the room (DISC-IN
+        // req. 41-42). Lanes never answer the owner, so no reply is owed for it (OPC-57). A reply
+        // to the lead's own question goes to the lead even there (EVR req. 37).
+        let to_lead = match inbound.reply_to.clone() {
+            Some(target) => {
+                let (room, reply) = (row.room.clone(), row.message.clone());
+                let read = self
+                    .store
+                    .read(move |r| r.question_reply(&room, &target, &reply))
+                    .await;
+                match read {
+                    Ok(bound) => bound,
+                    Err(e) => {
+                        let why = format!("the question ledger could not be read: {e}");
+                        return self.hold(&row.room, &row.message, &why).await;
+                    }
                 }
-                None
             }
-            Err(why) => return self.hold(&row.room, &row.message, &why).await,
+            None => false,
         };
+        let mut route = if to_lead {
+            None
+        } else {
+            self.lanes.route(R::NAME, &row.room).await
+        };
+        // With `[lead] lane_threads = "lead"` the lead takes a lane's thread too, told whose it is
+        // (or which lanes claim it), and passes the lane its part with `lane.send`.
+        if self.config.borrow().lead_takes_lane_threads()
+            && let Some(owner) = route.take()
+        {
+            text.push_str(&lane_line(owner));
+        }
+        if let Some(Err(why)) = &route {
+            return self.hold(&row.room, &row.message, why).await;
+        }
+        let lane = route.and_then(Result::ok);
         let handed = RelayWrite::Handed {
             relay: R::NAME.into(),
             room: row.room.clone(),
@@ -856,40 +874,6 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
         }
         self.lead_hand_off(row, handed, text, request_id, read_at)
             .await
-    }
-
-    /// Who takes an owner message; `Err` holds it. A thread one open lane names goes to that lane;
-    /// two claimants hold the room (DISC-IN req. 41-42). Lanes never answer the owner, so no reply
-    /// is owed for it (OPC-57). A reply to the lead's own question goes to the lead even there (EVR
-    /// req. 37). With `[lead] lane_threads = "lead"` the lead takes every message, told whose
-    /// thread the room is, and passes a lane its part with `lane.send`.
-    async fn lane_for(&self, row: &QueueRow, inbound: &Inbound) -> Result<Route, String> {
-        if self.config.borrow().lead_takes_lane_threads() {
-            let note = self.lanes.route(R::NAME, &row.room).await.map(|r| match r {
-                Ok(key) => format!(
-                    "[lane] This room is the thread of lane {key}: answer the owner here and pass \
-                     the lane its part with cataly_lead op lane.send."
-                ),
-                Err(why) => format!("[lane] In this room {why}."),
-            });
-            return Ok(Route::Lead(note));
-        }
-        if let Some(target) = inbound.reply_to.clone() {
-            let (room, reply) = (row.room.clone(), row.message.clone());
-            let bound = self
-                .store
-                .read(move |r| r.question_reply(&room, &target, &reply))
-                .await
-                .map_err(|e| format!("the question ledger could not be read: {e}"))?;
-            if bound {
-                return Ok(Route::Lead(None));
-            }
-        }
-        match self.lanes.route(R::NAME, &row.room).await {
-            None => Ok(Route::Lead(None)),
-            Some(Ok(key)) => Ok(Route::Lane(key)),
-            Some(Err(why)) => Err(why),
-        }
     }
 
     /// A queued message whose hand-off is in doubt is never handed again. It is still queued after
@@ -1952,6 +1936,18 @@ fn answered(parts: &[PartRow], idx: i64) -> bool {
     !parts
         .iter()
         .any(|p| p.idx > idx && p.state == "pending" && p.turn == 0)
+}
+
+/// With `[lead] lane_threads = "lead"`, the line added to the lead's request in a lane's thread:
+/// the lane that owns it, or why none does (the claimants).
+fn lane_line(owner: Result<String, String>) -> String {
+    match owner {
+        Ok(key) => format!(
+            "\n[lane] This room is the thread of lane {key}: answer the owner here and pass the \
+             lane its part with cataly_lead op lane.send."
+        ),
+        Err(why) => format!("\n[lane] In this room {why}."),
+    }
 }
 
 #[cfg(test)]
