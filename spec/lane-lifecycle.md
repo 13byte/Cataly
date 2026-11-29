@@ -30,7 +30,7 @@ in their own areas; this spec only states what lifecycle needs from them.
 | LANE-08 | Admission guard: memory, container headroom, disk, session count | launch, reopen, queue | SIMPLIFY | Keep the checks, apply them to every start, and treat unknown as "hold". |
 | LANE-09 | Host pressure notices (alert and clear) | lead | SIMPLIFY | One daemon sampler that reports only on change. |
 | LANE-10 | Heavy-work slots for builds and test runs | lanes | SIMPLIFY | A fair in-daemon semaphore instead of lock directories polled every 15 s. |
-| LANE-11 | Launch after predecessor lanes (queued launch) | lead | SIMPLIFY | Keep the dependency rule and manual start; drop five lock layers. |
+| LANE-11 | Launch after predecessor lanes (queued launch) | lead | DROP | Removed in 0.2.9. Worker-offline queuing stays; old predecessor entries stay held and cancellable. |
 | LANE-12 | Adopt an already running terminal session as a lane | lead | DROP | A second way in that has no trusted identity; launch covers the need. |
 | LANE-13 | Durable lane records, status history, listing | everyone | SIMPLIFY | One writer (the daemon) replaces per-file locks and stale-lock takeover. |
 | LANE-14 | Session identity and when it may be trusted | every action | SIMPLIFY | The daemon owns the child process; drop process-table and start-time guessing. |
@@ -49,12 +49,30 @@ in their own areas; this spec only states what lifecycle needs from them.
 | LANE-27 | Reconcile records with reality after a crash or restart; drift report | daemon, lead | SIMPLIFY | One pass at daemon start plus an on-demand report. |
 | LANE-28 | Same-host control of any OMP session (read, follow, send, interrupt, model, close, open) | operator | MERGE into LANE-13 | Useful verbs become lane controls; control of unregistered sessions goes. |
 | LANE-29 | Wake an unregistered saved session, with its own on/off policy file | operator | DROP | Bypasses the lane record; reopen covers registered lanes. |
-| LANE-30 | Per-lane shell command rules with one-time exceptions | owner, lanes | SIMPLIFY | Keep fail-closed rules and owner-only grants; one snapshot, no journal replay. |
+| LANE-30 | Per-lane shell command rules with one-time exceptions | owner, lanes | DROP | Removed in 0.2.9; rule 0 remains in the hub. Retired record fields stay written for rollback. |
 | LANE-31 | Observe a lane and answer its pending dialog | lead | KEEP | Small, bound to the current session; needed when a lane asks a question. |
 | LANE-32 | Support for non-OMP agents (screen goal markers, argv/env session discovery) | launch, close | DROP | OMP is the engine; this doubles every path. |
 | LANE-33 | Execution journal replayed to prove which run wrote a report | reports | MERGE into LANE-07 | Two fields on the lane record carry the same facts. |
 
 ## Requirements
+
+### Owner overrides (0.2.9, plan §7 C)
+
+The lead may supply `message` on `lane.open`, `lane.close` or `lane.reopen`, using the shared
+`hub::owner::word` binding to the owner's own admitted hand-off. A forward, quoted `[data]` or a
+non-owner message grants nothing. `once` prevents repeating an accepted override for the same lane
+and operation. Without that word the original guards hold.
+
+- Close accepts the owner's decision despite unsent work or failing completion checks, and records
+  that decision without claiming the checks passed. Worktree preservation still applies.
+- A clean repository with no remote has nothing to send; uncommitted tracked changes still hold.
+- Open bypasses lane/session counts and pressure holds on the owner's word, not identity, placement,
+  file ownership or spending checks. Worker-offline queues reauthenticate the citation at start.
+- `lane.ceiling` takes `ceilings: {cost: <higher number or "off">}` and the owner's `message`.
+  The new cap and reopen intent are recorded together, then the same conversation is reopened so
+  OMP receives its new launch cap. It does not merely resume under the old `--max-cost`.
+- Reopen can interrupt a live lane immediately on the owner's word. Its durable intent precedes
+  stopping the old writer; the existing exit-proof and lease checks still precede a new process.
 
 ### Opening a lane (LANE-01, LANE-02, LANE-04, LANE-05, LANE-06, LANE-07)
 
@@ -109,6 +127,7 @@ in their own areas; this spec only states what lifecycle needs from them.
     g. record session ID and file on the lane, then send the kickoff (read the assembled brief, act as this lane)
        and set the goal through OMP's goal feature;
     h. confirm the goal reads back active (or already complete) and the session ID, file and process are unchanged.
+       When OMP refuses the goal, the owner is warned and the lane runs without one (0.2.9).
 16. Start outcomes, reported to the caller in one line: started; finished already (the lane closed during the
     wait); failed (nothing was sent to the agent: the process is stopped, any worktree created in step b is
     removed, and the record is deleted); unconfirmed (the kickoff may have reached the agent: the record and process
@@ -145,20 +164,15 @@ in their own areas; this spec only states what lifecycle needs from them.
 
 ### Queued launches (LANE-11)
 
-22. An open may name predecessor lanes. It is then queued: validated and its brief assembled now, stored with the
-    canonical working directory, and the key reserved. At least one predecessor is required, each distinct, not the
-    key itself, and each must be an existing lane or queued launch. A dependency cycle is refused.
+22. Predecessor launches (`after`) were removed in 0.2.9. A lane whose worker is offline is still queued:
+    its brief is validated, its key reserved, and it starts as soon as that worker answers.
 23. A queued launch expires after a positive number of hours (default 24). An expired entry can only be cancelled.
-24. Readiness: every predecessor is closed with a completed outcome whose receipt shows every completion signal
-    passed. Held, parked, abandoned or merely claimed lanes do not count.
-25. The daemon tells the lead when a queued launch becomes ready or newly held, once per change. It never starts a
-    queued launch by itself; the lead or owner must start it.
-26. Start re-checks: entry still pending and not expired, predecessors still ready, their completion signals read
-    back live now, the predecessors' records unchanged during the checks, and admission. The entry is marked
-    "starting" durably before the process spawns; after the start it is marked "started". A crash between the two
-    leaves "starting", which is shown to the lead and never retried automatically.
+24.–26. Readiness checks expiry and worker reachability; admission is checked again at start. The entry is marked
+    "starting" durably before spawning, then "started". Uncertain starts are never replayed. Legacy predecessor
+    entries stay held until cancelled, rather than starting without their removed dependency checks.
 27. Cancelling a queued launch is refused once a lane record exists for the key. Cancelling removes no process or
-    worktree.
+    worktree. A queued launch is a fresh start: if it fails, only what that attempt itself allocated and never used
+    may be rolled back (61); it never claims or removes another run's resources.
 
 ### The lane record and listing (LANE-13, LANE-20, LANE-28, LANE-31, LANE-33)
 
@@ -179,9 +193,13 @@ in their own areas; this spec only states what lifecycle needs from them.
     (default 20, at most 40); follow events from a cursor, with an explicit gap marker when events were lost; send a
     message with a caller ID, either queued for the next turn or as steering of the current turn, and look up its
     receipt by ID (a lost reply is never answered by sending again); interrupt the current turn; switch model.
+    Steering records its receipt and in-doubt fence in one commit before submission. Reusing its ID with
+    different text is refused. Only a definite result clears the fence; refusal also removes the receipt so
+    the ID can be retried. An uncertain result, including a restart before settlement, retains the receipt
+    and fence until released, without resending. Settled steering receipts share the per-session receipt cap.
     Every control names the revision it saw and is refused if the lane's session changed since.
 34. Observe and answer: the lead may read a lane's live state and pending dialog and answer it with one of: cancel,
-    yes/no, a text value, or per-question selected options with optional free text. Answers over 64 KiB are refused.
+    yes/no, a text value, or per-question selected options with optional free text.
     The answer is refused if, after reading it, the lane is closed, closing, or bound to a different session.
 
 ### Session identity (LANE-14, LANE-15)
@@ -221,7 +239,13 @@ in their own areas; this spec only states what lifecycle needs from them.
 46. Hold and continue are refused while a close is in progress.
 47. A held lane that starts a turn (a queued message, a background result) stays held. The daemon tells the lead once
     per active stretch; the next stretch after it went idle is reported again. Nothing ever continues a held lane
-    except an explicit continue or reopen.
+    except an explicit continue or reopen. A headless lane may pause its own goal while it waits for an answer;
+    that is no hold, since every pause the daemon makes is recorded as one (44). Before an owner or lead message
+    (not a daemon notice or reminder) is delivered to a running, rejected or claimed headless lane whose goal is
+    paused, the daemon may resume the goal only if no reopen intent or in-doubt input remains. A budget-blocked
+    goal is never resumed this way. Tern cannot prove who paused a goal and never automatically resumes it for
+    an answer. While a paused or blocked goal keeps messages out, the lead is told once with the reason and,
+    for Tern, how to resume explicitly in the terminal or with `lane.pause` followed by `lane.resume`.
 
 ### Long-term suspension and giving up (LANE-19)
 
@@ -241,8 +265,8 @@ in their own areas; this spec only states what lifecycle needs from them.
 ### Completion claim and close (LANE-21, LANE-22, LANE-23, LANE-24)
 
 53. Only the lane itself (through the extension tool) or the lead may claim completion. A claim needs evidence text
-    (report ID and shareable receipts; no local paths). It is allowed from running and rejected, and refused while a
-    close is in progress.
+    (report ID and shareable receipts; local paths are masked as in a thread post). It is allowed from running and
+    rejected, and refused while a close is in progress.
 54. On a claim the daemon records the claimed state with the evidence, tells the lead once, and tells the lane that it
     will close automatically at a stated UTC time unless the lead objects, and that it must stay idle.
 55. The lead may object with one or more reasons. The lane goes to rejected and is told the reasons and to claim again
@@ -265,9 +289,20 @@ in their own areas; this spec only states what lifecycle needs from them.
     uncommitted changes or commits on no remote count. Untracked files do not. Git state that cannot be read counts
     as unsent work. Git commands run with inherited git override variables removed and the C locale.
 61. Worktree ownership: worktrees created at open, plus worktrees the lane registers through the extension. (The old
-    name-prefix guess is a fallback only for lanes migrated without a list; see questions.) Removal is the
-    non-forced git removal; a failure or a worktree that the artifacts area marks as needed is kept and named in the
-    receipt.
+    name-prefix guess is a fallback only for lanes migrated without a list; see questions.) Removal has one boundary:
+    it needs a durable close intent (or the rollback of a fresh attempt's own unused allocation), the writer proven
+    gone (on a worker, the worker's acknowledgement; a dropped connection is not one), and a fresh preservation check
+    at removal time. Tracked changes, untracked files, ignored files (build caches included), commits on no remote,
+    uncertain input, a worktree the artifacts area marks as needed, and any check that cannot be read all keep the
+    worktree. Ownership keeps worktree paths as given; the published-file preservation check resolves them
+    where the worktree lives, and a resolution failure keeps the worktree. Worker
+    paths are not resolved on the hub. Another open lane on the same machine (the hub or the same worker) whose
+    working directory or registered worktree is at or inside it also keeps it; paths are resolved on that machine
+    before comparison, and the receipt names the lane using it. Open, reopen and worktree registration cannot
+    reserve a path between that check and removal. Registration takes the lane's turn before reserving paths,
+    revalidates the current run, and reports success only after the registration is stored. Removal is the
+    non-forced git removal; a failure keeps the record and the worktree and is named in the receipt. Disposing
+    of kept ignored files or caches is a separate, explicit owner action, never part of a close or of a recovery.
 62. Crash during close: on restart, a lane with a recorded close intent resumes the close from the step it reached,
     using the recorded intent; it never starts over or re-runs checks with a different result.
 
@@ -282,8 +317,14 @@ in their own areas; this spec only states what lifecycle needs from them.
     cleared, report-tracking fields reset, thread, completion condition and history kept); start OMP resuming the exact
     session file; confirm within the start deadline that the live session ID and file equal the saved ones; then
     continue (45); then, if a note was given, send it once. An unconfirmed note is reported and never resent.
-66. If the start or identity check fails, the lane stays registered in held state with the new revision, the reason is
-    reported, and the lead must inspect before continuing. Removed worktrees are not recreated.
+    Persist the reopen's `{episode_ms, note, step}` with that revision before starting. A hub stop cancels its
+    current attempt; restart continues the same episode, run and completed step rather than creating another
+    revision or repeating the note. Preflight refusal leaves the original record unchanged.
+66. If the start or identity check fails, the lane stays registered in held state with the new revision and its
+    session, run, thread, mailbox, goal and worktree ownership, the reason is reported, and the lead must inspect
+    before continuing. A failed resume never removes a record or a worktree. Removed worktrees are not recreated.
+    Reopen answers once it knows: resumed, recovering (a timed-out attempt retries within its recovery episode,
+    which then reports its final result to the owner and the lane's thread), or held.
 
 ### Death, crash and reconciliation (LANE-26, LANE-27)
 
@@ -292,27 +333,32 @@ in their own areas; this spec only states what lifecycle needs from them.
     few transcript lines.
 68. Tern: the extension keeps a connection to the daemon. If it closes, or tern reports the block gone, the lane is
     marked lost the same way. A connection that misses heartbeats for 45 s is treated as closed.
-69. A lost lane is never deleted and its worktrees are kept. Recovery is reopen-style restart of the same session (65),
-    on an explicit instruction (see questions for daemon restarts).
+69. A lost lane is never deleted and its worktrees are kept. Recovery is a reopen-style restart of the same session
+    (65), with the start supervision of the session-host spec: one 60 s deadline per attempt from spawn to binding,
+    a still-starting notice at 15 s, retries only of a timed-out attempt whose exit is verified (on a worker, by the
+    worker), and a 300 s recovery episode per lane that survives hub restarts. Anything else holds the lane with its
+    diagnostics and everything it owns.
 70. At daemon start, before taking any new work, reconcile every open lane: live and identical identity, re-attach;
-    process gone, mark lost (or finish a recorded close or park intent, 52 and 62); a "starting" record with no
-    confirmed kickoff, mark start failed or unconfirmed by the rule in 16. Report a summary line per lane to the lead.
+    process gone, finish a recorded close or park intent (52 and 62), else resume a lane that was running on its
+    exact session once its lease is free (69), keeping active goals and never replaying its kickoff; a "starting"
+    record with no confirmed kickoff, mark start failed or unconfirmed by the rule in 16. A worker that reconnects
+    brings its lanes back the same way. Report a summary line per lane to the lead. Batches written to a lane before
+    the restart follow the session-host delivery rule (107): a batch on a worker whose connection dropped is never
+    written again automatically.
+    Owner-paused or held lanes without a pending explicit reopen intent stay down. A pending reopen continues
+    its recorded episode and step (65), not a new reopen; once that episode's window closed, or a fenced start
+    ended it, the same reopen continues in a fresh episode (session-host 104). Legacy records without startup
+    journals may resume only when no attempt ownership was recorded and a fresh lease check proves the saved
+    session free; recorded unknown ownership holds instead.
 71. On demand the lead can ask for a drift report: lanes whose session is gone, lanes whose live session ID differs
     from the record, tern blocks running OMP that belong to no lane, and lanes with an empty completion condition.
     The report changes nothing.
 
 ### Per-lane shell command rules (LANE-30)
 
-72. Configuration may give deny patterns for shell commands and, per lane-key glob (only "*" is special), allow
-    patterns. A deny pattern matches anywhere in the command; an allow pattern must match the whole command. Invalid
-    patterns fail configuration loading.
-73. The rules are snapshotted at open and bound to the lane's session; resume and subagents inherit the same snapshot.
-    A missing or unreadable snapshot blocks every shell call of that lane.
-74. A blocked call does not run. The lane gets a blocker naming the rule numbers and a digest of the command; the
-    command text is not stored. The lane cannot grant itself an exception.
-75. The owner or lead, from outside the lane, may grant one attempt for one rule of the most recently blocked command,
-    with a reason. Each matching rule needs its own grant. A grant is used up by the next attempt of that exact
-    command. The lane must retry itself; granting runs nothing.
+72.–75. Per-lane deny, allow and grant were removed in 0.2.9. Settings stay accepted and ignored; old record
+    fields stay written for one version. The hub's rule 0 still vetoes spending commands, without taking the
+    lane's lifecycle turn. A concurrent lifecycle operation no longer causes a spurious shell "busy" refusal.
 
 ## Third-party interfaces used
 
@@ -331,9 +377,11 @@ in their own areas; this spec only states what lifecycle needs from them.
 - Every lane record: inputs, identity (35), state, revision history, claim, objection, close or park intent,
   receipt, thread, owned worktrees, ceilings, run ID, earlier session IDs.
 - The assembled brief text per lane.
-- Queued launches with their state, predecessors, expiry and last notice sent.
+- Per lane, its recovery episode (retries, next retry, deadline, state, first cause) and the cleanup evidence of
+  its last start attempt.
+- Worker-offline queued launches with state, expiry and last notice sent; old predecessor entries stay cancellable.
 - Request-ID dedupe entries (digest and outcome).
-- Shell rule snapshots and their grants (used or not) and the most recent block per lane.
+- Retired shell snapshots, grants and last-block fields stay written for 0.2.8 rollback, but are no longer enforced.
 - The last pressure-notice state, so a restart does not repeat a notice.
 - Heavy-slot holders need not survive: a restart frees all slots.
 

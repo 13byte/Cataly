@@ -47,6 +47,24 @@ impl fmt::Display for FsError {
 
 impl std::error::Error for FsError {}
 
+/// Canonical identity of a file, including a fresh transcript not written yet. Only the final
+/// component may be absent: resolve its existing parent without creating a substitute file.
+pub(crate) fn canonical_file(file: &Path) -> io::Result<PathBuf> {
+    match fs::canonicalize(file) {
+        Ok(path) => Ok(path),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let parent = file
+                .parent()
+                .ok_or_else(|| io::Error::other("file has no parent"))?;
+            let name = file
+                .file_name()
+                .ok_or_else(|| io::Error::other("file has no name"))?;
+            fs::canonicalize(parent).map(|parent| parent.join(name))
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// Creates `path` (and missing parents) and checks that the final directory is the owner's, not a
 /// symlink and has mode 0700 or stricter. Every folder created here gets mode 0700 whatever the
 /// umask says.
@@ -281,7 +299,8 @@ pub(crate) mod tests {
     use super::*;
 
     /// A unique, owner-only scratch directory under the system temp folder, removed with everything
-    /// in it when the guard drops (also when a test fails: unwinding runs the drop).
+    /// in it when the guard drops (also when a test fails: unwinding runs the drop). See
+    /// `sys::tree::release`.
     #[derive(Debug)]
     pub(crate) struct Scratch(PathBuf);
 
@@ -300,7 +319,7 @@ pub(crate) mod tests {
 
     impl Drop for Scratch {
         fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
+            crate::sys::tree::release(&self.0);
         }
     }
 
@@ -319,6 +338,36 @@ pub(crate) mod tests {
     /// Marks a test script executable by its owner only.
     pub(crate) fn make_executable(path: &Path) {
         fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    /// An installed version folder is read-only; the scratch directory holding one still goes,
+    /// also when the test holding it fails.
+    #[test]
+    fn scratch_goes_with_read_only_folders_also_on_a_panic() {
+        let install = |dir: &Path| {
+            let version = dir.join("versions/0.2.5");
+            fs::create_dir_all(&version).unwrap();
+            fs::write(version.join("cataly"), b"x").unwrap();
+            fs::set_permissions(&version, fs::Permissions::from_mode(0o555)).unwrap();
+        };
+        let dir = scratch("guard");
+        let path = dir.to_path_buf();
+        install(&dir);
+        drop(dir);
+        assert!(!path.exists(), "{} left behind", path.display());
+
+        let dir = scratch("guard-panic");
+        let path = dir.to_path_buf();
+        let failed = std::panic::catch_unwind(move || {
+            install(&dir);
+            panic!("a failing test");
+        });
+        assert!(failed.is_err());
+        let kept = std::env::var_os("CATALY_TEST_KEEP").is_some_and(|v| v == "1");
+        assert_eq!(path.exists(), kept, "{}", path.display());
+        if kept {
+            crate::sys::tree::release(&path);
+        }
     }
 
     #[test]

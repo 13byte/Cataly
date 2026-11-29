@@ -112,10 +112,69 @@ Totals: KEEP 12, SIMPLIFY 8, MERGE 4, DROP 4.
     job, not the model's.
 21. The answer is the final assistant message of the turn the request started: the turn ended
     normally (stop reason "stop"), the message contains no tool call, and it has non-empty visible
-    text. Text the provider marks as commentary is excluded. A turn that continues automatically
-    extends the wait; the answer is the last message of the final turn.
+    text. Text the provider marks as commentary is excluded. A turn that ends without such a message
+    and continues automatically extends the wait; the answer is the first such message after the
+    request. A turn OMP starts by itself after the answer, without a user input (a background job's
+    `async-result` or another message OMP injects), never replaces or removes it. Until the next
+    user input or request enters the transcript, the final message of each such later turn is
+    posted after the answer, in order, as its own message in the answer's destination (rule 25):
+    never as the reply, and it settles nothing (rule 33). Each is stored as further parts of the
+    same outbox entry under the same rules (24, 26-28) before it is posted, and a restart finds the
+    later turns not stored yet in the transcript again.
+    21a. With `[lead] answers = "tool"` no turn text is posted, neither an answer nor a later turn:
+    the lead answers an owner message only with its tool's `answer` operation, naming the message
+    as `<relay>:<room>/<message>` (or the request's tag) with the text and optionally another
+    room. The first answer is stored in the outbox and posted like an automatic answer (rules
+    24-28, the thread rule of 25), at once, and settles the obligation (33); the call reports
+    whether it was posted. The same text again (a retry) posts nothing and says so; a retry naming
+    a room other than the one the answer went to (the request's room included; the destination
+    stored with its last part that has one, which a part moved from a closed thread changes) is
+    refused, so the first call's room is never silently kept for another. A reply that the answer
+    is still being posted by itself needs no retry; one that it may already be posted (uncertain)
+    asks to check the room first. While the answer is still being posted, another text is refused,
+    so nothing goes ahead of its remaining parts. Later calls for the same message are follow-ups:
+    each is stored as its own outbox entry (the message and a digest of its text, nonces from
+    those) for the room the answer went to (another room given now, else the destination stored
+    with its last confirmed part; with none confirmed, the last destination stored with its parts,
+    else where an answer would go now), kept for the earlier-conversation lookup like an answer
+    (intake spec req. 55), posted at once, and settles nothing; the same text again posts
+    only what is missing, also after a restart, and a room that refuses the bot as such sends the
+    follow-up to the request's room as its reply. Where the messenger enforces no nonce
+    (Telegram, Slack) an answer or follow-up whose send ended uncertain is never posted again, by
+    a round or by the same call: the call says to check the room. The bridge waits up to 150 s
+    for the call; the hub takes an answer back unposted when its messenger has not taken it within
+    120 s. A request the lead never answers is let go by rule 22's window (both its hand-off and
+    the lead's last work more than 30 minutes old); a later
+    `answer` to it is still its answer: with nothing of an answer stored it is posted as the first
+    answer and settles the request as posted, and after an answer of uncertain outcome a follow-up
+    that is posted in full settles it as posted too, its owed reply with it. A follow-up only
+    partly posted is completed by the same text again with no room (a room named again must be
+    the one it went to, which a part moved from a closed thread changes). A message whose
+    hand-off is in doubt (intake spec req. 50) may still be answered this way, and the lead's
+    in-doubt notice says so. Reminders and the stop notice (35) name the operation, and a final
+    message never counts as an answer for the stop gate. Once a request has an answer stored this
+    way it no longer waits for one, so an approval card later in the same run goes to the newest
+    request still waiting, an earlier one, or with none is refused (as one in a run no request
+    started), and typing stops for it. On Slack,
+    which never moves a refused post to the request's room, `answer` takes no other room. Onboarding
+    holds no answer back. The request text the lead receives says, on a line of its own, that its final
+    message is not posted and names the request for the call; the lead's guidance says only such a
+    request is answered this way. The operation is also available with the default `"final"`; an
+    answer posted with it replaces the automatic one. It works for Discord, Telegram and Slack
+    alike. The setting is read when a request is handed to the lead, so a reload applies from the
+    next owner message: the turn text of a request handed with `"tool"` (that line, never a quote
+    of it) is never taken, neither as its answer nor as later turns, also once the setting is
+    `"final"` again, and a request handed with `"final"` keeps its automatic answer after a reload
+    to `"tool"`.
 22. If, before that turn ends, another user input or request enters the same transcript, the pending
     reply is abandoned (the answer would belong to mixed work) and the obligation stays open.
+    While a turn of the session runs or waits on a dialog, a pending reply waits however long that
+    takes, also when the request is still queued behind it. Once no turn runs, a pending reply with
+    no answer is abandoned the same way only when both its hand-off and the session file's last
+    write (the end of the last turn) are more than 30 minutes old; this holds across intake and
+    daemon restarts, since nothing else is kept. A fault, or a status that is merely not idle with
+    no turn running (a goal blocked by its budget), keeps no reply waiting. A resume that writes to
+    the session file grants an old request another 30-minute window.
 23. The daemon reads the answer from OMP's public surfaces (rpc-ui events or the session file) and
     confirms it is persisted in the transcript before posting. It never posts text it only saw in a
     transient event.
@@ -125,7 +184,9 @@ Totals: KEEP 12, SIMPLIFY 8, MERGE 4, DROP 4.
     confirmation clears uncertainty, while a definite rejection clears it only if no earlier attempt
     was already uncertain. A crash-and-retry uses the saved destination and nonce.
 25. Parts are posted in order; the first is a reply to the source message (rule 15). Each confirmed
-    part is acknowledged in the outbox with its remote ID before the next is posted.
+    part is acknowledged in the outbox with its remote ID before the next is posted. The parts of a
+    later turn (rule 21) follow the answer's parts and go where the answer's last part went, as plain
+    posts that are never a reply, even after a move to the channel.
     When the source message is in a text or announcement channel, thread following is on (intake
     spec req. 6) and a thread was started from it outside a lane, the whole answer goes into that
     thread instead. The message's `thread` must name one under the same channel that is not locked.
@@ -150,6 +211,9 @@ Totals: KEEP 12, SIMPLIFY 8, MERGE 4, DROP 4.
     count toward the three). Lane ownership is checked again before posting. After a restart,
     the last attempted part's saved destination is used, or the last confirmed part's destination
     if the next part has not been attempted. A new lookup never overrides a persisted destination.
+    The first part of an answer stored for a room the lead's `answer` names (21a), and of every
+    follow-up, carries that room as its destination from the start; the later parts have none
+    until they are tried, so they follow the first part wherever it went.
     While the lead works, typing shows where the answer would go.
 26. If Discord reports the source message unknown (error 10008, on the post or on a follow-up check
     after a 400/404), remaining parts without uncertain earlier attempts are discarded and logged;
@@ -165,7 +229,17 @@ Totals: KEEP 12, SIMPLIFY 8, MERGE 4, DROP 4.
 
 30. When the daemon admits an owner message as a request, it adds the eyes reaction (U+1F440) to that
     exact message and records the mark. Failure to react is logged and never causes the message to
-    be admitted again.
+    be admitted again. The eyes show while the request is worked on. Once its answer is posted
+    (every part of it confirmed, wherever it went, a thread included; the parts of a later turn,
+    rule 21, are not the answer and never hold the check mark up), the check mark (U+2705)
+    replaces them on that same message: the daemon adds the check mark, then removes its eyes
+    reaction, so the message never shows neither; a 404 on the removal counts as removed. This
+    comes after the answer and never holds it or the next answer up. An answer in doubt, abandoned
+    or dropped, a refused or failed post and a hold notice keep the eyes and add no check mark; an
+    answer posted later replaces them then. The replacement is recorded once done or tried, so it
+    happens once: a failed step is logged once per run and never retried (a failed check mark
+    leaves the eyes), and after a restart a replacement not recorded for an answer posted within
+    the last 30 minutes is made then, both steps (adding the check mark again changes nothing).
 31. Sessions may add or remove the bot's own reaction with any emoji on a message in an allowed
     channel; emoji are URL-encoded in the reaction route. Adding a reaction to an owner request
     counts as its read mark.
@@ -270,8 +344,10 @@ Totals: KEEP 12, SIMPLIFY 8, MERGE 4, DROP 4.
     nothing selected defaults to its first enabled option).
 63. The question lists the form's visible text and, per field: label, type, required or optional,
     limits, enabled choices with exact values, default, and whether a free "other" value is allowed.
-    All shown text is neutralised so it cannot mention anyone, open code spans or inject Markdown.
-    Refuse if this summary exceeds 1500 characters.
+    Credential-shaped strings in question text and choice labels are masked before formatting or
+    shortening (OPC-86), including recorded `question.ask` questions and closing edits. Answer values
+    stay unchanged. All shown text is neutralised so it cannot mention anyone, open code spans or
+    inject Markdown. Refuse if this summary exceeds 1500 characters.
 64. A form is "single choice" when exactly one editable field exists and it is a radio group or
     single select; such forms get buttons. It "accepts plain text" when its single editable field is
     text or textarea, or a single choice that allows an "other" value.
@@ -305,8 +381,10 @@ Totals: KEEP 12, SIMPLIFY 8, MERGE 4, DROP 4.
     keep defaults; values must be enabled choices (or one "other" value where allowed), numbers
     within min/max, text within length limits, required fields non-empty. A plain value may match an
     option's value or, uniquely, its visible label.
-73. An invalid answer gets one reply to that answer explaining the problem and asking to try again;
-    only one such correction is in flight at a time. The question stays open.
+73. An invalid answer in a reply gets one reply to that answer explaining the problem and asking to
+    try again; only one such correction is in flight at a time. The question stays open. An ordinary
+    owner message (rule 70) that is not a valid answer is not one: it goes to normal intake,
+    uncorrected.
 74. Recommended default: if exactly one option is pre-selected, the question says it will be used
     after 3 minutes without an answer. After 3 minutes with no accepted answer and no press being
     acknowledged, the daemon re-checks that the route is still valid, then returns the recommended
@@ -315,7 +393,9 @@ Totals: KEEP 12, SIMPLIFY 8, MERGE 4, DROP 4.
 75. On finish the question is edited (3 s budget, best effort) to remove buttons and append a status:
     answered, recommended choice used after the timeout, or closed. A failed edit is only logged.
 76. Open questions live in daemon memory and do not survive a restart; on start the daemon edits any
-    question it had left open to "closed" (see state section).
+    question it had left open to "closed" (see state section). Removing a card or ending intake also
+    cancels its recommended-answer timer. After an intake restart, a newly posted question uses the
+    current configured waiting time, never the old card's timer.
 
 ### Owner questions: routing (DISC-OUT-18)
 
@@ -335,8 +415,10 @@ Totals: KEEP 12, SIMPLIFY 8, MERGE 4, DROP 4.
 82. A press counts only if all rule-69 checks pass and the stamp matches. An accepted press is
     acknowledged by updating the message to remove the buttons; any other press gets an ephemeral
     refusal. Interaction callbacks use the interaction token and have a 2.5 s budget.
-83. If the card cannot be posted, the request is denied (fail closed) and the run is cancelled. When
-    the run ends for any reason, buttons on an unanswered card are removed and it counts as denied.
+83. If the card cannot be posted, the request is denied (fail closed) and the run is cancelled.
+    If approval buttons cannot reach the daemon (the application has an interactions endpoint URL),
+    deny before posting: approvals have no text-answer fallback. When the run ends for any reason,
+    buttons on an unanswered card are removed and it counts as denied.
 
 ### Presence and avatar (DISC-OUT-21, 22)
 
@@ -371,9 +453,9 @@ Totals: KEEP 12, SIMPLIFY 8, MERGE 4, DROP 4.
 
 ## State that must survive a restart
 
-- Reply outbox per request: source channel and message, target session, ordered parts with text and
-  index, per-part remote ID once confirmed, completion time. Completed entries are the reply
-  receipts (keep at least 7 days).
+- Reply outbox per request: source channel and message, target session, ordered parts with text,
+  index and the turn each belongs to (the answer or a later turn), per-part remote ID once
+  confirmed, completion time. Completed entries are the reply receipts (keep at least 7 days).
 - Read marks: channel, message, time (at least as long as obligations are reported).
 - Obligations: channel, message, admission time, first 500 units of text, continuation count; the
   200 newest.

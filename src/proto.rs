@@ -197,6 +197,14 @@ pub(crate) fn decode(line: &str) -> Result<Incoming, Box<Response>> {
     serde_json::from_value(value).map_err(|e| refuse(id, code::BAD_REQUEST, e.to_string()))
 }
 
+/// `hub.stop` reply: the stop is accepted. An older hub answers `null`, which says no bound.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Stopping {
+    /// A voice call runs: the hub ends only once it has wound down, within this many seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) voice_wind_down_s: Option<u64>,
+}
+
 /// `status` reply.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Status {
@@ -243,6 +251,16 @@ pub(crate) struct Status {
     /// Every configured worker (docs/design/workers.md); a hub before 0.2.5 sends none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) workers: Vec<crate::worker::link::View>,
+    /// Live bridge-reported owner integrations, one entry per reporting session.
+    #[serde(default)]
+    pub(crate) tools: Vec<ToolCapabilities>,
+}
+
+/// Non-stock tools currently active in one hosted session, as reported by OMP's public API.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct ToolCapabilities {
+    pub(crate) session: String,
+    pub(crate) nonstock: Vec<String>,
 }
 
 /// The `quota_gate` value older clients parse: open, nothing holding it.
@@ -270,6 +288,26 @@ pub(crate) struct Resumed {
     /// `lead_reason`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) lead_asleep_ms: Option<i64>,
+    /// The lead's start is still recovering (past its 15 s notice, or a retry is planned): not a
+    /// final answer. `lead_start` then says not running, with a reason an older CLI shows.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) lead_recovering: bool,
+    /// The lead is held until the owner runs `cataly lead start`; `lead_reason` says why.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) lead_held: bool,
+    /// Lanes whose resume is still recovering, by name (filled in by the hub's update message).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) lanes_recovering: Vec<String>,
+    /// Lanes whose resume ended held, work kept, by name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) lanes_held: Vec<String>,
+}
+
+impl Resumed {
+    /// Nothing is still recovering: what this says is final.
+    pub(crate) fn settled(&self) -> bool {
+        !self.lead_recovering && self.lanes_recovering.is_empty()
+    }
 }
 
 /// How the lead came back when the hub started.
@@ -462,7 +500,9 @@ impl From<Summary> for LatencySummary {
 }
 
 /// `events.since` and `events.follow` parameters. With neither `after` nor `since_ms`, `since`
-/// returns the newest `limit` events and `follow` starts from now.
+/// selects the newest `limit` events and `follow` starts from now. Byte-limited `since` pages keep
+/// the newest events in latest mode, or an oldest-first prefix with either cursor. `Events::more`
+/// provides an `after` cursor for reading omitted events.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct EventsParams {
     #[serde(default)]
@@ -477,6 +517,10 @@ pub(crate) struct EventsParams {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Events {
     pub(crate) events: Vec<EventRecord>,
+    /// When byte-limited, an `after` cursor for the omitted events. For a latest page this starts
+    /// before the selected range; replaying it oldest-first can overlap the latest events shown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) more: Option<i64>,
 }
 
 /// Parameters naming one job; `request_id` deduplicates a repeated mutating call.

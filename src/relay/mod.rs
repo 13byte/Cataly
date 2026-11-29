@@ -3,9 +3,9 @@
 //! after that is shared ([`pipeline`], [`intake`]): the durable arrival queue, hand-off to the lead
 //! through its inbox, the read mark, the owed reply, the answer posted as a reply in parts, the
 //! optional channel facts and earlier-conversation lines ([`context`]), and fencing a room when a
-//! hand-off is in doubt (DESIGN 9.3). Discord, Telegram and Slack implement the same [`Relay`] trait.
+//! hand-off failed; one in doubt is given up, the lead told, and the room goes on (DESIGN 9.3).
+//! Discord, Telegram and Slack implement the same [`Relay`] trait.
 
-pub(crate) mod boards;
 pub(crate) mod context;
 pub(crate) mod discord;
 pub(crate) mod http;
@@ -76,6 +76,13 @@ pub(crate) trait Relay: Send + Sync + 'static {
     /// replays nothing). The round may then hand it off while its arrival commits (decision 15).
     /// Telegram and Slack redeliver what was not acknowledged as live messages: they commit first.
     const LIVE_ONCE: bool;
+    /// A first part refused in the answer room ([`Relay::answer_room`]) is posted as the linked
+    /// reply in the request's room instead (Discord). Slack's answer room is the thread that reply
+    /// would open anyway, and a refusal there is mostly a rate limit: it keeps the room and retries.
+    const REFUSED_FALLBACK: bool = true;
+    /// The room's position proves that older arrivals are already handled. Slack can redeliver
+    /// an unadmitted older message after a newer one; it needs a queue or hand-off record instead.
+    const POSITION_DEDUPE: bool = true;
 
     /// The answer text as the parts this platform takes (outgoing checks applied, tables rendered,
     /// split at its limit), or why it cannot be posted.
@@ -116,6 +123,10 @@ pub(crate) trait Relay: Send + Sync + 'static {
 
     /// Adds the seen mark to an admitted message (MSG-04).
     fn seen(&self, room: &str, message: &str) -> impl Future<Output = Result<(), String>> + Send;
+
+    /// Replaces the seen mark with the done mark once the request's answer was posted (MSG-04):
+    /// the done mark first, then the seen mark removed, so the request never shows neither.
+    fn done(&self, room: &str, message: &str) -> impl Future<Output = Result<(), String>> + Send;
 
     /// Shows that an answer is being written; relays without such a signal say so.
     fn typing(&self, room: &str) -> impl Future<Output = Result<(), String>> + Send;

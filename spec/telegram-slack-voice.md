@@ -124,7 +124,12 @@ Totals: KEEP 36, SIMPLIFY 12, MERGE 3, DROP 11 (62 capabilities).
    position write: stop that platform's intake, show it unhealthy, re-check every 60 s; never poll
    past an unsaved position.
 6. MSG-04 Each admitted new message (not edits) gets one "eyes" reaction, sent in parallel with
-   hand-off. A failure is logged once per platform per run; the message is still delivered.
+   hand-off, which shows while the request is worked on. Once its answer is posted a done reaction
+   replaces it, as on Discord (DISC-OUT req. 30): Slack adds `white_check_mark`, then removes the
+   eyes (`no_reaction` counts as removed); Telegram sets 👌 (U+1F44C) in their place, because a bot
+   sets one reaction per message and ✅ is not among the emoji the Bot API lets a bot set
+   (`ReactionTypeEmoji`). A failure is logged once per platform per run; the message is still
+   delivered and the done reaction is not tried again.
 7. MSG-05 A send names platform, account, conversation, optional sub-conversation, text, and
    optionally a reply target, an edit target or a file. Only the daemon performs sends.
 8. MSG-05 Each send ends as exactly one of: confirmed (all created message IDs), rejected (nothing
@@ -151,7 +156,9 @@ Totals: KEEP 36, SIMPLIFY 12, MERGE 3, DROP 11 (62 capabilities).
 17. TELE-01 The position store must be writable before intake starts. Positions are bound to the
     bot ID: another bot's position is refused. Token rotation for the same bot keeps it.
 18. TELE-02 Each poll asks for at most 100 updates, a 25 s wait, and only new and edited messages.
-    The next poll starts immediately after each response; the long poll is the wait.
+    The next poll starts immediately after a successfully consumed response; the long poll is the
+    wait. A full arrival queue or failed arrival write stops the batch before the unsaved update,
+    leaves its offset unacknowledged and shows unhealthy; retry from that offset after 60 s.
 19. TELE-02 A response that is not an array, has over 100 items, or has an update ID that is not a
     non-negative safe integer is a protocol error: nothing is handed off; retry with backoff.
 20. TELE-02 409 (another consumer polling this bot): unhealthy, log once, retry every 30 s. 401:
@@ -205,11 +212,20 @@ Totals: KEEP 36, SIMPLIFY 12, MERGE 3, DROP 11 (62 capabilities).
 37. SLACK-04 Every destination names workspace, account and channel (C, G or D prefix). A send for
     another workspace or account is refused before any request, including upload allocation.
 38. SLACK-05 Live intake: Socket Mode events for DMs, group DMs, mentions and messages in
-    conversations the account is in. Each envelope is acknowledged within 3 s, after the event is
-    admitted or dropped. Reconnect backoff 1 s doubling to 60 s.
+    conversations the account is in. Acknowledge within 3 s only after the event is durably admitted
+    (including a duplicate) or deliberately dropped. A full queue, failed admission write or admission
+    timeout leaves the envelope unacknowledged so Slack can redeliver it within its retry window.
+    A newer room position alone does not prove a redelivery was handled: dedupe by the message's
+    durable queue or hand-off record, in any state. A doubtful or failed hand-off given up by a room
+    release still counts as handled on redelivery. Reconnect backoff 1 s doubling to 60 s.
 39. SLACK-05 After start and every reconnect: for each remembered thread read replies newer than
     its seen position (at most 200, oldest first); for each DM with a position read newer history.
-    Dedupe key is channel plus message timestamp, shared with live events.
+    Dedupe key is channel plus message timestamp, shared with live events. Catch-up HTTP reads do
+    not stop socket reads or acknowledgements: live events enter the durable queue immediately,
+    while hand-off waits only for that room's catch-up read. A restart repeats catch-up before
+    draining an existing queue. A transient read failure reconnects without releasing unread rooms.
+    A permanent read failure holds only its room, preserving its position while catch-up continues
+    for the other rooms.
 40. SLACK-06 Every post records its thread (channel, root timestamp) with seen position = the post's
     timestamp, keyed by workspace and account. An already recorded thread keeps its older position.
 41. SLACK-06 Replies in remembered threads are admitted without a mention. Seen positions only move
@@ -222,7 +238,8 @@ Totals: KEEP 36, SIMPLIFY 12, MERGE 3, DROP 11 (62 capabilities).
 45. SLACK-09 A post first checks thread memory is readable. The response must carry a channel and a
     digits.digits timestamp (and, for a qualified destination, the same channel), else uncertain.
     If the post is confirmed but recording the thread fails, the outcome is confirmed plus a
-    local-tracking error; do not repost.
+    local-tracking error; do not repost. An answer to a request outside a thread goes, every part
+    and every later turn, into the thread under the request.
 46. SLACK-09 An edit target must be digits.digits, else refused before any request. A 2xx with no
     boolean success field, or with an internal, fatal, timeout or unavailable error, is uncertain.
 47. SLACK-10 Upload: request a ticket (name, byte length); its file ID must be "F" then upper-case
@@ -230,8 +247,9 @@ Totals: KEEP 36, SIMPLIFY 12, MERGE 3, DROP 11 (62 capabilities).
     and under Slack's upload path, else refuse before sending bytes. Send bytes without following
     redirects; require 200. Complete into the channel (optional thread, title defaults to the
     name); the completion must list the same file ID, else uncertain.
-48. SLACK-12 Admitted new messages get the "eyes" reaction when the app has the reactions scope;
-    without it receipts are skipped and status says so once.
+48. SLACK-12 Admitted new messages get the "eyes" reaction, replaced by `white_check_mark` (added
+    first, then the eyes removed) once their answer is posted, when the app has the reactions
+    scope; without it receipts are skipped and status says so once.
 
 ### Voice (VOICE)
 
@@ -244,7 +262,9 @@ Totals: KEEP 36, SIMPLIFY 12, MERGE 3, DROP 11 (62 capabilities).
     close 120 s (>0); wake level -45 dBFS (strictly between -120 and 0); per-minute speech prices
     for the summary estimate only. Invalid settings refuse voice and name the field.
 51. VOICE-03 The one Discord Gateway connection also requests guild and voice-state events; voice
-    reads only the configured guild's snapshot and voice-state updates.
+    reads only the configured guild's snapshot, channel creations/updates/deletions and voice-state
+    updates. Channel types stay current so changing the configured voice channel needs no Gateway
+    reconnect.
 52. VOICE-04 At start the channel must be a guild voice channel and the owner ID must differ from
     the bot's. Join neither muted nor deafened.
 53. VOICE-04 Any non-ready link state starts one 30 s readiness deadline for all recovery; missing

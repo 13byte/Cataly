@@ -254,15 +254,17 @@ impl<T: crate::host::Runtime> super::intake::Intake<T> {
             return inbound;
         };
         let text = inbound.text.trim();
-        let outcome = match text.parse::<usize>() {
-            Ok(n) if (1..=q.options.len()).contains(&n) => {
+        // A question without options takes any reply, a bare number too, as a free answer.
+        let number = text.parse::<usize>().ok().filter(|_| !q.options.is_empty());
+        let outcome = match number {
+            Some(n) if (1..=q.options.len()).contains(&n) => {
                 let picked = ledger::picked(&q, n);
                 Some((
-                    format!("Answered by the owner: {}", ledger::shown(&q, n)),
+                    format!("Answered by Master: {}", ledger::shown(&q, n)),
                     picked,
                 ))
             }
-            Ok(n) => {
+            Some(n) => {
                 inbound.data.push(format!(
                     "this reply names option {n} of question {}, which has {} options; nothing was recorded",
                     q.id,
@@ -270,8 +272,8 @@ impl<T: crate::host::Runtime> super::intake::Intake<T> {
                 ));
                 None
             }
-            Err(_) => Some((
-                "Answered by the owner's reply.".to_string(),
+            None => Some((
+                "Answered by Master's reply.".to_string(),
                 format!(
                     "free answer: {}",
                     text.chars().take(1000).collect::<String>()

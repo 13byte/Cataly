@@ -21,7 +21,7 @@ use crate::sys::now_ms;
 /// Event kinds the lead hears (WS req. 3, A24, OJ req. 7, 52). A held room is told to the lead once
 /// (DESIGN 9.3, COORD-13), besides the reply the relay posts in the room; intake stops are the
 /// owner's to fix and stay with him.
-const TO_LEAD: [EventKind; 27] = [
+const TO_LEAD: [EventKind; 25] = [
     EventKind::ModelFallback,
     EventKind::ModelRestored,
     EventKind::ModelUnexpected,
@@ -45,8 +45,6 @@ const TO_LEAD: [EventKind; 27] = [
     EventKind::LaneQueued,
     EventKind::WorkerOffline,
     EventKind::WorkerOnline,
-    EventKind::PlannerRun,
-    EventKind::ItemQuestion,
     EventKind::QuestionAnswered,
     EventKind::NotesRefresh,
 ];
@@ -73,8 +71,7 @@ fn wakes_lead(e: &EventRecord) -> bool {
 /// subject, so an undelivered earlier one is retired instead of piling up while no lead runs; every
 /// other event is once-only by its ID.
 fn identity_of(e: &EventRecord) -> String {
-    const LATEST: [EventKind; 4] = [
-        EventKind::PlannerRun,
+    const LATEST: [EventKind; 3] = [
         EventKind::LaneRecap,
         EventKind::NotesRefresh,
         EventKind::Digest,
@@ -199,7 +196,7 @@ pub(crate) async fn remind(hub: Arc<Hub>, mut stop: watch::Receiver<bool>) -> Re
         }
         let now = now_ms();
         let since = now - OWED_WINDOW_MS;
-        let Ok(open) = hub.store.read(move |r| r.owed_open("discord", since)).await else {
+        let Ok(open) = hub.store.read(move |r| r.owed_open(since)).await else {
             continue;
         };
         for o in open.into_iter().filter(|o| o.reminders < REMINDERS_MAX) {
@@ -210,7 +207,7 @@ pub(crate) async fn remind(hub: Arc<Hub>, mut stop: watch::Receiver<bool>) -> Re
             let took = hub
                 .store
                 .lead(LeadWrite::Remind {
-                    relay: "discord".into(),
+                    relay: o.relay.clone(),
                     room: o.room.clone(),
                     message: o.message.clone(),
                 })
@@ -218,15 +215,24 @@ pub(crate) async fn remind(hub: Arc<Hub>, mut stop: watch::Receiver<bool>) -> Re
             if !matches!(took, Ok(LeadDone::Count(1))) {
                 continue;
             }
-            let line = super::bridge::owed_line(&o.room, &o.message, o.admitted_ms, &o.text);
+            let line = super::bridge::owed_line(&o);
+            let how = if hub.lead.tool_answers() {
+                "Answer it with cataly_lead op answer (message: its tag above), or say in one line what happens next the same way."
+            } else {
+                "Answer it, or say in one line what happens next."
+            };
             let message = Message {
                 sender: HUB_SENDER.into(),
-                text: format!(
-                    "[reminder] This owner message has no answer yet:\n{line}\nAnswer it, or say in one line what happens next."
-                ),
+                text: format!("[reminder] This owner message has no answer yet:\n{line}\n{how}"),
                 urgent: true,
                 owner: false,
-                identity: Some(format!("owed:{}:{}:{}", o.room, o.message, o.reminders + 1)),
+                identity: Some(format!(
+                    "owed:{}:{}:{}:{}",
+                    o.relay,
+                    o.room,
+                    o.message,
+                    o.reminders + 1
+                )),
                 request_id: None,
             };
             if let Err(e) = hub.lead.deliver(message).await {

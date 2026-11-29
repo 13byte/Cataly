@@ -196,7 +196,9 @@ pub async fn run_with_audio<H: VoiceHost>(
                     core.effects().await;
                 }
             }
-            _ = tick.tick() => {
+            // Playback is cleared when the session ends; only its summary may still need
+            // completion checks. Waiting for presence or speech has no periodic work.
+            _ = tick.tick(), if core.session.is_some() || core.finishing.is_some() => {
                 let now = Instant::now();
                 if let Some(frame) = core.playback.next_frame(now) {
                     let _ = audio.play.try_send(frame);

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use tokio::sync::{Notify, broadcast};
 
-use crate::store::{EventRecord, NewEvent, Store, StoreError};
+use crate::store::{Apply, EventRecord, NewEvent, Store, StoreError};
 
 /// Live followers each get this many events of slack before they fall back to reading the store.
 const LIVE_SLACK: usize = 256;
@@ -36,11 +36,24 @@ impl Stream {
             return Ok(Vec::new());
         }
         let records = self.store.append_events(events).await?;
-        for record in &records {
+        self.publish(&records);
+        Ok(records)
+    }
+
+    /// Commits events and job state together, then publishes only the committed records.
+    pub(crate) async fn apply(&self, state: Apply) -> Result<Vec<EventRecord>, StoreError> {
+        let records = self.store.commit(state).await?;
+        self.publish(&records);
+        Ok(records)
+    }
+
+    fn publish(&self, records: &[EventRecord]) {
+        for record in records {
             let _ = self.live.send(Arc::new(record.clone()));
         }
-        self.route_wake.notify_one();
-        Ok(records)
+        if !records.is_empty() {
+            self.route_wake.notify_one();
+        }
     }
 
     /// Subscribes to events appended from now on.
