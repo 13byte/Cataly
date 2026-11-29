@@ -26,6 +26,11 @@ ignore = [
     # in P-256 arithmetic of DAVE's per-call MLS keys. Measuring them needs code timing the voice
     # process on the owner's own machine, which already reads Cataly's state; voice builds only.
     { id = "RUSTSEC-2026-0387", reason = "local timing side channel on per-call DAVE keys only; no p256 0.13 release uses a fixed crypto-bigint" },
+    # curve25519-dalek 4.1.3 (fixed only in 5.1.0; ed25519-dalek 2 and x25519-dalek 2 under
+    # openmls/davey require ^4): the faulty AVX-512 backend in 4.x is selected only on a nightly
+    # compiler. Cataly builds with stable 1.100 (rust-toolchain.toml), so 4.1.3 runs the serial or
+    # AVX2 backend. str0m's x25519-dalek 3 uses the fixed 5.1.0.
+    { id = "RUSTSEC-2026-0620", reason = "the 4.x AVX-512 backend needs nightly; Cataly builds on stable, and its 5.x copy is the fixed 5.1.0" },
 ]
 
 [licenses]

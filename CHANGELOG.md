@@ -379,6 +379,8 @@ them.
 
 #### Voice
 
+- Voice builds use curve25519-dalek 5.1.0 for str0m's DTLS keys (RUSTSEC-2026-0620). The 4.1.3
+  copy under DAVE's MLS stays, because its faulty AVX-512 code exists only on nightly compilers.
 - Switching voice to a Discord channel created while the hub runs no longer fails with "not a guild
   voice channel"; the channel cache follows creations, updates and deletions.
 - Voice setup no longer rejects a channel whose overwrites grant Connect or Speak when the bot's
