@@ -72,6 +72,8 @@ pub(crate) struct PartRow {
     pub(crate) uncertain: bool,
     /// 0 for the answer; n for the n-th later turn OMP started by itself (DISC-OUT req. 21).
     pub(crate) turn: i64,
+    /// The files this part carries (a JSON list of paths; EVR req. 68).
+    pub(crate) files: Option<String>,
 }
 
 /// One owed reply.
@@ -192,13 +194,14 @@ pub(crate) enum RelayWrite {
     },
     /// Stores the parts of an answer before the first post; nothing when parts already exist.
     /// `to` names the room the parts go to, stored as the first part's destination until a post
-    /// pins one.
+    /// pins one; `files` go with the last part.
     Outbox {
         relay: String,
         room: String,
         source: String,
         parts: Vec<(String, String)>,
         to: Option<String>,
+        files: Option<String>,
     },
     /// Stores the parts of the `turn`-th later turn at indexes from `start`, right after the parts
     /// of the turns before it; nothing when that turn is stored already or the earlier ones are
@@ -759,6 +762,7 @@ fn write_replies(
             source,
             parts,
             to,
+            files,
         } => {
             let existing: i64 = tx.query_row(
                 "SELECT COUNT(*) FROM outbox_parts WHERE relay = ?1 AND room = ?2 AND source = ?3",
@@ -769,7 +773,8 @@ fn write_replies(
                 for (idx, (nonce, text)) in parts.iter().enumerate() {
                     tx.execute(
                         "INSERT INTO outbox_parts (relay, room, source, idx, text, nonce, destination, \
-                         state, created_ms, updated_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?8, 'pending', ?7, ?7)",
+                         state, created_ms, updated_ms, files) \
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?8, 'pending', ?7, ?7, ?9)",
                         params![
                             relay,
                             room,
@@ -780,7 +785,8 @@ fn write_replies(
                             now,
                             // Only the first part: the rest follow it, so an untried later part
                             // never names a room over one where an earlier part was pinned.
-                            to.as_ref().filter(|_| idx == 0)
+                            to.as_ref().filter(|_| idx == 0),
+                            files.as_ref().filter(|_| idx + 1 == parts.len())
                         ],
                     )?;
                 }
@@ -1132,7 +1138,7 @@ impl Reads {
         source: &str,
     ) -> rusqlite::Result<Vec<PartRow>> {
         let mut stmt = self.0.prepare(
-            "SELECT idx, text, nonce, destination, state, uncertain, turn FROM outbox_parts \
+            "SELECT idx, text, nonce, destination, state, uncertain, turn, files FROM outbox_parts \
              WHERE relay = ?1 AND room = ?2 AND source = ?3 ORDER BY idx",
         )?;
         stmt.query_map(params![relay, room, source], |r| {
@@ -1144,6 +1150,7 @@ impl Reads {
                 state: r.get(4)?,
                 uncertain: r.get(5)?,
                 turn: r.get(6)?,
+                files: r.get(7)?,
             })
         })?
         .collect()
@@ -1395,6 +1402,7 @@ mod tests {
             source: "12".into(),
             parts: vec![("n0".into(), "a".into()), ("n1".into(), "b".into())],
             to: None,
+            files: None,
         })
         .await
         .unwrap();
@@ -1476,6 +1484,7 @@ mod tests {
             source: "12".into(),
             parts: vec![("n0".into(), "a".into())],
             to: None,
+            files: None,
         })
         .await
         .unwrap();

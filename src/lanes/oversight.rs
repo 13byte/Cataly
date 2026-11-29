@@ -118,14 +118,14 @@ impl<R: Runtime> Lanes<R> {
             items.push(evidence::place_file_item(&rec.place(), Path::new(&rec.cwd), f).await?);
         }
         items.extend(evidence::tool_items(&r.calls, r.facts.as_ref())?);
-        let uploads = self.report_attachments(rec, &r.attach).await?;
+        let uploads = attach::of_report(rec, &r.attach)?;
         let total = items.len();
         let stored = if uploads.is_empty() {
             json!({ "files": r.files, "calls": r.calls })
         } else {
             json!({ "files": r.files, "calls": r.calls, "attach": uploads })
-        };
-        let stored = serde_json::to_string(&stored).unwrap_or_default();
+        }
+        .to_string();
         let write = LaneWrite::Report {
             key: rec.key.clone(),
             run_id: rec.run_id.clone(),
@@ -256,22 +256,10 @@ impl<R: Runtime> Lanes<R> {
         let home = std::env::var("HOME").ok();
         let (files, left_out) = attach::load(&attach::of_evidence(&row.evidence));
         let text = format!(
-            "Lane update: {}{}",
-            evidence::thread_text(body, home.as_deref()),
-            attach::left_out_note(&left_out)
+            "Lane update: {}{left_out}",
+            evidence::thread_text(body, home.as_deref())
         );
         let seed = format!("lane-report:{}:{}", row.key, row.number);
-        // Recorded before the external effect: a restart never posts a report again whose post
-        // may have happened (EVR req. 22, 66).
-        if let Err(e) = self.env.store.lanes(set("posting".into())).await {
-            self.alert(
-                &rec.key,
-                "report not posted",
-                &format!("report {}#{}: {e}", row.key, row.number),
-                false,
-            );
-            return;
-        }
         let outcome = self.env.threads.post(thread, &text, &seed, &files).await;
         let relay = match &outcome {
             Posted::Confirmed => "posted".to_string(),

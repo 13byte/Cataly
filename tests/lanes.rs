@@ -1513,7 +1513,7 @@ fn report_attachments_reach_the_thread() {
     };
     for (n, (path, why)) in [
         (".hidden/c.png", "path part '.hidden'"),
-        ("mock/run.sh", "extension 'sh'"),
+        ("mock/run.sh", "not on the allow list"),
         ("/etc/hosts", "not inside a directory"),
     ]
     .into_iter()
@@ -1576,47 +1576,6 @@ fn report_attachments_reach_the_thread() {
         "{refused}"
     );
     drop((b, b2));
-    hub.stop();
-}
-
-/// EVR req. 67-69: the lead posts text with files once into the home channel; the same post again
-/// is not sent, Telegram and Slack destinations are refused, and files outside its directories are.
-#[test]
-fn lead_posts_files_once() {
-    let (fake, mut hub, work) = question_hub();
-    std::fs::write(work.join("shot.png"), b"\x89PNG shot").unwrap();
-    let (mut b, meta) = lead_bridge(&hub);
-    let s = meta["session"].clone();
-    let input = json!({ "op": "post", "text": "the mockups", "attach": ["shot.png"] });
-    let (said, err) = lead_tool(&mut b, &s, "p1", input.clone());
-    assert!(!err && said.contains("posted with 1 file(s)"), "{said}");
-    let posts = fake.calls("POST", &format!("/channels/{CH}/messages"));
-    let with_files: Vec<_> = posts.iter().filter(|p| !p.files.is_empty()).collect();
-    assert_eq!(with_files.len(), 1, "{posts:?}");
-    assert_eq!(with_files[0].files, vec![("shot.png".to_string(), 9)]);
-    assert_eq!(with_files[0].body["content"], "the mockups");
-    let (said, err) = lead_tool(&mut b, &s, "p2", input);
-    assert!(!err && said.contains("not posted again"), "{said}");
-    for (n, (extra, why)) in [
-        (json!({ "thread": "telegram:5" }), "Telegram and Slack"),
-        (
-            json!({ "attach": ["/etc/hosts"] }),
-            "not inside a directory",
-        ),
-        (json!({ "attach": [] }), "name 1 to 10 files"),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let mut bad = json!({ "op": "post", "text": "x", "attach": ["shot.png"] });
-        for (k, v) in extra.as_object().unwrap() {
-            bad[k] = v.clone();
-        }
-        let (why_said, err) = lead_tool(&mut b, &s, &format!("bad{n}"), bad);
-        assert!(err && why_said.contains(why), "{why_said}");
-    }
-    assert_eq!(fake.bot_messages(CH).len(), 1, "one post in all");
-    drop(b);
     hub.stop();
 }
 

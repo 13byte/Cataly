@@ -1070,13 +1070,14 @@ impl Rest {
     }
 
     /// One part of an answer: a linked reply for the first part (fail if the source is gone), with
-    /// an enforced deterministic nonce (DISC-OUT req. 15-16, 24-26).
+    /// an enforced deterministic nonce (DISC-OUT req. 15-16, 24-26), carrying `files`.
     pub(crate) async fn reply_part(
         &self,
         channel: Snowflake,
         reply_to: Option<Snowflake>,
         text: &str,
         nonce: &str,
+        files: &[Upload<'_>],
     ) -> crate::relay::PartOutcome {
         use crate::relay::PartOutcome;
         let mut body = json!({ "content": text, "nonce": nonce });
@@ -1091,7 +1092,7 @@ impl Rest {
                 }),
             );
         }
-        match self.create(channel, body).await {
+        match self.create_with(channel, body, files).await {
             Ok(v) => {
                 let id = v
                     .get("id")
@@ -1163,6 +1164,16 @@ pub(crate) struct Upload<'a> {
     pub(crate) name: &'a str,
     pub(crate) mime: &'a str,
     pub(crate) bytes: &'a [u8],
+}
+
+impl<'a> Upload<'a> {
+    pub(crate) fn of(file: &'a crate::lanes::attach::File) -> Self {
+        Self {
+            name: &file.name,
+            mime: file.mime,
+            bytes: &file.bytes,
+        }
+    }
 }
 
 /// The form Discord takes for a message with files: `payload_json`, then `files[n]`; the payload

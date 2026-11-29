@@ -56,14 +56,7 @@ impl DiscordThreads {
         let Ok(thread) = id(thread) else {
             return Posted::Rejected("bad thread ID".into());
         };
-        let uploads: Vec<Upload<'_>> = files
-            .iter()
-            .map(|f| Upload {
-                name: &f.name,
-                mime: f.mime,
-                bytes: &f.bytes,
-            })
-            .collect();
+        let uploads: Vec<Upload<'_>> = files.iter().map(Upload::of).collect();
         match rest
             .post_with(
                 &ChannelRef::Id(thread),

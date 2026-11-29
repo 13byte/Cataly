@@ -1,37 +1,22 @@
-//! Files posted as Discord attachments (EVR-42; EVR req. 64-69): a lane's report carries them into
-//! its thread, the lead's `post` into a channel or thread. Each file is checked when named (inside a
-//! directory the session may post from, the publish path and extension rules, a regular file, the
-//! size caps, no secret-shaped text) and read again when posted, so a file that changed in between
-//! is left out rather than posted unseen. A lead post is recorded before it is sent and never sent
-//! twice.
+//! Files posted as Discord attachments (EVR req. 64-69): a lane's report carries them into its
+//! thread, the lead's answer to an owner message into the room that answer goes to. A file is
+//! checked when it is named (inside a directory the session may post from, no hidden,
+//! secret-named or dependency directory on the way, an allowed kind, the size cap, no
+//! secret-shaped text) and read and checked again when it is posted; what fails then is left out
+//! and named under the post.
 
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::docs::{self, POST};
+use super::Lanes;
 use super::record::Record;
-use super::{Lanes, Posted};
 use crate::host::Runtime;
-use crate::sys::now_ms;
 
 /// Files one message carries at most (Discord's limit).
 pub(crate) const COUNT_MAX: usize = 10;
-/// One file at most: Discord's default upload limit per file.
-const FILE_MAX: u64 = 20 * 1024 * 1024;
 /// All files of one message together: Discord takes 25 MiB per request, the text included.
 const TOTAL_MAX: u64 = 24 * 1024 * 1024;
-/// Extensions read as text and scanned for secret-shaped strings before they are posted.
-const TEXT_KINDS: [&str; 11] = [
-    "html", "htm", "css", "js", "mjs", "json", "svg", "md", "markdown", "txt", "csv",
-];
-/// The file extensions a file may be attached with (EVR req. 50; kept from the removed publish).
-const ALLOWED: [&str; 31] = [
-    "html", "htm", "css", "js", "mjs", "json", "png", "jpg", "jpeg", "gif", "webp", "svg", "ico",
-    "woff", "woff2", "ttf", "otf", "md", "txt", "csv", "pdf", "mp3", "wav", "ogg", "m4a", "mp4",
-    "webm", "mov", "avif", "flac", "markdown",
-];
 const DEPENDENCY_DIRS: [&str; 6] = [
     "node_modules",
     "vendor",
@@ -41,52 +26,6 @@ const DEPENDENCY_DIRS: [&str; 6] = [
     "__pycache__",
 ];
 
-/// The parts below the root that refuse a file (EVR req. 50).
-fn part_refused(rel: &Path) -> Option<String> {
-    rel.components().find_map(|c| {
-        let part = c.as_os_str().to_string_lossy().to_string();
-        let low = part.to_ascii_lowercase();
-        let bad = part.starts_with('.')
-            || ["secret", "credential", "token", "private"]
-                .iter()
-                .any(|w| low.contains(w))
-            || DEPENDENCY_DIRS.contains(&low.as_str());
-        bad.then_some(part)
-    })
-}
-
-/// The bytes of a regular file of at most `max` bytes (`limit` names the size), refused when it
-/// changed while read.
-fn read_stable(path: &Path, max: u64, limit: &str) -> Result<Vec<u8>, String> {
-    let before = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
-    if !before.is_file() {
-        return Err("not a regular file".into());
-    }
-    if before.len() > max {
-        return Err(format!("larger than {limit}"));
-    }
-    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-    let after = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
-    if after.len() != before.len()
-        || after.modified().ok() != before.modified().ok()
-        || u64::try_from(bytes.len()).ok() != Some(after.len())
-    {
-        return Err("the file changed while it was read".into());
-    }
-    Ok(bytes)
-}
-
-/// One checked attachment as recorded.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Attachment {
-    /// The canonical path.
-    pub(crate) path: String,
-    /// The name it posts under.
-    pub(crate) name: String,
-    pub(crate) sha256: String,
-    pub(crate) size: u64,
-}
-
 /// A file's bytes, ready to post.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct File {
@@ -95,26 +34,10 @@ pub(crate) struct File {
     pub(crate) bytes: Vec<u8>,
 }
 
-/// The record of one lead post, kept so the same text and files in the same place post once.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct Post {
-    room: String,
-    files: Vec<Attachment>,
-    /// `pending` (sent or about to be, outcome unknown), `posted`, `failed` or `uncertain`.
-    state: String,
-    why: Option<String>,
-    at_ms: i64,
-}
-
-fn extension(path: &Path) -> String {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .map_or_default(str::to_ascii_lowercase)
-}
-
-/// The content type Discord gets for an allowed extension.
-fn mime(ext: &str) -> &'static str {
-    match ext {
+/// The content type of a kind that may be posted; `None` refuses the file.
+fn mime(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    Some(match ext.as_str() {
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
         "gif" => "image/gif",
@@ -142,12 +65,12 @@ fn mime(ext: &str) -> &'static str {
         "woff2" => "font/woff2",
         "ttf" => "font/ttf",
         "otf" => "font/otf",
-        _ => "application/octet-stream",
-    }
+        _ => return None,
+    })
 }
 
 /// The name a file posts under: its own, with anything but ASCII letters, digits, `.`, `-` and `_`
-/// replaced, so it is safe in a form header and in `attachment://`; a long one keeps its last 100.
+/// replaced, so it is safe in a form header and in `attachment://`; a long one keeps its last 60.
 fn post_name(real: &Path) -> String {
     let name: Vec<char> = real
         .file_name()
@@ -161,8 +84,22 @@ fn post_name(real: &Path) -> String {
             }
         })
         .collect();
-    let skip = name.len().saturating_sub(100);
+    let skip = name.len().saturating_sub(60);
     name.into_iter().skip(skip).collect()
+}
+
+/// The first part below a root that refuses a file: hidden, secret-named or a dependency directory.
+fn part_refused(rel: &Path) -> Option<String> {
+    rel.components().find_map(|c| {
+        let part = c.as_os_str().to_string_lossy().to_string();
+        let low = part.to_ascii_lowercase();
+        let bad = part.starts_with('.')
+            || ["secret", "credential", "token", "private"]
+                .iter()
+                .any(|w| low.contains(w))
+            || DEPENDENCY_DIRS.contains(&low.as_str());
+        bad.then_some(part)
+    })
 }
 
 /// The longest of `roots` holding `path`.
@@ -173,66 +110,71 @@ fn root_of<'a>(roots: &'a [PathBuf], path: &Path) -> Option<&'a PathBuf> {
         .max_by_key(|r| r.as_os_str().len())
 }
 
-/// The bytes of an allowed file, refused when a text kind holds a secret-shaped string.
-fn read_checked(real: &Path) -> Result<Vec<u8>, String> {
-    let bytes = read_stable(real, FILE_MAX, "20 MiB")?;
-    if TEXT_KINDS.contains(&extension(real).as_str())
-        && let Some(rule) = crate::sys::secrets::find_rule(&bytes)
+/// The bytes of a regular file of an allowed kind and at most `max` bytes, read whole without
+/// changing meanwhile; a text kind must hold no secret-shaped string.
+fn read(real: &Path, max: u64) -> Result<(&'static str, Vec<u8>), String> {
+    let mime = mime(real).ok_or("its kind is not on the allow list")?;
+    let before = std::fs::symlink_metadata(real).map_err(|e| e.to_string())?;
+    if !before.is_file() {
+        return Err("not a regular file".into());
+    }
+    if before.len() > max {
+        return Err("the files are larger than 24 MiB together".into());
+    }
+    let bytes = std::fs::read(real).map_err(|e| e.to_string())?;
+    let after = std::fs::symlink_metadata(real).map_err(|e| e.to_string())?;
+    if after.len() != before.len()
+        || after.modified().ok() != before.modified().ok()
+        || u64::try_from(bytes.len()).ok() != Some(after.len())
     {
+        return Err("the file changed while it was read".into());
+    }
+    let text = mime.starts_with("text/") || mime.ends_with("json") || mime.ends_with("+xml");
+    if text && let Some(rule) = crate::sys::secrets::find_rule(&bytes) {
         return Err(format!("it holds a secret-shaped string ({rule})"));
     }
-    Ok(bytes)
+    Ok((mime, bytes))
 }
 
-/// One file: resolved against `base` when relative, inside one of `roots` before and after
-/// resolving links, with the publish path and extension rules (EVR req. 65).
+/// One named file as its canonical path: resolved against `base` when relative, inside one of
+/// `roots` before and after resolving links, with no refused part below it.
 fn one(
     given: &str,
     base: Option<&Path>,
     roots: &[PathBuf],
     real_roots: &[PathBuf],
-) -> Result<Attachment, String> {
+) -> Result<PathBuf, String> {
     let named = Path::new(given.trim());
     let joined = if named.is_absolute() {
         named.to_path_buf()
     } else {
         base.ok_or("the path must be absolute")?.join(named)
     };
-    if let Some(root) = root_of(roots, &joined)
-        && let Ok(below) = joined.strip_prefix(root)
-        && let Some(part) = part_refused(below)
-    {
-        return Err(format!("the path part '{part}' may not be posted"));
+    let refused = |root: &Path, path: &Path| {
+        path.strip_prefix(root)
+            .ok()
+            .and_then(part_refused)
+            .map_or(Ok(()), |part| {
+                Err(format!("the path part '{part}' may not be posted"))
+            })
+    };
+    if let Some(root) = root_of(roots, &joined) {
+        refused(root, &joined)?;
     }
     let real = std::fs::canonicalize(&joined).map_err(|e| e.to_string())?;
     let root = root_of(real_roots, &real)
         .ok_or("the file is not inside a directory this session may post from")?;
-    let below = real
-        .strip_prefix(root)
-        .map_err(|_| "the file is not inside its directory")?;
-    if let Some(part) = part_refused(below) {
-        return Err(format!("the path part '{part}' may not be posted"));
-    }
-    let ext = extension(&real);
-    if !ALLOWED.contains(&ext.as_str()) {
-        return Err(format!("the extension '{ext}' is not on the allow list"));
-    }
-    let bytes = read_checked(&real)?;
-    Ok(Attachment {
-        path: real.display().to_string(),
-        name: post_name(&real),
-        sha256: crate::config::sha256_hex(&bytes),
-        size: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
-    })
+    refused(root, &real)?;
+    Ok(real)
 }
 
-/// Checks the files one message attaches, all or nothing (EVR req. 65): at most 10, each inside one
-/// of `roots`, together at most 24 MiB. Relative paths are read against `base`.
+/// Checks the files one message attaches, all or nothing: at most 10, each inside one of `roots`,
+/// together at most 24 MiB; relative paths are read against `base`. Their canonical paths.
 pub(crate) fn check(
     given: &[String],
     base: Option<&Path>,
     roots: &[PathBuf],
-) -> Result<Vec<Attachment>, String> {
+) -> Result<Vec<String>, String> {
     if given.len() > COUNT_MAX {
         return Err(format!("attach: at most {COUNT_MAX} files"));
     }
@@ -240,113 +182,64 @@ pub(crate) fn check(
         .iter()
         .filter_map(|r| std::fs::canonicalize(r).ok())
         .collect();
-    let mut out: Vec<Attachment> = Vec::with_capacity(given.len());
-    let mut total = 0u64;
+    let mut out: Vec<String> = Vec::with_capacity(given.len());
+    let mut left = TOTAL_MAX;
     for g in given {
-        let a = one(g, base, roots, &real_roots).map_err(|e| format!("attach {g}: {e}"))?;
-        if out.iter().any(|o| o.path == a.path) {
+        let real = one(g, base, roots, &real_roots)
+            .and_then(|real| Ok((read(&real, left)?, real)))
+            .map_err(|e| format!("attach {g}: {e}"));
+        let ((_, bytes), real) = real?;
+        let real = real.display().to_string();
+        if out.contains(&real) {
             return Err(format!("attach {g}: named twice"));
         }
-        total = total.saturating_add(a.size);
-        if total > TOTAL_MAX {
-            return Err("attach: the files are larger than 24 MiB together".into());
-        }
-        out.push(a);
+        left -= u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        out.push(real);
     }
     Ok(out)
 }
 
-/// Recorded attachments read again for the post (EVR req. 66): a file that went away or changed
-/// since it was checked is left out, named with the reason.
-pub(crate) fn load(list: &[Attachment]) -> (Vec<File>, Vec<String>) {
-    let mut files = Vec::with_capacity(list.len());
+/// The checked files read again for the post, and the note naming those left out (empty when
+/// none is): one that went away, changed its kind or took a secret-shaped string since.
+pub(crate) fn load(paths: &[String]) -> (Vec<File>, String) {
+    let mut files = Vec::with_capacity(paths.len());
     let mut left_out = Vec::new();
-    for a in list {
-        let path = Path::new(&a.path);
-        match read_checked(path) {
-            Ok(bytes) if crate::config::sha256_hex(&bytes) == a.sha256 => files.push(File {
-                name: a.name.clone(),
-                mime: mime(&extension(path)),
-                bytes,
-            }),
-            Ok(_) => left_out.push(format!("{} (changed since it was named)", a.name)),
-            Err(e) => left_out.push(format!("{} ({e})", a.name)),
+    let mut left = TOTAL_MAX;
+    for path in paths.iter().map(Path::new) {
+        let name = post_name(path);
+        match read(path, left) {
+            Ok((mime, bytes)) => {
+                left -= u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+                files.push(File { name, mime, bytes });
+            }
+            Err(e) => left_out.push(format!("{name} ({e})")),
         }
     }
-    (files, left_out)
+    let note = if left_out.is_empty() {
+        String::new()
+    } else {
+        format!("\n-# not attached: {}", left_out.join("; "))
+    };
+    (files, note)
 }
 
-/// The attachments a report's stored evidence names; none when it names none.
-pub(crate) fn of_evidence(evidence: &str) -> Vec<Attachment> {
+/// The line an answer's files post under: their names.
+pub(crate) fn caption(paths: &[String]) -> String {
+    let names: Vec<String> = paths.iter().map(|p| post_name(Path::new(p))).collect();
+    format!("-# {}", names.join(", "))
+}
+
+/// The files a report's stored evidence attaches; none when it names none.
+pub(crate) fn of_evidence(evidence: &str) -> Vec<String> {
     serde_json::from_str::<Value>(evidence)
         .ok()
-        .and_then(|v| v.get("attach").cloned())
-        .and_then(|a| serde_json::from_value(a).ok())
+        .and_then(|mut v| serde_json::from_value(v.get_mut("attach")?.take()).ok())
         .unwrap_or_default()
 }
 
-/// The note under a post naming the files left out; empty when none were.
-pub(crate) fn left_out_note(left_out: &[String]) -> String {
-    if left_out.is_empty() {
-        String::new()
-    } else {
-        format!("\n(not attached: {})", left_out.join("; "))
-    }
-}
-
 impl<R: Runtime> Lanes<R> {
-    /// A lane's attachments for a report (EVR req. 64-65): only with a Discord thread, from the
-    /// lane's working directory and worktrees, never from another open lane's worktree.
-    pub(super) async fn report_attachments(
-        &self,
-        rec: &Record,
-        given: &[String],
-    ) -> Result<Vec<Attachment>, String> {
-        if given.is_empty() {
-            return Ok(Vec::new());
-        }
-        if !rec
-            .thread
-            .as_deref()
-            .is_some_and(|t| t.starts_with("discord:"))
-        {
-            return Err(
-                "attach: files post only into the lane's Discord thread, and this lane has none"
-                    .into(),
-            );
-        }
-        let mut roots = vec![PathBuf::from(&rec.cwd)];
-        roots.extend(rec.worktrees.iter().map(PathBuf::from));
-        let found = check(given, Some(Path::new(&rec.cwd)), &roots)?;
-        for a in &found {
-            self.outside_other_worktrees(&rec.key, Path::new(&a.path))
-                .await
-                .map_err(|e| format!("attach {}: {e}", a.name))?;
-        }
-        Ok(found)
-    }
-
-    /// Refuses a file inside a worktree of another open lane (EVR req. 26).
-    async fn outside_other_worktrees(&self, key: &str, real: &Path) -> Result<(), String> {
-        let rows = self
-            .env
-            .store
-            .read(|r| r.lanes(true))
-            .await
-            .map_err(|e| e.to_string())?;
-        for other in rows {
-            let Ok(o) = serde_json::from_str::<Record>(&other.record) else {
-                continue;
-            };
-            if o.key != key && o.worktrees.iter().any(|w| real.starts_with(w)) {
-                return Err(format!("the file lies in a worktree of lane {}", o.key));
-            }
-        }
-        Ok(())
-    }
-
-    /// The working directories and worktrees of the open lanes: where the lead may post files from,
-    /// beside its own working directory (EVR req. 67).
+    /// The working directories and worktrees of the open lanes on this machine: where the lead may
+    /// post files from beside its own working directory (EVR req. 67).
     pub(crate) async fn open_dirs(&self) -> Result<Vec<PathBuf>, String> {
         let rows = self
             .env
@@ -356,92 +249,38 @@ impl<R: Runtime> Lanes<R> {
             .map_err(|e| e.to_string())?;
         let mut dirs = Vec::new();
         for row in rows {
-            if let Ok(rec) = serde_json::from_str::<Record>(&row.record) {
+            if let Ok(rec) = serde_json::from_str::<Record>(&row.record)
+                && rec.worker.is_none()
+            {
                 dirs.push(PathBuf::from(&rec.cwd));
                 dirs.extend(rec.worktrees.iter().map(PathBuf::from));
             }
         }
         Ok(dirs)
     }
+}
 
-    /// The lead's post of `text` with files into a Discord channel or thread (EVR req. 67-68). The
-    /// post is recorded before it is sent; the same text and files in the same place are posted once,
-    /// and one in doubt is never sent again.
-    pub(crate) async fn post_files(
-        &self,
-        room: &str,
-        text: &str,
-        given: &[String],
-        base: Option<&Path>,
-        roots: &[PathBuf],
-    ) -> Result<String, String> {
-        if given.is_empty() {
-            return Err("attach: name 1 to 10 files; a message without files is an answer".into());
-        }
-        let found = check(given, base, roots)?;
-        let mut identity = format!("{room}\n{text}");
-        for a in &found {
-            identity.push('\n');
-            identity.push_str(&a.sha256);
-        }
-        let mut id = crate::config::sha256_hex(identity.as_bytes());
-        id.truncate(16);
-        let store = &self.env.store;
-        let expect = match docs::get::<Post>(store, POST, &id).await? {
-            None => Some(0),
-            Some((p, v)) if p.state == "failed" => Some(v),
-            Some((p, _)) if p.state == "posted" => {
-                return Ok(format!("post {id} was posted before; not posted again"));
-            }
-            Some((p, _)) => {
-                return Err(format!(
-                    "post {id} is {}: it may exist, so it is not posted again",
-                    p.state
-                ));
-            }
-        };
-        let (files, left_out) = load(&found);
-        if !left_out.is_empty() {
-            return Err(format!("not posted: {}", left_out.join("; ")));
-        }
-        let mut doc = Post {
-            room: room.to_string(),
-            files: found,
-            state: "pending".into(),
-            why: None,
-            at_ms: now_ms(),
-        };
-        // Recorded before the external effect: a crash from here on leaves it pending, never resent.
-        let version = docs::put(store, POST, &id, &doc, expect).await?;
-        let outcome = self
-            .env
-            .threads
-            .post(room, text, &format!("lead-post:{id}"), &files)
-            .await;
-        let (state, why, answer) = match outcome {
-            Posted::Confirmed => (
-                "posted",
-                None,
-                Ok(format!("post {id} posted with {} file(s)", files.len())),
-            ),
-            Posted::Rejected(why) => (
-                "failed",
-                Some(why.clone()),
-                Err(format!("post {id} refused, nothing was posted: {why}")),
-            ),
-            Posted::Uncertain(why) => (
-                "uncertain",
-                Some(why.clone()),
-                Err(format!(
-                    "post {id} is in doubt and is not posted again: {why}"
-                )),
-            ),
-        };
-        doc.state = state.into();
-        doc.why = why;
-        docs::put(store, POST, &id, &doc, Some(version)).await?;
-        answer
+/// A lane's files for a report (EVR req. 64-65): only into its Discord thread, only from its
+/// working directory and worktrees on this machine. Their canonical paths.
+pub(super) fn of_report(rec: &Record, given: &[String]) -> Result<Vec<String>, String> {
+    if given.is_empty() {
+        return Ok(Vec::new());
     }
+    if !rec
+        .thread
+        .as_deref()
+        .is_some_and(|t| t.starts_with("discord:"))
+    {
+        return Err(
+            "attach: files post only into the lane's Discord thread, and this lane has none".into(),
+        );
+    }
+    if rec.worker.is_some() {
+        return Err("attach: a lane on a worker PC cannot attach its files".into());
+    }
+    let mut roots = vec![PathBuf::from(&rec.cwd)];
+    roots.extend(rec.worktrees.iter().map(PathBuf::from));
+    check(given, Some(Path::new(&rec.cwd)), &roots)
 }
 
 #[cfg(test)]
@@ -475,17 +314,22 @@ mod tests {
         let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
 
         let ok = check(&s(&["mock/a b.png", "mock/notes.txt"]), Some(&root), &roots).unwrap();
-        assert_eq!(ok.len(), 2);
-        assert_eq!(ok[0].name, "a_b.png");
-        assert_eq!(ok[0].size, 8);
-        assert_eq!(ok[0].sha256, crate::config::sha256_hex(b"\x89PNG one"));
+        let real = std::fs::canonicalize(&root).unwrap();
+        assert_eq!(
+            ok,
+            vec![
+                real.join("mock/a b.png").display().to_string(),
+                real.join("mock/notes.txt").display().to_string()
+            ]
+        );
+        assert_eq!(caption(&ok), "-# a_b.png, notes.txt");
 
         let refused = |v: &[&str], want: &str| {
             let e = check(&s(v), Some(&root), &roots).unwrap_err();
             assert!(e.contains(want), "{v:?}: {e}");
         };
         refused(&[".cache/c.png"], "path part '.cache'");
-        refused(&["run.sh"], "extension 'sh'");
+        refused(&["run.sh"], "not on the allow list");
         refused(&["leak.txt"], "secret-shaped string (GitHub token)");
         refused(&["link.png"], "not inside a directory");
         refused(&["../x.png"], "path part '..'");
@@ -501,13 +345,6 @@ mod tests {
                 .unwrap_err()
                 .contains("absolute")
         );
-
-        let big = root.join("big.png");
-        std::fs::File::create(&big)
-            .unwrap()
-            .set_len(FILE_MAX + 1)
-            .unwrap();
-        refused(&["big.png"], "larger than 20 MiB");
         let half = |n: &str| {
             std::fs::File::create(root.join(n))
                 .unwrap()
@@ -522,33 +359,33 @@ mod tests {
     }
 
     #[test]
-    fn a_file_changed_since_it_was_named_is_left_out() {
+    fn a_file_that_fails_when_posted_is_left_out_and_named() {
         let root = dir();
-        std::fs::write(root.join("a.png"), b"first").unwrap();
+        std::fs::write(root.join("a.txt"), b"first").unwrap();
         std::fs::write(root.join("b.webp"), b"second").unwrap();
         let named = check(
-            &["a.png".to_string(), "b.webp".to_string()],
+            &["a.txt".to_string(), "b.webp".to_string()],
             Some(&root),
             std::slice::from_ref(&root),
         )
         .unwrap();
-        std::fs::write(root.join("a.png"), b"changed").unwrap();
-        let (files, left_out) = load(&named);
-        assert_eq!(files.len(), 1);
-        assert_eq!(files[0].name, "b.webp");
-        assert_eq!(files[0].mime, "image/webp");
-        assert_eq!(files[0].bytes, b"second");
+        std::fs::write(root.join("a.txt"), format!("now ghp_{}", "a".repeat(36))).unwrap();
+        let (files, note) = load(&named);
         assert_eq!(
-            left_out,
-            vec!["a.png (changed since it was named)".to_string()]
+            files,
+            vec![File {
+                name: "b.webp".into(),
+                mime: "image/webp",
+                bytes: b"second".to_vec()
+            }]
         );
         assert_eq!(
-            left_out_note(&left_out),
-            "\n(not attached: a.png (changed since it was named))"
+            note,
+            "\n-# not attached: a.txt (it holds a secret-shaped string (GitHub token))"
         );
         let evidence = serde_json::json!({ "files": [], "attach": named }).to_string();
         assert_eq!(of_evidence(&evidence), named);
-        assert_eq!(of_evidence("{\"files\":[]}"), Vec::new());
+        assert_eq!(of_evidence("{\"files\":[]}"), Vec::<String>::new());
         let _ = std::fs::remove_dir_all(&root);
     }
 }
