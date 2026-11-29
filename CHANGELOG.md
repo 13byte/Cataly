@@ -66,6 +66,18 @@
   its limit for that platform; it used to print the figures only. New tests keep Telegram and
   Slack off, with no call to either, until their owner is set, and keep a real 0.2.6 config
   passing `cataly config check`.
+- Release binaries are built with whole-program optimization (fat LTO): about 1.3 MB smaller with
+  voice and 0.4 MB smaller without it. Behaviour is unchanged.
+- Release binaries are about 0.5 MB smaller again: the regular-expression engine is built without
+  its optional speed-ups. Patterns match exactly as before; a stream filter takes up to a few
+  microseconds a line instead of a few tens of nanoseconds.
+- The ops panel no longer edits its Discord message every minute because the load, free memory
+  or disk, or a usage share moved. It still updates within a minute when something it shows
+  changes (a state, a reason, the colour, a count, a job or a recent event) or when you press 🔄;
+  moving numbers alone are brought up to date at least every 15 minutes.
+- A `cataly config reload` (or SIGHUP) that sets up or moves the ops room now posts the panel at
+  once; it used to wait up to 30 seconds for the panel's next check. Other changes the reload
+  makes to the panel are shown on it right away too, still at most one edit a minute.
 - Discord form options with an explicit empty value keep that value instead of returning their
   label to OMP. Only options without a value attribute use their label as the value.
 - Discord: disabled select options could be offered as buttons or recommended defaults, then refused

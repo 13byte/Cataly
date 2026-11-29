@@ -725,8 +725,11 @@ lines; the panel words them, in `[hub] language`, and the event log keeps them a
 
 **The panel** is one embed message: created once with Cataly's banner and thumbnail, pinned when
 the bot may pin (the Pin Messages or Manage Messages permission; without it the panel stays
-unpinned), and then edited in place, only when something shown changed and at most once a
-minute, like the [board](#coordination-coord). After an uncertain create it is never posted again:
+unpinned), and then edited in place: at most once a minute when something shown changed (a
+state, a reason, the colour, a count, a job, a recent event), and at most once every 15 minutes
+when only the moving numbers did (load, free memory and disk, usage shares and reset times); 🔄
+shows them at once. It follows the [board](#coordination-coord) rule otherwise.
+After an uncertain create it is never posted again:
 it stays in doubt until the lead names the message it found (board destination
 `ops:<channel id>`).
 Its colour is the worst state: green when all is fine, amber when something is worth a look (host
@@ -740,7 +743,7 @@ summary, the most serious first (`🔴 확인이 필요해요: 디스크 여유 
 - 🖥️ host: load bar and per cent with the host's state (ready, busy, or in alert for its cause:
   overloaded, low memory, low disk; recovering once the checks pass again until the pressure
   job's next tick clears the alert), free memory and disk, live sessions (the lead and the lanes)
-  of `max_sessions` (load and memory rounded to 5 %, so noise does not edit the panel);
+  of `max_sessions` (load and memory rounded to 5 %);
 - 🔋 usage: one line per provider, by the name OMP reports, with its most used limit, a bar, the
   per cent and the reset time;
 - 👥 sessions: the lead's state and model, lanes running and waiting;

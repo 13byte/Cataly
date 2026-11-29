@@ -2,8 +2,9 @@
 //!
 //! Events routed to the ops destination are not posted as lines: the router hands them here. The
 //! panel is the board post rule applied to an embed (created once with its banner and thumbnail,
-//! pinned when the bot may, edited in place only on change and at most once a minute, never
-//! recreated after an uncertain create). Alerts are separate small embeds for what is worth a ping:
+//! pinned when the bot may, edited in place at most once a minute when something it shows changed
+//! and at most once a quarter hour when only its moving numbers did, never recreated after an
+//! uncertain create). Alerts are separate small embeds for what is worth a ping:
 //! the host over the alert level for five minutes, a usage level reached, a job failing twice in a
 //! row, a refused backup, GitHub news and new mail. An alert whose condition clears is edited to
 //! show it resolved. Each alert kind posts at most once an hour; the owner's mute silences new
@@ -201,7 +202,7 @@ pub(crate) struct Turn<'a, B: Board + ?Sized> {
 
 impl<B: Board + ?Sized> Turn<'_, B> {
     /// Takes the events, opens and resolves alerts, then keeps the panel. Returns when the panel is
-    /// due again if a change waits for the minute.
+    /// due again if a change waits for its minute or quarter hour.
     pub(crate) async fn run(
         &self,
         mut panel: Panel,
@@ -268,13 +269,14 @@ impl<B: Board + ?Sized> Turn<'_, B> {
             panel.pin_refused = self.keep_pin(m).await;
         }
         let body = render::panel(&panel, self.lang, self.version).to_string();
+        let gist = render::panel(&panel.steady(), self.lang, self.version).to_string();
         // The pin is kept below, retried while it fails.
         let due = board::publish(
             self.store,
             &NoPin(self.board),
             &key,
             self.channel,
-            &body,
+            (&body, &gist),
             now,
             force,
         )
@@ -653,17 +655,21 @@ impl Board for Embeds {
     }
 }
 
-/// The panel task: a pass on every hand-off and every 30 s.
+/// The panel task: a pass on every hand-off, every applied config (a room set up or changed is
+/// shown at once) and every 30 s.
 pub(super) async fn run(ctx: Arc<Ctx>) -> Result<(), JobsError> {
     let mut shutdown = ctx.shutdown.clone();
+    let mut config = ctx.config.clone();
     loop {
         if *shutdown.borrow() {
             return Ok(());
         }
+        config.mark_unchanged();
         pass(&ctx).await;
         tokio::select! {
             () = ctx.ops.wake.notified() => {}
             () = tokio::time::sleep(EVERY) => {}
+            _ = config.changed() => {}
             _ = shutdown.changed() => {}
         }
     }

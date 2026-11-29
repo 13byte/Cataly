@@ -711,3 +711,64 @@ and 3544-3633 ms / 3607-3697 ms; after 24-26 ms / 58-80 ms and 128-139 ms / 174-
 cargo test --release --locked --test contract_session --no-run   # at each commit; keep target/release/cataly
 CATALY_CONTRACT_OMP=1 <contract_session binary> lead_end_to_end_and_resume --exact --nocapture
 ```
+
+# Release profile: fat LTO (0.2.9, 2026-11-29, Linux x64, 16 cores, toolchain 1.100.0)
+
+`lto = "thin"` (parent `0259fbaf`) against `lto = "fat"`, the rest of the release profile unchanged
+(`codegen-units = 1`, `strip = "symbols"`, `panic = "unwind"`). Sizes: `wc -c` of the stripped
+`cargo build --locked --release [--features voice]`. Idle memory: the part A method (ten cron
+jobs, `VmRSS` 10 s after `status` first answers), seven starts each, median (range).
+
+| Measure | thin | fat | Change |
+| --- | ---: | ---: | ---: |
+| Binary, default | 17,734,520 | 17,320,440 | -414,080 (-2.3 %) |
+| Binary, voice | 27,695,992 | 26,337,400 | -1,358,592 (-4.9 %) |
+| Hub idle RSS, default (kB) | 17,168 (16,028-17,796) | 16,660 (15,440-17,568) | within the run-to-run spread |
+| Hub idle RSS, voice (kB) | 18,324 (18,180-19,092) | 18,384 (17,820-18,928) | within the run-to-run spread |
+| Rebuild after touching `src/main.rs`, default | 84 s | 326 s | +242 s |
+| Rebuild after touching `src/main.rs`, voice | 107 s | 333 s | +226 s |
+| `release.yml` build step, one voice build from scratch (host GNU target) | 341 s | 469 s | +128 s |
+
+The two-build step of `release.yml` (two fresh `git archive` folders, the same `RUSTFLAGS` path
+remapping, `SOURCE_DATE_EPOCH`, `CATALY_COMMIT`, `--features voice`, `incremental=false`), run here
+for `x86_64-unknown-linux-gnu` (the musl target is not installed on this machine), gave identical
+binaries with fat LTO (SHA-256 `d1e039a7…6d817`, both builds).
+
+## regex without `perf` (same machine and profile, fat LTO)
+
+| Binary (bytes) | `std`, `perf` | `std` | Change | `std`, `perf-dfa` (not taken) |
+| --- | ---: | ---: | ---: | ---: |
+| default | 17,320,440 | 16,829,176 | -491,264 | 16,932,344 (-388,096) |
+| voice | 26,337,400 | 25,842,552 | -494,848 | 25,941,624 (-395,776) |
+
+Matching speed, a stand-alone benchmark with the locked regex 1.13.2, the same features and a fat
+LTO release profile: 20,000 log lines of about 100 bytes (one in 50 an error line), `is_match`
+per line as a stream filter does, best of seven; and the secret pairs pattern of
+`sys::secrets::mask_all` over the same 1.8 MB joined.
+
+| Work | `perf` | no `perf` | `perf-dfa` only |
+| --- | ---: | ---: | ---: |
+| Filter `.` | 22 ns/line | 75 ns/line | 21 ns/line |
+| Filter `ERROR\|panic` | 17 ns/line | 2.1 µs/line | 164 ns/line |
+| Filter `(?i-u)error\|fail` | 21 ns/line | 3.8 µs/line | 159 ns/line |
+| Filter `worker\[[0-9]+\] (WARN\|ERROR)` | 37 ns/line | 2.7 µs/line | 158 ns/line |
+| Shell deny `git push --force.*` | 15 ns/line | 2.3 µs/line | 160 ns/line |
+| Secret pairs, `replace_all` over 1.8 MB | 1.5 ms | 87 ms | 3.8 ms |
+| Secret pairs, compile x100 | 23.6 ms | 15.6 ms | 28.3 ms |
+
+Without `perf` a filter costs at most about 4 µs a line: a stream job printing 1,000 lines a second
+costs about 0.4 % of one core, and masking a 2,000-character Discord message about 0.1 ms.
+
+# Ops panel edits per hour (R2, 0.2.9, 2026-11-29)
+
+The 0.2.7 hub edited its panel about 44 times an hour (about 2,567 edits, final plan §1); the
+plan puts this on moving numbers. Harness: `moving_numbers_edit_the_panel_once_a_quarter_hour`
+in `src/jobs/ops/tests.rs`, one panel pass every 30 s for an hour against the recording Discord
+stand-in; every pass moves the load (5 % steps), free memory and disk, a usage share and its reset
+time, and the lanes running count changes once, at minute 20. Board versions are the panel's
+board record version after the hour (the create stores two: pending, then posted).
+
+| Run | Board versions in the hour | Panel edits | Edit minutes |
+| --- | ---: | ---: | --- |
+| Parent `36e5a2e7` (edit on any change, once a minute) | 61 | 59 | every minute from 1 to 59 |
+| Gist check (numbers alone wait 15 min) | 6 | 4 | 15, 20 (the count), 35, 50 |
