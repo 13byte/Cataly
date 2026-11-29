@@ -207,14 +207,13 @@ path = "/home/me/.bun/bin/omp"
 
 Settings for every OMP session the hub starts (lead, lanes and helper roles).
 
-Every OMP session the hub launches (lead, lanes, look-only lanes, worker lanes and the built-in PR
-reviewer, in both runtimes) hides and denies `eval`: its overlay sets `eval.py: false`, `eval.js: false`
+Every OMP session the hub launches (lead, lanes, look-only lanes and worker lanes, in both
+runtimes) hides and denies `eval`: its overlay sets `eval.py: false`, `eval.js: false`
 and `archive.enabled: false` (the archive prelude in eval's instructions), and `tools.approval.eval: deny`,
 so neither eval nor its helper instructions are advertised. OMP lets `PI_PY` and `PI_JS` outrank that
 overlay and reads them from `.env` files (the working tree's included) when they are unset, so every
 launch sets `PI_PY=0` and `PI_JS=0` last; a Tern tab's inherited values, a `.env` file or a
-`credentials` entry of the same name cannot turn eval back on. A custom `[coord] reviewer` command is
-your own command and gets none of this. Debug and LSP remain offered when enabled in your OMP
+`credentials` entry of the same name cannot turn eval back on. Debug and LSP remain offered when enabled in your OMP
 configuration; your approvals still apply. Owner-installed MCP servers and extensions are trusted, and
 their live non-stock tools are reported at startup.
 These controls are not a sandbox: provider credentials and same-user stored OMP authentication remain
@@ -283,7 +282,9 @@ Starting and resuming the lead. These limits are fixed, not settings:
   written to the lead just before its OMP stopped is looked up in the whole conversation file.
   It is written again, once at most and under its original ID, only when the complete file proves
   it never arrived; a file that ends mid-entry or cannot be read proves nothing, so the message is
-  reported in doubt instead (`cataly lead inbox` lists it, and you decide).
+  reported in doubt instead (`cataly lead inbox` lists it, and you decide). Your own messages from
+  Discord, Telegram or Slack are the exception: one in doubt is written once more under its
+  original ID, so it may reach the lead twice but is never lost, and its room never waits for it.
 
 ## `[fallback]`
 
@@ -502,6 +503,11 @@ held with the reason, and keeps its record, conversation, messages and worktrees
 rolled back. `cataly lane reopen` answers `resumed`, `recovering` (the final result follows in the
 lane's thread) or `held`.
 
+On your own message, the lead can close despite unsent work or failed checks, open past the lane
+count or pressure hold, or restart a live lane now. `lane.ceiling` raises or removes a lane's cost
+cap (`ceilings: {cost: 2}` or `{cost: "off"}`), reopening its conversation with the new OMP cap.
+These overrides cite your admitted message, not forwarded text, and do not ask you again.
+
 Closing a lane removes a worktree only when nothing in it would be lost. A worktree with
 uncommitted or untracked changes, commits on no remote, or ignored files (build caches and other
 ignored output included) is kept and named in the close receipt, as is one whose check fails.
@@ -513,7 +519,7 @@ order: `first_reminder` < `second_reminder` < `stall`.
 
 | Key | Type | Default | Allowed | What it does |
 |---|---|---|---|---|
-| `enabled` | boolean | `true` | | Turns oversight on. |
+| `enabled` | boolean | `true` | | Turns the reminders, the stall alert and the stuck alert on. Closing after the objection window, dialog notices, ceilings and held messages run either way. |
 | `first_reminder` | duration | `"10m"` | 1s–24h | First reminder to a silent lane. |
 | `second_reminder` | duration | `"20m"` | 1s–24h | Second reminder. |
 | `stall` | duration | `"40m"` | 1s–24h | The lane is reported stalled. |
@@ -522,35 +528,19 @@ order: `first_reminder` < `second_reminder` < `stall`.
 | `sweep` | duration | `"5m"` | 1s–24h | How often oversight looks. |
 | `thread_quiet` | duration | `"20m"` | 1s–24h | A progress report posts to the thread only after this quiet time. |
 
-`[lanes.shell]`: shell rules for lanes. Patterns are regular expressions matched against the whole
-submitted command. This is an accidental-command guard, not a sandbox: it does not inspect arbitrary
-scripts, subprocesses, debug adapters or language servers.
-
-| Key | Type | Default | What it does |
-|---|---|---|---|
-| `deny` | list of patterns | `[]` | Submitted shell commands refused for every lane. |
-| `allow` | list of tables | `[]` | Each `{ lanes = "<glob>", patterns = [...] }` lets lanes whose key matches the glob (only `*` is special; `lanes` is required) run matching commands. |
+`[lanes.shell]` (`deny` and `allow`) is retired. It is accepted and ignored, even with old invalid
+patterns; `cataly config check` warns once. The built-in spending rule still applies to every
+session. Lane records keep the retired fields for one version so rollback can read them.
 
 ```toml
 [lanes]
 model = "anthropic/claude-sonnet-4-5"
 max = 4
-
-[lanes.shell]
-deny = ["git push --force.*"]
-
-[[lanes.shell.allow]]
-lanes = "web-*"
-patterns = ["git push origin web-.*"]
 ```
 
 ## Coordination: `[coord]`
 
-Named slots, the planner, the reviewer, lane event commands, publish folders and boards.
-
-| Key | Type | Default | Allowed | What it does |
-|---|---|---|---|---|
-| `board` | list of strings | `[]` | `discord:<channel id>` (17–20 digits), `telegram:<chat>[/<topic>]`, `slack:<workspace>/<conversation>` | Where the board is posted. |
+Named slots, the owner-notes hour and worker-offline queued launches.
 
 `[coord.slots]`
 
@@ -560,57 +550,26 @@ Named slots, the planner, the reviewer, lane event commands, publish folders and
 | `load` | integer | `80` | 1–10000 | Slot grants wait while the one-minute load per core is at or above this per cent. |
 | `sizes.<name>` | integer | `count` | 1–64; name: letter or digit, then letters, digits, `_`, `.`, `-`, at most 64 | Slots for that name. |
 
-`[coord.planner]`
+`[coord.planner]`: the planner itself is removed; these two keys remain.
 
 | Key | Type | Default | Allowed | What it does |
 |---|---|---|---|---|
-| `enabled` | boolean | `true` | | Turns the planner on. |
-| `interval` | duration | `"1h"` | 1m–24h | Time between planner passes. |
-| `max_open` | integer | `3` | 0–1000 | Planned lanes open at once at most. |
-| `max_starts` | integer | `2` | 0–100 | Lanes started per pass at most. |
 | `notes_hour` | integer | none | 0–23 | Local hour of the daily owner-notes refresh. |
-| `import_label` | string | `"cataly"` | | GitHub issue label imported as work items. |
-| `decision_label` | string | `"needs-decision"` | | Label marking an item that needs your decision. |
 | `queue_expiry` | duration | `"24h"` | 1h–720h | A queued launch expires after this. |
 
-`[coord.review]`
-
-| Key | Type | Default | What it does |
-|---|---|---|---|
-| `model` | string | OMP chooses | Model of the built-in reviewer. |
-| `command` | list of strings | none | A custom reviewer command that replaces the built-in one. Placeholders as for events. |
-
-The built-in reviewer reads only: it runs with the lanes' OMP overlay, the tools `read`, `grep` and
-`glob`, every other tool call refused, and a spend cap of `[lanes] ceiling_cost` (2 USD when unset).
-The hub fetches the pull request's text for it.
-
-`[coord.events]`: commands run on lane events, never through a shell. Each is a non-empty list of
-non-empty strings; elements may contain `{key}`, `{text}`, `{evidence}`, `{pr}`, `{repo}`,
-`{number}`, `{head}`.
-
-| Key | What triggers it |
-|---|---|
-| `finished` | A lane finished. |
-| `report` | A lane reported. |
-| `dead` | A lane died. |
-
-`[[coord.publish]]`: folders whose files may be published, each a table.
-
-| Key | Type | Default | Allowed | What it does |
-|---|---|---|---|---|
-| `dir` | string | **required** | absolute path | The folder. |
-| `url` | string | none | `http(s)://` without credentials, query or fragment | Its public address. |
+Removed features' settings are still accepted and ignored; `cataly config check` warns once for
+each, and they can be deleted: the planner's `enabled`, `interval`, `max_open`, `max_starts`,
+`import_label` and `decision_label`, `[coord.review]` and `[coord.events]` of the removed PR
+review, merge check and lane event commands, `[[coord.publish]]` of the removed published files,
+and `coord.board` of the removed lane board. The ops panel is unaffected.
 
 ```toml
-[coord]
-board = ["discord:100000000000000011"]
-
 [coord.slots]
 count = 2
 sizes = { build = 1 }
 
 [coord.planner]
-max_open = 2
+notes_hour = 8
 ```
 
 ## `[outgoing]`
@@ -671,7 +630,8 @@ ignore = ["bridge"]
 ## `[update]`
 
 Each newer stable release is announced once, never one you rolled back from. The notice only
-tells you; `cataly update` installs (it restarts a running hub on the new version; see the README).
+tells you; say "update" to the lead, or run `cataly update`, and it installs (it restarts a running
+hub on the new version; see the README).
 After the hub first runs a different version than its previous run, it says once that it was
 updated (or rolled back) and which sessions it resumed; an ordinary restart says nothing. Both go
 out like any job post (no mentions) and are not sent to the lead as work. Without `destinations`
@@ -703,10 +663,10 @@ in the store is lost. Install the current version again to get the hub and the c
 Default notice, in `[hub] language` (`ko`, then `en`):
 
 ```text
-새로운 버전이 나왔습니다, 주인님! 콘솔 창에 `cataly update` 명령어를 입력해주세요.
+새로운 버전이 나왔습니다, 주인님! "업데이트해"라고 말씀해 주시면 바로 설치하겠습니다.
 {current} -> {latest} {url}
 
-A new version is out, Master. Run `cataly update` in a terminal.
+A new version is out, Master. Say "update" and I will install it.
 {current} -> {latest} {url}
 ```
 
@@ -766,8 +726,11 @@ lines; the panel words them, in `[hub] language`, and the event log keeps them a
 
 **The panel** is one embed message: created once with Cataly's banner and thumbnail, pinned when
 the bot may pin (the Pin Messages or Manage Messages permission; without it the panel stays
-unpinned), and then edited in place, only when something shown changed and at most once a
-minute, like the [board](#coordination-coord). After an uncertain create it is never posted again:
+unpinned), and then edited in place: at most once a minute when something shown changed (a
+state, a reason, the colour, a count, a job, a recent event), and at most once every 15 minutes
+when only the moving numbers did (load, free memory and disk, usage shares and reset times); 🔄
+shows them at once. It follows the [board](#coordination-coord) rule otherwise.
+After an uncertain create it is never posted again:
 it stays in doubt until the lead names the message it found (board destination
 `ops:<channel id>`).
 Its colour is the worst state: green when all is fine, amber when something is worth a look (host
@@ -781,7 +744,7 @@ summary, the most serious first (`🔴 확인이 필요해요: 디스크 여유 
 - 🖥️ host: load bar and per cent with the host's state (ready, busy, or in alert for its cause:
   overloaded, low memory, low disk; recovering once the checks pass again until the pressure
   job's next tick clears the alert), free memory and disk, live sessions (the lead and the lanes)
-  of `max_sessions` (load and memory rounded to 5 %, so noise does not edit the panel);
+  of `max_sessions` (load and memory rounded to 5 %);
 - 🔋 usage: one line per provider, by the name OMP reports, with its most used limit, a bar, the
   per cent and the reset time;
 - 👥 sessions: the lead's state and model, lanes running and waiting;

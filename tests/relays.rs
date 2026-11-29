@@ -1141,15 +1141,15 @@ fn telegram_offset_and_replay_guard_hold_across_restarts() {
 }
 
 /// Check 2: live-location edits are dropped, topic and General are told apart, and sends outside
-/// the owner's DM and the configured group and topic are refused before any request. Job and board
-/// posts reach Telegram and Slack destinations.
+/// the owner's DM and the configured group and topic are refused before any request. Job posts
+/// reach Telegram and Slack destinations.
 #[test]
 fn telegram_scope_topics_and_destinations() {
     let tg = FakeTelegram::start();
     let slack = FakeSlack::start();
     let extra = format!(
         "[destinations.tgok]\nkind = \"telegram\"\nchat = \"7\"\n[destinations.tgbad]\nkind = \"telegram\"\nchat = \"999\"\n\
-         [destinations.sl]\nkind = \"slack\"\nchannel = \"{team}/{GEN}\"\n{}[coord]\nboard = [\"telegram:-100/5\", \"slack:{team}/{GEN}\"]\n",
+         [destinations.sl]\nkind = \"slack\"\nchannel = \"{team}/{GEN}\"\n{}",
         support::probe(
             "say",
             r#"["printf", "%s", "job says hi"]"#,
@@ -1179,19 +1179,6 @@ fn telegram_scope_topics_and_destinations() {
                     .contains("job says hi")
         })
     });
-    // The board posts in the configured topic and the Slack channel.
-    tg.wait(WAIT, |f| {
-        f.calls("sendMessage").into_iter().find(|s| {
-            s.body["chat_id"] == -100
-                && s.body["message_thread_id"] == 5
-                && s.body["text"].as_str().unwrap_or("").contains("lane(s)")
-        })
-    });
-    slack.wait(WAIT, |f| {
-        f.calls("chat.postMessage").into_iter().find(|s| {
-            s.body["channel"] == GEN && s.body["text"].as_str().unwrap_or("").contains("lane(s)")
-        })
-    });
     let mut live = FakeTelegram::message(31, FakeTelegram::dm(), 7, "");
     live.as_object_mut().unwrap().remove("text");
     live["location"] = json!({"latitude": 1.0, "longitude": 2.0, "live_period": 60});
@@ -1219,6 +1206,45 @@ fn telegram_scope_topics_and_destinations() {
             .iter()
             .all(|s| s.body["chat_id"] != 999)
     );
+    assert!(hub.stop().success());
+}
+
+/// Telegram and Slack are built in and off unless configured (plan §4): with their sections but no
+/// owner, both report `off` and the hub makes no Bot API or Slack call; naming the owners and
+/// reloading the config turns both on without a restart.
+#[test]
+fn relays_without_an_owner_stay_off_until_a_reload_names_one() {
+    let tg = FakeTelegram::start();
+    let slack = FakeSlack::start();
+    let mut hub = relay_hub(Some(&tg), Some(&slack), "");
+    let on = std::fs::read_to_string(hub.config_path()).unwrap();
+    let off: String = on
+        .split_inclusive('\n')
+        .filter(|l| !l.starts_with("owner = "))
+        .collect();
+    assert_ne!(off, on);
+    hub.write_config(&off);
+    hub.start();
+    for relay in ["telegram", "slack"] {
+        let health = hub.until(WAIT, || {
+            let h = status(&hub, relay)["health"].clone();
+            (h["state"] == "off").then_some(h)
+        });
+        assert_eq!(
+            health["reason"],
+            format!("set [{relay}] owner to start intake")
+        );
+    }
+    lead_idle(&hub);
+    assert!(tg.seen().is_empty(), "no Telegram call: {:?}", tg.seen());
+    assert!(slack.seen().is_empty(), "no Slack call: {:?}", slack.seen());
+    assert_eq!(slack.connections(), 0);
+
+    hub.write_config(&on);
+    assert!(hub.cli(&["config", "reload"]).status.success());
+    ready(&hub, &["telegram", "slack"]);
+    assert!(!tg.calls("getMe").is_empty());
+    assert!(slack.connections() > 0);
     assert!(hub.stop().success());
 }
 

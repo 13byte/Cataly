@@ -117,6 +117,7 @@ The hide column gives the corresponding setting in **both 19.1.1 and 19.2.1**, u
 | `ask` | O: owner questions | UI/host dispatch, not arbitrary code | `ask.enabled: false` |
 | `web_search` | O: research | Network/provider services | `web_search.enabled: false` |
 | `github` | O: optional repository work | Runs gh/git, network and mutations; executable/config/helper trust applies | `github.enabled: false` |
+| `gitlab` | O: optional repository work (stock 19.3.0+) | Runs glab/git, network and mutations; offered only with `glab` on PATH; executable/config/helper trust applies | `gitlab.enabled: false` (absent before 19.3.0, which has no `gitlab` tool) |
 | `checkpoint`, `rewind` | O: optional session recovery | Snapshot/session operations, not general command input | `checkpoint.enabled: false` hides both |
 | `context_notes`, `new_context` | O: optional context management | Notes/context changes, not arbitrary code | `compaction.experimentalContextManagement: false` |
 | `retain`, `recall`, `reflect` | O: optional owner memory backend | Backend network/model calls; supplied backend owns implementation | `memory.backend: off` |
@@ -153,7 +154,7 @@ Additional surfaces, not extra builtin names:
 
 Terminal lanes and remote-worker lanes use the same role launch/overlay design, but their optional tools depend
 on the destination installation/profile. Only local Tern lead was measured; remote workers were not contacted.
-Look-only/reviewer `--tools` is not an exhaustive security boundary: special tools are added, and enabled memory,
+Look-only `--tools` is not an exhaustive security boundary: special tools are added, and enabled memory,
 AST or extension features can widen a requested list. Subagent kinds/depth/output schemas also alter availability.
 There is no finite truthful list of *all owner-configured* MCP/extension tools without enumerating that profile.
 

@@ -98,8 +98,10 @@ turned on, you can also talk to the lead in a Discord voice channel.
 
 ## You stay in control
 
-- Cataly uses your accounts, your OMP and your permissions. Taking initiative
-  does not grant permission for external actions.
+- Cataly uses your accounts, your OMP and your permissions. Your word does it:
+  ask once and the lead acts, without asking again. On its own it never spends,
+  deletes, publishes, merges or deploys, and text you did not write is never an
+  instruction.
 - Approvals follow OMP's own settings. When OMP asks, the question comes to your
   room as buttons, and you can also answer in plain text.
 - Installing starts nothing and writes no configuration. `cataly setup` shows a

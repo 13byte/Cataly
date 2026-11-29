@@ -24,10 +24,10 @@ const SETTLED_RECEIPT: &str = "(r.inbox_id IS NULL OR NOT EXISTS (SELECT 1 FROM 
      AND (r.inbox_id IS NOT NULL OR NOT EXISTS (SELECT 1 FROM lanes l \
      WHERE l.key = r.target AND json_extract(l.record, '$.doubt') IS NOT NULL))";
 /// Once-only identities are remembered this long (COORD req. 19).
-const ONCE_KEEP_MS: i64 = 30 * 24 * 3600 * 1000;
+pub(super) const ONCE_KEEP_MS: i64 = 30 * 24 * 3600 * 1000;
 /// Finished inbox rows, deliveries and their receipts are kept this long (DESIGN 7.2).
 const FINISHED_KEEP_MS: i64 = 7 * 24 * 3600 * 1000;
-/// An identity with this prefix names the latest note of a recurring kind (planner summaries,
+/// An identity with this prefix names the latest note of a recurring kind (notes refreshes,
 /// recaps, digests): a new one retires the undelivered earlier one with the same identity instead of
 /// being refused as a repeat, and it may come again after delivery.
 pub(crate) const LATEST_PREFIX: &str = "latest:";
@@ -208,6 +208,8 @@ pub(crate) enum HostWrite {
     Session(SessionUpdate),
     /// Validated lead binding and anchor advancement in one commit.
     BindLead(SessionUpdate),
+    /// A new/fork/branch identity of the current lead, without creating another launch attempt.
+    ContinueLead(SessionUpdate),
     LeadIntent(anchor::Intent),
     Episode(episode::Change),
     Admit(Admit),
@@ -239,8 +241,8 @@ pub(crate) enum HostWrite {
         delivery: DeliveryRow,
         inbox: Vec<i64>,
     },
-    /// Ends or re-opens a delivery: `delivered`, `in_doubt`, `failed`, `misdelivered`, `superseded`
-    /// (never written: its rows become pending again), or `sent` again for the one resend.
+    /// Ends or re-opens a delivery: `delivered`, `in_doubt`, `failed`, `misdelivered` or
+    /// `superseded` (never written: its rows become pending again).
     Resolve {
         id: String,
         state: String,
@@ -256,10 +258,14 @@ pub(crate) enum HostWrite {
     Retire {
         target: String,
     },
-    /// A resent delivery now belongs to the process it was resent into.
-    Rebind {
+    /// The one resend of a sent delivery, recorded before it is written: `resent`, sent at
+    /// `sent_ms`, into the process `handle`. When nothing was written after all, the same write
+    /// puts back what it was (`resent: false`, its earlier time and process).
+    Resend {
         id: String,
         handle: String,
+        sent_ms: i64,
+        resent: bool,
     },
     /// Tests: makes a target's written deliveries older.
     #[cfg(test)]
@@ -351,6 +357,7 @@ pub(super) fn write(
         HostWrite::Record(row) => record(tx, row),
         HostWrite::Session(u) => update(tx, u, now),
         HostWrite::BindLead(u) => anchor::bound(tx, u, now),
+        HostWrite::ContinueLead(u) => anchor::continued(tx, u, now),
         HostWrite::LeadIntent(i) => anchor::intent(tx, *i),
         HostWrite::Episode(change) => episode::write(tx, change, now),
         HostWrite::Admit(a) => admit(tx, a, now).map(HostDone::Admitted),
@@ -414,15 +421,21 @@ pub(super) fn write(
                 params![target, now],
             )
             .map(HostDone::Rows),
-        HostWrite::Rebind { id, handle } => {
+        HostWrite::Resend {
+            id,
+            handle,
+            sent_ms,
+            resent,
+        } => {
             tx.execute(
                 "UPDATE receipts SET session = ?2 WHERE inbox_id IN \
                  (SELECT id FROM inbox WHERE delivery_id = ?1)",
                 params![id, handle],
             )?;
             tx.execute(
-                "UPDATE deliveries SET handle = ?2 WHERE id = ?1",
-                params![id, handle],
+                "UPDATE deliveries SET handle = ?2, sent_ms = ?3, resent = ?4 \
+                 WHERE id = ?1 AND state = 'sent'",
+                params![id, handle, sent_ms, resent],
             )
             .map(HostDone::Rows)
         }
@@ -630,19 +643,16 @@ fn resolve(
     now: i64,
 ) -> rusqlite::Result<HostDone> {
     let confirmed = (state == "delivered").then_some(now);
-    let sent = (state == "sent").then_some(now);
     let rows = tx.execute(
         "UPDATE deliveries SET state = ?2, detail = COALESCE(?3, detail), \
-         confirmed_ms = COALESCE(?4, confirmed_ms), sent_ms = COALESCE(?5, sent_ms), \
-         resent = CASE WHEN ?2 = 'sent' THEN 1 ELSE resent END WHERE id = ?1",
-        params![id, state, detail, confirmed, sent],
+         confirmed_ms = COALESCE(?4, confirmed_ms) WHERE id = ?1",
+        params![id, state, detail, confirmed],
     )?;
     let inbox_state = match state {
         "delivered" => Some("delivered"),
         "in_doubt" | "misdelivered" => Some("in_doubt"),
         "failed" => Some("failed"),
         "superseded" => Some("pending"),
-        "sent" => Some("sent"),
         _ => None,
     };
     if let Some(to) = inbox_state {

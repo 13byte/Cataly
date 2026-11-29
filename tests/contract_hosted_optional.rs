@@ -181,21 +181,7 @@ fn public_stock_catalog_has_no_unclassified_optional_name() {
     if !enabled() {
         return;
     }
-    let host = Hosted::new("headless", "");
-    let help = host.stock(&["--help"]);
-    let catalog = help
-        .split("Built-in Tools (names accepted by --tools):")
-        .nth(1)
-        .expect("public built-in catalog");
-    let mut names = std::collections::BTreeSet::new();
-    for line in catalog
-        .lines()
-        .take_while(|line| !line.starts_with("Plugin Options:"))
-    {
-        if let Some((name, _)) = line.trim().split_once(" - ") {
-            names.insert(name.trim().to_owned());
-        }
-    }
+    let names = Hosted::new("headless", "").catalog();
     assert!(
         names.contains("eval") && names.contains("memory_edit"),
         "incomplete public catalog: {names:?}"

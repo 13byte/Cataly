@@ -555,6 +555,30 @@ impl Rest {
             .await
     }
 
+    /// The direct-message channel with `user`; Discord answers the same channel every time.
+    pub(crate) async fn dm(&self, user: Snowflake) -> Result<Snowflake, RestError> {
+        let body = json!({ "recipient_id": user.to_string() });
+        let channel = self
+            .call(
+                "POST users/@me/channels",
+                Method::POST,
+                "/users/@me/channels",
+                Some(body),
+                Kind::Idempotent,
+            )
+            .await?;
+        channel
+            .get("id")
+            .and_then(Value::as_str)
+            .and_then(Snowflake::parse)
+            .ok_or_else(|| RestError {
+                status: None,
+                code: None,
+                why: "Discord named no direct-message channel".into(),
+                uncertain: false,
+            })
+    }
+
     /// The application: flags and the interactions endpoint (DISC-IN req. 2, DISC-OUT req. 68).
     pub(crate) async fn application(&self) -> Result<Value, RestError> {
         self.call(

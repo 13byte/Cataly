@@ -655,19 +655,15 @@ mod tests {
         files[0] = json!({ "filename": "src/fix.rs" });
         fixture("_files", &json!(files));
         fixture("_files.page-2", &json!([{ "filename": "tests/fix.rs" }]));
-        let delays = [
-            data.join("repos_o_r_pulls_7_files.json.delay"),
-            data.join("repos_o_r_pulls_7_files.page-2.json.delay"),
-        ];
-        for delay in &delays {
-            std::fs::write(delay, "1\n").unwrap();
-        }
-        // Each real subprocess delays less than the budget, but the two pages together exceed
-        // it. No tight wall-clock assertion: the error and skipped final snapshot prove expiry.
+        // The second file page never answers: the shared deadline, not a page's own limit, ends
+        // the read. Under load it may end at an earlier read; the error and the skipped final
+        // snapshot prove expiry either way.
+        let hang = data.join("repos_o_r_pulls_7_files.page-2.json.hang");
+        std::fs::write(&hang, "").unwrap();
         let gh = PolicyGh {
             program: program.to_str().unwrap(),
             cwd: &dir,
-            deadline: Instant::now() + Duration::from_millis(1500),
+            deadline: Instant::now() + Duration::from_millis(500),
         };
         let identities = [("o/r".into(), "owner@example.com".into())];
         let why = policy("o/r", 7, &gh, &identities).await.unwrap_err();
@@ -688,10 +684,8 @@ mod tests {
             calls
         );
 
-        // The same complete PR passes without delays under a fresh budget.
-        for delay in delays {
-            std::fs::remove_file(delay).unwrap();
-        }
+        // The same complete PR passes once the page answers, under a fresh budget.
+        std::fs::remove_file(hang).unwrap();
         let gh = PolicyGh {
             deadline: Instant::now() + Duration::from_secs(5),
             ..gh

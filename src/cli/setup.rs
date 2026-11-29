@@ -999,6 +999,26 @@ pub(super) fn write_one(
     .map(drop)
 }
 
+/// Sets managed settings by their flags (`--lead-model`, `--fallback-chain`…), checked as a setup
+/// run checks them, outside a setup run: the lead's owner-bound `model.set` writes through here.
+pub(crate) fn set_managed(paths: &Paths, values: &[(&str, &str)]) -> Result<(), String> {
+    file::edit(&paths.config_file, NEW_FILE, |text| {
+        let mut text = text.to_string();
+        for (flag, v) in values {
+            let managed = MANAGED
+                .iter()
+                .find(|m| m.2 == *flag)
+                .ok_or_else(|| format!("{flag} is not a setting setup manages"))?;
+            text = set_value(&text, *managed, v).map_err(|f| match f {
+                Failure::Usage(m) | Failure::Refused(m) | Failure::Status(_, m) => m,
+                Failure::Client(e) => e.to_string(),
+            })?;
+        }
+        Ok(text)
+    })
+    .map(drop)
+}
+
 /// Sets the managed settings the flags name (a new file gets the ones OMP and the hub need).
 pub(super) fn managed(p: &Parsed, mut text: String, creating: bool) -> Result<String, Failure> {
     for (section, key, flag) in MANAGED {

@@ -170,6 +170,59 @@ fn github_watch_reports_each_new_thing_once() {
     assert!(hub.stop().success());
 }
 
+#[test]
+fn github_skips_only_prs_still_closed_in_this_list() {
+    let mut hub = hub_with_fake_omp(|hub| {
+        let gh = hub.install_fake("gh");
+        format!(
+            "[jobs.gh]\nkind = \"github\"\nenabled = false\ngh = \"{}\"\n\
+             notifications = false\nlogin = \"me\"\n\
+             repos = [{{ repo = \"o/r\", authors = [\"me\"] }}]\n",
+            gh.display()
+        )
+    });
+    let mut listed = Vec::new();
+    for number in 1..=6 {
+        quiet_pr(&hub, number);
+        gh_json(
+            &hub,
+            &format!("repos_o_r_pulls_{number}"),
+            &json!({"state": "closed", "head": {"sha": head(number)}}),
+        );
+        let mut row = pr_row(number, "me");
+        row["state"] = json!("CLOSED");
+        listed.push(row);
+    }
+    gh_json(&hub, "pr-list", &json!(listed));
+    hub.start();
+    assert!(hub.tick("gh").is_empty(), "establish each closed cursor");
+    hub.fixture("gh", "calls.log", None);
+    assert_eq!(hub.tick("gh"), Vec::<String>::new());
+    let calls = std::fs::read_to_string(hub.root.join("bin/gh-data/calls.log")).unwrap();
+    eprintln!(
+        "gh invocations per unchanged six-closed-PR tick: {}",
+        calls.lines().count()
+    );
+    assert_eq!(calls.lines().count(), 1, "only the list: {calls}");
+
+    // A fresh OPEN list entry must still be fetched, even with a closed cursor.
+    listed[0]["state"] = json!("OPEN");
+    gh_json(&hub, "pr-list", &json!(listed));
+    quiet_pr(&hub, 1);
+    assert_eq!(hub.tick("gh"), ["pr.reopened"]);
+
+    // An OPEN PR outside the bounded list still needs an individual read.
+    listed.remove(0);
+    gh_json(&hub, "pr-list", &json!(listed));
+    gh_json(
+        &hub,
+        "repos_o_r_issues_1_comments",
+        &json!([comment(99, "alice", "outside the list")]),
+    );
+    assert_eq!(hub.tick("gh"), ["pr.feedback"]);
+    assert!(hub.stop().success());
+}
+
 fn usage(percent: u32, resets_at_ms: i64) -> String {
     json!({
         "generatedAt": now_ms(),

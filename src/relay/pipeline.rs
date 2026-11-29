@@ -2,11 +2,11 @@
 //! this hands it to the lead through the lead's inbox (owner messages, `owner: true`, the relay
 //! message ID as request ID), adds the seen mark in parallel (DESIGN 12.2 C9), records the owed
 //! reply, finishes the queue item in one transaction once the session file confirms the hand-off
-//! (DISC-IN req. 49), gives up a hand-off in doubt without resending it while the room goes on (the
-//! lead hears of it once), holds the room when the hand-off failed and tells the owner (DESIGN 9.3),
-//! and posts the lead's final answer as a linked reply in parts from a durable outbox (DISC-OUT req.
-//! 20-29, DESIGN 12.2 A16). Answers and later turns have credential-shaped strings masked before
-//! splitting and storage, so retries use the same safe parts (OPC req. 66).
+//! (DISC-IN req. 49), gives up a hand-off still in doubt after the inbox's one resend while the room
+//! goes on (the lead hears of it once), holds the room when the hand-off failed and tells the owner
+//! (DESIGN 9.3), and posts the lead's final answer as a linked reply in parts from a durable outbox
+//! (DISC-OUT req. 20-29, DESIGN 12.2 A16). Answers and later turns have credential-shaped strings
+//! masked before splitting and storage, so retries use the same safe parts (OPC req. 66).
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
@@ -45,7 +45,7 @@ const LOOKUP_TRIES: usize = 3;
 /// Where a hand-off stands after a step.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Step {
-    /// Finished: confirmed in the session file, or in doubt and given up (never resent).
+    /// Finished: confirmed in the session file, or still in doubt after its one resend and given up.
     Done,
     /// In the lead's inbox or written; not confirmed yet.
     Waiting,
@@ -1149,12 +1149,13 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
             .map_err(|e| format!("the in-doubt notice was not stored: {e}"))
     }
 
-    /// A hand-off in doubt is given up and never resent, and the room goes on: its next messages
-    /// are handed on as usual. Nothing is posted in the room; the lead hears of it once.
+    /// A hand-off still in doubt after the inbox's one resend (or one it could not resend) is given
+    /// up, and the room goes on: its next messages are handed on as usual. Nothing is posted in the
+    /// room; the lead hears of it once.
     async fn doubt(&self, room: &str, message: &str, reason: &str) -> Result<Step, String> {
         self.finish(room, message, Some("in_doubt")).await?;
         log::warn(
-            "relay hand-off in doubt; not resent",
+            "relay hand-off in doubt; not sent again",
             &[
                 ("relay", &R::NAME),
                 ("room", &room),
@@ -1354,7 +1355,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
                     self.settle_reply(h, reply, worked).await?;
                 }
                 if let (Some(h), Some(reply)) = (later, later_reply) {
-                    self.later_turns(&h, reply, settled).await?;
+                    self.later_turns(&h, reply).await?;
                     if let Some(length) = length {
                         self.later().read = Some((h.message, file, length, settled));
                     }
@@ -1821,16 +1822,15 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
     }
 
     /// Follows the newest answered request: its later turns not stored yet are stored, until an
-    /// input ends them or the request leaves the session file. `settled`: the lead's turn is over.
-    async fn later_turns(&self, h: &HandoffRow, reply: Reply, settled: bool) -> Result<(), String> {
+    /// input ends them or the request leaves the session file. A turn still running after the
+    /// answer (`Pending`: its final message not written yet) ends nothing.
+    async fn later_turns(&self, h: &HandoffRow, reply: Reply) -> Result<(), String> {
         let ended = match reply {
             Reply::Answer { more, open, .. } => {
                 self.store_later(h, &more).await?;
                 !open
             }
-            // Its turn still runs, answered by an `answer` call meanwhile (21a), unless the lead
-            // is settled: then the turn ended without a final message.
-            Reply::Pending => settled,
+            Reply::Pending => false,
             // A request handed for an `answer` call (21a) has no later turns to post.
             Reply::NotFound | Reply::Abandoned | Reply::Tool => true,
         };

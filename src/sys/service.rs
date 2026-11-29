@@ -465,6 +465,56 @@ async fn start_with(manager: &Manager) -> Result<(), String> {
     }
 }
 
+/// Has the service manager that runs this hub restart it (the owner's `hub.restart`) as it
+/// restarts any service: TERM, which the hub takes as its orderly stop, then a start as [`start`]
+/// does. `None` when no service manager runs this hub.
+pub(crate) async fn restart() -> Option<Result<(), String>> {
+    let cgroup = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    restart_with(&Manager::of_session(), |k| std::env::var(k).ok(), &cgroup).await
+}
+
+/// [`restart`] with an explicit manager, environment and `/proc/self/cgroup` text.
+async fn restart_with(
+    manager: &Manager,
+    env: impl Fn(&str) -> Option<String>,
+    cgroup: &str,
+) -> Option<Result<(), String>> {
+    if cfg!(target_os = "macos") {
+        // launchd names its job in the job's environment; the hub's children never get it.
+        if env("XPC_SERVICE_NAME")? != LABEL {
+            return None;
+        }
+        let target = format!("{}/{LABEL}", gui_domain());
+        return Some(manager.user(&["kickstart", "-k", &target]).await);
+    }
+    // systemd gives `NOTIFY_SOCKET` to the main process of a notify service (the hub's children
+    // never get it), and names that process in `SYSTEMD_EXEC_PID` from version 248 on. The unit
+    // is the last part of the hub's control group. `--no-block`: the restart's stop ends the hub.
+    env("NOTIFY_SOCKET")?;
+    let pid = std::process::id().to_string();
+    if env("SYSTEMD_EXEC_PID").is_some_and(|p| p != pid) {
+        return None;
+    }
+    Some(match own_unit(cgroup) {
+        Some(unit) => manager.user(&["restart", "--no-block", unit]).await,
+        None => Err("this hub's service unit is not in /proc/self/cgroup".into()),
+    })
+}
+
+/// The service unit in a `/proc/<pid>/cgroup` text: the last part of the unified (`0::`) or
+/// systemd (`name=systemd`) hierarchy's path, when that is a `.service`.
+fn own_unit(cgroup: &str) -> Option<&str> {
+    cgroup.lines().find_map(|line| {
+        let mut parts = line.splitn(3, ':');
+        let (_, controllers, path) = (parts.next()?, parts.next()?, parts.next()?);
+        matches!(controllers, "" | "name=systemd")
+            .then_some(path)?
+            .rsplit('/')
+            .next()
+            .filter(|unit| unit.ends_with(".service"))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::fs::tests::{make_executable, scratch};
@@ -795,6 +845,53 @@ mod tests {
             );
         } else {
             assert_eq!(calls, "--user daemon-reload\n--user start cataly.service\n");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_manager_restarts_only_the_service_this_hub_is() {
+        let dir = scratch("service-restart");
+        let log = dir.join("calls");
+        let fake = dir.join("fake-manager");
+        std::fs::write(
+            &fake,
+            format!("#!/bin/sh\necho \"$*\" >> '{}'\n", log.display()),
+        )
+        .unwrap();
+        make_executable(&fake);
+        let manager = Manager::new(&fake.display().to_string(), |_| None);
+        let cgroup = "1:name=systemd:/\n0::/user.slice/user-1000.slice/user@1000.service/app.slice/hub-a.service\n";
+        let own = std::process::id().to_string();
+        let env = |exec_pid: &'static str| {
+            let own = own.clone();
+            move |k: &str| match k {
+                "NOTIFY_SOCKET" => Some("/run/user/1000/systemd/notify".to_string()),
+                "SYSTEMD_EXEC_PID" if exec_pid == "own" => Some(own.clone()),
+                "SYSTEMD_EXEC_PID" => Some(exec_pid.to_string()),
+                "XPC_SERVICE_NAME" if exec_pid == "own" => Some(LABEL.to_string()),
+                "XPC_SERVICE_NAME" => Some("0".to_string()),
+                _ => None,
+            }
+        };
+
+        // Started from a shell, or a child of some other service: no manager restarts this hub.
+        assert!(restart_with(&manager, |_| None, cgroup).await.is_none());
+        assert!(restart_with(&manager, env("1"), cgroup).await.is_none());
+        assert!(!log.exists());
+
+        restart_with(&manager, env("own"), cgroup)
+            .await
+            .unwrap()
+            .unwrap();
+        let calls = std::fs::read_to_string(&log).unwrap();
+        if cfg!(target_os = "macos") {
+            let domain = format!("gui/{}", super::super::own_uid());
+            assert_eq!(calls, format!("kickstart -k {domain}/{LABEL}\n"));
+        } else {
+            assert_eq!(calls, "--user restart --no-block hub-a.service\n");
+            let scope = "0::/user.slice/user-1000.slice/app.slice/app-term.scope\n";
+            let err = restart_with(&manager, env("own"), scope).await.unwrap();
+            assert!(err.is_err(), "a scope is not restarted: {err:?}");
         }
     }
 }

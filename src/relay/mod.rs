@@ -6,7 +6,6 @@
 //! hand-off failed; one in doubt is given up, the lead told, and the room goes on (DESIGN 9.3).
 //! Discord, Telegram and Slack implement the same [`Relay`] trait.
 
-pub(crate) mod boards;
 pub(crate) mod context;
 pub(crate) mod discord;
 pub(crate) mod http;

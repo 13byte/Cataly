@@ -639,7 +639,9 @@ mod tests {
             panic!("not a backup job");
         };
         assert_eq!(
-            super::super::tick(&ctx, job, owner, true).await.unwrap(),
+            super::super::tick(&ctx, job, owner, true, None)
+                .await
+                .unwrap(),
             Vec::<crate::store::EventRecord>::new()
         );
         assert_eq!(git(&remote, &["rev-parse", "main"]), pushed);

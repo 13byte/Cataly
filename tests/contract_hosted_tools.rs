@@ -126,13 +126,14 @@ fn headless_profile(commands: bool) {
             "wrong named child: {identity:?}"
         );
     }
+    // Subagents keep rule 0's money guard (plan §7 A); a runner in front does not hide the spend.
     let from = host.child(
         "active-witness",
         "ShellWitness",
-        "CALL bash {\"command\":\"echo cataly-denied-in-subagent\"}",
+        "CALL bash {\"command\":\"env omp usage reset\"}",
     );
     let result = host.result(from, "bash", Some("active-witness"));
-    assert!(result.contains("Blocked by shell rule"), "{result}");
+    assert!(result.contains("built-in shell rule 0"), "{result}");
     let before = host.model.bodies().len();
     host.open("look-witness", true);
     request(&host, before, Witness::Lane("look-witness"))

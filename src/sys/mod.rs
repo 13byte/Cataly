@@ -18,6 +18,7 @@ pub(crate) mod release;
 pub(crate) mod secrets;
 pub(crate) mod service;
 pub(crate) mod stall;
+pub(crate) mod tree;
 
 /// Debug builds only: crash points between durable steps, named by `CATALY_FAULT`, for the crash
 /// tests. Release builds hold neither the points nor their names.

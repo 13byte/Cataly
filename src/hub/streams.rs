@@ -271,14 +271,22 @@ impl Streams {
     }
 
     async fn emit(&self, kind: EventKind, spec: &Spec, urgent: bool, value: &str) {
+        self.record(spec, Self::event(kind, spec, urgent, value))
+            .await;
+    }
+
+    fn event(kind: EventKind, spec: &Spec, urgent: bool, value: &str) -> Emit {
         let field = if kind == EventKind::StreamLine {
             "line"
         } else {
             "reason"
         };
-        let emit = Emit::new(kind, Severity::Info, urgent, &spec.name)
+        Emit::new(kind, Severity::Info, urgent, &spec.name)
             .with("job", &spec.name)
-            .with(field, value);
+            .with(field, value)
+    }
+
+    async fn record(&self, spec: &Spec, emit: Emit) {
         if let Err(e) = self.jobs.hub_event(emit).await {
             log::warn(
                 "stream event not recorded",
@@ -452,18 +460,20 @@ impl Streams {
                 .await;
             }
             Ended::Text(_) => {}
-            Ended::Saved(note) => {
-                self.emit(EventKind::StreamLine, spec, !spec.low, &note)
-                    .await;
+            Ended::Saved(note, file) => {
+                let mut emit = Self::event(EventKind::StreamLine, spec, !spec.low, &note);
+                // The event owns the file: store maintenance removes it with the event.
+                emit.body_path = file.map(|f| f.display().to_string());
+                self.record(spec, emit).await;
             }
         }
     }
 }
 
-/// A line that ended: its text, or the note about the private file a long line went to.
+/// A line that ended: its text, or the note about a long line and the private file it went to.
 enum Ended {
     Text(String),
-    Saved(String),
+    Saved(String, Option<PathBuf>),
 }
 
 /// The output line being read. Up to `LINE_MAX` bytes stay in memory; a longer line continues in a
@@ -559,14 +569,17 @@ impl Line {
             }
             Ok(path)
         });
-        Ended::Saved(match saved {
-            Ok(path) if len > SPILL_MAX => format!(
-                "a line of {len} bytes, the first {SPILL_MAX} saved in {}",
-                path.display()
+        match saved {
+            Ok(path) if len > SPILL_MAX => Ended::Saved(
+                format!("a line of {len} bytes, the first {SPILL_MAX} saved"),
+                Some(path),
             ),
-            Ok(path) => format!("a line of {len} bytes, saved in {}", path.display()),
-            Err(e) => format!("a line of {len} bytes that could not be saved: {e}"),
-        })
+            Ok(path) => Ended::Saved(format!("a line of {len} bytes, saved"), Some(path)),
+            Err(e) => Ended::Saved(
+                format!("a line of {len} bytes that could not be saved: {e}"),
+                None,
+            ),
+        }
     }
 
     /// Drops a line cut short by a stop, with its unfinished file.
@@ -610,14 +623,15 @@ mod tests {
         assert!(spec_of(&json!({"name": "bad name", "argv": ["tail"]})).is_err());
         assert!(spec_of(&json!({"name": "x", "argv": []})).is_err());
         assert!(spec_of(&json!({"name": "x", "argv": ["a"], "filter": "("})).is_err());
+        let perl = json!({"name": "x", "argv": ["a"], "filter": r"(?i)error \d+: \w+\s\b"});
+        assert!(spec_of(&perl).is_ok(), "{:?}", spec_of(&perl).err());
         assert!(spec_of(&json!({"name": "x", "argv": ["a"], "restarts": 101})).is_err());
     }
 
     fn saved_path(ended: Ended) -> (String, PathBuf) {
-        let Ended::Saved(note) = ended else {
+        let Ended::Saved(note, Some(path)) = ended else {
             panic!("not saved")
         };
-        let path = PathBuf::from(note.rsplit(" saved in ").next().unwrap());
         (note, path)
     }
 
@@ -662,10 +676,7 @@ mod tests {
                 }
                 line.push(b"");
                 let (note, path) = saved_path(line.finish());
-                assert_eq!(
-                    note,
-                    format!("a line of {len} bytes, saved in {}", path.display())
-                );
+                assert_eq!(note, format!("a line of {len} bytes, saved"));
                 assert_eq!(std::fs::read(path).unwrap(), expected);
             }
         }
@@ -688,7 +699,7 @@ mod tests {
             .clone();
         // The file can be synced, but opening this path for the directory sync fails.
         line.dir = dir.join("missing");
-        let Ended::Saved(note) = line.finish() else {
+        let Ended::Saved(note, None) = line.finish() else {
             panic!("the oversized line needs a note")
         };
         assert!(
@@ -742,10 +753,7 @@ mod tests {
         }
         line.push(b"\r");
         let (note, path) = saved_path(line.finish());
-        assert!(
-            note.starts_with("a line of 5242880 bytes, the first 4194304 saved in "),
-            "{note}"
-        );
+        assert_eq!(note, "a line of 5242880 bytes, the first 4194304 saved");
         assert_eq!(std::fs::metadata(path).unwrap().len(), 4_194_304);
     }
 
@@ -827,8 +835,14 @@ mod tests {
         assert_eq!(watching.await.unwrap().as_deref(), Some("status 0"));
         let events = events(&ctx).await;
         assert_eq!(events.len(), 1, "{events:?}");
-        let note = format!("a line of 204804 bytes, saved in {}", saved.display());
-        assert!(format!("{:?}", events[0]).contains(&note), "{events:?}");
+        assert!(
+            events[0].text.contains("a line of 204804 bytes, saved"),
+            "{events:?}"
+        );
+        assert_eq!(
+            events[0].body_path.as_deref(),
+            Some(saved.display().to_string().as_str())
+        );
         assert_eq!(std::fs::metadata(&saved).unwrap().len(), 204_804);
     }
 

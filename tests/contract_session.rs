@@ -63,7 +63,7 @@ struct Sandbox {
 /// (unless `CATALY_TEST_KEEP=1` keeps a failed one). The OMP processes are dropped before it.
 impl Drop for Sandbox {
     fn drop(&mut self) {
-        support::release(&self.root);
+        support::tree::release(&self.root);
     }
 }
 
@@ -1218,11 +1218,12 @@ fn lead_follows_the_owners_omp_approval_settings_in_stock_omp() {
         &json!({ "command": "echo made > made.txt" }),
     );
     assert!(work.join("made.txt").exists(), "{wrote}");
-    // The CLI stays refused in the lead's shell, and the refusal names the tool to use.
-    let cli = json!({ "command": "cataly lead send hi" });
-    let refused = lead_calls(&hub, model, "bash", &cli);
+    // A reset-spending line stays refused in the lead's shell, with what to tell the owner (it was a
+    // `cataly` verb before 0.2.9; rule 0 now judges only spends). Setting `no` is harmless if run.
+    let spend = json!({ "command": "omp config set claudeResets.autoRedeem5h no" });
+    let refused = lead_calls(&hub, model, "bash", &spend);
     assert!(
-        refused.contains("rule 0") && refused.contains(LEAD_TOOL),
+        refused.contains("rule 0") && refused.contains("tell the owner"),
         "{refused}"
     );
     let cell = json!({ "language": "js", "code": "console.log('EVAL' + '-RAN')" });

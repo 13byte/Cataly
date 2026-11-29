@@ -7,11 +7,14 @@
 pub(crate) mod bridge;
 pub(crate) mod dispatch;
 mod onboarding;
+pub(crate) mod owner;
+pub(crate) mod shell_rule;
 pub(crate) mod socket;
 mod streams;
 pub(crate) mod supervisor;
 mod to_lead;
 mod tool;
+mod updater;
 #[cfg(feature = "voice")]
 pub(crate) mod voice;
 
@@ -52,6 +55,9 @@ const STALL_LIMIT: Duration = Duration::from_secs(60);
 /// First store maintenance after start, then once a day.
 const MAINTENANCE_FIRST: Duration = Duration::from_mins(10);
 const MAINTENANCE_EVERY: Duration = Duration::from_hours(24);
+/// What `serve` returns for the owner's `hub.restart` when no service manager runs the hub: it
+/// stops in order, then runs again in place. Never a process exit status.
+const RESTART: u8 = 75;
 
 /// State shared by the control socket and the dispatcher.
 pub(crate) struct Hub {
@@ -74,6 +80,8 @@ pub(crate) struct Hub {
     streams: Arc<streams::Streams>,
     #[cfg(feature = "voice")]
     pub(crate) voice: Arc<voice::Voice<Hosted>>,
+    /// The one owner-bound op waiting to end the hub (an update, a hub restart).
+    ending: owner::Ending,
 }
 
 impl Hub {
@@ -380,7 +388,26 @@ pub(crate) fn run(paths: &Paths) -> ExitCode {
     };
     let code = runtime.block_on(serve(&paths, config, store, cleanup));
     runtime.shutdown_timeout(Duration::from_secs(1));
+    if code == RESTART {
+        return restart();
+    }
     ExitCode::from(code)
+}
+
+/// Runs this hub again in this process after its orderly stop (the owner's `hub.restart` with no
+/// service manager to restart it, `sys::service::restart`). The lock and socket go with the old
+/// image's descriptors (all close on exec). Returns only when the new image cannot start.
+fn restart() -> ExitCode {
+    use std::os::unix::process::CommandExt;
+    log::info("hub restarting in place", &[]);
+    let error = match std::env::current_exe() {
+        Ok(exe) => std::process::Command::new(exe)
+            .args(std::env::args_os().skip(1))
+            .exec(),
+        Err(e) => e,
+    };
+    refuse(&format!("cataly hub: restart: {error}"));
+    ExitCode::from(exit::FAILED)
 }
 
 /// Signal handlers first (an early TERM is still graceful), then the control socket. `Err` is the
@@ -505,6 +532,7 @@ async fn serve(paths: &Paths, config: Config, store: Store, cleanup: Cleanup) ->
         streams: Arc::clone(&streams),
         #[cfg(feature = "voice")]
         voice: relays.voice,
+        ending: owner::Ending::default(),
     });
     {
         // A worker's bridge channels reach the bridge, scoped to that worker's lanes (design 2.5).
@@ -622,10 +650,7 @@ fn sessions(
     {
         let (slots, stop) = (Arc::clone(&lanes.slots), shutdown.clone());
         supervisor.spawn("slots", move || Arc::clone(&slots).run(stop.clone()));
-        let (lanes, stop) = (Arc::clone(&lanes), shutdown.clone());
-        supervisor.spawn("planner", move || {
-            Arc::clone(&lanes).plan_loop(stop.clone())
-        });
+        notes_task(paths, config, &events, &lead, supervisor, shutdown);
     }
     #[cfg(feature = "voice")]
     let (voice, tap) = voice_task(
@@ -768,6 +793,35 @@ fn runtime(
     })
 }
 
+/// The daily owner-notes refresh under its supervised task (COORD req. 49).
+fn notes_task(
+    paths: &Paths,
+    config: &watch::Receiver<Arc<Config>>,
+    events: &Events,
+    lead: &Arc<Lead<Hosted>>,
+    supervisor: &Supervisor,
+    shutdown: &watch::Receiver<bool>,
+) {
+    let (state, config, events, stop) = (
+        paths.state_dir.clone(),
+        config.clone(),
+        Arc::clone(events),
+        shutdown.clone(),
+    );
+    let lead = Arc::clone(lead);
+    let lead_live: Arc<dyn Fn() -> bool + Send + Sync> =
+        Arc::new(move || lead.snapshot().is_some());
+    supervisor.spawn("notes", move || {
+        crate::jobs::notes::refresh(
+            crate::jobs::notes::Notes::new(&state),
+            config.clone(),
+            Arc::clone(&lead_live),
+            Arc::clone(&events),
+            stop.clone(),
+        )
+    });
+}
+
 /// The lanes (milestone 3a) with their oversight task.
 #[allow(clippy::too_many_arguments)]
 fn lanes(
@@ -795,11 +849,6 @@ fn lanes(
         threads: Arc::new(crate::relay::discord::threads::DiscordThreads {
             config: config.clone(),
             rest: Arc::new(move |config: &Config| rest.ctx().discord(config)),
-        }),
-        boards: Arc::new(crate::relay::boards::ChatBoards {
-            config: config.clone(),
-            config_file: paths.config_file.clone(),
-            store: store.clone(),
         }),
     })
 }

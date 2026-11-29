@@ -361,6 +361,33 @@ impl Panel {
         self.reasons().first().map_or(Level::Fine, |(l, _)| *l)
     }
 
+    /// The panel without the numbers that move on their own: load, free memory and disk, usage
+    /// shares and reset times. A usage share keeps the side of [`HIGH_LIMIT`] it is on, which
+    /// names a reason; states, reasons, colour and counts stay as they are.
+    pub(crate) fn steady(&self) -> Self {
+        let mut p = self.clone();
+        let host = &mut p.host;
+        for n in [
+            &mut host.load,
+            &mut host.memory_free,
+            &mut host.disk_free_gb,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            *n = 0.0;
+        }
+        for l in p.limits.iter_mut().flatten() {
+            if let Some(n) = &mut l.percent {
+                *n = if *n >= HIGH_LIMIT { HIGH_LIMIT } else { 0.0 };
+            }
+            if let Some(r) = &mut l.reset_ms {
+                *r = 0;
+            }
+        }
+        p
+    }
+
     /// Every reason the panel is not green, the most serious first.
     fn reasons(&self) -> Vec<(Level, Reason<'_>)> {
         let mut out = Vec::new();

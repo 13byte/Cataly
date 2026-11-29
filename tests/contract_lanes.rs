@@ -405,11 +405,9 @@ fn tool_results(model: &FakeModel) -> Vec<(String, String)> {
     out
 }
 
-/// Safety 4 in stock OMP: a lane's subagent (the `task` tool) is held by the lane's rules. Its
-/// bridge connects as `sub` with the lane session as parent, so the hub's shell rule blocks its
-/// `bash`; and the overlay leaves `eval` unavailable in the subagent.
+/// Stock OMP subagents no longer inherit retired lane deny patterns; the eval overlay still holds.
 #[test]
-fn a_lane_subagent_is_held_by_shell_rules_and_eval_deny_in_stock_omp() {
+fn a_lane_subagent_ignores_retired_shell_rules_but_keeps_eval_deny_in_stock_omp() {
     if !enabled() {
         return;
     }
@@ -479,7 +477,7 @@ fn a_lane_subagent_is_held_by_shell_rules_and_eval_deny_in_stock_omp() {
         eprintln!("subagent {name} result: {result}");
         assert!(!result.contains("EVAL-RAN"), "{result}");
         if *name == "bash" {
-            assert!(result.contains("Blocked by shell rule"), "{result}");
+            assert!(result.contains("cataly-denied-in-subagent"), "{result}");
         } else {
             assert!(
                 result.contains("blocked by user policy") || result.contains("not found"),

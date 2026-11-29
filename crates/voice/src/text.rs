@@ -51,7 +51,8 @@ pub(crate) fn lead_request(request_id: &str, request: &str, high_risk: bool) -> 
     format!(
         "[voice request {request_id}]{risk} {request}\n(From the owner by voice. Voice never approves \
          deploys, deletion, payments or production changes; ask for written confirmation first. \
-         Answer with `cataly voice reply {request_id} --subject <short subject> <reply>`.)"
+         Answer with the cataly_lead op voice.reply (voice: {request_id}, title: a short subject, \
+         text: the reply).)"
     )
 }
 
