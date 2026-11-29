@@ -1,5 +1,7 @@
-//! Ops panel publication and lane status reads for the panel and voice. An uncertain creation
-//! stays in doubt until the lead supplies the found message ID; it is never created twice.
+//! Ops panel publication and lane status reads for the panel and voice. The panel is edited at
+//! most once a minute and only when its body changed; a change of moving numbers alone waits for
+//! the quarter hour. An uncertain creation stays in doubt until the lead supplies the found message
+//! ID; it is never created twice.
 
 use std::fmt::Write as _;
 
@@ -13,6 +15,8 @@ use crate::host::{Control, Runtime, Status};
 use crate::params as p;
 use crate::store::Store;
 pub(crate) const EVERY_MS: i64 = 60_000;
+/// A body whose gist is unchanged (only numbers that move on their own differ) waits this long.
+pub(crate) const QUIET_MS: i64 = 15 * 60_000;
 
 /// What the board needs from a messenger.
 pub(crate) trait Board: Send + Sync {
@@ -55,6 +59,9 @@ pub(crate) struct Post {
     pub(crate) state: Option<String>,
     pub(crate) body: String,
     pub(crate) at_ms: i64,
+    /// SHA-256 of the gist the post last showed; empty before the first post that recorded it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(crate) gist: String,
     pub(crate) attempts: u32,
 }
 
@@ -131,14 +138,15 @@ where
 
 /// One step for the post recorded under `key`, its record kept in the store: unchanged content and
 /// a pending or doubtful post are left alone; a change within the minute returns when it is due;
-/// else [`step`] runs and a new post is pinned. `force` counts an unchanged body as a change (still
-/// at most once a minute).
+/// else [`step`] runs and a new post is pinned. `shown` is the body and its gist, the part worth an
+/// edit within the minute; a body whose gist is the last post's waits [`QUIET_MS`] from it. `force`
+/// counts an unchanged body as a change (still at most once a minute).
 pub(crate) async fn publish<B: Board + ?Sized>(
     store: &Store,
     board: &B,
     key: &str,
     channel: &str,
-    body: &str,
+    (body, gist): (&str, &str),
     now: i64,
     force: bool,
 ) -> Option<i64> {
@@ -159,8 +167,14 @@ pub(crate) async fn publish<B: Board + ?Sized>(
     if post.state.is_some() || (!force && content(&post.body) == content(body)) {
         return None;
     }
-    if now - post.at_ms < EVERY_MS {
-        return Some(post.at_ms + EVERY_MS);
+    let gist = crate::config::sha256_hex(gist.as_bytes());
+    let wait = if force || post.gist != gist {
+        EVERY_MS
+    } else {
+        QUIET_MS
+    };
+    if now - post.at_ms < wait {
+        return Some(post.at_ms + wait);
     }
     if force {
         post.body.clear();
@@ -173,7 +187,10 @@ pub(crate) async fn publish<B: Board + ?Sized>(
             .is_ok()
     };
     let stored = version + i64::from(created);
-    let posted = step(board, channel, &post, body, now, write).await?;
+    let mut posted = step(board, channel, &post, body, now, write).await?;
+    if posted.body == body {
+        posted.gist = gist;
+    }
     if created
         && let Some(id) = &posted.message
         && let Err((_, why)) = board.board_pin(channel, id).await
