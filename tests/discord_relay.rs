@@ -66,14 +66,20 @@ fn ready(hub: &TestHub) {
 /// idle or working. The note's delivery is confirmed once its entry is in the transcript, before
 /// the readback after its turn shows the lead idle again, so that is waited for too.
 fn recap_delivered(hub: &TestHub) {
+    notes_delivered(hub, 1, "warm up");
+}
+
+/// [`recap_delivered`] for a start that queued `queued` quiet notes (a resumed lead's start also
+/// queues its resume note), sent out with the owner note `text`.
+fn notes_delivered(hub: &TestHub, queued: u64, text: &str) {
     hub.until(WAIT, || {
-        (hub.json(&["lead", "status", "--json"])["notes"] == 1).then_some(())
+        (hub.json(&["lead", "status", "--json"])["notes"] == queued).then_some(())
     });
-    assert!(hub.cli(&["lead", "send", "warm up"]).status.success());
+    assert!(hub.cli(&["lead", "send", text]).status.success());
     let file = session_file(hub);
     hub.until(WAIT, || {
-        let text = std::fs::read_to_string(&file).unwrap_or_default();
-        (text.contains("warm up") && text.contains("[recap]")).then_some(())
+        let transcript = std::fs::read_to_string(&file).unwrap_or_default();
+        (transcript.contains(text) && transcript.contains("[recap]")).then_some(())
     });
     hub.until(WAIT, || {
         let v = hub.json(&["lead", "status", "--json"]);
@@ -2166,23 +2172,83 @@ fn live_passes_do_not_skip_owner_messages_during_catch_up() {
     }
 }
 
-/// A held item fills the real queue byte accounting without allocating a 256 MiB payload.
-fn full_arrival_queue(hub: &TestHub, room: &str, message: u64) -> rusqlite::Connection {
+/// Threads whose `THREAD_CREATE` has the hub's own writer fill, then free, the arrival queue.
+const FILL_THREAD: &str = "700000000000000301";
+const FREE_THREAD: &str = "700000000000000302";
+
+/// Starts the hub with the capacity fixture armed for `room`: once `full_arrival_queue` records
+/// [`FILL_THREAD`], `room` is held with one item that fills the real queue byte accounting without
+/// allocating a 256 MiB payload; once `release_full_queue` records [`FREE_THREAD`], both are gone.
+/// The rules are installed with the hub stopped and each runs in the hub writer's transaction that
+/// records its thread: that writer never waits for the store's lock, so a write from the test while
+/// it runs can end the hub (DESIGN 2.2). Each start's quiet notes are delivered, the restart's with
+/// its resume note. Returns a read-only connection to the store.
+fn start_with_capacity_fixture(
+    hub: &mut TestHub,
+    room: &str,
+    message: u64,
+) -> rusqlite::Connection {
+    hub.start();
+    ready(hub);
+    recap_delivered(hub);
+    assert!(hub.stop().success());
     let db = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
-    db.execute(
-        "UPDATE positions SET held = 'capacity fixture' WHERE relay = 'discord' AND room = ?1",
-        [room],
-    )
+    let raw: String = db
+        .query_row(
+            "SELECT quote(?1)",
+            [FakeDiscord::message(room, message, OWNER, "held elsewhere").to_string()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    db.execute_batch(&format!(
+        "CREATE TRIGGER fill_arrival_queue AFTER INSERT ON positions
+         WHEN NEW.relay = 'discord' AND NEW.room = '{FILL_THREAD}'
+         BEGIN
+           UPDATE positions SET held = 'capacity fixture' WHERE relay = 'discord' AND room = '{room}';
+           INSERT INTO arrival_queue (relay, room, message, seq, position_at, raw, bytes, created_ms)
+           VALUES ('discord', '{room}', '{message}', {message}, 0, {raw}, 256 * 1024 * 1024, 0);
+         END;
+         CREATE TRIGGER free_arrival_queue AFTER INSERT ON positions
+         WHEN NEW.relay = 'discord' AND NEW.room = '{FREE_THREAD}'
+         BEGIN
+           DELETE FROM arrival_queue WHERE relay = 'discord' AND room = '{room}';
+           UPDATE positions SET held = NULL WHERE relay = 'discord' AND room = '{room}';
+         END;
+         PRAGMA query_only=ON;"
+    ))
     .unwrap();
-    let raw = FakeDiscord::message(room, message, OWNER, "held elsewhere").to_string();
-    let seq = i64::try_from(message).unwrap();
-    db.execute(
-        "INSERT INTO arrival_queue (relay, room, message, seq, position_at, raw, bytes, created_ms) \
-         VALUES ('discord', ?1, ?2, ?3, 0, ?4, 256 * 1024 * 1024, 0)",
-        rusqlite::params![room, message.to_string(), seq, raw],
-    )
-    .unwrap();
+    hub.start();
+    ready(hub);
+    notes_delivered(hub, 2, "warm up again");
     db
+}
+
+/// Sends `THREAD_CREATE` for `thread` under the channel and waits for its position: an ordered
+/// Gateway event that commits without needing any arrival-queue space.
+fn gateway_barrier(hub: &TestHub, fake: &FakeDiscord, db: &rusqlite::Connection, thread: &str) {
+    fake.gw(Gw::Dispatch(
+        "THREAD_CREATE",
+        json!({"id": thread, "parent_id": CH}),
+    ));
+    hub.until(WAIT, || {
+        db.query_row(
+            "SELECT EXISTS (SELECT 1 FROM positions WHERE relay = 'discord' AND room = ?1)",
+            [thread],
+            |r| r.get::<_, bool>(0),
+        )
+        .unwrap()
+        .then_some(())
+    });
+}
+
+/// Fills the arrival queue through the fixture of [`start_with_capacity_fixture`].
+fn full_arrival_queue(hub: &TestHub, fake: &FakeDiscord, db: &rusqlite::Connection) {
+    gateway_barrier(hub, fake, db, FILL_THREAD);
+}
+
+/// Frees the arrival queue through the fixture of [`start_with_capacity_fixture`].
+fn release_full_queue(hub: &TestHub, fake: &FakeDiscord, db: &rusqlite::Connection) {
+    gateway_barrier(hub, fake, db, FREE_THREAD);
 }
 
 /// DISC-IN req. 24, 29: overflow fences its room immediately, even when a failing thread listing
@@ -2195,11 +2261,9 @@ fn queue_overflow_fences_live_passes_until_catch_up_recovers() {
     fake.thread(blocked, CH);
     let baseline = 800_000_000_000_000_100;
     fake.put(FakeDiscord::message(CH, baseline, OTHER, "already read"));
-    hub.start();
-    ready(&hub);
-    recap_delivered(&hub);
+    let db = start_with_capacity_fixture(&mut hub, blocked, baseline + 100);
     // Another room's queued item cannot protect this room through the store's lower-ID check.
-    let db = full_arrival_queue(&hub, blocked, baseline + 100);
+    full_arrival_queue(&hub, &fake, &db);
     let threads = format!("/guilds/{GUILD}/threads/active");
     fake.fail_reads(&threads, 503);
     fake.say(FakeDiscord::message(
@@ -2224,21 +2288,7 @@ fn queue_overflow_fences_live_passes_until_catch_up_recovers() {
     let mut bot = FakeDiscord::message(CH, baseline + 3, BOT, "a bot notification");
     bot["author"]["bot"] = json!(true);
     fake.say(bot);
-    // This ordered Gateway event commits a position without needing any arrival-queue space.
-    let barrier = "700000000000000102";
-    fake.gw(Gw::Dispatch(
-        "THREAD_CREATE",
-        json!({"id": barrier, "parent_id": CH}),
-    ));
-    hub.until(WAIT, || {
-        db.query_row(
-            "SELECT EXISTS (SELECT 1 FROM positions WHERE relay = 'discord' AND room = ?1)",
-            [barrier],
-            |r| r.get::<_, bool>(0),
-        )
-        .unwrap()
-        .then_some(())
-    });
+    gateway_barrier(&hub, &fake, &db, "700000000000000102");
     let held_position: i64 = db
         .query_row(
             "SELECT position FROM positions WHERE relay = 'discord' AND room = ?1",
@@ -2246,16 +2296,7 @@ fn queue_overflow_fences_live_passes_until_catch_up_recovers() {
             |r| r.get(0),
         )
         .unwrap();
-    db.execute(
-        "DELETE FROM arrival_queue WHERE relay = 'discord' AND room = ?1",
-        [blocked],
-    )
-    .unwrap();
-    db.execute(
-        "UPDATE positions SET held = NULL WHERE relay = 'discord' AND room = ?1",
-        [blocked],
-    )
-    .unwrap();
+    release_full_queue(&hub, &fake, &db);
     fake.allow_reads(&threads);
     hub.until(WAIT, || {
         db.query_row(
@@ -2298,24 +2339,9 @@ fn overflow_catch_up_hub() -> (FakeDiscord, TestHub, rusqlite::Connection) {
             "already read",
         ));
     }
-    hub.start();
-    ready(&hub);
-    recap_delivered(&hub);
-    let db = full_arrival_queue(&hub, CAPACITY_ROOM, CATCH_UP_POSITION + 100);
+    let db = start_with_capacity_fixture(&mut hub, CAPACITY_ROOM, CATCH_UP_POSITION + 100);
+    full_arrival_queue(&hub, &fake, &db);
     (fake, hub, db)
-}
-
-fn release_full_queue(db: &rusqlite::Connection) {
-    db.execute(
-        "DELETE FROM arrival_queue WHERE relay = 'discord' AND room = ?1",
-        [CAPACITY_ROOM],
-    )
-    .unwrap();
-    db.execute(
-        "UPDATE positions SET held = NULL WHERE relay = 'discord' AND room = ?1",
-        [CAPACITY_ROOM],
-    )
-    .unwrap();
 }
 
 fn catch_up_owed(db: &rusqlite::Connection) -> bool {
@@ -2337,23 +2363,6 @@ fn catch_up_drained(hub: &TestHub, db: &rusqlite::Connection) {
             )
             .unwrap();
         (empty && !catch_up_owed(db)).then_some(())
-    });
-}
-
-fn overflow_gateway_barrier(hub: &TestHub, fake: &FakeDiscord, db: &rusqlite::Connection) {
-    let barrier = "700000000000000203";
-    fake.gw(Gw::Dispatch(
-        "THREAD_CREATE",
-        json!({"id": barrier, "parent_id": CH}),
-    ));
-    hub.until(WAIT, || {
-        db.query_row(
-            "SELECT EXISTS (SELECT 1 FROM positions WHERE relay = 'discord' AND room = ?1)",
-            [barrier],
-            |r| r.get::<_, bool>(0),
-        )
-        .unwrap()
-        .then_some(())
     });
 }
 
@@ -2406,7 +2415,7 @@ fn queue_overflow_during_history_keeps_catch_up_owed() {
     assert!(catch_up_owed(&db));
     assert_eq!(requests(&hub), Vec::<String>::new());
     fake.hide_thread(CATCH_UP_THREAD);
-    release_full_queue(&db);
+    release_full_queue(&hub, &fake, &db);
     catch_up_drained(&hub, &db);
     let asked = requests(&hub);
     assert_eq!(
@@ -2455,7 +2464,7 @@ fn queue_overflow_during_multi_room_catch_up_is_retried() {
             OTHER,
             "live pass behind overflow",
         ));
-        overflow_gateway_barrier(&hub, &fake, &db);
+        gateway_barrier(&hub, &fake, &db, "700000000000000203");
         assert_eq!(queued(&hub, CATCH_UP_POSITION + 1), 0);
         let retry = fake.hold_history(rooms[first]);
         if during_read {
@@ -2476,7 +2485,7 @@ fn queue_overflow_during_multi_room_catch_up_is_retried() {
             retried,
             "catch-up erased the renewed fence: during_read={during_read}"
         );
-        release_full_queue(&db);
+        release_full_queue(&hub, &fake, &db);
         retry.send(()).unwrap();
         catch_up_drained(&hub, &db);
         let asked = requests(&hub);
@@ -2520,7 +2529,7 @@ fn queue_overflow_backoff_keeps_newer_live_owners_behind_history() {
     for during_read in [false, true] {
         let (fake, mut hub, db) = overflow_catch_up_hub();
         let threads = overflow_backoff(&fake, &hub);
-        release_full_queue(&db);
+        release_full_queue(&hub, &fake, &db);
         let release = if during_read {
             let path = format!("/channels/{CH}/messages");
             let reads = fake.calls("GET", &path).len();
@@ -2540,7 +2549,7 @@ fn queue_overflow_backoff_keeps_newer_live_owners_behind_history() {
             "newer owner while recovery is owed",
         ));
         if during_read {
-            overflow_gateway_barrier(&hub, &fake, &db);
+            gateway_barrier(&hub, &fake, &db, "700000000000000203");
         } else {
             // Its later hand-off proves the drain ran with free capacity and without needing
             // this room's failed history read to succeed first.
