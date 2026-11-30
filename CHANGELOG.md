@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### CI
+
+- CI now follows each new OMP release. After the nightly run on main, a release newer than the
+  newest tested one (`TESTED`) that passed the contract suite on all four targets gets a pull
+  request that marks it tested, so `cataly health` stops calling it untested. One that failed on
+  any target gets the issue "OMP vX.Y.Z breaks the contract suite", with the failing tests,
+  targets, run link and log excerpts. An open pull request or issue for that release is updated,
+  never duplicated. All targets of one run now test the same latest OMP release.
+
 ### Fixes
 
 - On macOS, `cataly service refresh` (which update runs) no longer leaves the hub's launchd agent

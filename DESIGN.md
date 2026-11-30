@@ -187,11 +187,15 @@ command name for all six commands; `get_state` fields including `model`, `sessio
 - **Below minimum**: no session starts; health is red with found and required versions. Jobs that need no
   session keep running.
 - **Unknown newer version**: allowed. Health shows "untested above X" until the nightly contract run passes on
-  it. A capability the probe does not confirm reports "feature unavailable in this OMP" in the dependent
-  command; nothing falls back silently. A different extension protocol version in the bridge hello gets role
-  `none` plus one owner notice (IR requirement 19).
+  it. X is `TESTED` in `src/omp/mod.rs`, the one place that names it. When a nightly run on `main` passes on a
+  newer release on all four targets, the omp follow workflow opens a pull request that raises it; when it fails
+  on any target, the workflow opens the issue "OMP vX.Y.Z breaks the contract suite" (10.5). A capability the
+  probe does not confirm reports "feature unavailable in this OMP" in the dependent command; nothing falls back
+  silently. A different extension protocol version in the bridge hello gets role `none` plus one owner notice
+  (IR requirement 19).
 - **No upper pin.** A new OMP release works without touching Cataly unless OMP changes a public surface, and
-  then the nightly run fails before the owner upgrades.
+  then the nightly run fails, and its issue reaches the owner, before he upgrades. Cataly adapts; it never
+  patches OMP.
 
 ### 3.5 Decision: session control goes through rpc, the bridge carries only what rpc cannot
 
@@ -801,11 +805,14 @@ OMP version under test, `biome` for lint and format.
 
 | Workflow | Runners | Contents |
 | --- | --- | --- |
-| On every pull request and push to `main` | `ubuntu-latest` (x64), `ubuntu-24.04-arm`, `macos-latest` (arm64), `macos-15-intel` | fmt, clippy `-D warnings`, tests with `--locked`, `cargo deny`, bridge type check and tests, release build, binary size and idle memory, each failing past its per-target limit in `ci.yml`; every `contract*` suite against both OMP 19.1.1 (the minimum) and the latest stock release resolved at run time, each verified against its published `SHA256SUMS.txt` |
+| On every pull request and push to `main` | `ubuntu-latest` (x64), `ubuntu-24.04-arm`, `macos-latest` (arm64), `macos-15-intel` | fmt, clippy `-D warnings`, tests with `--locked`, `cargo deny`, bridge type check and tests, release build, binary size and idle memory, each failing past its per-target limit in `ci.yml`; every `contract*` suite against both OMP 19.1.1 (the minimum) and the latest stock release, resolved once per run, each verified against its published `SHA256SUMS.txt` |
 | Nightly | same four | The same minimum/latest stock-OMP contract jobs (IR-38) |
+| After a nightly or dispatched run on `main` (`omp-follow.yml`) | `ubuntu-latest` | Reads the run's latest-OMP contract jobs. A release newer than `TESTED` that passed on all four targets: a pull request raising `TESTED`, its body linking the run. One that failed: the issue "OMP vX.Y.Z breaks the contract suite" with the failing tests, targets, run link and log excerpts. An open pull request or issue is updated, never duplicated (`scripts/omp-follow.sh`) |
 | Release (tag `v*`) | same four, then publish | Full reusable CI, including both stock-OMP contract versions, must succeed before release builds and publication (section 11.4) |
 
-Third-party actions are pinned by commit hash; workflow permissions are read-only except the publish job.
+Third-party actions are pinned by commit hash; workflow permissions are read-only except the publish job and,
+in `omp-follow.yml`, the job that writes the `TESTED` pull request (`contents`, `pull-requests`) and the one that
+writes the issue (`issues`).
 
 ### 10.6 The bridge in one page
 
