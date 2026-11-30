@@ -111,7 +111,8 @@ the lead session through Cataly commands, and the Cataly OMP extension running i
 19. The daemon always adds: `--mode rpc-ui`, `--approval-mode always-ask`, `--config <overlay>`, `--model
     <provider/id>`, the optional `--thinking <level>`, the Cataly extension with `-e <path>`, and for role
     sessions `--append-system-prompt <owner-only file>` holding the role instructions. The working directory is
-    set as the child's process cwd.
+    set as the child's process cwd, and `--allow-home` keeps it when it is the home directory (OMP would
+    otherwise move to a temporary directory, and an exact resume would then refuse the recorded cwd).
 20. The overlay file is written once per daemon run, owner-only, and sets two public OMP settings: questions from
     the ask tool never time out (`ask.timeout` 0), and goals may continue in rpc mode (`goal.continuationModes`
     includes rpc).
@@ -401,7 +402,8 @@ the lead session through Cataly commands, and the Cataly OMP extension running i
 OMP public surfaces (installed 19.1.1 checked):
 - CLI: `--mode rpc-ui`, `--approval-mode always-ask`, `--config`, `--model`, `--thinking`, `--session-dir`,
   `--resume=<path>`, `--no-session`, `--append-system-prompt`, `-e`, `--no-extensions`, `--no-skills`,
-  `--no-rules`, `--no-context-files`, `--no-tools`, `--offline`, `--version`, `omp session lease --json`.
+  `--no-rules`, `--no-context-files`, `--no-tools`, `--offline`, `--allow-home`, `--version`,
+  `omp session lease --json`.
 - Settings in an overlay: `ask.timeout`, `goal.continuationModes`.
 - rpc-ui commands: negotiate_protocol, get_state, prompt (with streamingBehavior), steer, follow_up, abort,
   set_model, set_host_tools (health check only). Frames: ready, response, rpc_chunk, rpc_frame_error, events
