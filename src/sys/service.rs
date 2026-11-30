@@ -416,17 +416,26 @@ async fn rewrite(
     if !marker.exists() {
         return Ok(false);
     }
-    write_definition(path, unit)?;
     if cfg!(target_os = "macos") {
-        // launchd reads a plist only when it is bootstrapped; the hub is stopped at this point.
-        let target = format!("{}/{LABEL}", gui_domain());
-        let _ = manager.user(&["bootout", &target]).await;
-        let plist = path.display().to_string();
-        manager.user(&["bootstrap", &gui_domain(), &plist]).await?;
+        replace_agent(path, unit, manager).await?;
     } else {
+        write_definition(path, unit)?;
         manager.user(&["daemon-reload"]).await?;
     }
     Ok(true)
+}
+
+/// Writes the agent for `unit` at `path` and has launchd load it in place of the loaded one.
+/// launchd reads a plist only when it is bootstrapped, so the job is booted out first (the hub is
+/// stopped at this point).
+async fn replace_agent(path: &Path, unit: &Unit<'_>, manager: &Manager) -> Result<(), String> {
+    write_definition(path, unit)?;
+    let domain = gui_domain();
+    let plist = path.display().to_string();
+    let _ = manager
+        .call(&["bootout", &format!("{domain}/{LABEL}")])
+        .await;
+    manager.call(&["bootstrap", &domain, &plist]).await
 }
 
 /// Stops, disables and removes the service Cataly created; anything else is left alone.
