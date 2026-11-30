@@ -419,6 +419,7 @@ async fn rewrite(
     if cfg!(target_os = "macos") {
         replace_agent(path, unit, manager).await?;
     } else {
+        // A failed reload unloads nothing: systemd keeps the unit it has loaded.
         write_definition(path, unit)?;
         manager.user(&["daemon-reload"]).await?;
     }
@@ -427,15 +428,43 @@ async fn rewrite(
 
 /// Writes the agent for `unit` at `path` and has launchd load it in place of the loaded one.
 /// launchd reads a plist only when it is bootstrapped, so the job is booted out first (the hub is
-/// stopped at this point).
+/// stopped at this point). When the new plist is not bootstrapped, the previous one goes back and
+/// is bootstrapped again, so a refresh does not end with the job removed.
 async fn replace_agent(path: &Path, unit: &Unit<'_>, manager: &Manager) -> Result<(), String> {
+    let previous = match std::fs::read(path) {
+        Ok(bytes) => Some(bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
     write_definition(path, unit)?;
     let domain = gui_domain();
     let plist = path.display().to_string();
+    // Not loaded is not an error here: the goal is "not running from the old definition".
     let _ = manager
         .call(&["bootout", &format!("{domain}/{LABEL}")])
         .await;
-    manager.call(&["bootstrap", &domain, &plist]).await
+    let Err(failed) = manager.call(&["bootstrap", &domain, &plist]).await else {
+        return Ok(());
+    };
+    let manual = format!("load it with `launchctl bootstrap {domain} {plist}`");
+    let Some(previous) = previous else {
+        return Err(format!(
+            "the new service definition was not loaded ({failed}); the service is not loaded, {manual}"
+        ));
+    };
+    let restored = match super::fs::write_atomic(path, &previous) {
+        Ok(()) => manager.call(&["bootstrap", &domain, &plist]).await,
+        Err(e) => Err(e.to_string()),
+    };
+    Err(match restored {
+        Ok(()) => format!(
+            "the new service definition was not loaded ({failed}); the previous one is back and loaded"
+        ),
+        Err(again) => format!(
+            "the new service definition was not loaded ({failed}) and the previous one was not loaded \
+             again ({again}); the service is not loaded, {manual}"
+        ),
+    })
 }
 
 /// Stops, disables and removes the service Cataly created; anything else is left alone.
@@ -855,6 +884,75 @@ mod tests {
         } else {
             assert_eq!(calls, "--user daemon-reload\n--user start cataly.service\n");
         }
+    }
+
+    #[tokio::test]
+    async fn a_refused_agent_puts_the_previous_one_back_and_loads_it() {
+        let dir = scratch("service-agent");
+        let log = dir.join("calls");
+        let file = dir.join("agents/dev.cataly.hub.plist");
+        let env_file = dir.join("service.env");
+        let line = path_line([Path::new("/h/.bun/bin")]);
+        let domain = format!("gui/{}", super::super::own_uid());
+        let plist = file.display().to_string();
+        // A launchctl that logs its arguments and refuses a bootstrap when `refuse` holds.
+        let fake = |name: &str, refuse: &str| {
+            let fake = dir.join(name);
+            std::fs::write(
+                &fake,
+                format!(
+                    "#!/bin/sh\necho \"$*\" >> '{}'\nif [ \"$1\" = bootstrap ] && {refuse}; then\n  echo 'Bootstrap failed: 5: Input/output error' >&2\n  exit 5\nfi\n",
+                    log.display()
+                ),
+            )
+            .unwrap();
+            make_executable(&fake);
+            Manager::new(&fake.display().to_string(), |k| {
+                (k == "XDG_RUNTIME_DIR").then(|| "/run/user/1000".to_string())
+            })
+        };
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "old text").unwrap();
+
+        // Only the new plist is refused: the previous one is back and loaded.
+        let manager = fake("refuses-new", "[ \"$(cat \"$3\")\" != 'old text' ]");
+        let err = replace_agent(&file, &unit(&line, &env_file), &manager)
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("Bootstrap failed: 5: Input/output error")
+                && err.contains("the previous one is back and loaded"),
+            "{err}"
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "old text");
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            format!(
+                "bootout {domain}/{LABEL}\nbootstrap {domain} {plist}\nbootstrap {domain} {plist}\n"
+            )
+        );
+
+        // Both are refused: the error says the service is not loaded and how to load it.
+        let manager = fake("refuses-all", "true");
+        let err = replace_agent(&file, &unit(&line, &env_file), &manager)
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("the previous one was not loaded again")
+                && err.contains(&format!("launchctl bootstrap {domain} {plist}")),
+            "{err}"
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "old text");
+
+        // Accepted: the new plist stays.
+        let manager = fake("accepts", "false");
+        replace_agent(&file, &unit(&line, &env_file), &manager)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            definition(&unit(&line, &env_file)).unwrap()
+        );
     }
 
     #[tokio::test]
