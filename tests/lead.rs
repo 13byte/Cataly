@@ -1782,6 +1782,16 @@ fn a_startup_model_mismatch_keeps_the_session_fenced_until_owner_acceptance() {
             .any(|e| e["kind"] == "session.fenced")
             .then_some(())
     });
+    // #409: no wake is built for the fenced session, so none is recorded and superseded over and
+    // over.
+    let deliveries: i64 = store(&w.hub)
+        .query_row(
+            "SELECT COUNT(*) FROM deliveries WHERE session_id = ?1",
+            [fenced["session"]["session_id"].as_str().unwrap()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(deliveries, 0);
     let accepted = w.hub.cli(&["lead", "accept-model"]);
     assert!(accepted.status.success(), "{accepted:?}");
     w.hub.until(Duration::from_secs(10), || {

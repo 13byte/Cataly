@@ -403,6 +403,15 @@ fn binding_file(file: &Path, how: LeadStart) -> Result<PathBuf, String> {
     canonical.map_err(|error| format!("binding transcript: {error}"))
 }
 
+/// Whether a new snapshot of the lead lets what waits for it go now: it shows the lead idle (a
+/// batch that met it between states, a turn just ending, goes now, not at the next tick; that
+/// readback brings no event of its own), or taking input again (a hold accepted, a goal resumed, a
+/// dialog answered). A lead that takes no input gets nothing (#409). `taking` follows the snapshots.
+fn opens(taking: &mut bool, snapshot: &Snapshot) -> bool {
+    let was = std::mem::replace(taking, snapshot.takes_input());
+    *taking && (!was || snapshot.status == Status::Idle)
+}
+
 /// The recovery of a lead row the hub left starting with no session ID. Every start journals its
 /// ownership before it spawns, and an unconfirmed journal is never pruned, so no journal proves
 /// nothing was spawned: a 0.2.6 row (it wrote none and marked such rows failed) or a crash before
@@ -697,10 +706,14 @@ impl<R: Runtime> Lead<R> {
             }
             self.sleep_if_idle().await;
             // A batch that found the lead between states (a turn just ending) goes when the lead
-            // turns idle (see `watch`); the confirm tick is only the backstop.
-            let live = self.current().is_some_and(|s| s.alive());
+            // turns idle or takes input again (see `watch`); the confirm tick is only the backstop.
+            // A lead that takes no input (fenced, a paused goal) gets no batch, so a waiting wake
+            // is not polled for it.
+            let ready = self
+                .current()
+                .is_some_and(|s| s.alive() && s.snapshot().takes_input());
             let mut tick = if self.mailbox.unconfirmed().await
-                || (live && self.mailbox.waking_pending().await)
+                || (ready && self.mailbox.waking_pending().await)
             {
                 CONFIRM_TICK
             } else if waking || self.wants_autostart() || self.env.omp.report().is_none() {
@@ -1633,6 +1646,7 @@ impl<R: Runtime> Lead<R> {
         mut states: watch::Receiver<Arc<Snapshot>>,
     ) {
         let mut states_open = true;
+        let mut taking = states.borrow().takes_input();
         // Whether a kept quota block is in force: one this session started with, or its own.
         let mut quota = states.borrow().quota_blocked.is_some();
         let mut rechecks = inbox::Rechecks::default();
@@ -1640,14 +1654,12 @@ impl<R: Runtime> Lead<R> {
             let received = tokio::select! {
                 received = events.recv() => received,
                 changed = states.changed(), if states_open => {
-                    // A readback showing the lead idle: a batch that met it between states (a turn
-                    // just ending) goes now, not at the next tick; that readback brings no event of
-                    // its own. Snapshots change only on events and readbacks, so this never polls.
+                    // Snapshots change only on events and readbacks, so this never polls.
                     if changed.is_err() {
                         states_open = false;
                         continue;
                     }
-                    if states.borrow_and_update().status == Status::Idle {
+                    if opens(&mut taking, &states.borrow_and_update()) {
                         self.wake.notify_one();
                     }
                     continue;
@@ -2449,5 +2461,36 @@ mod tests {
         let _journal = ownership::Ownership::prepare(&dir, "journaled").unwrap();
         let unknown = interrupted_startup(&dir, "journaled").await;
         assert_eq!(unknown.state.as_deref(), Some("held"), "{unknown:?}");
+    }
+
+    /// #409: the snapshots of a lead that takes no input (held for its model, or with its goal
+    /// paused) wake no flush, however many come; the one that shows it taking input again does,
+    /// and so does each later readback of it idle.
+    #[tokio::test]
+    async fn only_a_lead_that_takes_input_wakes_a_flush() {
+        use crate::host::testing::{Fake, spec};
+        for stop in ["held", "paused"] {
+            let fake = Fake::start();
+            fake.set(|s| match stop {
+                "held" => s.resolution_version = None,
+                _ => s.goal = Some("paused"),
+            });
+            let (session, _) = fake.bind(spec("h1", None)).await.unwrap();
+            let mut taking = session.snapshot().takes_input();
+            assert!(!taking, "{stop}");
+            for _ in 0..3 {
+                session.refresh().await.unwrap();
+                assert!(!opens(&mut taking, &session.snapshot()), "{stop}");
+            }
+            if stop == "held" {
+                session.accept_model().unwrap();
+            } else {
+                fake.set(|s| s.goal = Some("active"));
+                session.refresh().await.unwrap();
+            }
+            assert!(opens(&mut taking, &session.snapshot()), "{stop}");
+            session.refresh().await.unwrap();
+            assert!(opens(&mut taking, &session.snapshot()), "{stop} idle");
+        }
     }
 }

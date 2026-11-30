@@ -2,17 +2,18 @@
 //! from session files (PATCH-01 headless rules 1-5, 8-11, 15-17; DESIGN 9.3).
 //!
 //! A message is stored first, then delivered when its target can read: idle gets a wake (`prompt`),
-//! working gets a follow-up, anything else waits. Quiet notes never wake a session; they go out with
-//! the next wake. Pending messages go out in arrival-ordered batches of at most 256 KiB, including
-//! the envelope. Every batch is a delivery whose text starts with the marker `[cataly:<id>]`; it is
-//! delivered only when a user entry carrying the marker is found in the target session file. OMP
-//! sends a user message's event before it appends the entry, so the session's owner checks the
-//! batch again 100, 300 and 700 ms after that event ([`Rechecks`]), and every 5 s while it is
-//! unconfirmed. While a written batch is unconfirmed nothing else is sent to that target. With the
-//! same OMP process still running, a busy session (in a turn or a dialog) writes a follow-up's
-//! entry only when its tool call or dialog is over, so the batch waits (at most 6 h); once the
-//! session is idle, 30 s without the entry (counted from the end of the turn the batch waited
-//! behind) make the batch in doubt: never resent, the lead told once,
+//! working gets a follow-up, anything else waits. A target that takes no input (held, a dialog, a
+//! paused goal) gets no batch at all until it takes input again. Quiet notes never wake a session;
+//! they go out with the next wake. Pending messages go out in arrival-ordered batches of at most
+//! 256 KiB, including the envelope. Every batch is a delivery whose text starts with the marker
+//! `[cataly:<id>]`; it is delivered only when a user entry carrying the marker is found in the
+//! target session file. OMP sends a user message's event before it appends the entry, so the
+//! session's owner checks the batch again 100, 300 and 700 ms after that event ([`Rechecks`]), and
+//! every 5 s while it is unconfirmed. While a written batch is unconfirmed nothing else is sent to
+//! that target. With the same OMP process still running, a busy session (in a turn or a dialog)
+//! writes a follow-up's entry only when its tool call or dialog is over, so the batch waits (at
+//! most 6 h); once the session is idle, 30 s without the entry (counted from the end of the turn
+//! the batch waited behind) make the batch in doubt: never resent, the lead told once,
 //! the owner alerted. When the process that held it is gone and the file lacks the entry, it is
 //! resent once with the same ID into the same session, except on a worker: there the process ends
 //! with the connection, out of the hub's sight, so the batch is in doubt (docs/design/workers.md
@@ -1064,6 +1065,12 @@ impl Mailbox {
         let (Some(session_id), Some(file)) = (&snapshot.session_id, &snapshot.session_file) else {
             return Ok(None);
         };
+        // A session that takes no input (a hold, a dialog, a paused goal) would refuse the batch:
+        // none is built, so none is recorded and superseded per try; the batch waits until the
+        // session takes input again.
+        if !snapshot.takes_input() {
+            return Ok(None);
+        }
         // The timing matches what the snapshot showed; a change in between makes it not ready, and
         // the batch waits for the next turn end.
         let (kind, timing) = match snapshot.status {
@@ -1487,6 +1494,71 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    /// #409: a session that takes no input (held for its model, or with its goal paused) gets no
+    /// batch, so no delivery is recorded and superseded per refused attempt and nothing is written.
+    /// Once it takes input again, the waiting message goes in one batch.
+    #[tokio::test]
+    async fn a_session_that_takes_no_input_gets_no_batch() {
+        let deliveries = |mailbox: &Mailbox| {
+            let store = mailbox.store.clone();
+            async move {
+                store
+                    .read(|r| {
+                        r.0.query_row("SELECT COUNT(*) FROM deliveries", [], |row| {
+                            row.get::<_, i64>(0)
+                        })
+                    })
+                    .await
+            }
+        };
+        let tries = |mailbox: Mailbox, session: Arc<Session>| async move {
+            mailbox
+                .deliver(&owner("waits", None), Some(&*session), false)
+                .await
+                .unwrap();
+            for _ in 0..3 {
+                let notes = mailbox.flush(Some(&*session), false).await.unwrap();
+                assert!(notes.is_empty(), "{notes:?}");
+            }
+        };
+        // Held: a bridge older than the hub leaves the model unverified.
+        let (store, _writer, _dir) = open_temp("inbox-held");
+        let mailbox = Mailbox {
+            target: LEAD.into(),
+            store,
+        };
+        let fake = Fake::start();
+        fake.set(|s| s.resolution_version = None);
+        let (session, bound) = fake.bind(spec("h1", None)).await.unwrap();
+        assert!(bound.held.is_some() && session.snapshot().status == Status::Idle);
+        tries(mailbox.clone(), Arc::clone(&session)).await;
+        assert_eq!(deliveries(&mailbox).await.unwrap(), 0);
+        assert_eq!(fake.seen("prompt").len(), 0);
+        session.accept_model().unwrap();
+        let notes = mailbox.flush(Some(&*session), false).await.unwrap();
+        assert!(matches!(notes.as_slice(), [Note::Sent { .. }]), "{notes:?}");
+        assert_eq!(deliveries(&mailbox).await.unwrap(), 1);
+
+        // A paused goal reads idle, and a delivery to it is refused all the same.
+        let (store, _writer, _dir) = open_temp("inbox-paused");
+        let mailbox = Mailbox {
+            target: LEAD.into(),
+            store,
+        };
+        let fake = Fake::start();
+        fake.set(|s| s.goal = Some("paused"));
+        let (session, _) = fake.bind(spec("h1", None)).await.unwrap();
+        assert_eq!(session.snapshot().status, Status::Idle);
+        tries(mailbox.clone(), Arc::clone(&session)).await;
+        assert_eq!(deliveries(&mailbox).await.unwrap(), 0);
+        assert_eq!(fake.seen("prompt").len(), 0);
+        fake.set(|s| s.goal = Some("active"));
+        session.refresh().await.unwrap();
+        let notes = mailbox.flush(Some(&*session), false).await.unwrap();
+        assert!(matches!(notes.as_slice(), [Note::Sent { .. }]), "{notes:?}");
+        assert_eq!(fake.seen("prompt").len(), 1);
     }
 
     /// Acceptance check 4, session side: the hub dies after the prompt line is written and before the
