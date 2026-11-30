@@ -393,7 +393,7 @@ mod tests {
         r.version = Some("20.0.0".into());
         r.untested = true;
         assert!(r.sessions().is_ok());
-        assert!(r.summary().contains("untested above 19.1.1"));
+        assert!(r.summary().contains(&format!("untested above {TESTED}")));
         r.error = Some("x".into());
         assert_eq!(r.sessions().unwrap_err(), "OMP probe failed: x");
         r.retry = Some(Retry {

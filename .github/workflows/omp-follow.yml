@@ -1,0 +1,90 @@
+name: omp follow
+
+# Follows each stock OMP release (DESIGN 3.4 and 10.5). After a nightly or manually dispatched ci
+# run on main, `decide` reads that run's `contract against latest OMP` jobs. A release newer than
+# TESTED (src/omp/mod.rs) that passed on all four targets gets the pull request "Mark OMP vX.Y.Z as
+# tested" from the branch omp/tested; one that failed on any target gets the issue "OMP vX.Y.Z
+# breaks the contract suite" with the failing tests, targets, run link and log excerpts. An open
+# pull request or issue is updated, never duplicated. Pull request and push runs are never read.
+# The logic is scripts/omp-follow.sh; only `bump` and `report` can write, each to its own kind.
+
+on:
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
+    branches: [main]
+
+permissions: {}
+
+concurrency:
+  group: omp-follow
+  cancel-in-progress: false
+
+jobs:
+  decide:
+    name: read the contract run
+    if: >-
+      contains(fromJSON('["schedule", "workflow_dispatch"]'), github.event.workflow_run.event) &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      action: ${{ steps.decide.outputs.action }}
+      version: ${{ steps.decide.outputs.version }}
+      body: ${{ steps.decide.outputs.body }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: decide
+        name: Decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: sh scripts/omp-follow.sh decide "$RUN_ID" >> "$GITHUB_OUTPUT"
+
+  bump:
+    name: raise TESTED
+    needs: decide
+    if: needs.decide.outputs.action == 'bump'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Open or update the pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.decide.outputs.version }}
+          BODY: ${{ needs.decide.outputs.body }}
+        run: |
+          printf '%s\n' "$BODY" > "$RUNNER_TEMP/body.md"
+          sh scripts/omp-follow.sh bump "$VERSION" "$RUNNER_TEMP/body.md"
+
+  report:
+    name: report the break
+    needs: decide
+    if: needs.decide.outputs.action == 'report'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Open or update the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.decide.outputs.version }}
+          BODY: ${{ needs.decide.outputs.body }}
+        run: |
+          printf '%s\n' "$BODY" > "$RUNNER_TEMP/body.md"
+          sh scripts/omp-follow.sh report "$VERSION" "$RUNNER_TEMP/body.md"

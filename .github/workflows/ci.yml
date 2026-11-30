@@ -39,7 +39,9 @@ jobs:
   # runners; what a test checks is the same everywhere. `max_voice_bytes`, `max_bytes` and
   # `max_idle_kb` are the release binary sizes (with and without voice) and the idle hub's resident
   # memory the build job allows: about 2 % (sizes) and 8 % (memory, over the higher of two runs) above the 0.2.9 figures CI
-  # printed. A change that lowers a figure lowers its limit in the same pull request.
+  # printed. A change that lowers a figure lowers its limit in the same pull request. The latest stock
+  # OMP is resolved here once, so every target's contract job runs the same release; the omp follow
+  # workflow reads it from the `OMP latest release:` line.
   targets:
     name: targets
     runs-on: ubuntu-latest
@@ -52,6 +54,7 @@ jobs:
         shell: bash
         env:
           OS: ${{ inputs.os || 'all' }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           all='[
@@ -63,9 +66,11 @@ jobs:
           matrix=$(echo "$all" | jq -c --arg os "$OS" '{include: map(select($os == "all" or .family == $os))}')
           echo "$matrix"
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
-          contract_matrix=$(echo "$matrix" | jq -c '{include: [.include[] |
-            . + {omp: "minimum", omp_name: "OMP"},
-            . + {omp: "latest", omp_name: "latest OMP"}]}')
+          latest=$(gh release view --repo can1357/oh-my-pi --json tagName --jq .tagName)
+          echo "OMP latest release: $latest"
+          contract_matrix=$(echo "$matrix" | jq -c --arg latest "$latest" '{include: [.include[] |
+            . + {omp: "v19.1.1", omp_name: "OMP"},
+            . + {omp: $latest, omp_name: "latest OMP"}]}')
           echo "contract_matrix=$contract_matrix" >> "$GITHUB_OUTPUT"
 
   build:
@@ -177,19 +182,14 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          LATEST: ${{ matrix.omp == 'latest' }}
+          TAG: ${{ matrix.omp }}
         run: |
           set -euo pipefail
           asset="omp-${{ matrix.target }}"
           dir="$RUNNER_TEMP/omp"
           mkdir -p "$dir"
-          if [ "$LATEST" = true ]; then
-            tag=$(gh release view --repo can1357/oh-my-pi --json tagName --jq .tagName)
-          else
-            tag=v19.1.1
-          fi
-          echo "OMP release: $tag"
-          gh release download "$tag" --repo can1357/oh-my-pi --dir "$dir" \
+          echo "OMP release: $TAG"
+          gh release download "$TAG" --repo can1357/oh-my-pi --dir "$dir" \
             --pattern "$asset" --pattern SHA256SUMS.txt
           cd "$dir"
           grep -E " \*?$asset\$" SHA256SUMS.txt > expected.txt

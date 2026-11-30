@@ -62,9 +62,10 @@ Cargo cache per OS, CPU, target and `Cargo.lock`, and Bun with its cache per `ex
 - `contract against OMP (<target>)`: every `contract*` test against stock OMP 19.1.1, the
   minimum supported release.
 - `contract against latest OMP (<target>)`: the same tests against the latest stock release,
-  resolved at run time. Both contract jobs run on PRs, pushes, nightly, manual dispatches and
-  release calls, and verify the executable against the release's `SHA256SUMS.txt` before running it.
-  The release workflow requires this CI workflow to succeed before building or publishing.
+  resolved once per run by the `targets` job. Both contract jobs run on PRs, pushes, nightly,
+  manual dispatches and release calls, and verify the executable against the release's
+  `SHA256SUMS.txt` before running it. The release workflow requires this CI workflow to succeed
+  before building or publishing.
 - `release smoke (<target>)`, on pushes to `main` and dispatches only: the release binary built
   with a throwaway key, installed by `install.sh` from a signed local folder into an empty home,
   then `cataly version` and `cataly health`.
@@ -75,6 +76,28 @@ Cargo cache per OS, CPU, target and `Cargo.lock`, and Bun with its cache per `ex
 A newer push to a pull request cancels its running checks. On macOS the tests' waits for
 something to happen are three times as long (`CATALY_TEST_PATIENCE`, read by `tests/support`);
 what they check is the same on every target. Windows is not a target.
+
+### Following OMP releases
+
+`.github/workflows/omp-follow.yml` runs after each nightly or manually dispatched ci run on `main`
+(never after a pull request or push run) and reads that run's `contract against latest OMP` jobs.
+`TESTED` in `src/omp/mod.rs` is the one place that names the newest OMP the contract suite passed
+on; `cataly health` uses it for its "untested above" note. For a release newer than `TESTED`:
+
+- passed on all four targets: the pull request "Mark OMP vX.Y.Z as tested" from the branch
+  `omp/tested` raises `TESTED`, and closes the open issue for that release when it merges. It is
+  opened with `GITHUB_TOKEN`, so CI does not run on it by itself; its body links the contract run
+  as the evidence. Close and reopen it to run CI.
+- failed on any target: the issue "OMP vX.Y.Z breaks the contract suite" lists the failing tests
+  of each failed target with its job link and log excerpt, and says whether the minimum OMP failed
+  on the same run. Cataly then adapts to that release; it never patches OMP.
+
+An open pull request or issue is updated, never duplicated; a pull request for a release closed
+without merging is left alone. A run that skipped or cancelled a target raises nothing. Only the
+job that writes the pull request has `contents: write` and `pull-requests: write`, and only the
+one that writes the issue has `issues: write`. The logic is `scripts/omp-follow.sh`; its
+`--dry-run` prints every change instead of making it, and `cargo test --test omp_follow` runs it
+against the fake `gh`.
 
 ## Hosted-tool safety
 
