@@ -270,3 +270,97 @@ fn the_embed_panel_of_an_older_hub_is_deleted() {
         .count();
     assert_eq!(panels, 1, "the V2 panel is kept, not posted again");
 }
+
+/// Each shown worker has its own details button, the rest one select. Only the owner's press or
+/// choice is answered, from what the hub already knows: no worker is contacted for it.
+#[test]
+fn worker_details_answer_the_owner_only() {
+    let fake = FakeDiscord::start();
+    let mut hub = hub(&fake, "ko");
+    hub.install_fake("ssh");
+    let path = std::env::join_paths(
+        std::iter::once(hub.root.join("bin"))
+            .chain(std::env::split_paths(&support::path_without_omp())),
+    )
+    .unwrap();
+    hub.env.push(("PATH".into(), path.into()));
+    let config = std::fs::read_to_string(hub.config_path()).unwrap();
+    let workers: String = (1..=6)
+        .map(|i| format!("\n[workers.w{i}]\ndestination = \"dev@w{i}\"\n"))
+        .collect();
+    hub.write_config(&format!("{config}{workers}"));
+    hub.start();
+    let created = panel(&fake);
+    let ids: Vec<&str> = created.body["components"][0]["components"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| p["type"] == 9)
+        .map(|p| p["accessory"]["custom_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            "ops:worker:w1",
+            "ops:worker:w2",
+            "ops:worker:w3",
+            "ops:worker:w4",
+            "ops:workers",
+            "ops:usage"
+        ]
+    );
+    let message = fake
+        .bot_messages(OPS)
+        .first()
+        .and_then(|m| m["id"].as_str().map(str::to_string))
+        .unwrap();
+    fake.wait_connections(1, WAIT);
+    hub.until(WAIT, || {
+        (hub.json(&["discord", "status", "--json"])["healthy"] == true).then_some(())
+    });
+    let pick = |user: &str, values: &[&str]| {
+        let before = answers(&fake).len();
+        let data = json!({"component_type": 3, "custom_id": "ops:worker-pick", "values": values});
+        fake.interact(user, OPS, &message, 3, &data);
+        fake.wait(WAIT, |f| answers(f).get(before).cloned())
+    };
+    let heading = |answer: &Value| {
+        answer["data"]["components"][0]["components"][0]["content"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    // Someone else's press and choice get the refusal.
+    for refused in [
+        press(&fake, OTHER, &message, "ops:worker:w1"),
+        press(&fake, OTHER, &message, "ops:workers"),
+        pick(OTHER, &["w6"]),
+    ] {
+        assert_eq!(refused["data"]["flags"], 64);
+        assert_eq!(
+            refused["data"]["content"],
+            "이 버튼은 주인님만 누를 수 있어요."
+        );
+    }
+    let details = press(&fake, OWNER, &message, "ops:worker:w1");
+    assert_eq!(details["data"]["flags"], 64 | COMPONENTS_V2);
+    assert_eq!(heading(&details), "## 🛰️ w1");
+    let facts = details["data"]["components"][0]["components"][2]["content"]
+        .as_str()
+        .unwrap();
+    assert!(
+        facts.starts_with("상태: ⚪ 쉬는 중\nCataly: 모름\n"),
+        "{facts}"
+    );
+    let picker = press(&fake, OWNER, &message, "ops:workers");
+    let values: Vec<&str> = picker["data"]["components"][0]["components"][0]["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o["value"].as_str().unwrap())
+        .collect();
+    assert_eq!(values, ["w5", "w6"]);
+    assert_eq!(heading(&pick(OWNER, &["w6"])), "## 🛰️ w6");
+    assert!(!hub.root.join("bin/ssh-data/log").exists());
+    assert!(hub.stop().success());
+}
