@@ -31,7 +31,7 @@
 )]
 
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use audiopus::coder::{Decoder, Encoder};
@@ -90,6 +90,9 @@ pub struct Log {
     pub input: Vec<(usize, Instant, usize)>,
     /// Input audio bytes per session.
     pub input_bytes: Vec<Vec<u8>>,
+    /// Sessions started (`session.started` queued): session index, time. No input can be sent
+    /// before it.
+    pub started: Vec<(usize, Instant)>,
     /// Output audio chunks sent: session index, time.
     pub output: Vec<(usize, Instant)>,
     /// Authorization headers seen.
@@ -108,6 +111,12 @@ impl Log {
             .map(|(_, v)| v.clone())
             .collect()
     }
+}
+
+/// Locks `m` also after a panic while it was held, so that a failed assertion holding the log
+/// stays the one failure reported instead of a `PoisonError` in the fake's tasks.
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Fields documented for each client event of the Live API (the API reference for the Live
@@ -351,10 +360,10 @@ async fn post(mut stream: TcpStream, script: Arc<Script>, log: Arc<Mutex<Log>>) 
     let Some((head, body)) = read_request(&mut stream).await else {
         return;
     };
-    log.lock().unwrap().auth.push(auth_of(&head));
+    lock(&log).auth.push(auth_of(&head));
     let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     if head.starts_with("POST /v1/responses") {
-        log.lock().unwrap().summaries.push(body);
+        lock(&log).summaries.push(body);
         let answer = json!({"output": [{"type": "message", "content": [
             {"type": "output_text", "text": "Owner asked for the build status.\nThe lead got it."}]}],
             "usage": {"input_tokens": 100, "output_tokens": 20}});
@@ -367,13 +376,13 @@ async fn post(mut stream: TcpStream, script: Arc<Script>, log: Arc<Mutex<Log>>) 
     }
     if let Err(error) = check_session(&body["session"]) {
         let answer = json!({"error": error});
-        log.lock().unwrap().rejected.push(answer.clone());
+        lock(&log).rejected.push(answer.clone());
         respond(&mut stream, 400, &answer.to_string()).await;
         return;
     }
     let sdp = body["transport"]["sdp"].as_str().unwrap_or("").to_string();
     let index = {
-        let mut l = log.lock().unwrap();
+        let mut l = lock(&log);
         l.sessions.push(body["session"].clone());
         l.input_bytes.push(Vec::new());
         l.sessions.len() - 1
@@ -405,7 +414,7 @@ async fn websocket(stream: TcpStream, script: Arc<Script>, log: Arc<Mutex<Log>>)
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_string();
-        seen.lock().unwrap().auth.push(auth);
+        lock(&seen).auth.push(auth);
         Ok(resp)
     };
     let Ok(mut ws) = tokio_tungstenite::accept_hdr_async(stream, callback).await else {
@@ -417,13 +426,13 @@ async fn websocket(stream: TcpStream, script: Arc<Script>, log: Arc<Mutex<Log>>)
     let start: Value = serde_json::from_str(first.as_str()).unwrap();
     if let Err(error) = check(&start, false) {
         let answer = error_event(error, &start);
-        log.lock().unwrap().rejected.push(answer.clone());
+        lock(&log).rejected.push(answer.clone());
         let _ = ws.send(Message::text(answer.to_string())).await;
         let _ = ws.close(None).await;
         return;
     }
     let index = {
-        let mut l = log.lock().unwrap();
+        let mut l = lock(&log);
         l.sessions.push(start["session"].clone());
         l.input_bytes.push(Vec::new());
         l.sessions.len() - 1
@@ -650,7 +659,7 @@ impl Fake {
             Ok(()) => true,
             Err(error) => {
                 let answer = error_event(error, v);
-                self.log.lock().unwrap().rejected.push(answer.clone());
+                lock(&self.log).rejected.push(answer.clone());
                 self.emit(answer);
                 false
             }
@@ -677,7 +686,7 @@ impl Fake {
             let audio = tone(ms);
             for chunk in audio.chunks(2400) {
                 self.out.push(Out::Audio(chunk.to_vec()));
-                self.log.lock().unwrap().output.push((self.index, now));
+                lock(&self.log).output.push((self.index, now));
             }
         }
     }
@@ -688,6 +697,7 @@ impl Fake {
             return;
         }
         self.started = true;
+        lock(&self.log).started.push((self.index, now));
         self.emit(
             json!({"type": "session.started", "session": {"id": format!("live_{}", self.index)}}),
         );
@@ -707,7 +717,7 @@ impl Fake {
 
     fn audio(&mut self, bytes: &[u8], now: Instant) {
         {
-            let mut l = self.log.lock().unwrap();
+            let mut l = lock(&self.log);
             l.input.push((self.index, now, bytes.len()));
             l.input_bytes[self.index].extend_from_slice(bytes);
         }
@@ -776,11 +786,7 @@ impl Fake {
     }
 
     fn event(&mut self, v: Value, _now: Instant) {
-        self.log
-            .lock()
-            .unwrap()
-            .events
-            .push((self.index, v.clone()));
+        lock(&self.log).events.push((self.index, v.clone()));
         match v["type"].as_str().unwrap_or("") {
             "session.close" => {
                 let seconds = self.seconds.ceil();

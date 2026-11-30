@@ -216,7 +216,9 @@ impl Peer {
             .map_err(|e| format!("data channel write: {e}"))
     }
 
-    /// Sends input audio as 20 ms Opus frames; each frame is one mutation followed by a drain.
+    /// Sends input audio as 20 ms Opus frames. str0m packetizes written media only on a timeout
+    /// input, so each frame is written, handed the time and drained: it leaves before the next is
+    /// encoded, and a backlog starts going out with its first frame, not after all of it is encoded.
     async fn audio(&mut self, pcm: &[u8]) -> Result<(), String> {
         self.input.extend(samples(pcm));
         while self.input.len() >= FRAME_24K {
@@ -238,9 +240,13 @@ impl Peer {
             };
             let time = MediaTime::new(self.sent_samples, Frequency::FORTY_EIGHT_KHZ);
             self.sent_samples += 960;
+            let now = Instant::now();
             writer
-                .write(pt, Instant::now(), time, packet)
+                .write(pt, now, time, packet)
                 .map_err(|e| format!("media write: {e}"))?;
+            self.rtc
+                .handle_input(Input::Timeout(now))
+                .map_err(|e| format!("WebRTC error: {e}"))?;
             self.drain().await?;
         }
         Ok(())
@@ -295,5 +301,53 @@ impl Peer {
             _ => {}
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// str0m refuses a 513th written frame it was not given the time to packetize
+    /// (`WriteWithoutPoll`), so 11 s of input in one call goes through only if each frame is
+    /// packetized before the next is written.
+    #[tokio::test]
+    async fn a_backlog_leaves_frame_by_frame() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let local = socket.local_addr().unwrap();
+        let mut rtc = Rtc::builder()
+            .clear_codecs()
+            .enable_opus(true, false)
+            .build(Instant::now());
+        rtc.add_local_candidate(Candidate::host(local, "udp").unwrap());
+        let mut change = rtc.sdp_api();
+        let mid = change.add_media(MediaKind::Audio, Direction::SendRecv, None, None, None);
+        let channel = change.add_channel(EVENTS_LABEL.to_string());
+        let (offer, pending) = change.apply().unwrap();
+        let mut provider = Rtc::builder()
+            .set_ice_lite(true)
+            .clear_codecs()
+            .enable_opus(true, false)
+            .build(Instant::now());
+        let answer = provider.sdp_api().accept_offer(offer).unwrap();
+        rtc.sdp_api().accept_answer(pending, answer).unwrap();
+        let (in_tx, _in_rx) = tokio::sync::mpsc::channel(1);
+        let mut peer = Peer {
+            rtc,
+            socket,
+            local,
+            mid,
+            channel,
+            open: false,
+            early: Vec::new(),
+            decode: Decode::new().unwrap(),
+            encode: Encode::new().unwrap(),
+            up: Up::default(),
+            input: Vec::new(),
+            sent_samples: 0,
+            in_tx,
+        };
+        peer.audio(&vec![0; 550 * 2 * FRAME_24K]).await.unwrap();
+        assert_eq!(peer.sent_samples, 550 * 960, "every frame was written");
     }
 }

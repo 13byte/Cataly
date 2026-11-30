@@ -235,6 +235,28 @@ macro_rules! both {
     };
 }
 
+/// Check 3's pacing as the provider sees it. Input leaves a token bucket that holds 3 s, starts
+/// full and refills at 1.15x real time (`pace.rs`); nothing leaves before `session.started`, and
+/// every arrival trails its send. So counted from the session's start, the arrivals stay within the
+/// bucket plus 1.15x the time since, however the transport and the scheduler delay them.
+fn assert_paced(log: &realtime::Log, session: usize) {
+    let start = log
+        .started
+        .iter()
+        .find(|(i, _)| *i == session)
+        .map(|(_, at)| *at)
+        .expect("the session started");
+    let mut total = 0usize;
+    for (_, at, n) in log.input.iter().filter(|(i, _, _)| *i == session) {
+        total += n;
+        let elapsed = at.duration_since(start).as_secs_f64();
+        assert!(
+            (total as f64) <= 144_000.0 + 1.15 * 48_000.0 * elapsed,
+            "at most 3 s at once, then paced: {total} bytes {elapsed:.3}s after the start"
+        );
+    }
+}
+
 /// Check 3: wake on speech sends the 2.5 s lead-in first, without a greeting; input is paced at
 /// 1.15x real time.
 async fn wake_lead_in_and_pace(t: Transport) {
@@ -318,28 +340,7 @@ async fn wake_lead_in_and_pace(t: Transport) {
             "then the live audio"
         );
     }
-    let mut total = 0usize;
-    for (at, n) in &arrivals {
-        total += n;
-        let elapsed = at.duration_since(first).as_secs_f64();
-        // Slack: one frame for WebSocket; 200 ms for WebRTC, whose packets reach the fake through
-        // str0m and SCTP/SRTP queues, so arrival times trail the send times unevenly.
-        let slack = if t == Transport::WebSocket {
-            4_000.0
-        } else {
-            9_600.0
-        };
-        let limit = 144_000.0 + 1.15 * 48_000.0 * elapsed + slack;
-        assert!(
-            (total as f64) <= limit,
-            "paced: {total} bytes after {elapsed:.3}s; first arrivals {:?}",
-            arrivals
-                .iter()
-                .take(12)
-                .map(|(a, n)| (a.duration_since(first).as_millis(), *n))
-                .collect::<Vec<_>>()
-        );
-    }
+    assert_paced(&log, 1);
     drop(log);
     h.task.abort();
 }
@@ -794,20 +795,7 @@ async fn slow_start(t: Transport) {
         "the session went live without a failure: {:?}",
         host.seen.lock().unwrap().holds
     );
-    let log = h.server.log.lock().unwrap();
-    let arrivals: Vec<(Instant, usize)> = log.input.iter().map(|(_, t, n)| (*t, *n)).collect();
-    let first = arrivals[0].0;
-    let mut total = 0usize;
-    for (at, n) in &arrivals {
-        total += n;
-        let elapsed = at.duration_since(first).as_secs_f64();
-        let limit = 144_000.0 + 1.15 * 48_000.0 * elapsed + 9_600.0;
-        assert!(
-            (total as f64) <= limit,
-            "at most the newest 3 s at once, then paced: {total} bytes after {elapsed:.3}s"
-        );
-    }
-    drop(log);
+    assert_paced(&h.server.log.lock().unwrap(), 0);
     h.task.abort();
 }
 both!(check3_slow_start, slow_start);

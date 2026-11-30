@@ -24,7 +24,7 @@
 )]
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use cataly_voice::{
@@ -98,6 +98,12 @@ impl FakeHost {
     }
 }
 
+/// Locks `m` also after a panic while it was held, so that a failed assertion holding it stays the
+/// one failure reported instead of a `PoisonError` in the call under test.
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 impl VoiceHost for FakeHost {
     async fn connect(&self, tls: bool, host: &str, port: u16) -> Result<Box<dyn Io>, String> {
         assert!(!tls, "tests stay on loopback");
@@ -144,17 +150,15 @@ impl VoiceHost for FakeHost {
     }
 
     async fn voice_state(&self, _guild: u64, channel: Option<u64>) -> Result<(), String> {
-        self.seen.lock().unwrap().joins.push(channel);
+        lock(&self.seen).joins.push(channel);
         Ok(())
     }
 
     async fn pass_to_lead(&self, request_id: &str, text: &str) -> Passed {
-        self.seen
-            .lock()
-            .unwrap()
+        lock(&self.seen)
             .passes
             .push((request_id.into(), text.into()));
-        let mut o = self.outcomes.lock().unwrap();
+        let mut o = lock(&self.outcomes);
         if o.is_empty() {
             Passed::Received
         } else {
@@ -174,7 +178,7 @@ impl VoiceHost for FakeHost {
     }
 
     async fn post(&self, channel: u64, text: &str) -> Result<(), String> {
-        self.seen.lock().unwrap().posts.push((channel, text.into()));
+        lock(&self.seen).posts.push((channel, text.into()));
         Ok(())
     }
 
@@ -188,14 +192,14 @@ impl VoiceHost for FakeHost {
                 0.0,
             ));
         }
-        let d = self.day.lock().unwrap().clone();
+        let d = lock(&self.day).clone();
         let total = d.speech_seconds;
         Ok((d, total))
     }
 
     async fn record(&self, _zone: &str, s: f64, n: u32, usd: f64) -> Result<(), LedgerError> {
-        self.seen.lock().unwrap().records.push((s, n, usd));
-        let mut d = self.day.lock().unwrap();
+        lock(&self.seen).records.push((s, n, usd));
+        let mut d = lock(&self.day);
         d.speech_seconds += s;
         d.sessions += n;
         d.spend_usd += usd;
@@ -203,22 +207,22 @@ impl VoiceHost for FakeHost {
     }
 
     async fn held(&self) -> Result<Option<String>, LedgerError> {
-        Ok(self.held.lock().unwrap().clone())
+        Ok(lock(&self.held).clone())
     }
 
     async fn hold(&self, reason: &str) -> Result<(), LedgerError> {
-        self.seen.lock().unwrap().holds.push(reason.into());
-        *self.held.lock().unwrap() = Some(reason.into());
+        lock(&self.seen).holds.push(reason.into());
+        *lock(&self.held) = Some(reason.into());
         Ok(())
     }
 
     async fn replies(&self) -> Result<Vec<Reply>, LedgerError> {
-        Ok(self.replies.lock().unwrap().values().cloned().collect())
+        Ok(lock(&self.replies).values().cloned().collect())
     }
 
     async fn spoken(&self, id: i64, spoken: usize) -> Result<(), LedgerError> {
-        self.seen.lock().unwrap().spoken.push((id, spoken));
-        let mut r = self.replies.lock().unwrap();
+        lock(&self.seen).spoken.push((id, spoken));
+        let mut r = lock(&self.replies);
         let done = r.get_mut(&id).is_some_and(|x| {
             x.spoken = spoken;
             spoken >= x.text.len()
@@ -230,7 +234,7 @@ impl VoiceHost for FakeHost {
     }
 
     fn log(&self, message: &str) {
-        self.seen.lock().unwrap().logs.push(message.into());
+        lock(&self.seen).logs.push(message.into());
     }
 
     async fn cap_notice_due(&self, _zone: &str) -> bool {
