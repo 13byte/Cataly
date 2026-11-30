@@ -45,6 +45,10 @@ pub(crate) struct FakeState {
     pub(crate) resolution_version: Option<u64>,
     /// Refuse `set_model`, as OMP refuses a model it cannot run.
     pub(crate) refuse_model: bool,
+    /// Keep `get_state` replies back until `Fake::release_states`.
+    pub(crate) hold_states: bool,
+    /// The replies kept back, each answering the state when it was asked.
+    pub(crate) held: Vec<Value>,
 }
 
 pub(crate) struct Fake {
@@ -88,6 +92,8 @@ impl Fake {
             answer_prompts: true,
             write_entries: true,
             goal: None,
+            hold_states: false,
+            held: Vec::new(),
             thinking: None,
             resolution_version: Some(super::model::VERSION),
             refuse_model: false,
@@ -146,6 +152,14 @@ impl Fake {
 
     pub(crate) fn push(&self, frame: Value) {
         self.push.send(Some(frame)).unwrap();
+    }
+
+    /// Sends the `get_state` replies kept back, in the order they were asked.
+    pub(crate) fn release_states(&self) {
+        let held = std::mem::take(&mut self.state.lock().unwrap().held);
+        for reply in held {
+            self.push(reply);
+        }
     }
 
     /// Ends OMP's output, as an exited child would.
@@ -244,6 +258,10 @@ fn answer(command: &Value, state: &Arc<Mutex<FakeState>>) -> Vec<Value> {
             if st.extra_usage {
                 data["usageLimit"] = json!({"stage": "wrap_up", "extraUsage": true});
             }
+            if st.hold_states {
+                st.held.push(response(id, kind, data));
+                return Vec::new();
+            }
             vec![response(id, kind, data)]
         }
         "prompt" if !st.answer_prompts => Vec::new(),
@@ -340,6 +358,8 @@ pub(crate) fn bridged(handle: &str) -> Arc<Links> {
         thinking: None,
         resolution_version: Some(super::model::VERSION),
         refuse_model: false,
+        hold_states: false,
+        held: Vec::new(),
     };
     bridge(&links, handle, Arc::new(Mutex::new(state)));
     links

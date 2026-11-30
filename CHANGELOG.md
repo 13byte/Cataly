@@ -13,6 +13,9 @@
 
 ### Fixes
 
+- A headless lead or lane showed `unknown` for its whole turn, so a message sent mid-turn waited
+  for the turn to end, steering was refused, and `cataly lead stop` and update did not see it as
+  busy. The session now reads its state back when a turn starts and shows `working` (#334).
 - On macOS, `cataly service refresh` (which update runs) no longer leaves the hub's launchd agent
   removed when launchd refuses the rewritten one: the previous agent is put back and loaded, and
   the error says so. If that fails too, the error gives the command that loads it (#408).

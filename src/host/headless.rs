@@ -1077,13 +1077,14 @@ impl Inner {
     async fn readback(&self) -> Result<(), String> {
         let seen = self.readbacks.load(Ordering::Acquire);
         let _gate = self.readback_gate.lock().await;
-        // A readback that finished while this caller waited is shared, unless an event made the
-        // state stale again since.
+        // A readback that started after this caller asked and finished while it waited is shared,
+        // unless an event made the state stale again since. One already in flight when it asked
+        // may hold a reply from before the event that asked, so it is not shared.
         if self.readbacks.load(Ordering::Acquire) != seen && self.lock().fresh {
             return Ok(());
         }
-        let result = self.get_state().await;
         self.readbacks.fetch_add(1, Ordering::AcqRel);
+        let result = self.get_state().await;
         match result {
             Ok(state) => self.apply(state),
             Err(e) => {
@@ -1339,6 +1340,10 @@ impl Inner {
                 }
                 self.emit(&mut st, SessionEvent::TurnStarted);
                 self.publish(&mut st);
+                drop(st);
+                // Read the state back so the turn shows as fresh `Working` (not `Unknown`) for
+                // follow-ups, steering and the busy guards.
+                self.queue_readback();
             }
             "agent_end" => {
                 let will_continue = frame.get("isTerminal") == Some(&Value::Bool(false))
@@ -2132,6 +2137,51 @@ mod tests {
             DeliverOutcome::NotReady(Status::Idle, "the goal is paused".into())
         );
         assert_eq!(fake.seen("prompt").len(), 0);
+    }
+
+    /// `agent_start` alone (no manual refresh) makes the session a fresh `Working` and busy.
+    #[tokio::test]
+    async fn agent_start_reads_back_a_working_status() {
+        let fake = Fake::start();
+        let session = started(&fake).await;
+        fake.set(|s| s.streaming = true);
+        fake.push(json!({"type": "agent_start"}));
+        let snap = fake
+            .wait_for(&session, |s| s.status == Status::Working)
+            .await;
+        assert!(snap.busy().is_some(), "{snap:?}");
+    }
+
+    /// The turn-start readback still in flight when the turn ends answers `Working`; the turn-end
+    /// readback does not share it, so the session ends `Idle`.
+    #[tokio::test]
+    async fn a_turn_end_does_not_share_the_turn_start_readback() {
+        let fake = Fake::start();
+        let session = started(&fake).await;
+        std::fs::write(fake.file(), "").unwrap();
+        let mut events = session.subscribe();
+        let asked = fake.seen("get_state").len();
+        fake.set(|s| {
+            s.streaming = true;
+            s.hold_states = true;
+        });
+        fake.push(json!({"type": "agent_start"}));
+        fake.wait_seen("get_state", asked + 1).await;
+        fake.set(|s| {
+            s.streaming = false;
+            s.hold_states = false;
+        });
+        fake.push(json!({"type": "agent_end", "isTerminal": true}));
+        while !matches!(
+            events.recv().await.unwrap().1,
+            SessionEvent::TurnEnded { .. }
+        ) {}
+        // The turn-end readback task runs and waits on the gate before the old reply lands.
+        tokio::task::yield_now().await;
+        fake.release_states();
+        let snap = fake.wait_for(&session, |s| s.status == Status::Idle).await;
+        assert!(snap.busy().is_none(), "{snap:?}");
+        assert_eq!(fake.seen("get_state").len(), asked + 2);
     }
 
     #[tokio::test]
