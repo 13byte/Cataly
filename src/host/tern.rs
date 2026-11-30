@@ -27,7 +27,8 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::time::{Instant, timeout};
 
 use super::dialogs::{
-    self, Dialog, DialogKind, Entry, EntryKind, Facts, Goal, GoalStatus, ReadState, Status,
+    self, Dialog, DialogKind, Entry, EntryKind, Facts, Goal, GoalStatus, ReadState, RecentOutput,
+    Ring, Status,
 };
 use super::model::Proof;
 use super::{
@@ -64,8 +65,7 @@ const LOST_AFTER: Duration = Duration::from_secs(45);
 const BRIDGE_TEXT_MAX: usize = 64 * 1024;
 /// Largest delivery (HOST req. 50).
 const TEXT_MAX: usize = 256 * 1024;
-/// Output ring entries and kept events (HOST req. 40, 76).
-const RING: usize = 40;
+/// Kept events (HOST req. 76).
 const EVENT_KEEP: usize = 256;
 const MESSAGE_CUT: usize = 1536;
 
@@ -324,7 +324,7 @@ struct State {
     dialogs: Vec<Dialog>,
     /// Dialog IDs that are mirrored forms, the only ones the hub may answer.
     forms: HashSet<String>,
-    ring: VecDeque<Entry>,
+    ring: Ring,
     turn_started_ms: Option<i64>,
     /// When the bridge last reported a turn over.
     turn_ended_ms: Option<i64>,
@@ -443,7 +443,7 @@ impl Port {
                 reason: None,
                 quota_blocked: None,
                 dialogs: Vec::new(),
-                recent: Vec::new(),
+                recent: RecentOutput::default(),
                 view: 0,
                 stop: None,
                 last_event: 0,
@@ -519,7 +519,7 @@ impl Port {
             }),
             quota_blocked: None,
             dialogs: st.dialogs.clone(),
-            recent: st.ring.iter().cloned().collect(),
+            recent: st.ring.recent(),
             view: self.view,
             stop: st.stop.clone(),
             last_event: st.seq,
@@ -537,13 +537,10 @@ impl Port {
     }
 
     fn notice(st: &mut State, text: String) {
-        st.ring.push_back(Entry {
+        st.ring.push(Entry {
             kind: EntryKind::Notice,
             text,
         });
-        while st.ring.len() > RING {
-            st.ring.pop_front();
-        }
     }
 
     /// Confirms the block's OMP gone, giving it `grace` to exit by itself first.
@@ -887,13 +884,10 @@ impl Port {
         let truncated = kept.len() < clean.len()
             || params.get("truncated").and_then(Value::as_bool) == Some(true);
         if role == "assistant" && !kept.trim().is_empty() {
-            st.ring.push_back(Entry {
+            st.ring.push(Entry {
                 kind: EntryKind::Assistant,
                 text: kept.clone(),
             });
-            while st.ring.len() > RING {
-                st.ring.pop_front();
-            }
         }
         self.emit(
             st,

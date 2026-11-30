@@ -374,6 +374,15 @@ pub(crate) fn write(tx: &Transaction<'_>, w: &LaneWrite, now: i64) -> rusqlite::
 
 const LANE_COLUMNS: &str = "key, state, outcome, thread, opened_ms, closed_ms, revision, record";
 
+/// The run lookups (indexes `lanes_handle` and `lanes_session`, migration 0015). Their filters
+/// repeat each partial index's condition so SQLite can use it.
+const WITH_HANDLE: &str = "SELECT record FROM lanes \
+     WHERE json_valid(record) AND json_extract(record, '$.handle') = ?1 \
+     ORDER BY COALESCE(thread, ''), key";
+const OPEN_WITH_SESSION: &str = "SELECT record FROM lanes \
+     WHERE state != 'closed' AND json_valid(record) AND json_extract(record, '$.session_id') = ?1 \
+     ORDER BY COALESCE(thread, ''), key";
+
 fn lane_row(r: &Row<'_>) -> rusqlite::Result<LaneRow> {
     Ok(LaneRow {
         key: r.get(0)?,
@@ -439,6 +448,20 @@ impl Reads {
             "SELECT {LANE_COLUMNS} FROM lanes {filter} ORDER BY COALESCE(thread, ''), key"
         ))?;
         stmt.query_map([], lane_row)?.collect()
+    }
+
+    /// Records of the lanes whose run holds this session handle, in [`Self::lanes`] order. Served
+    /// by the `lanes_handle` index, so it reads only those lanes.
+    pub(crate) fn records_with_handle(&self, handle: &str) -> rusqlite::Result<Vec<String>> {
+        let mut stmt = self.0.prepare(WITH_HANDLE)?;
+        stmt.query_map([handle], |r| r.get(0))?.collect()
+    }
+
+    /// Records of the open lanes whose run is this session, in [`Self::lanes`] order. Served by
+    /// the `lanes_session` index.
+    pub(crate) fn open_records_with_session(&self, session: &str) -> rusqlite::Result<Vec<String>> {
+        let mut stmt = self.0.prepare(OPEN_WITH_SESSION)?;
+        stmt.query_map([session], |r| r.get(0))?.collect()
     }
 
     pub(crate) fn lane_history(&self, key: &str) -> rusqlite::Result<Vec<HistoryRow>> {
@@ -656,5 +679,81 @@ mod tests {
         ));
         let mark = store.read(|r| r.progress_mark("a", "r1")).await.unwrap();
         assert!(mark.is_some());
+    }
+
+    /// The run lookups return the lanes naming the handle or session in listing order, skip a
+    /// record that is not JSON, and search their index instead of reading every lane (#306).
+    #[tokio::test]
+    async fn run_lookups_search_their_index() {
+        let (store, _w, _dir) = crate::store::tests::open_temp("lane-runs");
+        let rows = [
+            ("a", "closed", None, r#"{"handle":"h1","session_id":"s1"}"#),
+            (
+                "b",
+                "running",
+                Some("t2"),
+                r#"{"handle":"h2","session_id":"s1"}"#,
+            ),
+            (
+                "c",
+                "running",
+                Some("t1"),
+                r#"{"handle":"h1","session_id":"s2"}"#,
+            ),
+            ("d", "running", None, "not json"),
+        ];
+        for (key, state, thread, record) in rows {
+            let write = LaneWrite::Save {
+                key: key.into(),
+                state: state.into(),
+                outcome: None,
+                thread: thread.map(str::to_string),
+                opened_ms: 10,
+                closed_ms: None,
+                record: record.into(),
+                expect: None,
+                note: None,
+                reopen: false,
+            };
+            assert_eq!(store.lanes(write).await.unwrap(), LaneDone::Saved((10, 0)));
+        }
+        let (handle, session, none) = store
+            .read(|r| {
+                Ok((
+                    r.records_with_handle("h1")?,
+                    r.open_records_with_session("s1")?,
+                    r.records_with_handle("h3")?,
+                ))
+            })
+            .await
+            .unwrap();
+        assert_eq!(handle, [rows[0].3, rows[2].3]);
+        assert_eq!(session, [rows[1].3]);
+        assert_eq!(none, Vec::<String>::new());
+        let plans = store
+            .read(|r| {
+                [WITH_HANDLE, OPEN_WITH_SESSION]
+                    .into_iter()
+                    .map(|sql| {
+                        let mut stmt = r.0.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+                        let details = stmt
+                            .query_map(["x"], |row| row.get::<_, String>(3))?
+                            .collect::<rusqlite::Result<Vec<_>>>()?;
+                        Ok(details.join("; "))
+                    })
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .await
+            .unwrap();
+        assert!(
+            plans[0].contains("USING INDEX lanes_handle"),
+            "{}",
+            plans[0]
+        );
+        assert!(
+            plans[1].contains("USING INDEX lanes_session"),
+            "{}",
+            plans[1]
+        );
     }
 }

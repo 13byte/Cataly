@@ -479,6 +479,9 @@ relay destinations, or kept locally. Messenger posts never mention anyone and pa
 | Voice | `voice_days`, `voice_replies`, `voice_state` |
 | Release | `update_state` (last check, announced, silenced) |
 
+`lanes` is indexed by its record's session handle and session ID (schema 15, additive): the shell
+veto, model checks, bridge hellos and a worker's parent lookup read only the lanes they name.
+
 ## 8. Control plane
 
 - **One socket.** Unix stream socket `hub.sock` in a 0700 directory the hub creates: `$XDG_RUNTIME_DIR/cataly/`

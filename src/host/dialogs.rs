@@ -2,7 +2,11 @@
 //! `get_state`, dialogs (`extension_ui_request`), output-ring entries, `extension_ui_response` answers,
 //! the status precedence, and the spend-offer test of DESIGN 9.2.
 
-use serde::Serialize;
+use std::collections::VecDeque;
+use std::ops::Deref;
+use std::sync::Arc;
+
+use serde::{Serialize, Serializer};
 use serde_json::{Map, Value};
 
 fn object(value: Option<&Value>) -> Option<&Map<String, Value>> {
@@ -371,6 +375,52 @@ pub(crate) enum EntryKind {
 pub(crate) struct Entry {
     pub(crate) kind: EntryKind,
     pub(crate) text: String,
+}
+
+/// Output ring entries (HOST req. 40).
+const RING: usize = 40;
+
+/// A session's output ring (HOST req. 40): its last [`RING`] entries. Snapshots share one copy of
+/// it, made again only after the ring changed, and every copy shares the entries.
+#[derive(Debug, Default)]
+pub(crate) struct Ring {
+    entries: VecDeque<Arc<Entry>>,
+    shared: Option<RecentOutput>,
+}
+
+impl Ring {
+    pub(crate) fn push(&mut self, entry: Entry) {
+        self.entries.push_back(Arc::new(entry));
+        while self.entries.len() > RING {
+            self.entries.pop_front();
+        }
+        self.shared = None;
+    }
+
+    /// The ring as a snapshot shows it.
+    pub(crate) fn recent(&mut self) -> RecentOutput {
+        self.shared
+            .get_or_insert_with(|| RecentOutput(self.entries.iter().cloned().collect()))
+            .clone()
+    }
+}
+
+/// A snapshot's output ring, oldest entry first. It serialises as the list of entries.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RecentOutput(Arc<[Arc<Entry>]>);
+
+impl Deref for RecentOutput {
+    type Target = [Arc<Entry>];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Serialize for RecentOutput {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.0.iter().map(|entry| &**entry))
+    }
 }
 
 const ENTRY_UNITS: usize = 2_000;
@@ -1104,5 +1154,29 @@ mod tests {
         let plain = dialog(&fixture_approval());
         assert!(!spend_offer(&plain, &[]));
         assert!(spend_offer(&plain, &["fake write".to_string()]));
+    }
+
+    /// Snapshots share the output ring while it is unchanged, and its entries always (#306). It
+    /// keeps the last 40 entries and serialises as their list.
+    #[test]
+    fn snapshots_share_the_output_ring_until_it_changes() {
+        let output = |text: &str| Entry {
+            kind: EntryKind::Output,
+            text: text.into(),
+        };
+        let mut ring = Ring::default();
+        for n in 0..45 {
+            ring.push(output(&n.to_string()));
+        }
+        let first = ring.recent();
+        assert!(Arc::ptr_eq(&first.0, &ring.recent().0), "copied unchanged");
+        assert_eq!((first.len(), first[0].text.as_str()), (40, "5"));
+        ring.push(output("new"));
+        let changed = ring.recent();
+        assert!(Arc::ptr_eq(&first[1], &changed[0]), "an entry was copied");
+        assert_eq!(first[39].text, "44", "an earlier snapshot changed");
+        let json = serde_json::to_value(&changed).unwrap();
+        assert_eq!(json[39], json!({"kind": "output", "text": "new"}));
+        assert_eq!(json.as_array().map(Vec::len), Some(40));
     }
 }

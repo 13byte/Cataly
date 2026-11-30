@@ -29,7 +29,8 @@ use crate::log;
 use crate::omp::transcript::{self, Reply};
 use crate::store::Store;
 use crate::store::relay::{
-    Arrived, HandoffRow, OWED_WINDOW_MS, PartRow, QueueRow, RelayDone, RelayWrite, done_mark,
+    Arrived, HandoffRow, OWED_WINDOW_MS, PartRow, QueueKey, QueueRow, RelayDone, RelayWrite,
+    done_mark,
 };
 use crate::sys::latency::Latency;
 use crate::sys::{now_ms, secrets};
@@ -158,7 +159,7 @@ impl LiveMessages {
 
     /// Drops the entries of `queued` (taken before `queue` was read) whose message is not in
     /// `queue`: it left without a hand-off (dropped out of scope, a reset).
-    fn prune(&mut self, queued: &[Key], queue: &[QueueRow]) {
+    fn prune(&mut self, queued: &[Key], queue: &[QueueKey]) {
         for key in queued {
             if !queue.iter().any(|q| q.room == key.0 && q.message == key.1) {
                 self.0.remove(key);
@@ -167,7 +168,7 @@ impl LiveMessages {
     }
 
     /// The early queue items not in `queue` yet (decision 15).
-    fn early_rows(&self, queue: &[QueueRow]) -> Vec<QueueRow> {
+    fn early_rows(&self, queue: &[QueueKey]) -> Vec<QueueRow> {
         self.0
             .values()
             .filter_map(|live| match live {
@@ -181,6 +182,28 @@ impl LiveMessages {
             })
             .cloned()
             .collect()
+    }
+}
+
+/// One message of a round: its place in the stored queue, or an early queue item (decision 15).
+enum RoundItem {
+    Stored(QueueKey),
+    Early(QueueRow),
+}
+
+impl RoundItem {
+    fn room(&self) -> &str {
+        match self {
+            Self::Stored(key) => &key.room,
+            Self::Early(row) => &row.room,
+        }
+    }
+
+    fn seq(&self) -> i64 {
+        match self {
+            Self::Stored(key) => key.seq,
+            Self::Early(row) => row.seq,
+        }
     }
 }
 
@@ -445,36 +468,54 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
     /// Hands queued messages on, lowest first per room; a room with a held or failed message is
     /// skipped for the rest of the round (DISC-IN req. 26-27, 43). `handle` takes one queue row.
     /// Live messages whose arrival still commits take their place in the queue (decision 15), and a
-    /// queued live message no longer in the queue is forgotten.
+    /// queued live message no longer in the queue is forgotten. The round reads the queue's order
+    /// only: a message is read when its turn comes and its room is not held, so a held room's
+    /// backlog is never loaded and the round holds one message at a time. One that left the queue
+    /// since is passed over.
     pub(crate) async fn drain<F, Fut>(&self, mut handle: F) -> Result<(), String>
     where
         F: FnMut(QueueRow) -> Fut,
         Fut: Future<Output = Result<Step, String>>,
     {
         let queued = self.live().queued();
-        let (mut queue, positions) = self
+        let (keys, positions) = self
             .store
-            .read(|r| Ok((r.queue(R::NAME)?, r.positions(R::NAME)?)))
+            .read(|r| Ok((r.queue_keys(R::NAME)?, r.positions(R::NAME)?)))
             .await
             .map_err(|e| e.to_string())?;
         let committing = {
             let mut live = self.live();
-            live.prune(&queued, &queue);
-            live.early_rows(&queue)
+            live.prune(&queued, &keys);
+            live.early_rows(&keys)
         };
+        let mut round: Vec<RoundItem> = keys.into_iter().map(RoundItem::Stored).collect();
         if !committing.is_empty() {
-            queue.extend(committing);
-            queue.sort_by_key(|r| r.seq);
+            round.extend(committing.into_iter().map(RoundItem::Early));
+            round.sort_by_key(RoundItem::seq);
         }
         let mut blocked: HashSet<String> = positions
             .into_iter()
             .filter(|p| p.held.is_some())
             .map(|p| p.room)
             .collect();
-        for row in queue {
-            if blocked.contains(&row.room) {
+        for item in round {
+            if blocked.contains(item.room()) {
                 continue;
             }
+            let row = match item {
+                RoundItem::Early(row) => row,
+                RoundItem::Stored(QueueKey { room, message, .. }) => {
+                    let found = self
+                        .store
+                        .read(move |r| r.queue_row(R::NAME, &room, &message))
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    let Some(row) = found else {
+                        continue;
+                    };
+                    row
+                }
+            };
             let room = row.room.clone();
             match handle(row).await {
                 Ok(Step::Done | Step::Waiting) => {}
@@ -2392,6 +2433,14 @@ mod tests {
         }
     }
 
+    fn stored(message: &str) -> QueueKey {
+        QueueKey {
+            room: "C1".into(),
+            message: message.into(),
+            seq: 1,
+        }
+    }
+
     /// The race: a live arrival commits and a round finds the message queued before the arrival
     /// settles. That round waits; the next takes the read time, and no entry is left.
     #[test]
@@ -2436,7 +2485,7 @@ mod tests {
             assert!(live.begin(key("early"), at));
             live.early(&key("early"), row("early"));
             assert_eq!(live.early_rows(&[]).len(), 1);
-            assert_eq!(live.early_rows(&[row("early")]), Vec::<QueueRow>::new());
+            assert_eq!(live.early_rows(&[stored("early")]), Vec::<QueueRow>::new());
             if cancelled {
                 live.abandon(&key("early"));
             }
@@ -2455,7 +2504,7 @@ mod tests {
         let queued = live.queued();
         assert!(live.begin(key("late"), at));
         live.settle(&key("late"), true);
-        live.prune(&queued, &[row("kept")]);
+        live.prune(&queued, &[stored("kept")]);
         assert_eq!(live.take(&key("dropped")), Ok(None));
         assert_eq!(live.take(&key("kept")), Ok(Some(at)));
         assert_eq!(live.take(&key("late")), Ok(Some(at)));

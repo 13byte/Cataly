@@ -41,6 +41,22 @@
 - A quota job's old `hold` line is still accepted and `cataly config check` still warns about it,
   but the hub no longer deletes the line at start and `cataly health` no longer lists it (#303).
 
+### Performance
+
+- The shell veto, model checks and session hellos find their lane through a new store index
+  instead of reading and parsing every lane ever opened, so they no longer slow down as lane
+  history grows: with 10,000 lanes, 350–680 ms → under 2 ms a lookup (debug build) (#306). The
+  index is added on upgrade; a rollback to 0.2.8 still opens the store.
+- A delivery round no longer loads every queued owner message (up to 256 MiB a relay) before it
+  starts: it reads the queue's order, then each message when its turn comes, so a held room's
+  backlog stays on disk and the round holds one message at a time. Checking whether anything is
+  queued no longer reads the messages either. A message that left the queue while the round ran
+  is no longer handed off (#306).
+- A session's status no longer copies the text of its last 40 output entries each time it
+  changes: status updates share one list of them until new output arrives, and even then the
+  entries' text is shared, not copied. With 40 full entries, 22.9 µs → 43 ns a status update
+  (debug build). `status` and the lane read show the same entries (#306).
+
 ## 0.2.9 (2026-11-29)
 
 ### Upgrade notes

@@ -23,8 +23,8 @@ use tokio::sync::{Mutex as AsyncMutex, broadcast, mpsc, watch};
 
 use super::bridge::Links;
 use super::dialogs::{
-    self, AnswerFrame, Dialog, Entry, Facts, ReadState, Status, UiFrame, read_state, same_model,
-    spend_offer,
+    self, AnswerFrame, Dialog, Facts, ReadState, RecentOutput, Ring, Status, UiFrame, read_state,
+    same_model, spend_offer,
 };
 use super::model::{Proof, Resolution};
 use super::startup::{Cleanup, STARTUP_BUDGET, StartupOutcome, StartupStage};
@@ -51,8 +51,6 @@ const STDERR_CAP: u64 = 1024 * 1024;
 /// Events queued between OMP's reader and the session's event task. A full queue drops frames, which
 /// ends trust in the stream (a dropped frame could hide an approval).
 const EVENT_QUEUE: usize = 4096;
-/// Output ring entries (HOST req. 40).
-const RING: usize = 40;
 /// Numbered events kept per session (HOST req. 76).
 const EVENT_KEEP: usize = 256;
 /// Event page size on demand (HOST req. 76).
@@ -466,7 +464,7 @@ struct State {
     stopping: bool,
     stop: Option<StopRecord>,
     dialogs: Vec<Dialog>,
-    ring: VecDeque<Entry>,
+    ring: Ring,
     turn_started_ms: Option<i64>,
     /// When a readback last showed a turn over.
     turn_ended_ms: Option<i64>,
@@ -961,7 +959,7 @@ fn placeholder(spec: &StartSpec, now: i64) -> Snapshot {
         reason: None,
         quota_blocked: spec.quota_blocked.clone(),
         dialogs: Vec::new(),
-        recent: Vec::new(),
+        recent: RecentOutput::default(),
         view: 0,
         stop: None,
         last_event: 0,
@@ -1018,7 +1016,7 @@ impl Inner {
             reason: st.fault.clone().or_else(|| st.held.clone()),
             quota_blocked: st.quota_blocked.clone(),
             dialogs: st.dialogs.clone(),
-            recent: st.ring.iter().cloned().collect(),
+            recent: st.ring.recent(),
             view: self.view,
             stop: st.stop.clone(),
             last_event: st.seq,
@@ -1360,7 +1358,7 @@ impl Inner {
             "command_output" => {
                 if let Some(entry) = dialogs::entry_of(frame) {
                     let mut st = self.lock();
-                    push_ring(&mut st, entry);
+                    st.ring.push(entry);
                     self.publish(&mut st);
                 }
             }
@@ -1427,7 +1425,7 @@ impl Inner {
         };
         let mut st = self.lock();
         if let Some(entry) = dialogs::entry_of(frame) {
-            push_ring(&mut st, entry);
+            st.ring.push(entry);
         }
         let (text, truncated) = cut(&text);
         self.emit(
@@ -1467,7 +1465,7 @@ impl Inner {
             UiFrame::Notice(_) => {
                 if let Some(entry) = dialogs::entry_of(frame) {
                     let mut st = self.lock();
-                    push_ring(&mut st, entry);
+                    st.ring.push(entry);
                     self.publish(&mut st);
                 }
             }
@@ -1575,13 +1573,6 @@ fn ready_for(st: &State, expected: &str) -> Result<(), String> {
         Some(dialogs::GoalStatus::Paused) => Err("the goal is paused".into()),
         Some(dialogs::GoalStatus::Blocked) => Err("the goal is blocked by its budget".into()),
         _ => Ok(()),
-    }
-}
-
-fn push_ring(st: &mut State, entry: Entry) {
-    st.ring.push_back(entry);
-    while st.ring.len() > RING {
-        st.ring.pop_front();
     }
 }
 

@@ -545,12 +545,12 @@ impl<T: Runtime> Intake<T> {
         }
         self.baseline_listed().await?;
         // A queue left from before is drained after a full catch-up read (DISC-IN req. 28).
-        let queued = self
+        let waiting = self
             .store
-            .read(|r| r.queue(NAME))
+            .read(|r| r.queue_waiting(NAME))
             .await
             .map_err(|e| Stop::Retry(e.to_string()))?;
-        if !queued.is_empty() {
+        if waiting {
             self.flag(true).await;
         }
         Ok(())
@@ -806,7 +806,7 @@ impl<T: Runtime> Intake<T> {
             || self
                 .store
                 .read(|r| {
-                    Ok(!r.queue(NAME)?.is_empty()
+                    Ok(r.queue_waiting(NAME)?
                         || !r.answers_open(NAME)?.is_empty()
                         || r.flag(NAME, "catch_up")?)
                 })

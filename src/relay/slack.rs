@@ -1510,7 +1510,7 @@ mod tests {
                 .unwrap();
             let ack: Value = serde_json::from_str(ack.to_text().unwrap()).unwrap();
             assert_eq!(ack, json!({"envelope_id": "read"}));
-            let queue = store.read(|r| r.queue(NAME)).await.unwrap();
+            let queue = store.read(|r| r.queue_keys(NAME)).await.unwrap();
             assert_eq!(queue.len(), 1, "the next frame must not be admitted");
             assert_eq!(queue[0].room, "C1:1.000001");
             assert_eq!(queue[0].message, "2.000001");
@@ -1626,6 +1626,57 @@ mod tests {
             assert!(!shared.health().caught_up);
             tokio::time::resume();
         }
+        writer.join().unwrap().unwrap();
+    }
+
+    /// A round reads each queued message when its turn comes, not all of them up front: one that
+    /// left the queue while the round ran is not handed off (#306).
+    #[tokio::test]
+    async fn a_round_reads_each_queued_message_at_its_turn() {
+        let (socket, writer, _dir) = socket(Base::parse("http://127.0.0.1:9").unwrap());
+        let store = socket.store.clone();
+        for room in ["C1", "C2"] {
+            let baseline = RelayWrite::Baseline {
+                relay: NAME.into(),
+                room: room.into(),
+                position: 0,
+                parent: None,
+            };
+            store.relay(baseline).await.unwrap();
+        }
+        for (room, seq) in [("C1", 1), ("C1", 2), ("C2", 3)] {
+            let arrive = RelayWrite::Arrive {
+                relay: NAME.into(),
+                position_dedupe: true,
+                room: room.into(),
+                message: seq.to_string(),
+                seq,
+                parent: None,
+                raw: "{}".into(),
+            };
+            assert_eq!(
+                store.relay(arrive).await.unwrap(),
+                crate::store::relay::RelayDone::Arrived(Arrived::Queued)
+            );
+        }
+        let pipeline = Arc::clone(&socket.round.pipeline);
+        let handed = Mutex::new(Vec::new());
+        pipeline
+            .drain(|row| {
+                handed.lock().unwrap().push(row.message.clone());
+                let pipeline = Arc::clone(&pipeline);
+                async move {
+                    // Another path finishes C2's message while the round runs.
+                    if row.message == "1" {
+                        pipeline.finish("C2", "3", None).await?;
+                    }
+                    Ok(crate::relay::pipeline::Step::Done)
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(*handed.lock().unwrap(), ["1", "2"]);
+        drop((socket, pipeline, store));
         writer.join().unwrap().unwrap();
     }
 
