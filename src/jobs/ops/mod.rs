@@ -52,7 +52,8 @@ const RESOLVED_KEEP_MS: i64 = 24 * HOUR_MS;
 /// this count too.
 pub(crate) const JOB_FAILURES: i64 = 2;
 
-/// The lead and lanes as the panel shows them; set by the hub once both exist.
+/// The lead, the lanes and the workers as the panel shows them; set by the hub once all exist, and
+/// the panel's first pass waits for it.
 pub(crate) type PeopleFn = Arc<dyn Fn() -> BoxFut<'static, People> + Send + Sync>;
 /// Voice uses the same Gateway facts as the call, not another connection or owner poll.
 type VoiceFn = Arc<dyn Fn() -> BoxFut<'static, Option<voice::Voice>> + Send + Sync>;
@@ -70,6 +71,9 @@ pub(crate) struct Ops {
     trouble: Mutex<Option<String>>,
     /// Whether the panel is pinned, for this hub run.
     pin: Mutex<PinTrack>,
+    /// Debug builds only: the panel waits for its people (fault point `people_late`).
+    #[cfg(debug_assertions)]
+    asked: Notify,
 }
 
 impl Ops {
@@ -85,13 +89,21 @@ impl Ops {
         self.wake.notify_one();
     }
 
+    /// The panel's people, its last fact the hub wires: this wakes the panel for its first pass.
     pub(crate) fn set_people(&self, people: PeopleFn) {
         let _ = self.people.set(people);
+        self.wake.notify_one();
     }
 
     #[cfg(feature = "voice")]
     pub(crate) fn set_voice(&self, voice: VoiceFn) {
         let _ = self.voice.set(voice);
+    }
+
+    /// Debug builds only: waits until the panel waits for its people.
+    #[cfg(debug_assertions)]
+    pub(crate) async fn asked(&self) {
+        self.asked.notified().await;
     }
 
     fn drain(&self) -> Vec<EventRecord> {
@@ -707,7 +719,8 @@ impl Board for Messages {
 }
 
 /// The panel task: a pass on every hand-off, every applied config (a room set up or changed is
-/// shown at once) and every 30 s.
+/// shown at once) and every 30 s. The first pass waits for the panel's people, so that the first
+/// panel already shows the lead, the lanes and the workers.
 pub(super) async fn run(ctx: Arc<Ctx>) -> Result<(), JobsError> {
     let mut shutdown = ctx.shutdown.clone();
     let mut config = ctx.config.clone();
@@ -716,7 +729,13 @@ pub(super) async fn run(ctx: Arc<Ctx>) -> Result<(), JobsError> {
             return Ok(());
         }
         config.mark_unchanged();
-        pass(&ctx).await;
+        match ctx.ops.people.get() {
+            Some(people) => pass(&ctx, people).await,
+            None => {
+                #[cfg(debug_assertions)]
+                ctx.ops.asked.notify_one();
+            }
+        }
         tokio::select! {
             () = ctx.ops.wake.notified() => {}
             () = tokio::time::sleep(EVERY) => {}
@@ -742,7 +761,7 @@ async fn room(
     Ok(Some((dest, rest, channel)))
 }
 
-async fn pass(ctx: &Arc<Ctx>) {
+async fn pass(ctx: &Arc<Ctx>, people: &PeopleFn) {
     let config = ctx.config();
     let events = ctx.ops.drain();
     let (dest, rest, channel) = match room(ctx, &config).await {
@@ -764,7 +783,7 @@ async fn pass(ctx: &Arc<Ctx>) {
             Vec::new()
         }
     };
-    let (panel, extra) = gather(ctx, &config, &jobs).await;
+    let (panel, extra) = gather(ctx, &config, &jobs, people).await;
     let board = Messages { rest, now };
     let channel = channel.to_string();
     let turn = Turn {
@@ -783,17 +802,14 @@ async fn pass(ctx: &Arc<Ctx>) {
 }
 
 /// The panel's facts: the host, usage, people, and jobs.
-async fn gather(ctx: &Ctx, config: &Config, jobs: &[JobView]) -> (Panel, Extra) {
+async fn gather(ctx: &Ctx, config: &Config, jobs: &[JobView], people: &PeopleFn) -> (Panel, Extra) {
     let job = config.jobs.values().find_map(|j| match &j.work {
         Work::Owner(Owner::Pressure(p)) => Some((j.name.clone(), p.clone())),
         _ => None,
     });
     let limits = job.as_ref().map_or_default(|(_, p)| p.clone());
     let sample = pressure::sample(&pressure::disk_path(&limits)).await;
-    let people = match ctx.ops.people.get() {
-        Some(f) => f().await,
-        None => People::default(),
-    };
+    let people = people().await;
     let voice = match ctx.ops.voice.get() {
         Some(f) => f().await,
         None => None,
