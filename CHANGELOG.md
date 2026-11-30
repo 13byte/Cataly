@@ -47,6 +47,11 @@
   instead of reading and parsing every lane ever opened, so they no longer slow down as lane
   history grows: with 10,000 lanes, 350–680 ms → under 2 ms a lookup (debug build) (#306). The
   index is added on upgrade; a rollback to 0.2.8 still opens the store.
+- A delivery round no longer loads every queued owner message (up to 256 MiB a relay) before it
+  starts: it reads the queue's order, then each message when its turn comes, so a held room's
+  backlog stays on disk and the round holds one message at a time. Checking whether anything is
+  queued no longer reads the messages either. A message that left the queue while the round ran
+  is no longer handed off (#306).
 
 ## 0.2.9 (2026-11-29)
 

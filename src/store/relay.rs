@@ -47,6 +47,14 @@ pub(crate) struct QueueRow {
     pub(crate) created_ms: i64,
 }
 
+/// A queued owner message's place in the queue, without the message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct QueueKey {
+    pub(crate) room: String,
+    pub(crate) message: String,
+    pub(crate) seq: i64,
+}
+
 /// One hand-off.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct HandoffRow {
@@ -970,12 +978,47 @@ impl Reads {
         stmt.query_map([relay], position_from_row)?.collect()
     }
 
-    /// The queue, lowest message first (DISC-IN req. 26).
-    pub(crate) fn queue(&self, relay: &str) -> rusqlite::Result<Vec<QueueRow>> {
-        let mut stmt = self.0.prepare(&format!(
-            "SELECT {QUEUE_COLUMNS} FROM arrival_queue WHERE relay = ?1 ORDER BY seq, id"
-        ))?;
-        stmt.query_map([relay], queue_from_row)?.collect()
+    /// The queue's order, lowest message first (DISC-IN req. 26), without the messages.
+    pub(crate) fn queue_keys(&self, relay: &str) -> rusqlite::Result<Vec<QueueKey>> {
+        let mut stmt = self.0.prepare(
+            "SELECT room, message, seq FROM arrival_queue WHERE relay = ?1 ORDER BY seq, id",
+        )?;
+        stmt.query_map([relay], |r| {
+            Ok(QueueKey {
+                room: r.get(0)?,
+                message: r.get(1)?,
+                seq: r.get(2)?,
+            })
+        })?
+        .collect()
+    }
+
+    /// One queued message; `None` once it left the queue.
+    pub(crate) fn queue_row(
+        &self,
+        relay: &str,
+        room: &str,
+        message: &str,
+    ) -> rusqlite::Result<Option<QueueRow>> {
+        self.0
+            .query_row(
+                &format!(
+                    "SELECT {QUEUE_COLUMNS} FROM arrival_queue \
+                     WHERE relay = ?1 AND room = ?2 AND message = ?3"
+                ),
+                params![relay, room, message],
+                queue_from_row,
+            )
+            .optional()
+    }
+
+    /// Whether any message waits in the queue.
+    pub(crate) fn queue_waiting(&self, relay: &str) -> rusqlite::Result<bool> {
+        self.0.query_row(
+            "SELECT EXISTS (SELECT 1 FROM arrival_queue WHERE relay = ?1)",
+            [relay],
+            |r| r.get(0),
+        )
     }
 
     /// Decision 15 for a live arrival: the room's position when an `Arrive` of this message would
@@ -1300,6 +1343,19 @@ mod tests {
         .unwrap();
         let pos = store.read(|q| q.positions("discord")).await.unwrap();
         assert_eq!(pos[0].position, 10);
+        let (waiting, row, gone) = store
+            .read(|q| {
+                Ok((
+                    q.queue_waiting("discord")?,
+                    q.queue_row("discord", "c", "12")?,
+                    q.queue_row("discord", "c", "9")?,
+                ))
+            })
+            .await
+            .unwrap();
+        assert!(waiting);
+        assert_eq!(row.map(|q| (q.seq, q.raw)), Some((12, "{}".into())));
+        assert_eq!(gone, None);
         r(RelayWrite::Handed {
             relay: "discord".into(),
             room: "c".into(),
@@ -1322,7 +1378,7 @@ mod tests {
         .unwrap();
         let pos = store.read(|q| q.positions("discord")).await.unwrap();
         assert_eq!(pos[0].position, 12);
-        assert_eq!(store.read(|q| q.queue("discord")).await.unwrap().len(), 0);
+        assert!(!store.read(|q| q.queue_waiting("discord")).await.unwrap());
         // Delivered once: a later copy is handled.
         assert_eq!(
             r(arrive("c", 12)).await.unwrap(),
@@ -1370,7 +1426,7 @@ mod tests {
         })
         .await
         .unwrap();
-        assert_eq!(store.read(|q| q.queue("slack")).await.unwrap().len(), 0);
+        assert!(!store.read(|q| q.queue_waiting("slack")).await.unwrap());
         // Out of the queue and not yet delivered: Slack's redelivery is the same request.
         assert_eq!(
             r(slack()).await.unwrap(),
@@ -1583,7 +1639,7 @@ mod tests {
             store.relay(bind("c")).await.unwrap(),
             RelayDone::Bound(None)
         );
-        assert_eq!(store.read(|q| q.queue("discord")).await.unwrap().len(), 0);
+        assert!(!store.read(|q| q.queue_waiting("discord")).await.unwrap());
     }
 
     /// Retention prunes an old delivered lane hand-off, whose answer stays 'waiting', and keeps a
@@ -1751,7 +1807,7 @@ mod tests {
 
     async fn queued(store: &crate::store::Store) -> Vec<(String, String)> {
         store
-            .read(|q| q.queue("discord"))
+            .read(|q| q.queue_keys("discord"))
             .await
             .unwrap()
             .into_iter()

@@ -397,7 +397,7 @@ impl<R: Relay, T: Runtime> Round<R, T> {
         self.turn_running.load(Ordering::Acquire)
             || self
                 .store
-                .read(|r| Ok(!r.queue(R::NAME)?.is_empty() || !r.answers_open(R::NAME)?.is_empty()))
+                .read(|r| Ok(r.queue_waiting(R::NAME)? || !r.answers_open(R::NAME)?.is_empty()))
                 .await
                 .unwrap_or(true)
     }
