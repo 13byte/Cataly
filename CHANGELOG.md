@@ -11,6 +11,11 @@
   a temporary directory, so the resume check refused it (#422). A lead whose transcript already
   names a temporary directory needs one `cataly lead start --fresh`.
 
+### Removed
+
+- A quota job's old `hold` line is still accepted and `cataly config check` still warns about it,
+  but the hub no longer deletes the line at start and `cataly health` no longer lists it (#303).
+
 ## 0.2.9 (2026-11-29)
 
 ### Upgrade notes

@@ -101,10 +101,6 @@ pub(crate) struct EventRecord {
     pub(crate) body: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) body_path: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) lane: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) thread: Option<String>,
     pub(crate) urgent: bool,
     pub(crate) dry: bool,
     /// The named fields as one JSON object, for destinations that word the event themselves.

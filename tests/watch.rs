@@ -435,40 +435,6 @@ fn channels_past_the_picker_are_kept() {
     assert!(hub.stop().success());
 }
 
-/// A 0.2.3 file with a quota job's obsolete `hold`: the hub removes that line at start, keeping the
-/// original as `config.toml.before-0.2.4`; the owner's pick then writes through the same writer onto
-/// the cleaned file, so the line stays gone, the backup keeps the original and the pick applies.
-#[test]
-fn a_pick_after_the_hold_clean_up_keeps_both() {
-    let fake = FakeDiscord::start();
-    let mut hub = hub(&fake, &[CH], "");
-    let hold = "\n[jobs.q]\nkind = \"quota\"\nhold = 85\nenabled = false\n";
-    let old = format!("{}{hold}", config_text(&hub));
-    hub.write_config(&old);
-    hub.start();
-    let panel = ready(&hub, &fake);
-    let backup = hub.config_path().with_extension("toml.before-0.2.4");
-    assert_eq!(std::fs::read_to_string(&backup).unwrap(), old);
-    let done = pick(&fake, GUILD, OWNER, &panel, &[CH, NEW]);
-    assert_eq!(
-        done["data"]["content"],
-        format!("📡 Watching: <#{CH}> <#{NEW}>"),
-        "{done}"
-    );
-    let text = config_text(&hub);
-    assert!(
-        text.contains(&format!("channels = [\"{CH}\", \"{NEW}\"]")),
-        "{text}"
-    );
-    assert!(!text.contains("hold = 85"), "{text}");
-    assert!(
-        text.contains("[jobs.q]\nkind = \"quota\"\nenabled = false\n"),
-        "{text}"
-    );
-    assert_eq!(std::fs::read_to_string(&backup).unwrap(), old);
-    assert!(hub.stop().success());
-}
-
 /// A pick while the lead sleeps applies on the running intake without waking it: the panel
 /// interaction is not a message for the lead. The owner's first message in the channel picked then
 /// wakes it on the same session and is answered there.

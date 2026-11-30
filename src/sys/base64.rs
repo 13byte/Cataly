@@ -1,5 +1,6 @@
 //! Standard base64 with padding (RFC 4648 section 4): the one encoder and the one strict decoder,
-//! used for OMP's chunks, Discord profile images, worker file transfers and SSH key fingerprints.
+//! used for OMP's chunks, Discord profile images, worker file transfers, SSH key fingerprints and,
+//! compiled into `cataly-voice` too, realtime audio.
 
 const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 

@@ -225,8 +225,6 @@ fn append_events(
             text: e.text,
             body: e.body,
             body_path: e.body_path,
-            lane: None,
-            thread: None,
             urgent: e.urgent,
             dry: e.dry,
             fields: e.fields,
