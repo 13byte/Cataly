@@ -1,16 +1,5 @@
 # Changelog
 
-## Unreleased
-
-### Fixes
-
-- While the lead had background work running (such as an `async` bash job waiting until
-  midnight), its answers reached Discord, Telegram or Slack only when the owner's next message
-  arrived. OMP ends such a turn with a non-terminal `agent_end` that only awaits that work
-  (`awaitingAsyncWork`); the relay now posts the turn's answer at once, and a later turn the work
-  starts is posted as before. Until OMP settles, the lead still counts as working for
-  `cataly lead status`, stop and update, so the work is never cut off. (#434)
-
 ## 0.2.10 (2026-11-30)
 
 ### Upgrade notes
@@ -55,6 +44,12 @@
 
 ### Fixes
 
+- While the lead had background work running (such as an `async` bash job waiting until
+  midnight), its answers reached Discord, Telegram or Slack only when the owner's next message
+  arrived. OMP ends such a turn with a non-terminal `agent_end` that only awaits that work
+  (`awaitingAsyncWork`); the relay now posts the turn's answer at once, and a later turn the work
+  starts is posted as before. Until OMP settles, the lead still counts as working for
+  `cataly lead status`, stop and update, so the work is never cut off. (#434)
 - A headless lead or lane showed `unknown` for its whole turn, so a message sent mid-turn waited
   for the turn to end, steering was refused, and `cataly lead stop` and update did not see it as
   busy. The session now reads its state back when a turn starts and shows `working` (#334).
