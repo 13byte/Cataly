@@ -4340,24 +4340,36 @@ fn contents(fake: &FakeDiscord, room: &str) -> Vec<String> {
 /// OMP ends a turn that left a background job running with a non-terminal `agent_end`
 /// (`awaitingAsyncWork`) and stays unsettled until the job ends, so the lead's next message goes
 /// in as a follow-up, which gets no `prompt_result`. That turn's answer is final all the same: it
-/// is posted without waiting for the job or for the owner's next message.
+/// is posted without waiting for the job or for the owner's next message. The follow-up's turn is
+/// held until the relay shows typing for it, so the relay has seen that turn start before it ends.
 #[test]
 fn an_answer_is_posted_while_a_background_job_keeps_the_lead_unsettled() {
     let fake = FakeDiscord::start();
     let mut hub = background_hub(&fake, "the answer, the job runs on", None);
     hub.fixture("omp", "awaiting", Some(""));
+    hub.fixture("omp", "hold", Some("meanwhile"));
     hub.start();
     ready(&hub);
-    for (n, (id, text)) in [
-        (800_000_000_000_000_461_u64, "start the job and answer"),
-        (800_000_000_000_000_462_u64, "and answer again meanwhile"),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        fake.say(FakeDiscord::message(CH, id, OWNER, text));
-        fake.wait_creates(n + 1, WAIT);
-    }
+    fake.say(FakeDiscord::message(
+        CH,
+        800_000_000_000_000_461,
+        OWNER,
+        "start the job and answer",
+    ));
+    fake.wait_creates(1, WAIT);
+    let typing = format!("/channels/{CH}/typing");
+    let typed = fake.calls("POST", &typing).len();
+    fake.say(FakeDiscord::message(
+        CH,
+        800_000_000_000_000_462,
+        OWNER,
+        "and answer again meanwhile",
+    ));
+    fake.wait(WAIT, |f| {
+        (f.calls("POST", &typing).len() > typed).then_some(())
+    });
+    hub.fixture("omp", "release", Some(""));
+    fake.wait_creates(2, WAIT);
     let prompts = std::fs::read_to_string(hub.root.join("bin/omp-data/prompts")).unwrap();
     let last = prompts.lines().last().unwrap_or_default();
     assert!(

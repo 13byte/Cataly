@@ -19,8 +19,8 @@
 #                               follow-up meanwhile waits for the turn end, as OMP's follow-up does);
 #                               omp-data/followup (a JSON string) adds a background result after the
 #                               answer and a second turn ending with that text; omp-data/awaiting
-#                               ends the turn after its answer as OMP 19.3 does while a background
-#                               job still runs (agent_end with isTerminal false and
+#                               ends the turn after its answer as OMP (19.1.1 on) does while a
+#                               background job still runs (agent_end with isTerminal false and
 #                               awaitingAsyncWork; prompt_result only for a prompt, never for a
 #                               follow-up), then sends nothing more: no session_settled, and
 #                               get_state reports isSettled false from then on;

@@ -263,6 +263,23 @@ pub(crate) enum SessionEvent {
     },
 }
 
+impl SessionEvent {
+    /// The lead's turn is over for the relays: it ended for good, its answer is final while OMP
+    /// only waits for background work, the prompt settled, or the session went quiet. A turn the
+    /// background work starts later is read as one OMP started by itself.
+    pub(crate) fn ends_turn(&self) -> bool {
+        matches!(
+            self,
+            Self::TurnEnded {
+                will_continue: false,
+                ..
+            } | Self::TurnEnded { awaiting: true, .. }
+                | Self::Settled { .. }
+                | Self::Quiet
+        )
+    }
+}
+
 /// The status snapshot (HOST req. 35-41). Reads never wait for it.
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct Snapshot {
