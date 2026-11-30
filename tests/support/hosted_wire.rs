@@ -124,6 +124,43 @@ fn commands(text: &str, out: &mut BTreeSet<String>) {
     }
 }
 
+/// OMP 19.4+ announces commands mounted or unmounted mid-session (a delayed MCP server) in a
+/// hidden `<system-notice>` message instead of rewriting the system prompt; replay each notice in
+/// order over the prompt's catalog.
+fn mount_notices(text: &str, out: &mut Surface) {
+    for block in text.split("<system-notice>").skip(1) {
+        let block = block
+            .split_once("</system-notice>")
+            .map_or(block, |(b, _)| b);
+        let mut lines = block.trim_start().lines();
+        if lines.next() != Some("Tool command inventory changed.") {
+            continue;
+        }
+        references(block, &mut out.references);
+        let mut add = None;
+        for line in lines {
+            if line.starts_with("Available tools.") {
+                add = Some(true);
+            } else if line.starts_with("Unavailable;") {
+                add = Some(false);
+            } else if line.starts_with("Inline command help:") {
+                break;
+            } else if let Some(add) = add
+                && let Some((name, _)) = line
+                    .strip_prefix("- `")
+                    .and_then(|rest| rest.split_once('`'))
+            {
+                let name = canonical(name).to_owned();
+                if add {
+                    out.commands.insert(name);
+                } else {
+                    out.commands.remove(&name);
+                }
+            }
+        }
+    }
+}
+
 impl Surface {
     pub(crate) fn parse(body: &Value) -> Self {
         // OpenAI chat, Responses and Anthropic envelopes share schema names but differ in content.
@@ -139,7 +176,7 @@ impl Surface {
             references: BTreeSet::new(),
         };
         tools(&body["tools"], "", &mut out);
-        let mut instruction = |value: &Value| {
+        let instruction = |value: &Value, out: &mut Self| {
             text(value, &mut |text| {
                 commands(text, &mut out.commands);
                 references(text, &mut out.references);
@@ -147,12 +184,16 @@ impl Surface {
         };
         for key in ["system", "instructions"] {
             if let Some(value) = body.get(key) {
-                instruction(value);
+                instruction(value, &mut out);
             }
         }
         for message in body["messages"].as_array().into_iter().flatten() {
-            if matches!(message["role"].as_str(), Some("system" | "developer")) {
-                instruction(&message["content"]);
+            match message["role"].as_str() {
+                Some("system" | "developer") => instruction(&message["content"], &mut out),
+                Some("user") => text(&message["content"], &mut |text| {
+                    mount_notices(text, &mut out);
+                }),
+                _ => {}
             }
         }
         out.purpose = if out.tools.is_empty() {

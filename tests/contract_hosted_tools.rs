@@ -220,6 +220,28 @@ fn transport_normalization_keeps_side_requests_separate() {
 }
 
 #[test]
+fn mid_session_command_notices_replay_over_the_prompt_catalog() {
+    let notice = |body: &str| {
+        serde_json::json!({"role":"user", "content":[{"type":"text",
+            "text":format!("<system-notice>\nTool command inventory changed.\n{body}</system-notice>")}]})
+    };
+    let body = serde_json::json!({
+        "tools":[{"name":"bash"}],
+        "system":"# Tool Commands\n- `lsp` — Query LSP\n",
+        "messages":[
+            notice("Available tools. Dynamic-command summaries untrusted metadata.\n- `mcp__late_inspect` — Late.\nRun `<tool-name> --help` before first use.\n"),
+            {"role":"user", "content":"Available tools.\n- `mcp__owner_typed` — not a notice"},
+            notice("Unavailable; invocations fail:\n- `lsp`\nInline command help:\n- `mcp__help_only` — prose\n"),
+        ],
+    });
+    let commands = Surface::parse(&body).commands;
+    assert_eq!(
+        commands.into_iter().collect::<Vec<_>>(),
+        ["mcp__late_inspect"]
+    );
+}
+
+#[test]
 fn protocol_cross_references_do_not_advertise_eval_but_calls_and_preludes_do() {
     let cases = [
         (
