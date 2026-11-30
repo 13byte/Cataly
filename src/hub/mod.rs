@@ -483,6 +483,7 @@ async fn serve(paths: &Paths, config: Config, store: Store) -> u8 {
     let workers = crate::worker::link::Workers::new(
         config_rx.clone(),
         &paths.config_file,
+        paths.state_dir.clone(),
         paths.logs_dir.clone(),
         store.clone(),
     );

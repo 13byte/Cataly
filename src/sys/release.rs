@@ -41,6 +41,20 @@ pub(crate) const SIGNATURE: &str = "SHA256SUMS.sig";
 /// (`CATALY_RELEASE_KEY`, 64 hex digits). A build without one reads the variable at run time.
 const RELEASE_KEY: Option<&str> = option_env!("CATALY_RELEASE_KEY");
 
+/// Whether this binary is a published release: the release workflow compiles the release key in,
+/// a local or development build has none. Workers are updated only to a published hub's own tag.
+#[cfg(not(debug_assertions))]
+pub(crate) fn published() -> bool {
+    RELEASE_KEY.is_some()
+}
+
+/// Debug builds only: `CATALY_PUBLISHED=1` makes this build count as published, for the worker
+/// update tests. Release builds hold neither the hook nor its name.
+#[cfg(debug_assertions)]
+pub(crate) fn published() -> bool {
+    RELEASE_KEY.is_some() || std::env::var_os("CATALY_PUBLISHED").is_some_and(|v| v == "1")
+}
+
 /// The release key in the build stamp: the compiled-in key, or `none`.
 const STAMP_KEY: &str = match RELEASE_KEY {
     Some(k) => k,

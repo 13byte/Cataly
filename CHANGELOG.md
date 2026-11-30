@@ -11,6 +11,18 @@
   targets, run link and log excerpts. An open pull request or issue for that release is updated,
   never duplicated. All targets of one run now test the same latest OMP release.
 
+### Workers
+
+- `cataly update` now updates your other PCs too. Once the new hub is up, it has each enrolled
+  worker run its own `cataly update` for exactly the hub's release, one at a time, and the command
+  ends with each worker's result. A worker running a lane keeps its turn: the update is installed
+  and applies once the worker is idle. A worker on another protocol, or installed with npm or Bun,
+  is named with the command to run there. A worker is never updated past the hub. The new
+  `cataly worker update [name]` does the same on demand.
+- The ops panel shows each worker's Cataly version, with a "자세히" button beside it: state and
+  reason, version, a pending update, the last update result, protocols, OS, OMP, lanes, last seen,
+  repositories and Tailscale. Workers past the first four are picked from a list.
+
 ### Fixes
 
 - A headless lead or lane showed `unknown` for its whole turn, so a message sent mid-turn waited

@@ -39,6 +39,10 @@ const STDERR_CAP: u64 = 64 * 1024;
 /// The store kind of worker records.
 const KIND: &str = "worker";
 
+#[path = "update.rs"]
+mod update;
+pub(crate) use update::{Outcome, Pass, UPDATE_WAIT, Update, hub_tag};
+
 /// The `ssh` argument vector (design 2.2): no config file, only this key and this pin, no agent, no
 /// forwarding, batch mode, keepalives; the command asked for is the marker.
 pub(crate) fn ssh_argv(key: &Path, known_hosts: &Path, dest: &Destination) -> Vec<String> {
@@ -381,6 +385,17 @@ pub(crate) struct Link {
     /// waiter drops its channel; a channel arriving without a waiter is dropped by `accept`.
     spawned: Mutex<HashMap<String, Option<Accepted>>>,
     spawned_ready: tokio::sync::Notify,
+    /// Wakes those waiting for the connection to have no lane and no operation.
+    quiet: tokio::sync::Notify,
+}
+
+impl Link {
+    /// Wakes the waiters once the last lane or operation on the connection ended.
+    fn quiet_check(&self) {
+        if self.pending.load(Ordering::Acquire) == 0 && self.lanes.load(Ordering::Acquire) == 0 {
+            self.quiet.notify_waiters();
+        }
+    }
 }
 
 /// One OMP attempt the worker started: its channel, the stream to its stdin and from its stdout,
@@ -476,6 +491,7 @@ impl Drop for LaneHold {
     fn drop(&mut self) {
         self.0.lanes.fetch_sub(1, Ordering::AcqRel);
         self.0.touch();
+        self.0.quiet_check();
     }
 }
 
@@ -486,6 +502,7 @@ impl Drop for PendingRequest<'_> {
     fn drop(&mut self) {
         self.0.pending.fetch_sub(1, Ordering::AcqRel);
         self.0.touch();
+        self.0.quiet_check();
     }
 }
 
@@ -596,6 +613,7 @@ impl Link {
             lanes: AtomicUsize::new(0),
             spawned: Mutex::new(HashMap::new()),
             spawned_ready: tokio::sync::Notify::new(),
+            quiet: tokio::sync::Notify::new(),
         })
     }
 
@@ -922,6 +940,9 @@ pub(crate) struct Record {
     #[serde(default)]
     pub(crate) seen_ms: Option<i64>,
     pub(crate) changed_ms: i64,
+    /// The last `worker update`; records before it have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) update: Option<Update>,
 }
 
 impl Default for Record {
@@ -932,12 +953,13 @@ impl Default for Record {
             hello: None,
             seen_ms: None,
             changed_ms: now_ms(),
+            update: None,
         }
     }
 }
 
 /// One worker as `worker list`, `status` and the panel show it.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct View {
     pub(crate) name: String,
     pub(crate) display: String,
@@ -951,6 +973,9 @@ pub(crate) struct View {
     /// The worker protocol its last `hello` spoke.
     #[serde(default)]
     pub(crate) protocol: Option<u32>,
+    /// The bridge protocol its last `hello` spoke.
+    #[serde(default)]
+    pub(crate) bridge: Option<u64>,
     #[serde(default)]
     pub(crate) os: Option<String>,
     #[serde(default)]
@@ -964,6 +989,9 @@ pub(crate) struct View {
     #[serde(default)]
     pub(crate) repos: Vec<String>,
     pub(crate) tailscale: bool,
+    /// The last `worker update` and its result.
+    #[serde(default)]
+    pub(crate) update: Option<Update>,
 }
 
 /// A worker PC's Cataly against this hub's, as far as the hub knows it: the last `hello` it got,
@@ -1006,13 +1034,20 @@ impl View {
     ) -> Option<(Standing, String)> {
         let standing = self.standing(hub);
         let (name, version) = (&self.display, self.version.as_deref().unwrap_or_default());
+        let key = &self.name;
         let note = match (standing, language) {
             (Standing::Current, _) => return None,
-            (Standing::Behind { .. }, Language::Korean) => format!(
+            (Standing::Behind { held: true }, Language::Korean) => format!(
                 "다른 PC {name}는 아직 {version}이에요. 그 PC에서 `cataly update`를 실행하세요."
             ),
-            (Standing::Behind { .. }, Language::English) => format!(
+            (Standing::Behind { held: true }, Language::English) => format!(
                 "The other PC {name} is still on {version}. Run `cataly update` on that PC."
+            ),
+            (Standing::Behind { held: false }, Language::Korean) => format!(
+                "다른 PC {name}는 아직 {version}이에요. `cataly worker update {key}`로 업데이트하세요."
+            ),
+            (Standing::Behind { held: false }, Language::English) => format!(
+                "The other PC {name} is still on {version}. `cataly worker update {key}` updates it."
             ),
             (Standing::Unknown, Language::Korean) => {
                 format!("다른 PC {name}에 연결되지 않아 버전을 알 수 없어요.")
@@ -1084,12 +1119,19 @@ pub(crate) struct Workers {
     stopped: std::sync::atomic::AtomicBool,
     /// Where `worker.offline` and `worker.online` go.
     events: OnceLock<crate::host::lead::Events>,
+    /// The hub's state folder: the attempt journals a worker update waits for.
+    state_dir: PathBuf,
+    /// The update running per worker; a second request waits for its result.
+    updating: Mutex<HashMap<String, watch::Receiver<Option<Update>>>>,
+    /// Workers whose installed update waits for them to be idle.
+    awaiting: Mutex<std::collections::HashSet<String>>,
 }
 
 impl Workers {
     pub(crate) fn new(
         config: watch::Receiver<Arc<Config>>,
         config_file: &Path,
+        state_dir: PathBuf,
         logs: PathBuf,
         store: Store,
     ) -> Arc<Self> {
@@ -1108,6 +1150,9 @@ impl Workers {
             changed: watch::channel(0).0,
             stopped: std::sync::atomic::AtomicBool::new(false),
             events: OnceLock::new(),
+            state_dir,
+            updating: Mutex::new(HashMap::new()),
+            awaiting: Mutex::new(std::collections::HashSet::new()),
         });
         let _ = REGISTRY.set(Arc::clone(&workers));
         workers
@@ -1259,7 +1304,12 @@ impl Workers {
         if let (Some(event), Some(events)) = (event, self.events.get()) {
             events(event);
         }
-        let Ok(doc) = serde_json::to_string(&record) else {
+        self.store_record(name, &record).await;
+    }
+
+    /// Writes `name`'s record to the store.
+    async fn store_record(&self, name: &str, record: &Record) {
+        let Ok(doc) = serde_json::to_string(record) else {
             return;
         };
         let write = CoordWrite::Put {
@@ -1305,6 +1355,7 @@ impl Workers {
                 self.set(name, State::Online, None, Some(link.hello.clone()))
                     .await;
                 log::info("worker connected", &[("worker", &name)]);
+                self.settle(name, &link.hello.version).await;
                 self.failed
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
@@ -1411,6 +1462,7 @@ impl Workers {
                     reason: if link.is_some() { None } else { record.reason },
                     version: hello.as_ref().map(|h| h.version.clone()),
                     protocol: hello.as_ref().map(|h| h.protocol),
+                    bridge: hello.as_ref().map(|h| h.bridge),
                     os: hello.as_ref().map(|h| h.os.clone()),
                     arch: hello.as_ref().map(|h| h.arch.clone()),
                     omp: hello.as_ref().and_then(|h| h.omp.version.clone()),
@@ -1423,6 +1475,7 @@ impl Workers {
                     },
                     repos: s.repos.clone(),
                     tailscale: s.tailscale,
+                    update: record.update,
                 }
             })
             .collect()
@@ -1850,6 +1903,7 @@ pub(crate) mod tests {
             reason: None,
             version: version.map(str::to_string),
             protocol,
+            bridge: None,
             os: None,
             arch: None,
             omp: None,
@@ -1858,6 +1912,7 @@ pub(crate) mod tests {
             seen_ms: None,
             repos: Vec::new(),
             tailscale: false,
+            update: None,
         };
         let ko = Language::Korean;
         let old = view(State::Incompatible, Some("0.2.6"), Some(1));
@@ -1872,6 +1927,10 @@ pub(crate) mod tests {
         );
         let behind = view(State::Idle, Some("0.2.7"), Some(PROTOCOL));
         assert_eq!(behind.standing("0.2.8"), Standing::Behind { held: false });
+        assert_eq!(
+            behind.standing_note("0.2.8", ko).unwrap().1,
+            "다른 PC box는 아직 0.2.7이에요. `cataly worker update box`로 업데이트하세요."
+        );
         for current in [
             view(State::Online, Some("0.2.8"), Some(PROTOCOL)),
             view(State::Online, Some("0.2.9"), Some(PROTOCOL)),
@@ -2023,6 +2082,21 @@ pub(crate) mod tests {
     /// The real `serve` in this process over an in-memory stream, with `/bin/sh` as its OMP, and
     /// the hub's link to it.
     pub(crate) fn served(root: &Path) -> (Arc<Link>, tokio::task::JoinHandle<u8>) {
+        served_with(
+            root,
+            Hello {
+                protocol: super::super::PROTOCOL,
+                bridge: crate::hub::bridge::PROTOCOL,
+                ..Hello::default()
+            },
+        )
+    }
+
+    /// [`served`], the hub's link holding `hello` as the worker's answer.
+    pub(crate) fn served_with(
+        root: &Path,
+        hello: Hello,
+    ) -> (Arc<Link>, tokio::task::JoinHandle<u8>) {
         let worker = Arc::new(super::super::serve::Worker {
             hub: "123456".into(),
             root: root.to_path_buf(),
@@ -2045,11 +2119,6 @@ pub(crate) mod tests {
         ));
         let (hr, hw) = tokio::io::split(hub_end);
         let (mux, control, mut accepted) = Mux::start(hr, hw, Timing::STANDARD);
-        let hello = Hello {
-            protocol: super::super::PROTOCOL,
-            bridge: crate::hub::bridge::PROTOCOL,
-            ..Hello::default()
-        };
         let link = Link::assemble("box", hello, mux, Client::start(control), None);
         let router = Arc::clone(&link);
         tokio::spawn(async move {
