@@ -14,6 +14,11 @@
   instead of raw asterisks and backticks, in answers and in posts. A long message is split without
   breaking its formatting, and a part Telegram refuses to format is sent again as plain text, so
   nothing is lost (#421).
+- `cataly setup` made new `#cataly` and `#cataly-ops` channels when the ones in the config had been
+  renamed, and moved the lead and the ops panel there, leaving the old channels and their history
+  behind. It now keeps the channels the config names by their IDs, whatever their names. It makes
+  one again only when Discord says it was deleted, and says so; when Discord cannot be read, setup
+  stops and changes nothing (#418).
 
 ### Removed
 
