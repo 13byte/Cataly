@@ -259,6 +259,45 @@ fn a_background_result_follows_the_telegram_answer() {
     assert!(hub.stop().success());
 }
 
+/// The lead's markdown reaches Telegram as HTML (#421); a part whose markup Telegram refuses goes
+/// once more as the plain markdown, so the answer is not lost.
+#[test]
+fn telegram_answers_are_formatted_and_survive_refused_markup() {
+    const ANSWER: &str = "**Done:** run `a<b` & see [the docs](https://x.y)";
+    let tg = FakeTelegram::start();
+    let mut hub = relay_hub(Some(&tg), None, "");
+    hub.fixture("omp", "answer.json", Some(&json!(ANSWER).to_string()));
+    hub.start();
+    ready(&hub, &["telegram"]);
+    lead_idle(&hub);
+    tg.push(
+        "message",
+        FakeTelegram::message(13, FakeTelegram::dm(), 7, "format this"),
+    );
+    let answer = tg.wait(WAIT, |f| tg_replies_to(f, 13).pop());
+    assert_eq!(answer.body["parse_mode"], "HTML", "{:?}", answer.body);
+    assert_eq!(
+        answer.body["text"],
+        "<b>Done:</b> run <code>a&lt;b</code> &amp; see <a href=\"https://x.y\">the docs</a>"
+    );
+    lead_idle(&hub);
+    tg.refuse_markup();
+    tg.push(
+        "message",
+        FakeTelegram::message(14, FakeTelegram::dm(), 7, "and again"),
+    );
+    let sent = tg.wait(WAIT, |f| {
+        let sent = tg_replies_to(f, 14);
+        (sent.len() >= 2).then_some(sent)
+    });
+    assert_eq!(sent[0].body["parse_mode"], "HTML", "{sent:?}");
+    assert!(sent[1].body.get("parse_mode").is_none(), "{sent:?}");
+    assert_eq!(sent[1].body["text"], ANSWER);
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(tg_replies_to(&tg, 14).len(), 2, "one refused, one sent");
+    assert!(hub.stop().success());
+}
+
 /// Check 3: untagged replies in a thread the account posted in are admitted; an unlisted member is
 /// dropped; every envelope is acknowledged within 3 s; an upload URL off files.slack.com is refused
 /// before any byte is sent.
@@ -1161,7 +1200,7 @@ fn telegram_scope_topics_and_destinations() {
     hub.start();
     ready(&hub, &["telegram", "slack"]);
     // The job's event: the DM and Slack get it; chat 999 never sees a request.
-    tg.wait(WAIT, |f| {
+    let post = tg.wait(WAIT, |f| {
         f.calls("sendMessage").into_iter().find(|s| {
             s.body["chat_id"] == 7
                 && s.body["text"]
@@ -1170,6 +1209,7 @@ fn telegram_scope_topics_and_destinations() {
                     .contains("job says hi")
         })
     });
+    assert_eq!(post.body["parse_mode"], "HTML", "{:?}", post.body);
     slack.wait(WAIT, |f| {
         f.calls("chat.postMessage").into_iter().find(|s| {
             s.body["channel"] == GEN

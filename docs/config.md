@@ -342,7 +342,9 @@ channels = ["100000000000000010"]
 
 ## `[telegram]`
 
-Intake runs when `owner` is set. IDs may be written as numbers or as strings.
+Intake runs when `owner` is set. IDs may be written as numbers or as strings. Answers and posts go
+out with their markdown shown as Telegram formatting (bold, italic, struck, code, code blocks,
+links); one Telegram refuses to format is sent again as plain text.
 
 | Key | Type | Default | Allowed | What it does | Setup |
 |---|---|---|---|---|---|

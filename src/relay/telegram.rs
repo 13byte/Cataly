@@ -14,9 +14,10 @@
 //! - Gate and normalise (TELE req. 24-28): the owner, not a bot, in his DM or the group and topic;
 //!   live-location edits are dropped. An edit is handed off as its own request; the room is the chat,
 //!   or `<chat>:<topic>` in a forum (General is topic 1); the queue order is the update ID.
-//! - Send (TELE req. 30-33): plain text split at 4096 UTF-16 units with the parts joined equal to the
-//!   input, only to the owner's DM, the configured group and topic or a listed chat; edits are never
-//!   split; HTML goes as one request. An uncertain part is never sent again.
+//! - Send (TELE req. 30-33): markdown split as Discord's is, at 4096 UTF-16 units, each part sent as
+//!   Telegram HTML; a part whose markup Telegram refuses goes once more as plain text. Only to the
+//!   owner's DM, the configured group and topic or a listed chat. An uncertain part is never sent
+//!   again.
 
 use std::time::{Duration, Instant};
 
@@ -198,8 +199,31 @@ impl Api {
         self.call(method, body, Kind::Once, Policy::CHAT).await
     }
 
-    /// Sends one part; the created message ID, which must be positive (TELE req. 30).
+    /// Sends one part as Telegram HTML (TELE req. 30), as plain text when nothing would show
+    /// formatted or Telegram refuses the markup, which creates nothing (TELE req. 33); the created
+    /// message ID, which must be positive.
     async fn send_part(
+        &self,
+        chat: i64,
+        topic: Option<i64>,
+        reply_to: Option<i64>,
+        text: &str,
+    ) -> Result<i64, ApiError> {
+        if let Some(html) = text::telegram_html(text) {
+            match self.send_message(chat, topic, reply_to, &html, true).await {
+                Err(e) if e.status == Some(400) && e.why.contains("can't parse entities") => {
+                    log::warn(
+                        "Telegram refused the formatting; the part goes as plain text",
+                        &[("error", &e)],
+                    );
+                }
+                sent => return sent,
+            }
+        }
+        self.send_message(chat, topic, reply_to, text, false).await
+    }
+
+    async fn send_message(
         &self,
         chat: i64,
         topic: Option<i64>,
@@ -282,7 +306,13 @@ pub(crate) enum Sent {
     Uncertain(Vec<i64>, String),
 }
 
-/// Sends a text to a chat in scope: split plain text, or one HTML request (TELE req. 30-33).
+/// The parts of a text: tables rendered, then split at the limit with code blocks closed and
+/// reopened and inline code never cut (DISC-OUT req. 38-45); `None` when it is blank.
+fn split(text: &str) -> Option<Vec<String>> {
+    text::split(&text::render_tables(text.trim()), LIMIT)
+}
+
+/// Sends a text to a chat in scope, part by part (TELE req. 30-33).
 pub(crate) async fn send(
     api: &Api,
     scope: &Scope,
@@ -290,20 +320,17 @@ pub(crate) async fn send(
     topic: Option<i64>,
     reply_to: Option<i64>,
     text: &str,
-    html: bool,
 ) -> Sent {
     if let Err(e) = scope.check(chat, topic) {
         return Sent::Rejected(Vec::new(), e);
     }
-    let parts = if html {
-        vec![text.to_string()]
-    } else {
-        text::split_plain(text, LIMIT)
+    let Some(parts) = split(text) else {
+        return Sent::Rejected(Vec::new(), "empty text".into());
     };
     let mut done = Vec::new();
     for (i, part) in parts.iter().enumerate() {
         let reply = if i == 0 { reply_to } else { None };
-        match api.send_part(chat, topic, reply, part, html).await {
+        match api.send_part(chat, topic, reply, part).await {
             Ok(id) => done.push(id),
             Err(e) if e.uncertain => return Sent::Uncertain(done, e.to_string()),
             Err(e) => return Sent::Rejected(done, e.to_string()),
@@ -358,12 +385,9 @@ impl Relay for TelegramRelay {
 
     fn parts(&self, answer: &str) -> Result<Vec<String>, String> {
         let answer = answer.trim();
-        if answer.is_empty() {
-            return Err("empty answer".into());
-        }
         text::check(answer, &self.checks)
             .map_err(|e| format!("refused by the outgoing text checks: {e}"))?;
-        Ok(text::split_plain(answer, LIMIT))
+        split(answer).ok_or_else(|| "empty answer".into())
     }
 
     fn nonce(&self, room: &str, source: &str, index: usize) -> String {
@@ -389,7 +413,7 @@ impl Relay for TelegramRelay {
             return PartOutcome::Rejected(e);
         }
         let reply = reply_to.and_then(message_id);
-        match self.api.send_part(chat, topic, reply, text, false).await {
+        match self.api.send_part(chat, topic, reply, text).await {
             Ok(id) => PartOutcome::Posted {
                 id: id.to_string(),
                 linked: reply.is_some(),
@@ -1190,16 +1214,47 @@ mod tests {
         assert!(valid_token("123:abcdefghijklmnopqrstuvwxyz") && !valid_token("abc:def"));
     }
 
+    /// A long answer's parts each stay within the limit once Telegram parses them, the code block
+    /// cut between them is closed and reopened, and their tags close where they open.
     #[test]
-    fn plain_split_joins_to_the_input() {
-        let text = format!("{}\n{}", "a".repeat(3000), "b ".repeat(3000));
-        let parts = text::split_plain(&text, LIMIT);
-        assert!(parts.len() > 1 && parts.iter().all(|p| text::utf16_len(p) <= LIMIT));
-        assert_eq!(parts.concat(), text);
-        let emoji = "\u{1F600}".repeat(3000);
-        let parts = text::split_plain(&emoji, LIMIT);
-        assert_eq!(parts.concat(), emoji);
-        assert!(parts.iter().all(|p| text::utf16_len(p) <= LIMIT));
+    fn parts_render_as_balanced_html_within_the_limit() {
+        let prose = "**Bold** with `a<b` and [a link](https://example.com) & 한글 😀.\n".repeat(80);
+        let code = format!("```rust\n{}```\n", "let x = a < b && c > d;\n".repeat(300));
+        let parts = split(&format!("{prose}{code}{prose}")).unwrap();
+        assert!(parts.len() > 2, "{}", parts.len());
+        let mut blocks = 0;
+        for part in &parts {
+            let html = text::telegram_html(part).unwrap();
+            let (mut open, mut shown, mut rest) = (Vec::new(), 0, html.as_str());
+            while let Some(c) = rest.chars().next() {
+                let end = match c {
+                    '<' => {
+                        let end = rest.find('>').unwrap();
+                        let tag = &rest[1..end];
+                        match tag.strip_prefix('/') {
+                            Some(name) => assert_eq!(open.pop(), Some(name), "{html}"),
+                            None => open.push(tag.split(' ').next().unwrap()),
+                        }
+                        end + 1
+                    }
+                    '&' => {
+                        let end = rest.find(';').unwrap() + 1;
+                        assert!(["&amp;", "&lt;", "&gt;", "&quot;"].contains(&&rest[..end]));
+                        shown += 1;
+                        end
+                    }
+                    c => {
+                        shown += c.len_utf16();
+                        c.len_utf8()
+                    }
+                };
+                rest = &rest[end..];
+            }
+            assert!(open.is_empty(), "{html}");
+            assert!(shown <= LIMIT, "{shown}");
+            blocks += usize::from(html.contains("<pre><code class=\"language-rust\">let x"));
+        }
+        assert!(blocks >= 2, "the block goes on as code in the next part");
     }
 
     #[test]

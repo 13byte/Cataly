@@ -35,6 +35,8 @@ struct State {
     scripted: VecDeque<(u16, Value)>,
     /// Statuses for the next sends; the message is created all the same (an uncertain outcome).
     send_scripted: VecDeque<u16>,
+    /// HTML sends still to refuse as unparsable.
+    markup_refusals: usize,
     hang: bool,
     not_bot: bool,
     webhook: String,
@@ -143,6 +145,11 @@ impl FakeTelegram {
     /// The next send creates its message but answers `status`, as a reply lost on the way.
     pub fn script_send(&self, status: u16) {
         self.state.lock().unwrap().send_scripted.push_back(status);
+    }
+
+    /// The next HTML send is refused as Telegram refuses markup it cannot parse: 400, nothing made.
+    pub fn refuse_markup(&self) {
+        self.state.lock().unwrap().markup_refusals += 1;
     }
 
     pub fn set_hang(&self, on: bool) {
@@ -267,6 +274,19 @@ async fn answer(
         "setMyName" | "setMessageReaction" | "editMessageText" => ok(json!(true)),
         "getChat" => ok(json!({"id": body["chat_id"], "type": "private"})),
         "sendMessage" => {
+            let refuse = {
+                let mut s = state.lock().unwrap();
+                let refuse = body["parse_mode"] == "HTML" && s.markup_refusals > 0;
+                s.markup_refusals -= usize::from(refuse);
+                refuse
+            };
+            if refuse {
+                return Ok(reply(
+                    400,
+                    &json!({"ok": false, "error_code": 400, "description":
+                        "Bad Request: can't parse entities: Unsupported start tag \"x\" at byte offset 0"}),
+                ));
+            }
             let (id, scripted) = {
                 let mut s = state.lock().unwrap();
                 s.next_message += 1;

@@ -1,6 +1,6 @@
 //! Text for chat posts, written from DISC-OUT req. 38-45 and OJ req. 55: splitting into parts of at
 //! most a given number of UTF-16 units with code-block repair, pipe-table rendering into aligned
-//! monospace blocks, and the outgoing text checks.
+//! monospace blocks, markdown as Telegram HTML (TELE req. 30, 33), and the outgoing text checks.
 
 use std::fmt::Write as _;
 
@@ -209,34 +209,274 @@ pub(crate) fn split(text: &str, limit: usize) -> Option<Vec<String>> {
     (!parts.is_empty()).then_some(parts)
 }
 
-/// Splits plain text into parts of at most `limit` UTF-16 units whose concatenation is the input
-/// exactly (TELE req. 30): each cut comes after the last newline in the back half of the window,
-/// else after the last space there, else at the limit, never inside a character.
-pub(crate) fn split_plain(text: &str, limit: usize) -> Vec<String> {
-    let mut parts = Vec::new();
-    let mut rest = text;
-    while utf16_len(rest) > limit {
-        let window = byte_index_for(rest, limit).max(rest.chars().next().map_or(1, char::len_utf8));
-        let head = rest.get(..window).unwrap_or(rest);
-        let mut half = window / 2;
-        while !head.is_char_boundary(half) {
-            half -= 1;
+/// Telegram's HTML for one part of markdown (parse mode `HTML`, TELE req. 30): fenced blocks become
+/// `pre`, inline code `code`, `**`/`__` bold, `*`/`_` italic, `~~` struck, `[label](http…)` links
+/// and `#` headings bold; everything else is escaped. Blocks pair as [`split`] pairs them and every
+/// other mark pairs within its line, so each tag closes in the part it opens in, and the text
+/// Telegram shows is never longer than the markdown. Code inside other formatting, which Telegram
+/// refuses, stays as written. `None` when nothing would show.
+pub(crate) fn telegram_html(text: &str) -> Option<String> {
+    let mut html = Html::default();
+    let (mut start, mut i) = (0, 0);
+    while i < text.len() {
+        let run = backtick_run(text, i);
+        if run < 3 {
+            i += step(text, i);
+            continue;
         }
-        let back = head.get(half..).unwrap_or_default();
-        let cut = back
-            .rfind('\n')
-            .or_else(|| back.rfind(' '))
-            .map_or(window, |i| half + i + 1);
-        let (Some(part), Some(tail)) = (rest.get(..cut), rest.get(cut..)) else {
-            break;
+        html.lines(text.get(start..i).unwrap_or_default());
+        let lang = language(text, i + run).filter(|l| {
+            text.get(i + run + l.len()..)
+                .is_some_and(|r| r.starts_with('\n'))
+        });
+        let mut body = i + run + lang.as_ref().map_or(0, String::len);
+        if text.get(body..).is_some_and(|r| r.starts_with('\n')) {
+            body += 1;
+        }
+        let end = fence_at(text, body).unwrap_or(text.len());
+        let code = text.get(body..end).unwrap_or_default();
+        let code = code.strip_suffix('\n').unwrap_or(code);
+        if !code.is_empty() {
+            html.tag("<pre>");
+            if let Some(l) = &lang {
+                html.tag("<code class=\"language-");
+                html.tag(l);
+                html.tag("\">");
+            }
+            html.text(code);
+            html.tag(if lang.is_some() {
+                "</code></pre>"
+            } else {
+                "</pre>"
+            });
+        }
+        i = end + backtick_run(text, end);
+        start = i;
+    }
+    html.lines(text.get(start..).unwrap_or_default());
+    html.shown.then_some(html.out)
+}
+
+/// Bytes from `at` to the next character: a whole backtick run, else one character.
+fn step(text: &str, at: usize) -> usize {
+    match backtick_run(text, at) {
+        0 => text
+            .get(at..)
+            .and_then(|r| r.chars().next())
+            .map_or(1, char::len_utf8),
+        run => run,
+    }
+}
+
+/// The next run of three or more backticks from `from`: the end of a block.
+fn fence_at(text: &str, from: usize) -> Option<usize> {
+    let mut i = from;
+    while i < text.len() {
+        if backtick_run(text, i) >= 3 {
+            return Some(i);
+        }
+        i += step(text, i);
+    }
+    None
+}
+
+/// The next run of exactly `n` backticks from `from`: the end of an inline code span.
+fn closing_run(text: &str, from: usize, n: usize) -> Option<usize> {
+    let mut i = from;
+    while i < text.len() {
+        if backtick_run(text, i) == n {
+            return Some(i);
+        }
+        i += step(text, i);
+    }
+    None
+}
+
+/// Emphasis marks, longest first, with their tags.
+const PAIRS: [(&str, &str, &str); 5] = [
+    ("**", "<b>", "</b>"),
+    ("__", "<b>", "</b>"),
+    ("~~", "<s>", "</s>"),
+    ("*", "<i>", "</i>"),
+    ("_", "<i>", "</i>"),
+];
+
+/// Where formatting is written: code may appear only at the top, links anywhere but in a link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Nest {
+    Top,
+    Tag,
+    Link,
+}
+
+/// The close of the emphasis `mark` opening at `at`: the opener is followed by a non-space and the
+/// closer preceded by one; `_` marks never pair inside a word. Code spans are skipped, and a longer
+/// run of the mark's character closes at its end (`***x***`).
+fn closer(text: &str, at: usize, mark: &str) -> Option<usize> {
+    let word = mark.starts_with('_');
+    let first = text.get(at + mark.len()..)?.chars().next()?;
+    let before = text.get(..at)?.chars().next_back();
+    if first.is_whitespace() || (word && before.is_some_and(char::is_alphanumeric)) {
+        return None;
+    }
+    let c = mark.bytes().next()?;
+    let mut i = at + mark.len() + first.len_utf8();
+    while let Some(rest) = text.get(i..).filter(|r| !r.is_empty()) {
+        let run = backtick_run(text, i);
+        if run > 0 {
+            i = closing_run(text, i + run, run).map_or(i + run, |end| end + run);
+            continue;
+        }
+        if rest.starts_with(mark) {
+            let end = i + rest.bytes().take_while(|b| *b == c).count();
+            let close = end - mark.len();
+            let inside = text.get(..close)?.chars().next_back()?;
+            let after = text.get(end..)?.chars().next();
+            let in_word = word && after.is_some_and(char::is_alphanumeric);
+            if !inside.is_whitespace() && !in_word {
+                return Some(close);
+            }
+            i = end;
+            continue;
+        }
+        i += step(text, i);
+    }
+    None
+}
+
+fn escape(out: &mut String, c: char) {
+    match c {
+        '&' => out.push_str("&amp;"),
+        '<' => out.push_str("&lt;"),
+        '>' => out.push_str("&gt;"),
+        '"' => out.push_str("&quot;"),
+        c => out.push(c),
+    }
+}
+
+/// Telegram HTML being written: tags as given, text escaped, and whether any of it shows.
+#[derive(Debug, Default)]
+struct Html {
+    out: String,
+    shown: bool,
+}
+
+impl Html {
+    fn tag(&mut self, tag: &str) {
+        self.out.push_str(tag);
+    }
+
+    /// Text with `&`, `<`, `>` and `"` escaped.
+    fn text(&mut self, text: &str) {
+        text.chars().for_each(|c| self.char(c));
+    }
+
+    /// One character, escaped; `shown` once anything but whitespace is written.
+    fn char(&mut self, c: char) {
+        self.shown |= !c.is_whitespace();
+        escape(&mut self.out, c);
+    }
+
+    /// Lines outside blocks: a `#` heading in bold, every line formatted on its own.
+    fn lines(&mut self, text: &str) {
+        for (n, line) in text.split('\n').enumerate() {
+            if n > 0 {
+                self.out.push('\n');
+            }
+            let hashes = line.bytes().take_while(|b| *b == b'#').count();
+            let title = line
+                .get(hashes..)
+                .and_then(|r| r.strip_prefix(' '))
+                .map(str::trim)
+                .filter(|t| (1..=6).contains(&hashes) && !t.is_empty());
+            match title {
+                Some(title) => {
+                    self.tag("<b>");
+                    self.inline(title, Nest::Tag);
+                    self.tag("</b>");
+                }
+                None => self.inline(line, Nest::Top),
+            }
+        }
+    }
+
+    fn inline(&mut self, text: &str, nest: Nest) {
+        let mut i = 0;
+        while let Some(c) = text.get(i..).and_then(|r| r.chars().next()) {
+            let used = match c {
+                '`' => self.code(text, i, nest),
+                '[' if nest != Nest::Link => self.link(text.get(i..).unwrap_or_default()),
+                '*' | '_' | '~' => self.pair(text, i, nest),
+                '\\' => text
+                    .get(i + 1..)
+                    .and_then(|r| r.chars().next())
+                    .filter(char::is_ascii_punctuation)
+                    .map(|p| {
+                        self.char(p);
+                        1 + p.len_utf8()
+                    }),
+                _ => None,
+            };
+            i += used.unwrap_or_else(|| {
+                self.char(c);
+                c.len_utf8()
+            });
+        }
+    }
+
+    /// An inline code span at `at`, kept as written inside other formatting; a run of backticks
+    /// with no close is text.
+    fn code(&mut self, text: &str, at: usize, nest: Nest) -> Option<usize> {
+        let run = backtick_run(text, at);
+        let Some(close) = closing_run(text, at + run, run) else {
+            self.text(text.get(at..at + run)?);
+            return Some(run);
         };
-        parts.push(part.to_string());
-        rest = tail;
+        if nest == Nest::Top {
+            self.tag("<code>");
+            self.text(text.get(at + run..close)?);
+            self.tag("</code>");
+        } else {
+            self.text(text.get(at..close + run)?);
+        }
+        Some(close + run - at)
     }
-    if !rest.is_empty() || parts.is_empty() {
-        parts.push(rest.to_string());
+
+    /// `[label](http…)` at the start of `rest` as a link, its label formatted.
+    fn link(&mut self, rest: &str) -> Option<usize> {
+        let (label, after) = rest.get(1..)?.split_once("](")?;
+        let url = after.get(..after.find(')')?)?;
+        let web = url.starts_with("https://") || url.starts_with("http://");
+        if !web
+            || label.trim().is_empty()
+            || label.contains('[')
+            || url.contains(char::is_whitespace)
+        {
+            return None;
+        }
+        self.tag("<a href=\"");
+        url.chars().for_each(|c| escape(&mut self.out, c));
+        self.tag("\">");
+        self.inline(label, Nest::Link);
+        self.tag("</a>");
+        Some(label.len() + url.len() + 4)
     }
-    parts
+
+    /// An emphasis pair opening at `at`, its inside formatted.
+    fn pair(&mut self, text: &str, at: usize, nest: Nest) -> Option<usize> {
+        let rest = text.get(at..)?;
+        let (mark, open, close, end) = PAIRS.iter().find_map(|&(mark, open, close)| {
+            rest.starts_with(mark)
+                .then(|| closer(text, at, mark))
+                .flatten()
+                .map(|end| (mark, open, close, end))
+        })?;
+        self.tag(open);
+        let inner = if nest == Nest::Link { nest } else { Nest::Tag };
+        self.inline(text.get(at + mark.len()..end)?, inner);
+        self.tag(close);
+        Some(end + mark.len() - at)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -650,5 +890,53 @@ mod tests {
             check("a \u{2014} b", &checks).unwrap_err(),
             "banned character U+2014"
         );
+    }
+
+    #[test]
+    fn telegram_html_formats_markdown_and_escapes_the_rest() {
+        let cases = [
+            (
+                "**bold** and *it* and _it_ and ~~gone~~",
+                "<b>bold</b> and <i>it</i> and <i>it</i> and <s>gone</s>",
+            ),
+            (
+                "run `a<b && c>d` now",
+                "run <code>a&lt;b &amp;&amp; c&gt;d</code> now",
+            ),
+            (
+                "# Title `x`\n- snake_case_name, 2 * 3 * 4, **open, ``a`b``",
+                "<b>Title `x`</b>\n- snake_case_name, 2 * 3 * 4, **open, <code>a`b</code>",
+            ),
+            (
+                "see [the **docs**](https://x.y/a?b=1&c=\"2\") or [bad](javascript:x)",
+                "see <a href=\"https://x.y/a?b=1&amp;c=&quot;2&quot;\">the <b>docs</b></a> or \
+                 [bad](javascript:x)",
+            ),
+            (
+                "```rust\nlet a = b < c;\n```\nafter <br>",
+                "<pre><code class=\"language-rust\">let a = b &lt; c;</code></pre>\nafter &lt;br&gt;",
+            ),
+            (
+                "```\nplain\n``` and ```x```",
+                "<pre>plain</pre> and <pre>x</pre>",
+            ),
+            (
+                "**bold `code` inside** \\*not\\* ***both***",
+                "<b>bold `code` inside</b> *not* <b><i>both</i></b>",
+            ),
+            (
+                "**a `**` b** and *open `code`",
+                "<b>a `**` b</b> and *open <code>code</code>",
+            ),
+            (
+                "한글 섞인 **볼드 한글** 테스트 😀",
+                "한글 섞인 <b>볼드 한글</b> 테스트 😀",
+            ),
+        ];
+        for (markdown, html) in cases {
+            assert_eq!(telegram_html(markdown).as_deref(), Some(html), "{markdown}");
+        }
+        assert_eq!(telegram_html("```\n```"), None);
+        assert_eq!(telegram_html("` `"), None);
     }
 }
