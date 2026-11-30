@@ -41,6 +41,13 @@
 - A quota job's old `hold` line is still accepted and `cataly config check` still warns about it,
   but the hub no longer deletes the line at start and `cataly health` no longer lists it (#303).
 
+### Performance
+
+- The shell veto, model checks and session hellos find their lane through a new store index
+  instead of reading and parsing every lane ever opened, so they no longer slow down as lane
+  history grows: with 10,000 lanes, 350–680 ms → under 2 ms a lookup (debug build) (#306). The
+  index is added on upgrade; a rollback to 0.2.8 still opens the store.
+
 ## 0.2.9 (2026-11-29)
 
 ### Upgrade notes

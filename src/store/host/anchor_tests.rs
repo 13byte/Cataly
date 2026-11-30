@@ -433,11 +433,15 @@ fn history(db: &mut Connection, rows: &[(&str, &str, &str, &str, &str)]) {
 }
 
 /// 0.2.7 migrated the 0.2.6 history (0011 and 0012, schema 12); this binary opens that store.
-/// Schema 12 has no `outbox_parts.files` (0014), so the fresh database drops it.
+/// Schema 12 has no `outbox_parts.files` (0014) and no lane run indexes (0015), so the fresh
+/// database drops them.
 fn upgrade(db: &mut Connection, name: &str) {
     migrate_history(db);
-    db.execute_batch("ALTER TABLE outbox_parts DROP COLUMN files; PRAGMA user_version = 12")
-        .unwrap();
+    db.execute_batch(
+        "ALTER TABLE outbox_parts DROP COLUMN files; DROP INDEX lanes_handle; \
+         DROP INDEX lanes_session; PRAGMA user_version = 12",
+    )
+    .unwrap();
     let backups = crate::sys::fs::tests::scratch(name);
     crate::store::schema::migrate(db, &backups).unwrap();
 }

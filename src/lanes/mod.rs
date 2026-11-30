@@ -845,11 +845,18 @@ impl<R: Runtime> Lanes<R> {
         }
     }
 
-    /// The lane whose current run holds this session handle.
+    /// The lane whose current run holds this session handle. The store returns only the lanes
+    /// whose record names it; each is parsed and matched.
     pub(crate) async fn key_of(&self, handle: &str) -> Option<String> {
-        let rows = self.env.store.read(|r| r.lanes(false)).await.ok()?;
-        rows.into_iter().find_map(|row| {
-            let rec: Record = serde_json::from_str(&row.record).ok()?;
+        let wanted = handle.to_owned();
+        let records = self
+            .env
+            .store
+            .read(move |r| r.records_with_handle(&wanted))
+            .await
+            .ok()?;
+        records.into_iter().find_map(|record| {
+            let rec: Record = serde_json::from_str(&record).ok()?;
             (rec.handle.as_deref() == Some(handle)).then_some(rec.key)
         })
     }
@@ -890,9 +897,15 @@ impl<R: Runtime> Lanes<R> {
         if session.is_empty() {
             return None;
         }
-        let rows = self.env.store.read(|r| r.lanes(true)).await.ok()?;
-        rows.into_iter().find_map(|row| {
-            let rec: Record = serde_json::from_str(&row.record).ok()?;
+        let wanted = session.to_owned();
+        let records = self
+            .env
+            .store
+            .read(move |r| r.open_records_with_session(&wanted))
+            .await
+            .ok()?;
+        records.into_iter().find_map(|record| {
+            let rec: Record = serde_json::from_str(&record).ok()?;
             (rec.session_id.as_deref() == Some(session))
                 .then_some(rec.handle)
                 .flatten()

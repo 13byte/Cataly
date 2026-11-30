@@ -14,7 +14,7 @@ struct Migration {
     additive: bool,
 }
 
-const MIGRATIONS: [Migration; 14] = [
+const MIGRATIONS: [Migration; 15] = [
     Migration {
         sql: include_str!("migrations/0001_init.sql"),
         additive: false,
@@ -74,6 +74,11 @@ const MIGRATIONS: [Migration; 14] = [
     Migration {
         sql: include_str!("migrations/0014_outbox_files.sql"),
         // An old reader posts a files part's line without its files.
+        additive: true,
+    },
+    Migration {
+        sql: include_str!("migrations/0015_lane_run_index.sql"),
+        // Indexes only; SQLite keeps them current for old writers too.
         additive: true,
     },
 ];
@@ -177,7 +182,7 @@ mod tests {
                 r.get(0)
             })
             .unwrap();
-        assert_eq!((latest(), floor.as_str()), (14, "11"));
+        assert_eq!((latest(), floor.as_str()), (15, "11"));
     }
 
     #[test]
