@@ -40,8 +40,8 @@ pub(crate) struct Playback {
     up: Up,
     generation: u64,
     last_input: Option<Instant>,
-    /// When the owner's current run above the wake level began.
-    speech_since: Option<Instant>,
+    /// The owner's current run above the wake level, as audio heard.
+    speech: Duration,
     /// When the last audible frame was played; output-quiet checks use it.
     last_played: Option<Instant>,
     /// Audible frames played in the current generation.
@@ -61,7 +61,7 @@ impl Playback {
             up: Up::default(),
             generation: 0,
             last_input: None,
-            speech_since: None,
+            speech: Duration::ZERO,
             last_played: None,
             played: 0,
             audible: 0,
@@ -124,18 +124,18 @@ impl Playback {
         self.played = 0;
     }
 
-    /// Feeds the owner's level for one 20 ms frame; returns true when it barged in (cleared).
-    pub(crate) fn owner_level(&mut self, level: f64, wake_dbfs: f64, now: Instant) -> bool {
+    /// Feeds the owner's level for one frame holding `heard` of audio; returns true when it barged
+    /// in (cleared). Speech counts the audio heard, not the time passed: frames that queued behind a
+    /// busy call loop and are handled together still count for all they hold.
+    pub(crate) fn owner_level(&mut self, level: f64, wake_dbfs: f64, heard: Duration) -> bool {
         if level < wake_dbfs {
-            self.speech_since = None;
+            self.speech = Duration::ZERO;
             return false;
         }
-        let since = *self.speech_since.get_or_insert(now);
-        if now.saturating_duration_since(since) + Duration::from_millis(20) >= BARGE_SPEECH
-            && self.queued() > BARGE_QUEUED
-        {
+        self.speech += heard;
+        if self.speech >= BARGE_SPEECH && self.queued() > BARGE_QUEUED {
             self.clear();
-            self.speech_since = None;
+            self.speech = Duration::ZERO;
             return true;
         }
         false
@@ -174,6 +174,9 @@ impl Playback {
 mod tests {
     use super::*;
 
+    /// One owner frame.
+    const FRAME: Duration = Duration::from_millis(20);
+
     fn loud(ms: usize) -> Vec<i16> {
         (0..ms * 24)
             .map(|i| if i % 2 == 0 { 8000 } else { -8000 })
@@ -187,8 +190,8 @@ mod tests {
         p.push(&loud(1000), t0).unwrap();
         let g = p.generation();
         let mut cleared = false;
-        for i in 0..25u32 {
-            cleared |= p.owner_level(-20.0, -45.0, t0 + Duration::from_millis(20) * i);
+        for _ in 0..25 {
+            cleared |= p.owner_level(-20.0, -45.0, FRAME);
         }
         assert!(cleared);
         assert!(p.drained());
@@ -200,14 +203,14 @@ mod tests {
         let t0 = Instant::now();
         let mut p = Playback::new();
         p.push(&loud(300), t0).unwrap();
-        for i in 0..30u32 {
-            assert!(!p.owner_level(-20.0, -45.0, t0 + Duration::from_millis(20) * i));
+        for _ in 0..30 {
+            assert!(!p.owner_level(-20.0, -45.0, FRAME));
         }
+        assert!(!p.owner_level(-60.0, -45.0, FRAME));
         p.push(&loud(1000), t0).unwrap();
-        for i in 0..10u32 {
-            assert!(!p.owner_level(-20.0, -45.0, t0 + Duration::from_millis(20) * i));
+        for _ in 0..19 {
+            assert!(!p.owner_level(-20.0, -45.0, FRAME));
         }
-        assert!(!p.owner_level(-60.0, -45.0, t0));
     }
 
     #[test]

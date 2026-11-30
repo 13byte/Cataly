@@ -283,8 +283,9 @@ async fn wake_lead_in_and_pace(t: Transport) {
     h.speak(1000, false).await;
     let before = h.fed.len();
     h.speak(3000, false).await;
-    // Speech wakes a new session; then 2 s of audio arrives at twice real time.
-    h.speak(400, true).await;
+    // Speech wakes a new session, also when its frames reach the call together (as they do when
+    // they queued behind a busy loop); then 2 s of audio arrives at twice real time.
+    h.feed(400, true, Duration::from_millis(1)).await;
     assert!(
         h.until(Duration::from_secs(10), |h| h.sessions() == 2)
             .await
@@ -367,8 +368,10 @@ async fn barge_in(t: Transport) {
         "MEASURE {t:?} speech end to first audio out: {} ms",
         latency.as_millis()
     );
-    // Owner talks over the reply for 500 ms while over 400 ms is queued.
-    h.speak(500, true).await;
+    // Owner talks over the reply for 500 ms while over 400 ms is queued. The last 200 ms reach the
+    // call together, as frames do when they queued behind a busy loop: they still count in full.
+    h.speak(300, true).await;
+    h.feed(200, true, Duration::from_millis(1)).await;
     h.speak(4000, false).await;
     assert!(
         h.played < 150,
