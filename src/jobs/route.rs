@@ -306,7 +306,7 @@ async fn post_telegram(
         .map_err(|e| refused(format!("refused by the outgoing text checks: {e}")))?;
     let sent = timeout(
         DISCORD_DEADLINE,
-        telegram::send(&api, &scope, chat, topic, None, &text, false),
+        telegram::send(&api, &scope, chat, topic, None, &text),
     )
     .await
     .map_err(|_| Undelivered {

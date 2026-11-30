@@ -10,6 +10,10 @@
 - A lead or lane started in the home directory now resumes its own session; OMP had moved it to
   a temporary directory, so the resume check refused it (#422). A lead whose transcript already
   names a temporary directory needs one `cataly lead start --fresh`.
+- Telegram now shows the lead's markdown as formatting (bold, italic, code, code blocks, links)
+  instead of raw asterisks and backticks, in answers and in posts. A long message is split without
+  breaking its formatting, and a part Telegram refuses to format is sent again as plain text, so
+  nothing is lost (#421).
 
 ### Removed
 

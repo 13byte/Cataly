@@ -47,9 +47,9 @@ every credential and connection. Discord text intake and output have their own s
 | TELE-05 | Normalise message: kind, topic, reply target, media handle, text | daemon | KEEP | Needed to route and answer in place. |
 | TELE-06 | Drop live-location refresh edits | daemon | KEEP | One shared location would flood the lead. |
 | TELE-07 | Receive-lag metering and percentiles | owner | SIMPLIFY | Keep numbers in the daemon; drop the journal file and command. |
-| TELE-08 | Send plain text, split at 4096 units | sessions | KEEP | Core. |
+| TELE-08 | Send text, split at 4096 units | sessions | KEEP | Core. |
 | TELE-09 | Edit one message in place | sessions | KEEP | Status messages and corrections. |
-| TELE-10 | Single-request HTML send | sessions | SIMPLIFY | Keep as a send option; the table helper had no caller. |
+| TELE-10 | Markdown sent as HTML | sessions | SIMPLIFY | Every send converts the markdown; the raw HTML option and the table helper had no caller. |
 | TELE-11 | Forum topic create / rename / close / reopen | none | DROP | Never called. |
 | TELE-12 | Streaming draft with placeholder; typing action | none | DROP | Never called. |
 | TELE-13 | One-shot single-poll mode | scripts | DROP | The daemon polls continuously. |
@@ -188,16 +188,18 @@ Totals: KEEP 36, SIMPLIFY 12, MERGE 3, DROP 11 (62 capabilities).
 29. TELE-07 Receive lag = receive time minus Telegram's message date (original date for edits),
     clamped at 0; no date, no reading. The last 1000 readings give nearest-rank p50, p90, p99 and
     max on request. Recording never affects intake.
-30. TELE-08 Text over 4096 UTF-16 units is split: cut after the last newline in the back half of
-    the window, else the last space there, else at the limit, never inside a surrogate pair. The
-    parts joined equal the input. Each part must return a positive message ID, else uncertain.
+30. TELE-08 Text is split as Discord's is (DISC-OUT req. 38-45) at 4096 UTF-16 units and each part
+    sent as Telegram HTML converted from its markdown: bold, italic, struck, inline code, code
+    blocks, http(s) links, headings in bold, everything else escaped. Every tag closes in its part
+    and the parsed text is never longer than the markdown. Each part must return a positive
+    message ID, else uncertain.
 31. TELE-08 A topic, when given, must be a positive integer; never fall back silently to General.
     Sends go only to the owner's DM or the configured group/topic unless settings list another
     chat; others are refused before any request.
 32. TELE-09 An edit over 4096 units is refused before any request; edits are never split or turned
     into a new post.
-33. TELE-10 The HTML option sends one unsplit request and leaves markup validation to Telegram;
-    HTML edits get the same 4096 preflight on the raw markup.
+33. TELE-10 A part with nothing to show formatted is sent as plain text; one whose markup Telegram
+    refuses (400, can't parse entities: nothing created) is sent once more as plain text.
 
 ### Slack (SLACK)
 
