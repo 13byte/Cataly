@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Fixes
+
+- On macOS, `cataly service refresh` (which update runs) no longer leaves the hub's launchd agent
+  removed when launchd refuses the rewritten one: the previous agent is put back and loaded, and
+  the error says so. If that fails too, the error gives the command that loads it (#408).
+
 ## 0.2.9 (2026-11-29)
 
 ### Upgrade notes

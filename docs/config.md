@@ -153,6 +153,11 @@ manager searches its own. The unit's `Environment=` line cannot change where the
 Rolling back to a version without XDG preservation can also remove these settings on refresh.
 Automatic update/rollback still does not pass non-UTF-8 environment values to its refresh subprocess.
 
+On macOS, refresh boots the launchd agent out and bootstraps the rewritten one, since launchd reads
+an agent only when it is bootstrapped. When launchd refuses the rewritten agent, refresh puts the
+previous one back, bootstraps it and fails with launchd's message; if that one is refused too, the
+message says the service is not loaded and gives the `launchctl bootstrap` command that loads it.
+
 ## Value formats
 
 - **Duration**: a string of whole numbers with units `s`, `m`, `h`, `d`, summed: `"30s"`, `"5m"`,
