@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### CI
+
+- Releases are lighter. The release workflow reuses a green CI run of the tagged commit instead
+  of running the whole test matrix again (it still runs it when there is none), and ends once the
+  four binaries are built twice, compared and uploaded with their digests. The owner then runs
+  `sh scripts/publish.sh <version>`: it checks those digests, signs on his machine, tests a fresh
+  install and an upgrade, and publishes the GitHub release and the npm packages. Every step can
+  be run again after a failure.
+
 ## 0.2.10 (2026-11-30)
 
 ### Upgrade notes

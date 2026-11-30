@@ -64,14 +64,11 @@ Cargo cache per OS, CPU, target and `Cargo.lock`, and Bun with its cache per `ex
 - `contract against latest OMP (<target>)`: the same tests against the latest stock release,
   resolved once per run by the `targets` job. Both contract jobs run on PRs, pushes, nightly,
   manual dispatches and release calls, and verify the executable against the release's
-  `SHA256SUMS.txt` before running it. The release workflow requires this CI workflow to succeed
-  before building or publishing.
+  `SHA256SUMS.txt` before running it. The release workflow requires a green run of this CI
+  workflow on the tagged commit before it builds.
 - `release smoke (<target>)`, on pushes to `main` and dispatches only: the release binary built
   with a throwaway key, installed by `install.sh` from a signed local folder into an empty home,
   then `cataly version` and `cataly health`.
-- `release binary (<target>)`, on a dispatch with `binaries` ticked only: the release binary of
-  each target built with the release key, the commit and its time, uploaded as the artifact
-  `cataly-<version>-<target>` for `scripts/release.sh --add`.
 
 A newer push to a pull request cancels its running checks. On macOS the tests' waits for
 something to happen are three times as long (`CATALY_TEST_PATIENCE`, read by `tests/support`);
@@ -98,6 +95,25 @@ job that writes the pull request has `contents: write` and `pull-requests: write
 one that writes the issue has `issues: write`. The logic is `scripts/omp-follow.sh`; its
 `--dry-run` prints every change instead of making it, and `cargo test --test omp_follow` runs it
 against the fake `gh`.
+
+## Releasing
+
+1. Merge the release pull request (version in `Cargo.toml`, `CHANGELOG.md`, and the GitHub
+   release notes as `release-notes/v<version>.md`) and wait until ci on `main` is green for that
+   commit.
+2. Tag that commit `v<version>` and push the tag. `.github/workflows/release.yml` checks the tag
+   and that the commit is on `main`, reuses the green ci run of that commit (its link is in the
+   run; without one the full CI runs again, about an hour and a half), builds each target twice
+   and compares the builds, and uploads `binary-<target>` with each binary's SHA-256. Its summary
+   lists the digests and the next command.
+3. In a clean checkout of the tag, on Linux x64, with `gh` and `npm` logged in and the release key
+   in `~/.config/cataly-release`: `sh scripts/publish.sh <version>` (add `--prerelease` for a
+   version such as `1.2.0-rc.1`, `--notes <file>` for notes kept elsewhere). It checks the run and
+   the digests, signs with `scripts/release.sh` into `release-local/v<version>`, installs and
+   upgrades in empty homes, then drafts, uploads, reads back and publishes the GitHub release and
+   publishes the npm packages. A failed step is fixed and the same command run again; it continues
+   where it stopped. `--dry-run` shows every change to GitHub and npm without making it, and
+   `cargo test --test publish` runs both scripts against the fake `gh` and `npm`.
 
 ## Hosted-tool safety
 

@@ -814,11 +814,11 @@ OMP version under test, `biome` for lint and format.
 | On every pull request and push to `main` | `ubuntu-latest` (x64), `ubuntu-24.04-arm`, `macos-latest` (arm64), `macos-15-intel` | fmt, clippy `-D warnings`, tests with `--locked`, `cargo deny`, bridge type check and tests, release build, binary size and idle memory, each failing past its per-target limit in `ci.yml`; every `contract*` suite against both OMP 19.1.1 (the minimum) and the latest stock release, resolved once per run, each verified against its published `SHA256SUMS.txt` |
 | Nightly | same four | The same minimum/latest stock-OMP contract jobs (IR-38) |
 | After a nightly or dispatched run on `main` (`omp-follow.yml`) | `ubuntu-latest` | Reads the run's latest-OMP contract jobs. A release newer than `TESTED` that passed on all four targets: a pull request raising `TESTED`, its body linking the run. One that failed: the issue "OMP vX.Y.Z breaks the contract suite" with the failing tests, targets, run link and log excerpts. An open pull request or issue is updated, never duplicated (`scripts/omp-follow.sh`) |
-| Release (tag `v*`) | same four, then publish | Full reusable CI, including both stock-OMP contract versions, must succeed before release builds and publication (section 11.4) |
+| Release (tag `v*`) | same four | Green full CI on the tag commit: a successful `ci` run on it from a push to `main` or a dispatch that ran every job on all four targets is reused, otherwise the full reusable CI runs; then the double build and the artifacts `binary-<target>` with their digests. Signing and publication are `scripts/publish.sh` on the owner's machine (section 11.4) |
 
-Third-party actions are pinned by commit hash; workflow permissions are read-only except the publish job and,
-in `omp-follow.yml`, the job that writes the `TESTED` pull request (`contents`, `pull-requests`) and the one that
-writes the issue (`issues`).
+Third-party actions are pinned by commit hash; workflow permissions are read-only (`contents: read`; the release
+lookup of a green `ci` run has `actions: read` alone) except, in `omp-follow.yml`, the job that writes the
+`TESTED` pull request (`contents`, `pull-requests`) and the one that writes the issue (`issues`).
 
 ### 10.6 The bridge in one page
 
@@ -937,23 +937,35 @@ rest on the registry's own integrity check, not on the release signature (11.4).
 
 ### 11.4 Release verification
 
-- Releases come only from the tag workflow: tag equals `v` + Cargo version, tagged commit is on `main`, full CI
-  runs on the tag commit, each target builds twice on its native runner and the two binaries must be identical
+- Releases come only from the tag workflow: tag equals `v` + Cargo version, tagged commit is on `main`, the full CI
+  is green on the tag commit, each target builds twice on its native runner and the two binaries must be identical
   (reproducible build: pinned toolchain, `--locked`, remapped paths, `SOURCE_DATE_EPOCH`, one codegen unit).
-- The publish job writes `SHA256SUMS` and signs it with an ed25519 key held as a repository secret; the public
-  key is compiled into the binary and printed in `install.sh`.
+  A successful `ci` run on that exact commit that ran every job the release's own `ci` call would run (targets,
+  `cargo deny`, build and both contract jobs on all four targets; a push to `main` or a dispatch with `os` =
+  `all`) is reused and linked from the run; otherwise the full CI runs. Each build job uploads its binary and
+  notices as the artifact `binary-<target>` and reports the binary's SHA-256 as the check-run annotation
+  `sha256 cataly-<version>-<target>`. The workflow signs and publishes nothing.
+- The release key stays on the owner's machine (`~/.config/cataly-release`); the public key is compiled into
+  the binary and printed in `install.sh`. `scripts/publish.sh <version> [--prerelease] [--dry-run]
+  [--notes <file>]`, run in a clean checkout of the tag, requires the tag's release run to have succeeded on
+  that commit, downloads the four artifacts and checks each against its reported digest, signs them with
+  `scripts/release.sh`, installs the folder with `install.sh` into an empty home and upgrades the newest
+  earlier stable release to it (each under `env -i` with temporary `HOME` and `XDG_*`), creates or continues the
+  draft, uploads only missing assets (never replacing one, never adding to a published release), reads every
+  asset back and checks the hashes, the count and the signature, publishes, then publishes the npm packages
+  (platforms first, then `cataly`; dist-tag `latest`, `next` for a prerelease) and waits until the registry
+  reports them. Every step can run again; `--dry-run` prints each change to GitHub or npm instead.
 - `install.sh` (POSIX sh, curl, sha256sum or shasum) checks hashes, then runs the downloaded binary's
   `cataly install --from <dir>`, which re-checks hashes, verifies the signature with the compiled-in key, checks
   the executable format and the candidate's `version --json`, and only then switches.
 - From then on every update is verified by the running, already-trusted binary, so only the very first download
   rests on HTTPS alone.
-- `scripts/release.sh <version> [--add <target>=<binary>]...` builds and signs a release on the owner's
-  machine (clean tree, Cargo version, `--locked`, `SOURCE_DATE_EPOCH`, key from `~/.config/cataly-release`
-  handed to cargo through `env` only): linux-x64 is built there; the other targets come from a `ci`
-  dispatch with `binaries` (the same build with the release key, commit and commit time, uploaded as
-  `cataly-<version>-<target>` artifacts). Each added binary is checked without running it: `file` reports
-  its target's format and its bytes hold the release's version, commit and key. It packs the npm packages
-  with `scripts/npm-pack.sh`. Signing stays on the owner's machine; publishing is a separate, manual step.
+- `scripts/release.sh <version> --add <target>=<binary>` (all four targets) only signs: clean tree, Cargo
+  version, the key pair in `~/.config/cataly-release` matching `install.sh`. Each binary must show its target's
+  executable format (`file`) and hold the build stamp of this version, commit and key; the linux-x64 binary also
+  reports them in `version --json` and writes the extension. The notices beside each binary must be those of its
+  target's triple. It packs the npm packages with `scripts/npm-pack.sh`, writes `SHA256SUMS`, signs it and
+  verifies the signature.
 
 ## 12. Owner decisions, resolved conflicts and open assumptions
 
