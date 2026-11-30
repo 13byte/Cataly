@@ -226,21 +226,24 @@ async fn sessions_note(paths: &Paths, say: Say) -> String {
     }
 }
 
-/// The lines `cataly update` and `cataly rollback` add about each worker PC older than the new hub,
-/// or of unknown version, from what that hub already knows of it; no worker is asked.
-fn workers_note(paths: &Paths, say: Say) -> String {
-    let Some(status) = hub_status(paths) else {
-        return String::new();
-    };
-    status
-        .workers
-        .iter()
-        .filter_map(|w| w.standing_note(&status.version, say.0))
-        .fold(String::new(), |mut text, (_, note)| {
-            text.push('\n');
-            text.push_str(&note);
-            text
-        })
+/// The lines `cataly update` adds once the new hub answered with its version: that hub updates
+/// every configured worker to its own release, one at a time in the background (`worker.update`,
+/// docs/design/workers.md 2.8), and says how each ended within a bounded wait, or that some still
+/// run.
+fn workers_update(paths: &Paths, say: Say) -> String {
+    let reply = Client::connect(&paths.socket)
+        .and_then(|mut hub| hub.call(method::WORKER_UPDATE, json!({}), super::worker::UPDATE_CALL));
+    match reply {
+        Ok(reply) => super::worker::update_lines(&reply, say.0).iter().fold(
+            String::new(),
+            |mut text, line| {
+                text.push('\n');
+                text.push_str(line);
+                text
+            },
+        ),
+        Err(e) => format!("\n{}", say.workers_not_updated(&e.to_string())),
+    }
 }
 
 /// `omp --version` as `(a, b, c)`, or `None` when OMP is absent or says nothing usable.
@@ -493,7 +496,7 @@ async fn restart_switch(
             Outcome::Done(format!(
                 "{}{sessions}{}",
                 say.switched(was, version, answered),
-                workers_note(paths, say)
+                workers_update(paths, say)
             ))
         }
         Err(why) => {
@@ -946,7 +949,7 @@ async fn package_update(
             Outcome::Done(format!(
                 "{}{sessions}{}",
                 say.switched(current, &version, answered),
-                workers_note(paths, say)
+                workers_update(paths, say)
             ))
         }
         Err(why) => {

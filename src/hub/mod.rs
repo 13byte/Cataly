@@ -483,6 +483,7 @@ async fn serve(paths: &Paths, config: Config, store: Store) -> u8 {
     let workers = crate::worker::link::Workers::new(
         config_rx.clone(),
         &paths.config_file,
+        paths.state_dir.clone(),
         paths.logs_dir.clone(),
         store.clone(),
     );
@@ -871,15 +872,9 @@ fn ops_people(
             // A worker's lanes are its open lane records, lost ones included.
             let workers: Vec<WorkerLine> = views
                 .into_iter()
-                .map(|w| {
-                    let (open, lost) = counts.workers.get(&w.name).copied().unwrap_or_default();
-                    WorkerLine {
-                        name: w.display,
-                        state: w.state,
-                        lanes: open,
-                        lost,
-                        max: w.lanes_max,
-                    }
+                .map(|view| {
+                    let (lanes, lost) = counts.workers.get(&view.name).copied().unwrap_or_default();
+                    WorkerLine { view, lanes, lost }
                 })
                 .collect();
             let state = match (&view.session, &view.phase) {

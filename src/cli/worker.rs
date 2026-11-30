@@ -1,6 +1,6 @@
 //! `cataly worker …` (docs/design/workers.md 3, 4.2): `add` and `init` act on this machine's files
-//! (the hub's keys and pins, or the worker's `authorized_keys`); `list`, `doctor` and `remove` ask
-//! the hub; `serve` is worker mode, started by sshd.
+//! (the hub's keys and pins, or the worker's `authorized_keys`); `list`, `doctor`, `remove` and
+//! `update` ask the hub; `serve` is worker mode, started by sshd.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -12,14 +12,17 @@ use super::args::Parsed;
 use super::client::Client;
 use super::install::block_on;
 use super::{Failure, decode, out};
+use crate::config::Language;
 use crate::proto::method;
 use crate::sys::paths::Paths;
 use crate::worker::enrol::{self, Destination, HubKey};
-use crate::worker::link::{Check, ConnectError, Link, Target, View};
+use crate::worker::link::{Check, ConnectError, Link, Pass, Target, UPDATE_WAIT, View};
 
 /// `worker doctor` connects and runs checks; `remove` may wait for the worker to answer.
 const SLOW_CALL: Duration = Duration::from_secs(180);
 const CALL: Duration = Duration::from_secs(30);
+/// `worker.update` answers within its own wait.
+pub(super) const UPDATE_CALL: Duration = UPDATE_WAIT.saturating_add(CALL);
 
 /// The verbs that run without a hub; `None` when `p` is not one of them.
 pub(super) fn local(p: &Parsed, paths: &Paths) -> Option<Result<(), Failure>> {
@@ -44,6 +47,7 @@ pub(super) fn remote(p: &Parsed, hub: &mut Client, as_json: bool) -> Option<Resu
         ["worker", "list"] => (method::WORKER_LIST, CALL),
         ["worker", "doctor"] => (method::WORKER_DOCTOR, SLOW_CALL),
         ["worker", "remove"] => (method::WORKER_REMOVE, SLOW_CALL),
+        ["worker", "update"] => (method::WORKER_UPDATE, UPDATE_CALL),
         _ => return None,
     };
     let reply = match hub.call(m, json!({ "name": name }), timeout) {
@@ -66,6 +70,7 @@ pub(super) fn remote(p: &Parsed, hub: &mut Client, as_json: bool) -> Option<Resu
                 .map(|views| print_list(&views))
         }
         method::WORKER_DOCTOR => print_doctor(&reply),
+        method::WORKER_UPDATE => print_update(&reply),
         _ => {
             out::line(&format!("{} removed", name.unwrap_or_default()));
             if let Some(todo) = reply.get("todo").and_then(Value::as_str) {
@@ -86,6 +91,51 @@ fn all_ok(reply: &Value) -> bool {
                 .flatten()
                 .all(|c| c.get("ok").and_then(Value::as_bool).unwrap_or(false))
         })
+}
+
+/// One line per worker, then a note while some still run; a failed update fails the command.
+fn print_update(reply: &Value) -> Result<(), Failure> {
+    for line in update_lines(reply, Language::English) {
+        out::line(&line);
+    }
+    let failed = decode::<Pass>(reply.clone()).is_ok_and(|pass| {
+        pass.results
+            .iter()
+            .any(|(_, u)| matches!(u.outcome, crate::worker::link::Outcome::Failed { .. }))
+    });
+    if failed {
+        return Err(Failure::Status(
+            super::exit::FAILED,
+            "an update failed".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// What a `worker.update` answer says, in `lang`: one line per worker that ended, then a note while
+/// some still run, or why nothing was updated.
+pub(super) fn update_lines(reply: &Value, lang: Language) -> Vec<String> {
+    if let Some(note) = reply.get("skipped").and_then(Value::as_str) {
+        return vec![note.to_string()];
+    }
+    let pass: Pass = serde_json::from_value(reply.clone()).unwrap_or_default();
+    let mut lines: Vec<String> = pass
+        .results
+        .iter()
+        .map(|(name, u)| format!("{name}: {}", u.outcome.text(lang)))
+        .collect();
+    if !pass.done {
+        lines.push(match lang {
+            Language::Korean => {
+                "워커 업데이트가 아직 진행 중이에요. 상황판이나 `cataly worker list`에서 볼 수 있어요."
+                    .into()
+            }
+            Language::English => {
+                "worker updates are running; see the panel or `cataly worker list`".into()
+            }
+        });
+    }
+    lines
 }
 
 fn print_doctor(reply: &Value) -> Result<(), Failure> {
@@ -153,6 +203,14 @@ pub(super) fn describe(v: &View) -> String {
     }
     if let Some(reason) = &v.reason {
         let _ = write!(line, "\n{:<14} {reason}", "");
+    }
+    if let Some(update) = &v.update {
+        let _ = write!(
+            line,
+            "\n{:<14} update: {}",
+            "",
+            update.outcome.text(Language::English)
+        );
     }
     line
 }
@@ -385,18 +443,6 @@ fn write_section(e: &Enrolment, config_file: &Path) -> Result<(), Failure> {
     .map_err(Failure::Refused)
 }
 
-/// The program the forced command runs: the installed command link (or the package's binary),
-/// which an update keeps; else this binary.
-fn command_path() -> Result<PathBuf, Failure> {
-    if let Ok(layout) = crate::sys::install::Layout::of_running() {
-        let command = layout.service_command();
-        if command.exists() {
-            return Ok(command);
-        }
-    }
-    std::env::current_exe().map_err(|e| Failure::Refused(format!("this binary's path: {e}")))
-}
-
 /// Links the bridge for a package install, writes `worker.toml` (OMP's path and this `PATH`, which
 /// sshd does not give the forced command), and lists what a lane would miss here.
 fn prepare_worker(paths: &Paths) -> Result<Vec<String>, Failure> {
@@ -463,7 +509,7 @@ async fn init(p: &Parsed, paths: &Paths) -> Result<(), Failure> {
     let from: Vec<String> = p
         .value("--from")
         .map_or_default(|f| f.split(',').map(|s| s.trim().to_string()).collect());
-    let program = command_path()?;
+    let program = crate::sys::install::command_path().map_err(Failure::Refused)?;
     let line = enrol::authorized_line(&program, &key, &from).map_err(Failure::Usage)?;
     // `~/.ssh` is the user's: made owner-only when missing, left as it is otherwise (sshd checks it).
     if let Some(dir) = file.parent()

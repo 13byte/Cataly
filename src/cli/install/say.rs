@@ -151,6 +151,18 @@ impl Say {
         }
     }
 
+    /// The new hub did not take the request to update the workers.
+    pub(super) fn workers_not_updated(self, why: &str) -> String {
+        match self.0 {
+            Language::Korean => format!(
+                "워커 업데이트를 시작하지 못했어요({why}). `cataly worker update`로 시작할 수 있어요."
+            ),
+            Language::English => {
+                format!("worker updates did not start ({why}); `cataly worker update` starts them")
+            }
+        }
+    }
+
     /// The hub restarted on `to`, answering `answered_ms` after the old one closed.
     pub(super) fn switched(self, from: &str, to: &str, answered_ms: u128) -> String {
         match self.0 {

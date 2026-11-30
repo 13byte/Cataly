@@ -249,10 +249,12 @@ impl Headless {
         owner
             .identify(spec.expected_id.as_deref(), Some(worker))
             .map_err(StartError::Refused)?;
+        // The bound session takes the journal and records its end there; a failed start does here.
+        let mut owner = Some(owner);
         let result = self
-            .bind_remote(spec, worker, token, deadline, cancel)
+            .bind_remote(spec, worker, token, deadline, cancel, &mut owner)
             .await;
-        if let Err(error) = &result {
+        if let (Err(error), Some(owner)) = (&result, owner) {
             let cleanup = match error {
                 StartError::Startup { cleanup, .. } => *cleanup,
                 StartError::Refused(_) => Cleanup::NotSpawned,
@@ -269,6 +271,7 @@ impl Headless {
         token: &str,
         deadline: tokio::time::Instant,
         mut cancel: watch::Receiver<bool>,
+        owner: &mut Option<super::lead::ownership::Ownership>,
     ) -> Result<(Arc<Session>, Started), StartError> {
         let not_spawned = |outcome, detail: String| StartError::Startup {
             stage: StartupStage::Spawn,
@@ -341,7 +344,7 @@ impl Headless {
                     .await);
             }
         };
-        let settings = self.settings(deadline, cancel, None);
+        let settings = self.settings(deadline, cancel, owner.take());
         Session::bind(rpc, rx, Proc::Remote(Box::new(remote)), spec, settings).await
     }
 
@@ -1231,6 +1234,9 @@ impl Inner {
         self.lock().stopping = true;
         self.rpc.end_input().await;
         let proc = self.proc.lock().await.take();
+        // A remote session keeps its worker connection in use until its end is recorded below:
+        // a worker counts as idle only once the hub holds no unproven attempt on it.
+        let mut ended = None;
         let (how, detail, cleanup) = match proc {
             Some(Proc::Child(child)) => {
                 let (exit, step) = child.close(CLOSE_WAIT, KILL_GRACE).await;
@@ -1263,10 +1269,12 @@ impl Inner {
                         ],
                     );
                 }
+                let worker = remote.worker.clone();
+                ended = Some(remote);
                 if killed {
                     (
                         "kill".into(),
-                        Some(format!("needed KILL on {}", remote.worker)),
+                        Some(format!("needed KILL on {worker}")),
                         cleanup,
                     )
                 } else {
@@ -1277,7 +1285,9 @@ impl Inner {
             Some(Proc::Fake) => (how.to_string(), detail, Cleanup::LocalReaped),
             None => (how.to_string(), detail, Cleanup::Unknown),
         };
-        self.record_stop(how, detail, cleanup)
+        let record = self.record_stop(how, detail, cleanup);
+        drop(ended);
+        record
     }
 
     fn record_stop(&self, how: String, detail: Option<String>, cleanup: Cleanup) -> StopRecord {

@@ -15,7 +15,7 @@ pub(crate) struct Spec {
     pub(crate) summary: &'static str,
 }
 
-pub(crate) const COMMANDS: [Spec; 59] = [
+pub(crate) const COMMANDS: [Spec; 60] = [
     Spec {
         path: &["slot"],
         args: &["name"],
@@ -465,6 +465,15 @@ pub(crate) const COMMANDS: [Spec; 59] = [
         values: &[],
         summary: "remove a worker with no live lane: its line on the worker when it answers, then its \
                   key, pin and config section",
+    },
+    Spec {
+        path: &["worker", "update"],
+        args: &["name?"],
+        flags: &["--json"],
+        values: &[],
+        summary: "have a worker (or every worker) run its own `cataly update` to this hub's release, \
+                  applied once it has no live lane; an incompatible or package-installed worker is \
+                  named for a manual update",
     },
     Spec {
         path: &["worker", "serve"],

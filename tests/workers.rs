@@ -22,6 +22,9 @@ mod recovery;
 #[path = "workers/retention.rs"]
 mod retention;
 
+#[path = "workers/update.rs"]
+mod update;
+
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::net::UnixStream;

@@ -155,6 +155,12 @@ pub(crate) struct Hello {
     pub(crate) bridge_link: Option<String>,
     /// The bridge socket `CATALY_SOCKET` names for the worker's sessions.
     pub(crate) socket: String,
+    /// The absolute path of the worker's own `cataly`, which `cataly worker update` runs; earlier
+    /// workers do not report it.
+    pub(crate) command: Option<String>,
+    /// `HOME`, the XDG base directories and OMP's agent folder as worker mode has them, which
+    /// `cataly worker update` hands to the worker's `cataly update`: only those that are set.
+    pub(crate) env: std::collections::BTreeMap<String, String>,
 }
 
 /// A tool's version line, or why it could not be read.

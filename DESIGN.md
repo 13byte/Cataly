@@ -907,6 +907,14 @@ rest on the registry's own integrity check, not on the release signature (11.4).
   in order (it refuses while a session is working or has a pending dialog, and the update stays held after 60 s;
   it never kills busy sessions), switch, start the new hub the way the old one ran, wait 30 s for a status
   answer with the new version, else switch back.
+- **Workers follow the hub.** Once the new hub answered with its version, it updates every configured
+  remote worker to its own exact release, one at a time in the background, and `cataly update` ends with
+  each worker's result (or says they are still running, after a bounded wait). Each worker runs its own
+  `cataly update --tag v<hub version> --no-restart`, which verifies the release itself (11.4); the new
+  binary applies only when the worker has no live lane, so no turn is cut. A worker that speaks another
+  protocol, or an npm or Bun install, is named for a manual update; a worker is never updated past the
+  hub. This is part of the owner's `cataly update`, not something that installs by itself
+  (docs/design/workers.md 2.8).
 - Rollback keeps exactly one previous version; its two files are re-hashed against its record before switching.
 - Store compatibility across versions follows 7.2 (migrations, minimum reader version, backup).
 - **Store gate before a switch.** `cataly version --json` reports `store_reader`, the newest schema the binary
@@ -966,7 +974,7 @@ From `docs/decisions.md`. These are no longer assumptions.
 | 9 | Hub restart | Running lanes resume their exact session only after writer-exit and free-lease checks. Explicit reopen continues its persisted episode, run, note and step. Owner-paused or held lanes without that intent stay down; no kickoff or reopen note is replayed (OPC-34). | A7 |
 | 10 | Slack senders | Allowlist, default the owner only | part of A20 |
 | 11 | Voice transport | WebSocket and WebRTC behind one `RealtimeLink` (5.2); a gated live test against the real API before release, at a cost the owner approves; CI uses a fake | A21 |
-| 12 | Updates | Notice only; `cataly update` installs, run by the owner or started by the lead's `update.install` on the owner's own message; nothing installs by itself (11.3) | part of A28 |
+| 12 | Updates | Notice only; `cataly update` installs, run by the owner or started by the lead's `update.install` on the owner's own message, and then updates the enrolled workers to the hub's release; nothing installs by itself (11.3) | part of A28 |
 | 13 | Weight | Two crates, one implementation per concern, dependency list cut (10.1, 10.2) | — |
 
 ### 12.2 Resolved conflicts and open assumptions

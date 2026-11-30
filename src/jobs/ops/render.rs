@@ -23,6 +23,11 @@ pub(crate) const MUTE: &str = "ops:mute";
 pub(crate) const WATCH: &str = "ops:watch";
 /// The channel select the watch button opens.
 pub(crate) const WATCHED: &str = "ops:watched";
+/// A worker's details button: this prefix, then its name in the config.
+pub(crate) const WORKER: &str = "ops:worker:";
+/// The details button of the workers the panel only counts, and the select it opens.
+pub(crate) const WORKERS: &str = "ops:workers";
+pub(crate) const WORKER_PICK: &str = "ops:worker-pick";
 /// Discord's most values in one select; the config allows more watched channels.
 pub(crate) const PICKER_MAX: usize = 25;
 
@@ -122,20 +127,18 @@ pub(crate) struct People {
     pub(crate) workers: Vec<WorkerLine>,
 }
 
-/// One worker on the panel.
+/// One worker on the panel: what the hub knows of it, and its lanes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct WorkerLine {
-    pub(crate) name: String,
-    pub(crate) state: crate::worker::link::State,
+    pub(crate) view: crate::worker::link::View,
     /// Its open lanes, lost ones included.
     pub(crate) lanes: usize,
     /// Lanes lost with its connection; they resume when it answers again.
     pub(crate) lost: usize,
-    pub(crate) max: u32,
 }
 
-/// Workers named on the panel; the rest are counted.
-const WORKERS_SHOWN: usize = 4;
+/// Workers with their own line and details button on the panel; the rest share one.
+pub(crate) const WORKERS_SHOWN: usize = 4;
 
 impl Default for People {
     fn default() -> Self {
@@ -150,51 +153,51 @@ impl Default for People {
     }
 }
 
-/// `🛰️ 워커: linux-box 🟢 레인 1/1 · mac-mini ⚪ 쉬는 중 · old-box 🟡 다시 연결 중 · 레인 1/1`, or
-/// nothing without workers. A worker that is not connected names its lanes when it has any; one
-/// whose lost lanes wait for it is reconnecting.
-fn workers_line(workers: &[WorkerLine], lang: Language) -> Option<String> {
+/// A worker's state in a few words. One that is not connected while its lost lanes wait for it is
+/// reconnecting.
+fn worker_state(w: &WorkerLine, lang: Language) -> &'static str {
     use crate::worker::link::State;
-    if workers.is_empty() {
-        return None;
+    match w.view.state {
+        State::Online => t(lang, "🟢 연결됨", "🟢 online"),
+        State::Idle | State::Offline if w.lost > 0 => t(lang, "🟡 다시 연결 중", "🟡 reconnecting"),
+        State::Idle => t(lang, "⚪ 쉬는 중", "⚪ idle"),
+        State::Offline => t(lang, "🔴 연결 끊김", "🔴 offline"),
+        State::Refused => t(lang, "⛔ 연결 거부", "⛔ refused"),
+        State::Incompatible => t(lang, "⛔ 버전 비호환", "⛔ incompatible"),
     }
-    let mut parts: Vec<String> = workers
+}
+
+/// `🛰️ linux-box 🟢 연결됨 · Cataly 0.2.9 · 레인 1/2`: its name, state, Cataly version (when
+/// known) and lanes.
+fn worker_line(w: &WorkerLine, lang: Language) -> String {
+    let mut line = format!("🛰️ {} {}", plain(&w.view.display), worker_state(w, lang));
+    if let Some(v) = &w.view.version {
+        let _ = write!(line, " · Cataly {}", plain(v));
+    }
+    let _ = match lang {
+        Language::Korean => write!(line, " · 레인 {}/{}", w.lanes, w.view.lanes_max),
+        Language::English => write!(line, " · lanes {}/{}", w.lanes, w.view.lanes_max),
+    };
+    line
+}
+
+/// The panel's worker lines with their details buttons: one per shown worker, then `🛰️ 외 3대`
+/// for the rest.
+fn worker_rows(workers: &[WorkerLine], lang: Language) -> Vec<(String, String)> {
+    let shown = workers.get(..WORKERS_SHOWN).unwrap_or(workers);
+    let mut rows: Vec<(String, String)> = shown
         .iter()
-        .take(WORKERS_SHOWN)
-        .map(|w| {
-            let lanes = match lang {
-                Language::Korean => format!("레인 {}/{}", w.lanes, w.max),
-                Language::English => format!("lanes {}/{}", w.lanes, w.max),
-            };
-            let word = match w.state {
-                State::Online => return format!("{} 🟢 {lanes}", plain(&w.name)),
-                State::Idle | State::Offline if w.lost > 0 => {
-                    t(lang, "🟡 다시 연결 중", "🟡 reconnecting")
-                }
-                State::Idle => t(lang, "⚪ 쉬는 중", "⚪ idle"),
-                State::Offline => t(lang, "🔴 연결 끊김", "🔴 offline"),
-                State::Refused => t(lang, "⛔ 연결 거부", "⛔ refused"),
-                State::Incompatible => t(lang, "⛔ 버전 비호환", "⛔ incompatible"),
-            };
-            if w.lanes == 0 {
-                format!("{} {word}", plain(&w.name))
-            } else {
-                format!("{} {word} · {lanes}", plain(&w.name))
-            }
-        })
+        .map(|w| (worker_line(w, lang), format!("{WORKER}{}", w.view.name)))
         .collect();
-    if workers.len() > WORKERS_SHOWN {
-        let more = workers.len() - WORKERS_SHOWN;
-        parts.push(match lang {
-            Language::Korean => format!("외 {more}대"),
-            Language::English => format!("{more} more"),
-        });
+    let more = workers.len() - shown.len();
+    if more > 0 {
+        let text = match lang {
+            Language::Korean => format!("🛰️ 외 {more}대"),
+            Language::English => format!("🛰️ {more} more workers"),
+        };
+        rows.push((text, WORKERS.to_string()));
     }
-    Some(format!(
-        "{} {}",
-        t(lang, "🛰️ 워커:", "🛰️ Workers:"),
-        parts.join(" · ")
-    ))
+    rows
 }
 
 /// A job that is not fine.
@@ -377,6 +380,10 @@ impl Panel {
             if let Some(r) = &mut l.reset_ms {
                 *r = 0;
             }
+        }
+        // A connected worker is seen now, on every pass.
+        for w in &mut p.people.workers {
+            w.view.seen_ms = None;
         }
         p
     }
@@ -641,7 +648,7 @@ fn people_value(p: &People, lang: Language) -> String {
         .model
         .as_deref()
         .map_or_default(|m| format!(" · {}", plain(m.rsplit('/').next().unwrap_or(m))));
-    let mut text = match lang {
+    match lang {
         Language::Korean => format!(
             "리드: {lead}{model}\n레인: 실행 {} · 대기 {}",
             p.running, p.waiting
@@ -650,12 +657,7 @@ fn people_value(p: &People, lang: Language) -> String {
             "Lead: {lead}{model}\nLanes: {} running · {} waiting",
             p.running, p.waiting
         ),
-    };
-    if let Some(line) = workers_line(&p.workers, lang) {
-        text.push('\n');
-        text.push_str(&line);
     }
-    text
 }
 
 fn jobs_value(jobs: usize, issues: &[Issue], lang: Language) -> String {
@@ -755,6 +757,8 @@ pub(crate) fn panel(p: &Panel, lang: Language, version: &str) -> Value {
         .as_ref()
         .map(|v| section(t(lang, "🎙️ 음성", "🎙️ Voice"), plain(&v.text(lang))));
     let mut last = footer(p.pin_refused, lang, version);
+    // Each shown worker's line beside its details button; the rest share one.
+    let mut workers = worker_rows(&p.people.workers, lang);
     let mut all = vec![
         &mut header,
         &mut host,
@@ -766,6 +770,7 @@ pub(crate) fn panel(p: &Panel, lang: Language, version: &str) -> Value {
         &mut last,
     ];
     all.extend(voice.as_mut());
+    all.extend(workers.iter_mut().map(|(text, _)| text));
     fit_texts(&mut all, TEXT_TOTAL_MAX - STAMP_GROWTH);
     let mute = if p.muted_until_ms.is_some() {
         button(
@@ -781,6 +786,7 @@ pub(crate) fn panel(p: &Panel, lang: Language, version: &str) -> Value {
         };
         button(&label, "🔕", MUTE, SECONDARY)
     };
+    let details = t(lang, "자세히", "Details");
     let mut parts = vec![
         json!({ "type": 12, "items": [{
             "media": { "url": format!("attachment://{BANNER}") },
@@ -791,17 +797,23 @@ pub(crate) fn panel(p: &Panel, lang: Language, version: &str) -> Value {
         text_display(&host),
         separator(),
         text_display(&people),
+    ];
+    parts.extend(workers.iter().map(|(text, id)| {
+        json!({ "type": 9, "components": [text_display(text)],
+            "accessory": button(details, "🔎", id, SECONDARY) })
+    }));
+    parts.extend([
         separator(),
         // The details button beside the usage title; the lines below keep the full width, which
         // a narrow phone needs for a bar and a reset time.
         json!({ "type": 9, "components": [text_display(&usage_title)],
-            "accessory": button(t(lang, "자세히", "Details"), "📊", USAGE, SECONDARY) }),
+            "accessory": button(details, "📊", USAGE, SECONDARY) }),
         text_display(&usage),
         separator(),
         text_display(&jobs),
         separator(),
         text_display(&recent),
-    ];
+    ]);
     if let Some(v) = &voice {
         parts.extend([separator(), text_display(v)]);
     }
@@ -959,6 +971,137 @@ pub(crate) fn usage_table(
             separator(),
             text_display(&text),
         ]}],
+    }})
+}
+
+/// A worker's details for its button, from what the hub already knows of it (its last `hello`, its
+/// record and its lanes); nothing is asked of the worker. Ephemeral, as the usage table is.
+pub(crate) fn worker_details(w: &WorkerLine, lang: Language) -> Value {
+    use crate::worker::link::Outcome;
+    let v = &w.view;
+    let known =
+        |value: Option<&str>| value.map_or_else(|| t(lang, "모름", "unknown").to_string(), plain);
+    let mut head = format!("## 🛰️ {}", plain(&v.display));
+    if v.display != v.name {
+        let _ = write!(head, " ({})", plain(&v.name));
+    }
+    let mut lines = vec![format!(
+        "{} {}",
+        t(lang, "상태:", "State:"),
+        worker_state(w, lang)
+    )];
+    if let Some(reason) = &v.reason {
+        lines.push(format!("-# {}", cut(&plain(reason), 300)));
+    }
+    lines.push(format!("Cataly: {}", known(v.version.as_deref())));
+    match v.update.as_ref().map(|u| (&u.outcome, u.at_ms)) {
+        Some((Outcome::Pending { to, .. }, _)) => lines.push(match lang {
+            Language::Korean => format!("⏳ {} 설치됨, 쉴 때 적용돼요", plain(to)),
+            Language::English => format!("⏳ installed {}, applies when idle", plain(to)),
+        }),
+        Some((outcome, at)) => lines.push(format!(
+            "{} {} · {}",
+            t(lang, "최근 업데이트:", "Last update:"),
+            cut(&plain(&outcome.text(lang)), 300),
+            when(at, 'R')
+        )),
+        None => {}
+    }
+    let number = |n: Option<u64>| n.map_or_else(|| "?".to_string(), |n| n.to_string());
+    let (worker, bridge) = (number(v.protocol.map(u64::from)), number(v.bridge));
+    lines.push(match lang {
+        Language::Korean => format!("프로토콜: 워커 {worker} · 브리지 {bridge}"),
+        Language::English => format!("Protocols: worker {worker} · bridge {bridge}"),
+    });
+    lines.push(match (&v.os, &v.arch) {
+        (Some(os), Some(arch)) => format!("OS: {} {}", plain(os), plain(arch)),
+        _ => format!("OS: {}", known(None)),
+    });
+    lines.push(format!("OMP: {}", known(v.omp.as_deref())));
+    let mut count = match lang {
+        Language::Korean => format!("레인: {}/{}", w.lanes, v.lanes_max),
+        Language::English => format!("Lanes: {}/{}", w.lanes, v.lanes_max),
+    };
+    if w.lost > 0 {
+        let _ = match lang {
+            Language::Korean => write!(count, " (다시 연결을 기다리는 레인 {})", w.lost),
+            Language::English => write!(count, " ({} waiting for it to reconnect)", w.lost),
+        };
+    }
+    lines.push(count);
+    lines.push(format!(
+        "{} {}",
+        t(lang, "마지막 연결:", "Last seen:"),
+        v.seen_ms
+            .map_or_else(|| t(lang, "없음", "never").to_string(), |at| when(at, 'R'))
+    ));
+    let tailscale = if v.tailscale {
+        t(lang, "사용", "on")
+    } else {
+        t(lang, "안 씀", "off")
+    };
+    lines.push(match lang {
+        Language::Korean => format!("저장소 {}개 · Tailscale {tailscale}", v.repos.len()),
+        Language::English => format!("Repositories: {} · Tailscale {tailscale}", v.repos.len()),
+    });
+    let mut text = lines.join("\n");
+    fit_texts(&mut [&mut head, &mut text], TEXT_TOTAL_MAX);
+    json!({ "type": 4, "data": {
+        "flags": EPHEMERAL | COMPONENTS_V2,
+        "allowed_mentions": { "parse": [] },
+        "components": [{ "type": 17, "accent_color": GREY, "components": [
+            text_display(&head),
+            separator(),
+            text_display(&text),
+        ]}],
+    }})
+}
+
+/// The select of the workers the panel only counts, for their details; ephemeral. Discord shows
+/// 25 at most; `cataly worker list` shows every worker.
+pub(crate) fn worker_picker(rest: &[WorkerLine], lang: Language) -> Value {
+    let options: Vec<Value> = rest
+        .iter()
+        .take(PICKER_MAX)
+        .map(|w| {
+            let mut about = worker_state(w, lang).to_string();
+            if let Some(v) = &w.view.version {
+                let _ = write!(about, " · Cataly {v}");
+            }
+            json!({
+                "label": cut(&w.view.display, 100),
+                "value": w.view.name,
+                "description": cut(&about, 100),
+            })
+        })
+        .collect();
+    let mut text = t(
+        lang,
+        "🛰️ 자세히 볼 워커를 고르세요.",
+        "🛰️ Choose a worker to see.",
+    )
+    .to_string();
+    let left = rest.len().saturating_sub(PICKER_MAX);
+    if left > 0 {
+        let _ = match lang {
+            Language::Korean => write!(
+                text,
+                " 목록에 없는 {left}대는 `cataly worker list`로 볼 수 있어요."
+            ),
+            Language::English => write!(text, " `cataly worker list` shows the other {left}."),
+        };
+    }
+    json!({ "type": 4, "data": {
+        "content": text,
+        "flags": EPHEMERAL,
+        "allowed_mentions": { "parse": [] },
+        "components": [{ "type": 1, "components": [{
+            "type": 3,
+            "custom_id": WORKER_PICK,
+            "options": options,
+            "min_values": 1,
+            "max_values": 1,
+        }]}],
     }})
 }
 
@@ -1334,59 +1477,207 @@ pub(crate) mod tests {
         }
     }
 
-    #[test]
-    fn workers_show_their_state_and_lanes() {
-        use crate::worker::link::State;
-        let line = |name: &str, state, lanes, lost| WorkerLine {
-            name: name.into(),
-            state,
+    /// A worker as the hub knows it, with `lanes` open lanes, `lost` of them lost.
+    pub(crate) fn worker(
+        name: &str,
+        state: crate::worker::link::State,
+        lanes: usize,
+        lost: usize,
+    ) -> WorkerLine {
+        WorkerLine {
+            view: crate::worker::link::View {
+                name: name.into(),
+                display: name.into(),
+                destination: "dev@box".into(),
+                port: 22,
+                state,
+                reason: None,
+                version: Some("0.2.9".into()),
+                protocol: Some(2),
+                bridge: Some(1),
+                os: Some("linux".into()),
+                arch: Some("x86_64".into()),
+                omp: Some("omp/19.1.1".into()),
+                lanes: 0,
+                lanes_max: 2,
+                seen_ms: Some(1_795_660_000_000),
+                repos: vec!["github.com/vntrevx/cataly".into()],
+                tailscale: false,
+                update: None,
+            },
             lanes,
             lost,
-            max: 2,
-        };
+        }
+    }
+
+    /// The worker sections of a panel: each line and its details button.
+    fn worker_sections(body: &Value) -> Vec<(String, String)> {
+        components(body)
+            .into_iter()
+            .filter(|c| c["type"] == 9 && c["accessory"]["custom_id"] != USAGE)
+            .map(|c| {
+                (
+                    c["components"][0]["content"].as_str().unwrap().to_string(),
+                    c["accessory"]["custom_id"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect()
+    }
+
+    /// Each shown worker has its line (name, state, Cataly version, lanes) beside its own details
+    /// button; past four, one line counts the rest beside one button.
+    #[test]
+    fn workers_show_their_state_version_and_lanes() {
+        use crate::worker::link::State;
         let mut p = sample();
-        assert!(
-            !panel(&p, Language::Korean, "x")
-                .to_string()
-                .contains("워커")
-        );
+        assert_eq!(worker_sections(&panel(&p, Language::Korean, "x")), []);
         p.people.workers = vec![
-            line("linux-box", State::Online, 1, 0),
-            line("mac-mini", State::Idle, 0, 0),
-            line("old-box", State::Refused, 1, 1),
-            line("laptop", State::Offline, 0, 0),
+            worker("linux-box", State::Online, 1, 0),
+            worker("mac-mini", State::Idle, 0, 0),
+            worker("old-box", State::Refused, 1, 1),
+            worker("laptop", State::Offline, 2, 1),
         ];
-        let ko = panel(&p, Language::Korean, "x").to_string();
-        assert!(
-            ko.contains(
-                "🛰️ 워커: linux-box 🟢 레인 1/2 · mac-mini ⚪ 쉬는 중 · old-box ⛔ 연결 거부 · 레인 1/2 · laptop 🔴 연결 끊김"
-            ),
-            "{ko}"
+        p.people.workers[1].view.version = None;
+        let line = |text: &str, id: &str| (text.to_string(), format!("ops:worker:{id}"));
+        assert_eq!(
+            worker_sections(&panel(&p, Language::Korean, "x")),
+            [
+                line(
+                    "🛰️ linux-box 🟢 연결됨 · Cataly 0.2.9 · 레인 1/2",
+                    "linux-box"
+                ),
+                line("🛰️ mac-mini ⚪ 쉬는 중 · 레인 0/2", "mac-mini"),
+                line(
+                    "🛰️ old-box ⛔ 연결 거부 · Cataly 0.2.9 · 레인 1/2",
+                    "old-box"
+                ),
+                line(
+                    "🛰️ laptop 🟡 다시 연결 중 · Cataly 0.2.9 · 레인 2/2",
+                    "laptop"
+                ),
+            ]
         );
-        // Dropped with lanes on it: reconnecting, its lanes named, lost ones included.
-        p.people.workers = vec![
-            line("linux-box", State::Offline, 2, 1),
-            line("mac-mini", State::Online, 0, 0),
-        ];
-        let ko = panel(&p, Language::Korean, "x").to_string();
-        assert!(
-            ko.contains("🛰️ 워커: linux-box 🟡 다시 연결 중 · 레인 2/2 · mac-mini 🟢 레인 0/2"),
-            "{ko}"
+        let en = worker_sections(&panel(&p, Language::English, "x"));
+        assert_eq!(
+            en[3].0,
+            "🛰️ laptop 🟡 reconnecting · Cataly 0.2.9 · lanes 2/2"
         );
-        let en = panel(&p, Language::English, "x").to_string();
-        assert!(
-            en.contains(
-                "🛰️ Workers: linux-box 🟡 reconnecting · lanes 2/2 · mac-mini 🟢 lanes 0/2"
-            ),
-            "{en}"
+        // The button names the worker by its config name, whatever its display name.
+        p.people.workers[0].view.display = "Linux Box".into();
+        let ko = worker_sections(&panel(&p, Language::Korean, "x"));
+        assert_eq!(
+            ko[0],
+            line(
+                "🛰️ Linux Box 🟢 연결됨 · Cataly 0.2.9 · 레인 1/2",
+                "linux-box"
+            )
         );
         p.people.workers = (0..6)
-            .map(|i| line(&format!("w{i}"), State::Offline, 0, 0))
+            .map(|i| worker(&format!("w{i}"), State::Offline, 0, 0))
             .collect();
-        let en = panel(&p, Language::English, "x").to_string();
+        let ko = worker_sections(&panel(&p, Language::Korean, "x"));
+        assert_eq!(ko.len(), 5);
+        assert_eq!(ko[3].1, "ops:worker:w3");
+        assert_eq!(ko[4], ("🛰️ 외 2대".to_string(), WORKERS.to_string()));
+        let en = worker_sections(&panel(&p, Language::English, "x"));
+        assert_eq!(en[4].0, "🛰️ 2 more workers");
+        // When it was last seen moves on its own; it never makes the panel change.
+        let mut seen = p.clone();
+        seen.people.workers[0].view.seen_ms = Some(1);
+        assert_eq!(seen.steady(), p.steady());
+    }
+
+    /// The details name each fact the hub knows of the worker, and an installed update that waits
+    /// for it to be idle, in the owner's language.
+    #[test]
+    fn worker_details_name_every_fact() {
+        use crate::worker::link::{Outcome, State, Update};
+        let mut w = worker("linux-box", State::Offline, 2, 1);
+        w.view.display = "Linux Box".into();
+        w.view.reason = Some("unreachable: ssh: connect to host box".into());
+        w.view.tailscale = true;
+        w.view.update = Some(Update {
+            at_ms: 1_795_660_100_000,
+            outcome: Outcome::Updated {
+                from: "0.2.8".into(),
+                to: "0.2.9".into(),
+            },
+        });
+        let body = worker_details(&w, Language::Korean);
+        assert_eq!(body["type"], 4);
+        assert_eq!(body["data"]["flags"], EPHEMERAL | COMPONENTS_V2);
+        assert_eq!(
+            texts(&body["data"]),
+            "## 🛰️ Linux Box (linux-box)\n\
+             상태: 🟡 다시 연결 중\n\
+             -# unreachable: ssh: connect to host box\n\
+             Cataly: 0.2.9\n\
+             최근 업데이트: 업데이트됨 0.2.8 → 0.2.9 · <t:1795660100:R>\n\
+             프로토콜: 워커 2 · 브리지 1\n\
+             OS: linux x86\\_64\n\
+             OMP: omp/19.1.1\n\
+             레인: 2/2 (다시 연결을 기다리는 레인 1)\n\
+             마지막 연결: <t:1795660000:R>\n\
+             저장소 1개 · Tailscale 사용"
+        );
+        w.view.update = Some(Update {
+            at_ms: 1,
+            outcome: Outcome::Pending {
+                from: "0.2.9".into(),
+                to: "0.3.0".into(),
+            },
+        });
+        let mut fresh = worker("box", State::Online, 0, 0);
+        fresh.view.update.clone_from(&w.view.update);
+        fresh.view.version = None;
+        fresh.view.seen_ms = None;
+        assert_eq!(
+            texts(&worker_details(&fresh, Language::English)["data"]),
+            "## 🛰️ box\n\
+             State: 🟢 online\n\
+             Cataly: unknown\n\
+             ⏳ installed 0.3.0, applies when idle\n\
+             Protocols: worker 2 · bridge 1\n\
+             OS: linux x86\\_64\n\
+             OMP: omp/19.1.1\n\
+             Lanes: 0/2\n\
+             Last seen: never\n\
+             Repositories: 1 · Tailscale off"
+        );
+        let ko = texts(&worker_details(&w, Language::Korean)["data"]);
+        assert!(ko.contains("\n⏳ 0.3.0 설치됨, 쉴 때 적용돼요\n"), "{ko}");
+        assert!(!ko.contains("최근 업데이트"), "{ko}");
+    }
+
+    /// The workers the panel only counts are chosen from one select: 25 at most, the rest named.
+    #[test]
+    fn the_worker_select_lists_the_rest() {
+        use crate::worker::link::State;
+        let rest: Vec<WorkerLine> = (0..3)
+            .map(|i| worker(&format!("w{i}"), State::Idle, 0, 0))
+            .collect();
+        let body = worker_picker(&rest, Language::Korean);
+        assert_eq!(body["data"]["flags"], EPHEMERAL);
+        let select = &body["data"]["components"][0]["components"][0];
+        assert_eq!(select["type"], 3);
+        assert_eq!(select["custom_id"], WORKER_PICK);
+        assert_eq!(
+            select["options"][1],
+            json!({"label": "w1", "value": "w1", "description": "⚪ 쉬는 중 · Cataly 0.2.9"})
+        );
+        let many: Vec<WorkerLine> = (0..30)
+            .map(|i| worker(&format!("w{i}"), State::Idle, 0, 0))
+            .collect();
+        let body = worker_picker(&many, Language::English);
+        let options = body["data"]["components"][0]["components"][0]["options"]
+            .as_array()
+            .unwrap();
+        assert_eq!(options.len(), PICKER_MAX);
         assert!(
-            en.contains("w3 🔴 offline · 2 more") && !en.contains("w4"),
-            "{en}"
+            body["data"]["content"]
+                .as_str()
+                .unwrap()
+                .ends_with("`cataly worker list` shows the other 5.")
         );
     }
 
@@ -1627,6 +1918,17 @@ pub(crate) mod tests {
                 text: "w".repeat(500),
             })
             .collect();
+        // Thirty workers with long names, and the voice line: still one message within the limits.
+        big.voice = Some(super::super::voice::Voice::Held("v".repeat(500)));
+        big.people.workers = (0..30)
+            .map(|i| {
+                let name = format!("w{i:02}-{}", "n".repeat(60));
+                let mut w = worker(&name, crate::worker::link::State::Online, 8, 1);
+                w.view.display = "d".repeat(200);
+                w.view.reason = Some("r".repeat(2000));
+                w
+            })
+            .collect();
         // Every provider spent and possibly in use: the headline names them all.
         big.people.models.push("no-provider".into());
         for l in big.limits.iter_mut().flatten() {
@@ -1651,6 +1953,18 @@ pub(crate) mod tests {
                     .iter()
                     .all(|(label, _, _)| label.chars().count() <= 80)
             );
+            let ids: Vec<&str> = components(&body)
+                .into_iter()
+                .filter_map(|c| c["custom_id"].as_str())
+                .collect();
+            assert!(ids.contains(&WORKERS), "{ids:?}");
+            assert!(ids.iter().all(|id| id.len() <= 100), "{ids:?}");
+            let details = worker_details(&big.people.workers[0], lang);
+            assert!(total(&details["data"]) <= TEXT_TOTAL_MAX);
+            assert!(components(&details["data"]).len() <= 40);
+            let picker = worker_picker(&big.people.workers[WORKERS_SHOWN..], lang);
+            let select = &picker["data"]["components"][0]["components"][0];
+            assert!(select["options"].as_array().unwrap().len() <= PICKER_MAX);
             let table = usage_table(big.limits.as_deref(), Some(1), lang);
             assert!(total(&table["data"]) <= TEXT_TOTAL_MAX);
             assert_eq!(table["data"]["flags"], EPHEMERAL | COMPONENTS_V2);

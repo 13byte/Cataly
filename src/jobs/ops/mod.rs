@@ -927,9 +927,14 @@ fn worst_per_provider(limits: &[crate::omp::usage::Limit]) -> Vec<Limit> {
 }
 
 impl Jobs {
-    /// The owner pressed a panel button (the caller checked it is the owner's press); returns the
-    /// interaction answer.
-    pub(crate) async fn ops_press(&self, action: &str, channel: Snowflake) -> Value {
+    /// The owner pressed a panel button or chose from its worker select (the caller checked it is
+    /// the owner's press); returns the interaction answer. `values` are a select's choices.
+    pub(crate) async fn ops_press(
+        &self,
+        action: &str,
+        values: &[String],
+        channel: Snowflake,
+    ) -> Value {
         let ctx = &self.ctx;
         let config = ctx.config();
         let lang = config.hub.language;
@@ -938,6 +943,9 @@ impl Jobs {
             Language::Korean => ko.to_string(),
             Language::English => en.to_string(),
         };
+        if let Some(name) = action.strip_prefix(render::WORKER) {
+            return self.worker_details(name).await;
+        }
         match action {
             render::REFRESH => {
                 let key = panel_key(channel);
@@ -995,7 +1003,35 @@ impl Jobs {
                 })
             }
             render::WATCH => render::watch_picker(&config.discord.channels, lang),
+            render::WORKERS => {
+                let workers = self.workers().await;
+                render::worker_picker(workers.get(render::WORKERS_SHOWN..).unwrap_or(&[]), lang)
+            }
+            render::WORKER_PICK => match values.first() {
+                Some(name) => self.worker_details(name).await,
+                None => render::private(&t("고른 워커가 없어요.", "No worker was chosen.")),
+            },
             _ => render::private(&t("알 수 없는 버튼이에요.", "Unknown button.")),
+        }
+    }
+
+    /// Every worker as the panel shows it, from the hub's own state: nothing is asked of a worker.
+    async fn workers(&self) -> Vec<render::WorkerLine> {
+        match self.ctx.ops.people.get() {
+            Some(people) => people().await.workers,
+            None => Vec::new(),
+        }
+    }
+
+    /// One worker's details, by its name in the config.
+    async fn worker_details(&self, name: &str) -> Value {
+        let lang = self.ctx.config().hub.language;
+        match self.workers().await.iter().find(|w| w.view.name == name) {
+            Some(w) => render::worker_details(w, lang),
+            None => render::private(match lang {
+                Language::Korean => "그 워커는 이제 설정에 없어요.",
+                Language::English => "That worker is no longer configured.",
+            }),
         }
     }
 

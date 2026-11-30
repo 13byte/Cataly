@@ -68,10 +68,12 @@ pub(crate) mod method {
     /// The caller's authority as the hub assigned it (DESIGN 8): `owner`, `lead`, `lane` or
     /// `unplaced`. Commands that act locally with the owner's authority ask it first.
     pub(crate) const WHOAMI: &str = "whoami";
-    /// Workers (docs/design/workers.md 4.3): the list for anyone, doctor and remove for the owner.
+    /// Workers (docs/design/workers.md 4.3): the list for anyone; doctor, remove and update for
+    /// the owner.
     pub(crate) const WORKER_LIST: &str = "worker.list";
     pub(crate) const WORKER_DOCTOR: &str = "worker.doctor";
     pub(crate) const WORKER_REMOVE: &str = "worker.remove";
+    pub(crate) const WORKER_UPDATE: &str = "worker.update";
 }
 
 /// Error codes besides the decision classes.

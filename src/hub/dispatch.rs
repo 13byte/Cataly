@@ -57,7 +57,7 @@ struct Method {
     mutating: bool,
 }
 
-const METHODS: [Method; 45] = [
+const METHODS: [Method; 46] = [
     Method {
         name: method::STATUS,
         needs: Needs::Any,
@@ -286,6 +286,11 @@ const METHODS: [Method; 45] = [
     },
     Method {
         name: method::WORKER_REMOVE,
+        needs: Needs::Owner,
+        mutating: true,
+    },
+    Method {
+        name: method::WORKER_UPDATE,
         needs: Needs::Owner,
         mutating: true,
     },
@@ -560,7 +565,8 @@ async fn events_since(store: &crate::store::Store, p: EventsParams) -> Result<Va
     ok(&Events { events, more })
 }
 
-/// `worker.list`, `worker.doctor` (one worker, or all) and `worker.remove`.
+/// `worker.list`, `worker.doctor` (one worker, or all), `worker.remove` and `worker.update` (one
+/// worker, or all).
 async fn worker_method(hub: &Hub, name: &str, raw: Value) -> Result<Value, Failure> {
     let worker = raw.get("name").and_then(Value::as_str).map(str::to_string);
     match name {
@@ -586,6 +592,24 @@ async fn worker_method(hub: &Hub, name: &str, raw: Value) -> Result<Value, Failu
                 .map_err(refused)?;
             let jobs = hub.jobs.reload().await.map_err(refused)?;
             ok(&serde_json::json!({ "removed": n, "todo": todo, "jobs": jobs }))
+        }
+        method::WORKER_UPDATE => {
+            let tag = match crate::worker::link::hub_tag() {
+                Ok(tag) => tag,
+                Err(note) => return Ok(serde_json::json!({ "skipped": note })),
+            };
+            let names: Vec<String> = match worker {
+                Some(n) if hub.config().workers.contains_key(&n) => vec![n],
+                Some(n) => return Err(refused(format!("no worker named {n}"))),
+                None => hub.config().workers.keys().cloned().collect(),
+            };
+            // Each worker goes on in the background; the answer waits for them a bounded time.
+            let mut pass = hub.workers.update_each(names, tag);
+            let _ =
+                tokio::time::timeout(crate::worker::link::UPDATE_WAIT, pass.wait_for(|p| p.done))
+                    .await;
+            let pass = pass.borrow().clone();
+            ok(&pass)
         }
         _ => Err(Failure {
             code: code::UNKNOWN_METHOD,

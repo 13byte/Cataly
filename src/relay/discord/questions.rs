@@ -1111,8 +1111,9 @@ impl<T: Runtime> Intake<T> {
         .await;
     }
 
-    /// A press on the ops panel: the owner's is answered by the panel, anyone else's refused. The
-    /// watched-channel button and picker also refuse a press from outside `[discord] guild`.
+    /// A press on the ops panel, or a choice in one of its selects: the owner's is answered by the
+    /// panel, anyone else's refused. The watched-channel button and picker also refuse a press from
+    /// outside `[discord] guild`.
     async fn ops_press(&self, press: &Press) {
         let (lang, guild) = {
             let config = self.jobs.ctx().config.borrow();
@@ -1138,7 +1139,9 @@ impl<T: Runtime> Intake<T> {
         let body = if press.custom_id == crate::jobs::ops::render::WATCHED {
             self.jobs.watch_channels(&press.values).await
         } else {
-            self.jobs.ops_press(&press.custom_id, press.channel).await
+            self.jobs
+                .ops_press(&press.custom_id, &press.values, press.channel)
+                .await
         };
         if let Err(e) = self.rest.callback(&press.id, &press.token, body).await {
             log::info("ops panel press not answered", &[("error", &e)]);

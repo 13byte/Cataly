@@ -227,6 +227,30 @@ pub(crate) fn recorded(state: &Path, handle: &str) -> Result<bool, String> {
         .map_err(|e| e.to_string())
 }
 
+/// How many attempts on `worker` the hub still holds: journals with no proof of their end. Each is
+/// running or unknown until the worker answers for its token, so the worker is not idle.
+pub(crate) fn held_on(state: &Path, worker: &str) -> Result<usize, String> {
+    let entries = match std::fs::read_dir(state.join("startup")) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e.to_string()),
+    };
+    let mut held = 0;
+    for entry in entries {
+        let path = entry.map_err(|e| e.to_string())?.path();
+        if path.extension().is_none_or(|e| e != "json") {
+            continue;
+        }
+        let Some(bytes) = fs::read_private(&path, 4096).map_err(|e| e.to_string())? else {
+            continue;
+        };
+        let evidence: Evidence =
+            serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+        held += usize::from(!evidence.reaped && evidence.worker.as_deref() == Some(worker));
+    }
+    Ok(held)
+}
+
 /// Reconciles attempt `handle` from its journal here. A Tern block whose process identity was never
 /// recorded (the hub stopped before the bridge hello) has only a confirmed close of the recorded
 /// block, or Tern's answer that it has no such block, as evidence, as at a failed start; without it

@@ -251,12 +251,31 @@ there reads as missing, as `stat` does not tell the reason.
 - Incompatible: no new lane is placed, a lost lane is not resumed, the worker shows
   "incompatible: update cataly on linux-box" in the panel and `worker list`, and the lead is told once.
   Nothing runs half-compatible.
-- `cataly update` updates the hub only (decision 12). After the restart each worker's `hello` is checked
-  again, and incompatible ones are listed in the update's output. Each worker updates itself with its
-  own `cataly update`; its running `serve` keeps the old binary until the next connection, because the
-  forced command uses the `current` link. `cataly worker update <name>` (phase 4) runs that `cataly
-  update` over `exec`, only when the worker has no live lane. The worker's own trusted binary checks the
-  signature, as in 11.4.
+- `cataly update` updates the hub first. Once the new hub answered with its version, it updates every
+  configured worker to its own exact release (`v<hub version>`), one at a time in the background; the
+  update's output ends with each worker's result, or says they are still running when they take longer
+  than its bounded wait (3 minutes). `cataly worker update [NAME]` does the same for one worker or all.
+  Nothing installs by itself: the owner's `cataly update` (or the lead's `update.install` on his
+  message) starts it. Per worker:
+  - The hub connects. A worker that speaks another protocol cannot run anything for this hub: the owner
+    is told the exact command to run on it (`cataly update --tag v<hub version>`); nothing is tried.
+  - A worker as new as the hub, or newer, is left alone: a worker is never updated past the hub, whose
+    bridge protocol it must keep. A hub that is not a published release build updates no worker.
+  - The worker's own `cataly`, which `hello` names (`command`; an earlier worker names none, and its
+    standard `~/.local/bin/cataly` is used when a bounded shell there finds it), runs
+    `update --tag v<hub version> --no-restart` over `exec`, with worker mode's `HOME` and XDG folders
+    (`hello` `env`), bounded to 20 minutes. `--no-restart` never stops a hub the same OS user may run.
+    The worker downloads its own platform's release and checks its signature itself, as in 11.4. An
+    npm or Bun install is named for its package manager and not run.
+  - The new binary applies on the next `serve`. A worker with no live lane, no operation in flight, no
+    lost lane and no attempt whose end the hub has no proof of is reconnected at once, and its `hello`
+    must report the hub's version. A busy worker is never disconnected: it keeps running the old binary
+    and shows "installed X, applies when idle" until its last lane ends (then the hub reconnects) or its
+    connection closes (the next connection runs the new binary).
+  - The result is kept in the worker's record (additive, ignored by 0.2.9): updated X → Y, already
+    current, installed and applies when idle, offline, incompatible (manual), package install (manual),
+    manual (no command found), or failed with its reason. `worker list` and the panel's details show it.
+    A second request for a worker while its update runs gets that update's result.
 
 ### 2.9 Failure and security
 
@@ -370,7 +389,7 @@ there reads as missing, as `stat` does not tell the reason.
 | `cataly worker list [--json]` | Hub | Name, destination, state, version, compatibility, lanes in use/max, last seen |
 | `cataly worker doctor [NAME]` | Hub | Connect; check pin, marker, protocols, OMP probe, provider login, `git ls-remote` per repo, disk; `tailscale ip` when set |
 | `cataly worker remove NAME` | Hub | Refused while lanes live; `forget` on the worker if reachable, else print the line to delete; drop key and config, and the pin only if no other worker uses it |
-| `cataly worker update NAME` (phase 4) | Hub | The worker's own `cataly update`, idle workers only |
+| `cataly worker update [NAME]` | Hub | The worker's (or every worker's) own `cataly update --tag v<hub> --no-restart` over `exec`, applied by a reconnect once it is idle; incompatible and package installs are named for a manual update (2.8) |
 | `cataly worker serve --hub ID` | Worker, sshd only | Worker mode |
 
 ### 4.3 Config, files, store, protocols
@@ -431,10 +450,9 @@ Sizes are product Rust lines plus test lines **[est.]**.
    cases over `Place::Worker`.
 3. **Survive drops, ~400 + 400.** Automatic reattach through `recover_one`, `serve.lock` takeover,
    host-key and incompatibility states, events, Linux container job, benchmarks recorded in
-   `docs/measurements.md`.
 4. **Worker capacity and accounts, ~500 + 300.** Per-worker quota (`omp usage --json` over `exec`, the
-   gate held per worker), admission from worker memory and disk, `cataly slot` on workers, `cataly
-   worker update`.
+   gate held per worker), admission from worker memory and disk, `cataly slot` on workers. `cataly
+   worker update` is built (2.8).
 
 ## 7. Open questions for the owner
 
@@ -443,7 +461,8 @@ Sizes are product Rust lines plus test lines **[est.]**.
 2. A lane asked for on an offline worker: refuse and ask (proposed), or queue it until the worker connects?
 3. Reattach after a drop: always automatic like decision 9 (proposed), or only within a window (say 24 h)
    with the lead deciding after that?
-4. Should `cataly worker update` exist at all (phase 4), or does each worker stay updated by hand?
+4. ~~Should `cataly worker update` exist at all (phase 4)?~~ Decided: it exists, and the owner's
+   `cataly update` runs it for every worker after the hub (2.8).
 5. `-F none` rules out `ProxyJump` and bastions. Add a pinned `jump` key later, or keep workers
    reachable directly (LAN or tailnet) only?
 6. Dedicated OS user on a worker: recommend (proposed) or require for machines a person uses daily?

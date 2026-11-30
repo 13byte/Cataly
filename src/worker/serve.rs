@@ -553,7 +553,11 @@ async fn hello(worker: &Worker) -> Hello {
     let omp = version_of(worker.program(&["omp".into(), "--version".into()]), worker);
     let git = version_of(vec!["git".into(), "--version".into()], worker);
     let (omp, git) = tokio::join!(omp, git);
-    let (protocol, version) = reported();
+    // An older Cataly names neither its command nor its environment.
+    let (protocol, version, current) = match older() {
+        Some((protocol, version)) => (protocol, version, false),
+        None => (PROTOCOL, env!("CARGO_PKG_VERSION").to_string(), true),
+    };
     Hello {
         protocol,
         bridge: crate::hub::bridge::PROTOCOL,
@@ -565,26 +569,43 @@ async fn hello(worker: &Worker) -> Hello {
         git,
         bridge_link: crate::omp::extension::check().err(),
         socket: worker.socket.display().to_string(),
+        command: current
+            .then(crate::sys::install::command_path)
+            .and_then(Result::ok)
+            .map(|p| p.display().to_string()),
+        env: LAYOUT_ENV
+            .iter()
+            .filter(|_| current)
+            .filter_map(|k| std::env::var(k).ok().map(|v| ((*k).to_string(), v)))
+            .collect(),
     }
 }
 
-/// The worker protocol and version `hello` reports: this build's.
+/// What the worker's `cataly update` needs to find this user's program folder, files and OMP the
+/// way worker mode found them; commands otherwise get only [`command::PASS_ENV`].
+const LAYOUT_ENV: [&str; 7] = [
+    "HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_STATE_HOME",
+    "XDG_DATA_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_RUNTIME_DIR",
+    "PI_CODING_AGENT_DIR",
+];
+
+/// The older Cataly this worker reports to be: none, it reports this build.
 #[cfg(not(debug_assertions))]
-fn reported() -> (u32, String) {
-    (PROTOCOL, env!("CARGO_PKG_VERSION").to_string())
+fn older() -> Option<(u32, String)> {
+    None
 }
 
 /// Debug builds only: `CATALY_WORKER_AS="<protocol> <version>"` makes this worker report an older
 /// Cataly, for the hub's outdated-worker tests. Release builds hold neither the hook nor its name.
 #[cfg(debug_assertions)]
-fn reported() -> (u32, String) {
-    std::env::var("CATALY_WORKER_AS")
-        .ok()
-        .and_then(|v| {
-            let (protocol, version) = v.split_once(' ')?;
-            Some((protocol.parse().ok()?, version.to_string()))
-        })
-        .unwrap_or_else(|| (PROTOCOL, env!("CARGO_PKG_VERSION").to_string()))
+fn older() -> Option<(u32, String)> {
+    let hook = std::env::var("CATALY_WORKER_AS").ok()?;
+    let (protocol, version) = hook.split_once(' ')?;
+    Some((protocol.parse().ok()?, version.to_string()))
 }
 
 async fn status(worker: &Worker) -> Result<Value, String> {
