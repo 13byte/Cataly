@@ -24,7 +24,7 @@
 )]
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use cataly_voice::{
@@ -32,6 +32,8 @@ use cataly_voice::{
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+
+use super::realtime::lock;
 
 /// 20 ms of the recording: `loud` selects speech or room noise; `n` makes frames differ.
 pub fn frame(loud: bool, n: usize) -> Vec<i16> {
@@ -96,12 +98,6 @@ impl FakeHost {
             gateway: Mutex::default(),
         })
     }
-}
-
-/// Locks `m` also after a panic while it was held, so that a failed assertion holding it stays the
-/// one failure reported instead of a `PoisonError` in the call under test.
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl VoiceHost for FakeHost {

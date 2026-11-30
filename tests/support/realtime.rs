@@ -113,9 +113,10 @@ impl Log {
     }
 }
 
-/// Locks `m` also after a panic while it was held, so that a failed assertion holding the log
-/// stays the one failure reported instead of a `PoisonError` in the fake's tasks.
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+/// Locks `m` also after a panic while it was held, so that a failed assertion holding a lock stays
+/// the one failure reported instead of a `PoisonError` in the fake's tasks or in the call under
+/// test (`voice_host` locks through it too).
+pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
