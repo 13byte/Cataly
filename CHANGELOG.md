@@ -79,6 +79,10 @@
   of the stop finished first, leaving the post "may already be posted" (Telegram and Slack then
   gave up the rest of that answer). The stop now waits for that post and its record, at most as
   long as it waits for the lead to close (30 s). No new post starts meanwhile.
+- Over WebRTC, the audio that waits for a voice session to start (the speech that woke it, or the
+  last 3 s while the session starts) now starts going out with its first 20 ms. Before, nothing
+  went out until all of it was encoded, so on a busy PC the model heard it later and then got
+  more than 3 s at once.
 
 ### Removed
 
