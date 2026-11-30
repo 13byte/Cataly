@@ -53,6 +53,50 @@ fn panel(fake: &FakeDiscord) -> Seen {
     })
 }
 
+/// `n` workers in the hub's config, behind a fake `ssh` that reaches none of them.
+fn with_workers(hub: &mut TestHub, n: usize) {
+    hub.install_fake("ssh");
+    let path = std::env::join_paths(
+        std::iter::once(hub.root.join("bin"))
+            .chain(std::env::split_paths(&support::path_without_omp())),
+    )
+    .unwrap();
+    hub.env.push(("PATH".into(), path.into()));
+    let config = std::fs::read_to_string(hub.config_path()).unwrap();
+    let mut workers = String::new();
+    for i in 1..=n {
+        use std::fmt::Write as _;
+        let _ = write!(workers, "\n[workers.w{i}]\ndestination = \"dev@w{i}\"\n");
+    }
+    hub.write_config(&format!("{config}{workers}"));
+}
+
+/// The custom IDs of the panel's section buttons, top to bottom.
+fn accessories(created: &Seen) -> Vec<&str> {
+    created.body["components"][0]["components"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| p["type"] == 9)
+        .map(|p| p["accessory"]["custom_id"].as_str().unwrap())
+        .collect()
+}
+
+/// The panel's message once the hub has pinned it, which it does only after recording it.
+fn pinned(fake: &FakeDiscord) -> String {
+    let message = fake
+        .bot_messages(OPS)
+        .first()
+        .and_then(|m| m["id"].as_str().map(str::to_string))
+        .unwrap();
+    fake.wait(WAIT, |f| {
+        f.calls("PUT", &format!("/channels/{OPS}/messages/pins/{message}"))
+            .into_iter()
+            .next()
+    });
+    message
+}
+
 /// The interaction answers so far.
 fn answers(fake: &FakeDiscord) -> Vec<Value> {
     fake.calls("POST", "/callback")
@@ -94,16 +138,7 @@ fn the_panel_is_one_pinned_message_with_owner_only_buttons() {
         "panel-banner.jpg"
     );
     assert_eq!(created.body["enforce_nonce"], true);
-    let message = fake
-        .bot_messages(OPS)
-        .first()
-        .and_then(|m| m["id"].as_str().map(str::to_string))
-        .unwrap();
-    fake.wait(WAIT, |f| {
-        f.calls("PUT", &format!("/channels/{OPS}/messages/pins/{message}"))
-            .into_iter()
-            .next()
-    });
+    let message = pinned(&fake);
     fake.wait_connections(1, WAIT);
     hub.until(WAIT, || {
         (hub.json(&["discord", "status", "--json"])["healthy"] == true).then_some(())
@@ -235,6 +270,9 @@ fn the_embed_panel_of_an_older_hub_is_deleted() {
     let mut hub = hub(&fake, "ko");
     hub.start();
     panel(&fake);
+    // A hub stopped before it recorded the panel would leave the create uncertain, never posted
+    // again: the next hub then keeps no panel and so deletes no embed.
+    pinned(&fake);
     assert!(hub.stop().success());
     fake.put(FakeDiscord::message(OPS, 700_000_000_000_000_077, BOT, ""));
     let db = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
@@ -271,37 +309,46 @@ fn the_embed_panel_of_an_older_hub_is_deleted() {
     assert_eq!(panels, 1, "the V2 panel is kept, not posted again");
 }
 
+/// The first panel already shows the lead, the lanes and every worker when the hub wires them only
+/// once the panel task waits for them, as on a loaded host.
+#[test]
+fn the_first_panel_shows_the_people_the_hub_wires_late() {
+    let fake = FakeDiscord::start();
+    let mut hub = hub(&fake, "en");
+    with_workers(&mut hub, 2);
+    hub.env.push(("CATALY_FAULT".into(), "people_late".into()));
+    hub.start();
+    let created = panel(&fake);
+    assert_eq!(
+        accessories(&created),
+        ["ops:worker:w1", "ops:worker:w2", "ops:usage"]
+    );
+    let texts: Vec<&str> = created.body["components"][0]["components"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|p| p["content"].as_str())
+        .collect();
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.starts_with("### 👥 Lead and lanes\nLead: ")),
+        "{texts:?}"
+    );
+    assert!(hub.stop().success());
+}
+
 /// Each shown worker has its own details button, the rest one select. Only the owner's press or
 /// choice is answered, from what the hub already knows: no worker is contacted for it.
 #[test]
 fn worker_details_answer_the_owner_only() {
     let fake = FakeDiscord::start();
     let mut hub = hub(&fake, "ko");
-    hub.install_fake("ssh");
-    let path = std::env::join_paths(
-        std::iter::once(hub.root.join("bin"))
-            .chain(std::env::split_paths(&support::path_without_omp())),
-    )
-    .unwrap();
-    hub.env.push(("PATH".into(), path.into()));
-    let config = std::fs::read_to_string(hub.config_path()).unwrap();
-    let mut workers = String::new();
-    for i in 1..=6 {
-        use std::fmt::Write as _;
-        let _ = write!(workers, "\n[workers.w{i}]\ndestination = \"dev@w{i}\"\n");
-    }
-    hub.write_config(&format!("{config}{workers}"));
+    with_workers(&mut hub, 6);
     hub.start();
     let created = panel(&fake);
-    let ids: Vec<&str> = created.body["components"][0]["components"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|p| p["type"] == 9)
-        .map(|p| p["accessory"]["custom_id"].as_str().unwrap())
-        .collect();
     assert_eq!(
-        ids,
+        accessories(&created),
         [
             "ops:worker:w1",
             "ops:worker:w2",

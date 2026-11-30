@@ -499,6 +499,12 @@ async fn serve(paths: &Paths, config: Config, store: Store) -> u8 {
         shutdown_rx.clone(),
     );
     release_doubt_holds(&store).await;
+    // Debug builds only: the hub wires the panel's people once the panel waits for them, as a
+    // loaded host may.
+    #[cfg(debug_assertions)]
+    if crate::sys::fault::named("people_late") {
+        jobs.ctx().ops.asked().await;
+    }
     let (lead, lanes, agent_start, relays) = sessions(
         paths,
         &jobs,
@@ -644,7 +650,6 @@ fn sessions(
         let (lanes, stop) = (Arc::clone(&lanes), shutdown.clone());
         supervisor.spawn("lanes", move || Arc::clone(&lanes).run(stop.clone()));
     }
-    ops_people(jobs, &lead, &lanes, workers);
     {
         let (slots, stop) = (Arc::clone(&lanes.slots), shutdown.clone());
         supervisor.spawn("slots", move || Arc::clone(&slots).run(stop.clone()));
@@ -662,6 +667,8 @@ fn sessions(
     );
     #[cfg(not(feature = "voice"))]
     let tap = None;
+    // The panel's last fact: its first pass waits for these, after the voice's.
+    ops_people(jobs, &lead, &lanes, workers);
     let discord = discord(
         paths,
         jobs,

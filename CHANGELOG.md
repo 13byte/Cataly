@@ -66,6 +66,9 @@
   recorded and dropped over and over, which could add thousands of database rows a minute until
   the hold was lifted. Its messages now wait without any retry, and go as soon as it can take them
   again, for example after `cataly lead accept-model` (#409).
+- On a slow host, the ops panel's first post after a hub start could show no workers and the lead
+  as off, until its next update at least a minute later. The panel now waits until the hub knows
+  the lead, the lanes and the workers, so its first post shows them.
 
 ### Removed
 
