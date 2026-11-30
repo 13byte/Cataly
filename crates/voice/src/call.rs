@@ -113,7 +113,8 @@ struct Core<H: VoiceHost> {
     session: Option<Session<H>>,
     playback: Playback,
     lead_in: LeadIn,
-    loud_since: Option<Instant>,
+    /// The owner's current run above the wake level, as audio heard.
+    loud_heard: Duration,
     present: bool,
     held: Option<String>,
     today: Option<Day>,
@@ -155,7 +156,7 @@ pub async fn run_with_audio<H: VoiceHost>(
         session: None,
         playback: Playback::new(),
         lead_in: LeadIn::default(),
-        loud_since: None,
+        loud_heard: Duration::ZERO,
         present: false,
         held,
         today: None,
@@ -270,7 +271,7 @@ impl<H: VoiceHost> Core<H> {
             }
         } else {
             self.lead_in.clear();
-            self.loud_since = None;
+            self.loud_heard = Duration::ZERO;
             self.playback.clear();
             if let Some(s) = self.session.as_mut() {
                 s.close("owner left");
@@ -284,6 +285,9 @@ impl<H: VoiceHost> Core<H> {
             return;
         }
         let now = Instant::now();
+        // Speech is counted in audio heard, not in time passed: frames that queued behind a busy
+        // loop and are handled together still count for all they hold.
+        let heard = Duration::from_micros(frame.len() as u64 * 1_000_000 / 24_000);
         let level = dbfs(frame);
         let loud = level >= self.settings.wake_dbfs;
         let pcm = bytes(frame);
@@ -291,19 +295,19 @@ impl<H: VoiceHost> Core<H> {
             && !matches!(s.state(), State::Closing | State::Closed)
         {
             self.playback
-                .owner_level(level, self.settings.wake_dbfs, now);
+                .owner_level(level, self.settings.wake_dbfs, heard);
             s.input(&pcm, loud, now);
             self.effects().await;
             return;
         }
         self.lead_in.push(&pcm);
         if !loud {
-            self.loud_since = None;
+            self.loud_heard = Duration::ZERO;
             return;
         }
-        let since = *self.loud_since.get_or_insert(now);
-        if now.saturating_duration_since(since) + Duration::from_millis(20) >= WAKE {
-            self.loud_since = None;
+        self.loud_heard += heard;
+        if self.loud_heard >= WAKE {
+            self.loud_heard = Duration::ZERO;
             self.start(false).await;
         }
     }

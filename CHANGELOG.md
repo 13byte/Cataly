@@ -83,6 +83,10 @@
   last 3 s while the session starts) now starts going out with its first 20 ms. Before, nothing
   went out until all of it was encoded, so on a busy PC the model heard it later and then got
   more than 3 s at once.
+- In a voice call on a busy PC, talking over the reply for 0.4 s could leave it playing, and 0.2 s
+  of speech could fail to wake a session. Speech was timed by when its 20 ms frames were handled,
+  so frames that queued behind other work and were handled together counted for less than they
+  held. Speech is now counted by the audio heard.
 
 ### Removed
 
