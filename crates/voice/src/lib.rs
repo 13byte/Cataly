@@ -7,6 +7,8 @@
 //! compiled only in builds with the `voice` feature of `cataly`.
 
 mod audio;
+// The root crate's base64 file, compiled here too: one encoder and one strict decoder.
+#[path = "../../../src/sys/base64.rs"]
 mod b64;
 mod call;
 mod discord;
