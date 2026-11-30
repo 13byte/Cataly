@@ -11,7 +11,9 @@
   `cataly worker update` once.
 - A lead whose transcript already names a temporary directory such as `/tmp` needs one
   `cataly lead start --fresh` after updating (#422).
-- OMP 19.3.0 is now the newest tested release. 19.1.1 is still the minimum.
+- OMP 19.4.0, the latest release, is now the newest tested release. 19.1.1 is still the minimum.
+  OMP 19.4 tells the lead about MCP tools that connect mid-conversation through a notice instead
+  of a new system prompt; Cataly's tool report already matched it.
 
 ### CI
 
