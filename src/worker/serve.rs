@@ -565,8 +565,27 @@ async fn hello(worker: &Worker) -> Hello {
         git,
         bridge_link: crate::omp::extension::check().err(),
         socket: worker.socket.display().to_string(),
+        command: crate::sys::install::command_path()
+            .ok()
+            .map(|p| p.display().to_string()),
+        env: LAYOUT_ENV
+            .iter()
+            .filter_map(|k| std::env::var(k).ok().map(|v| ((*k).to_string(), v)))
+            .collect(),
     }
 }
+
+/// What the worker's `cataly update` needs to find this user's program folder, files and OMP the
+/// way worker mode found them; commands otherwise get only [`command::PASS_ENV`].
+const LAYOUT_ENV: [&str; 7] = [
+    "HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_STATE_HOME",
+    "XDG_DATA_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_RUNTIME_DIR",
+    "PI_CODING_AGENT_DIR",
+];
 
 /// The worker protocol and version `hello` reports: this build's.
 #[cfg(not(debug_assertions))]

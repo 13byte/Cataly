@@ -385,18 +385,6 @@ fn write_section(e: &Enrolment, config_file: &Path) -> Result<(), Failure> {
     .map_err(Failure::Refused)
 }
 
-/// The program the forced command runs: the installed command link (or the package's binary),
-/// which an update keeps; else this binary.
-fn command_path() -> Result<PathBuf, Failure> {
-    if let Ok(layout) = crate::sys::install::Layout::of_running() {
-        let command = layout.service_command();
-        if command.exists() {
-            return Ok(command);
-        }
-    }
-    std::env::current_exe().map_err(|e| Failure::Refused(format!("this binary's path: {e}")))
-}
-
 /// Links the bridge for a package install, writes `worker.toml` (OMP's path and this `PATH`, which
 /// sshd does not give the forced command), and lists what a lane would miss here.
 fn prepare_worker(paths: &Paths) -> Result<Vec<String>, Failure> {
@@ -463,7 +451,7 @@ async fn init(p: &Parsed, paths: &Paths) -> Result<(), Failure> {
     let from: Vec<String> = p
         .value("--from")
         .map_or_default(|f| f.split(',').map(|s| s.trim().to_string()).collect());
-    let program = command_path()?;
+    let program = crate::sys::install::command_path().map_err(Failure::Refused)?;
     let line = enrol::authorized_line(&program, &key, &from).map_err(Failure::Usage)?;
     // `~/.ssh` is the user's: made owner-only when missing, left as it is otherwise (sshd checks it).
     if let Some(dir) = file.parent()

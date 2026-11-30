@@ -43,6 +43,19 @@ pub(crate) struct Layout {
     pub(crate) package: Option<Package>,
 }
 
+/// The `cataly` another program runs for this user: the installed command link (or the package's
+/// binary), which an update keeps; else this binary. A worker's forced command runs it, and
+/// `cataly worker update` runs its `update`.
+pub(crate) fn command_path() -> Result<PathBuf, String> {
+    if let Ok(layout) = Layout::of_running() {
+        let command = layout.service_command();
+        if command.exists() {
+            return Ok(command);
+        }
+    }
+    std::env::current_exe().map_err(|e| format!("this binary's path: {e}"))
+}
+
 impl Layout {
     /// The layout for this user; an absolute `prefix` replaces the program folder (IR req. 13).
     pub(crate) fn from_env(prefix: Option<&Path>) -> Result<Self, String> {
