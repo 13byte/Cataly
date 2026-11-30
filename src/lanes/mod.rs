@@ -1674,7 +1674,14 @@ impl<R: Runtime> Lanes<R> {
             .unwrap_or(READ_DEFAULT)
             .min(READ_MAX);
         let snap = session.snapshot();
-        let recent: Vec<_> = snap.recent.iter().rev().take(n).rev().cloned().collect();
+        let recent: Vec<_> = snap
+            .recent
+            .iter()
+            .rev()
+            .take(n)
+            .rev()
+            .map(|e| &**e)
+            .collect();
         Ok(
             json!({ "status": snap.status, "goal": snap.goal, "dialogs": snap.dialogs, "entries": recent }),
         )

@@ -28,7 +28,7 @@ use serde::Serialize;
 use serde_json::Value;
 use tokio::sync::broadcast;
 
-pub(crate) use dialogs::{Dialog, Entry, Goal, Status};
+pub(crate) use dialogs::{Dialog, Goal, RecentOutput, Status};
 
 use crate::omp::launch::Target;
 
@@ -288,7 +288,7 @@ pub(crate) struct Snapshot {
     pub(crate) reason: Option<String>,
     pub(crate) quota_blocked: Option<String>,
     pub(crate) dialogs: Vec<Dialog>,
-    pub(crate) recent: Vec<Entry>,
+    pub(crate) recent: RecentOutput,
     /// Changes with every child start (HOST req. 78).
     pub(crate) view: u64,
     pub(crate) stop: Option<StopRecord>,

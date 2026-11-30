@@ -52,6 +52,10 @@
   backlog stays on disk and the round holds one message at a time. Checking whether anything is
   queued no longer reads the messages either. A message that left the queue while the round ran
   is no longer handed off (#306).
+- A session's status no longer copies the text of its last 40 output entries each time it
+  changes: status updates share one list of them until new output arrives, and even then the
+  entries' text is shared, not copied. With 40 full entries, 22.9 µs → 43 ns a status update
+  (debug build). `status` and the lane read show the same entries (#306).
 
 ## 0.2.9 (2026-11-29)
 
