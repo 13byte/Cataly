@@ -317,6 +317,19 @@ impl Snapshot {
             && (self.busy().is_some()
                 || (self.turn_started_ms.is_some() && self.status != Status::Idle))
     }
+
+    /// Whether the session takes input now, as this snapshot shows it: its input is not blocked (no
+    /// hold, fault, dialog, stop, or missing binding or readback) and no goal is paused or blocked
+    /// by its budget (HOST req. 38, 50). A delivery to a session that takes none is refused.
+    pub(crate) fn takes_input(&self) -> bool {
+        !self.input_blocked
+            && !self.goal.as_ref().is_some_and(|g| {
+                matches!(
+                    g.status,
+                    dialogs::GoalStatus::Paused | dialogs::GoalStatus::Blocked
+                )
+            })
+    }
 }
 
 /// Why a session refuses the hub's orderly stop (IR req. 33).

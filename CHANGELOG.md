@@ -28,6 +28,10 @@
   behind. It now keeps the channels the config names by their IDs, whatever their names. It makes
   one again only when Discord says it was deleted, and says so; when Discord cannot be read, setup
   stops and changes nothing (#418).
+- A lead held for its model (or a session with its goal paused) no longer gets a new wake
+  recorded and dropped over and over, which could add thousands of database rows a minute until
+  the hold was lifted. Its messages now wait without any retry, and go as soon as it can take them
+  again, for example after `cataly lead accept-model` (#409).
 
 ### Removed
 

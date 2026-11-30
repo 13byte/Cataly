@@ -633,6 +633,9 @@ path, including remote workers and shared MCP/LSP brokers. This credential isola
   entry, so both also check again 100, 300 and 700 ms after that event. Each inbox takes one flush or
   delivery at a time, so two never write the same rows; a lane's inbox lock is taken after its turn lock,
   never before.
+- A session that takes no input (held for its model, a dialog open, its goal paused or blocked) gets no batch:
+  nothing is recorded or written for it, and its waiting messages are not polled. The lead's inbox is flushed
+  again when the session takes input again (an accepted model, a resumed goal, an answered dialog).
 - An owner message a relay handed to the lead or a lane never holds its room while its delivery is
   uncertain (the owner's decision: an occasional duplicate is allowed, a loss is not). Its batch in doubt is
   written once more, whole, with the same delivery ID into the same session, and its 30 s run again from that

@@ -76,9 +76,24 @@ fn bridge_block(hub: &TestHub, file: &Path, number: usize) -> std::thread::JoinH
                     "provider":"fake","id":"primary","thinking":{"requested":null,"observed":"high"}});
             }
             writeln!(wire, "{reply}").unwrap();
-            if op == "deliver" && status == "paused" {
-                sequence += 1;
-                writeln!(wire, "{}", json!({"v":1,"id":sequence,"method":"bridge.event","params":{"session":SESSION,"kind":"goal_updated","status":"paused","objective":"Work."}})).unwrap();
+            // A delivered wake starts a turn; the owner's pause in the terminal lands in it, and
+            // the turn ends.
+            if op == "deliver" {
+                let mut event = |mut params: Value| {
+                    sequence += 1;
+                    params["session"] = json!(SESSION);
+                    writeln!(
+                        wire,
+                        "{}",
+                        json!({"v":1,"id":sequence,"method":"bridge.event","params":params})
+                    )
+                    .unwrap();
+                };
+                event(json!({"kind":"agent_start"}));
+                if status == "paused" {
+                    event(json!({"kind":"goal_updated","status":"paused","objective":"Work."}));
+                }
+                event(json!({"kind":"agent_end","will_continue":false}));
             }
             if op == "shutdown" {
                 sequence += 1;
