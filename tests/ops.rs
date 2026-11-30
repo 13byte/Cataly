@@ -285,9 +285,11 @@ fn worker_details_answer_the_owner_only() {
     .unwrap();
     hub.env.push(("PATH".into(), path.into()));
     let config = std::fs::read_to_string(hub.config_path()).unwrap();
-    let workers: String = (1..=6)
-        .map(|i| format!("\n[workers.w{i}]\ndestination = \"dev@w{i}\"\n"))
-        .collect();
+    let mut workers = String::new();
+    for i in 1..=6 {
+        use std::fmt::Write as _;
+        let _ = write!(workers, "\n[workers.w{i}]\ndestination = \"dev@w{i}\"\n");
+    }
     hub.write_config(&format!("{config}{workers}"));
     hub.start();
     let created = panel(&fake);

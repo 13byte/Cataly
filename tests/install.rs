@@ -408,7 +408,18 @@ fn status_repairs_an_interrupted_switch(hub: &TestHub, v2: &str) {
 #[test]
 fn restart_switches_back_and_holds_while_busy() {
     let (v2, v3) = (bump(V1, 1), bump(V1, 2));
-    let hub = sandbox("");
+    // An enrolled worker that cannot be reached: the new hub's worker pass names it.
+    let mut hub = sandbox("[workers.gone]\ndestination = \"dev@gone\"\n");
+    hub.install_fake("ssh");
+    hub.fixture("ssh", "down", Some(""));
+    let path = std::env::join_paths(
+        std::iter::once(hub.root.join("bin"))
+            .chain(std::env::split_paths(&support::path_without_omp())),
+    )
+    .unwrap();
+    hub.env.push(("PATH".into(), path.into()));
+    hub.env
+        .push(("CATALY_PUBLISHED".into(), std::path::PathBuf::from("1")));
     let r1 = release(&hub.root.join("r1"), &variant(V1, false), V1);
     let r2 = release(&hub.root.join("r2"), &variant(&v2, false), &v2);
     let r3 = release(&hub.root.join("r3"), &variant(&v3, true), &v3);
@@ -436,6 +447,10 @@ fn restart_switches_back_and_holds_while_busy() {
             "cataly {V1} -> {v2} 전환을 마쳤습니다. 새 허브가 이전 허브가 닫힌 뒤 "
         )) && said.contains("ms 만에 응답했습니다."),
         "{said}"
+    );
+    assert!(
+        said.contains("\ngone: 연결 안 됨: gone: unreachable: ssh: connect to host gone"),
+        "the new hub updated its workers: {said}"
     );
     assert_eq!(hub_version(&hub).as_deref(), Some(v2.as_str()));
     let _ = old.wait();
