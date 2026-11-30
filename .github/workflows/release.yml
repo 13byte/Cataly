@@ -1,14 +1,18 @@
 name: release
 
 # Releases come only from here (DESIGN 11.4; IR req. 41-48): a pushed tag v<version> whose commit is
-# on main. The full CI runs on the tagged commit; each target builds twice on its native runner and
-# the two binaries must be identical; the publish job writes SHA256SUMS, signs it with the release
-# key, creates or continues a draft, uploads missing assets, reads every asset back, then publishes.
+# on main. The full CI must be green on the tagged commit: a successful ci run on that commit that ran
+# every job on all four targets (a push to main, or a dispatch with os = all) is reused and linked,
+# otherwise the full CI runs here. Then each target builds twice on its native runner, the two
+# binaries must be identical, and the job uploads the binary and its notices as the artifact
+# binary-<target> and reports its SHA-256 as the annotation "sha256 cataly-<version>-<target>".
+# Nothing is signed or published here: the owner keeps the signing key on his machine and runs
+# `sh scripts/publish.sh <version>`, which checks this run and those digests, signs with
+# scripts/release.sh, and publishes the GitHub release and the npm packages.
 #
 # The owner provides, once:
-#   secret   CATALY_SIGNING_KEY  the ed25519 private key, PEM (openssl genpkey -algorithm ed25519)
-#   variable CATALY_RELEASE_KEY  its public key, 64 hex digits; compiled into the binary and printed
-#                                in install.sh
+#   variable CATALY_RELEASE_KEY  the release public key, 64 hex digits; compiled into the binary and
+#                                printed in install.sh
 
 on:
   push:
@@ -46,13 +50,61 @@ jobs:
           echo "$RELEASE_KEY" | grep -Eq '^[0-9a-f]{64}$' || { echo "repository variable CATALY_RELEASE_KEY is not 64 hex digits"; exit 1; }
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
-  ci:
+  # A successful ci run on the tagged commit from a push to main, the nightly or a dispatch is
+  # reused when it ran every job this workflow's own ci call runs, on all four targets: targets,
+  # cargo deny, build and both contract jobs. A nightly skips build and cargo deny, and a dispatch
+  # for linux or macos alone lacks two targets, so neither counts. Without such a run the full CI
+  # runs here.
+  reuse:
+    name: green ci on the tagged commit
     needs: gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    outputs:
+      run: ${{ steps.find.outputs.run }}
+    steps:
+      - id: find
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          api="repos/$GITHUB_REPOSITORY/actions"
+          required=$(jq -nc '["targets", "cargo deny"] + (["linux-x64", "linux-arm64", "darwin-arm64", "darwin-x64"]
+            | map("build (\(.))", "contract against OMP (\(.))", "contract against latest OMP (\(.))"))')
+          gh api "$api/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&status=success&per_page=100" --jq '.workflow_runs[]
+            | select(.conclusion == "success" and .head_sha == "'"$GITHUB_SHA"'"
+              and ((.event == "push" and .head_branch == "main") or .event == "schedule" or .event == "workflow_dispatch"))
+            | "\(.id) \(.html_url)"' > "$RUNNER_TEMP/runs.txt"
+          while read -r id url; do
+            missing=$(gh api "$api/runs/$id/jobs?per_page=100" | jq -r --argjson required "$required" \
+              '$required - [.jobs[] | select(.conclusion == "success") | .name] | join(", ")')
+            if [ -z "$missing" ]; then
+              echo "reusing the green ci run $url on $GITHUB_SHA"
+              echo "::notice title=ci reused::$url"
+              echo "CI: reused the green run $url on \`$GITHUB_SHA\`." >> "$GITHUB_STEP_SUMMARY"
+              echo "run=$url" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "ci run $url does not count; it lacks a successful $missing"
+          done < "$RUNNER_TEMP/runs.txt"
+          echo "no green full ci run on $GITHUB_SHA: the full CI runs now"
+
+  ci:
+    needs: reuse
+    if: needs.reuse.outputs.run == ''
     uses: ./.github/workflows/ci.yml
 
+  # A job whose needs include a skipped job is skipped unless its condition says otherwise, so this
+  # one states it in full: the gate passed, and ci passed here or was skipped for a reused green run.
   build:
     name: build twice (${{ matrix.target }})
-    needs: [gate, ci]
+    needs: [gate, reuse, ci]
+    if: >-
+      !cancelled() && needs.gate.result == 'success' && needs.reuse.result == 'success' &&
+      (needs.ci.result == 'success' || (needs.ci.result == 'skipped' && needs.reuse.outputs.run != ''))
     strategy:
       fail-fast: true
       matrix:
@@ -95,8 +147,9 @@ jobs:
         run: |
           set -euo pipefail
           export CATALY_COMMIT="$GITHUB_SHA"
-          export SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
-          export CARGO_HOME_REMAP="$(cd ~ && pwd)/.cargo"
+          SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+          CARGO_HOME_REMAP="$(cd ~ && pwd)/.cargo"
+          export SOURCE_DATE_EPOCH CARGO_HOME_REMAP
           rustc_sysroot=$(rustc --print sysroot)
           for n in 1 2; do
             dir="$RUNNER_TEMP/build-$n"
@@ -128,11 +181,16 @@ jobs:
       - name: Third-party notices
         shell: bash
         run: sh scripts/third-party-notices.sh ${{ matrix.triple }} "out/THIRD-PARTY-NOTICES-${{ matrix.target }}.txt"
+      # The digest scripts/publish.sh checks the downloaded artifact against: a check-run annotation of
+      # this job, which the GitHub API serves (GET /repos/{owner}/{repo}/check-runs/{job id}/annotations).
       - id: hash
+        name: SHA-256 of the binary
         shell: bash
         run: |
-          f="out/cataly-${{ needs.gate.outputs.version }}-${{ matrix.target }}"
-          if command -v sha256sum > /dev/null; then h=$(sha256sum "$f" | cut -d' ' -f1); else h=$(shasum -a 256 "$f" | cut -d' ' -f1); fi
+          set -euo pipefail
+          name="cataly-${{ needs.gate.outputs.version }}-${{ matrix.target }}"
+          if command -v sha256sum > /dev/null; then h=$(sha256sum "out/$name" | cut -d' ' -f1); else h=$(shasum -a 256 "out/$name" | cut -d' ' -f1); fi
+          echo "::notice title=sha256 $name::$h"
           echo "${{ matrix.target }}=$h" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -140,119 +198,37 @@ jobs:
           path: out/
           if-no-files-found: error
 
-  publish:
-    name: publish
+  # The implicit success() also looks at ci, skipped when a green run was reused; the build result
+  # alone decides.
+  summary:
+    name: summary
     needs: [gate, build]
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-    permissions:
-      contents: write
+    timeout-minutes: 5
+    permissions: {}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          pattern: binary-*
-          path: assets
-          merge-multiple: true
-      - name: Re-check the handed-over digests (IR req. 45), write the extension, install.sh, LICENSE, SHA256SUMS and its signature
-        shell: bash
+      - shell: bash
         env:
           V: ${{ needs.gate.outputs.version }}
           LINUX_X64: ${{ needs.build.outputs.linux-x64 }}
           LINUX_ARM64: ${{ needs.build.outputs.linux-arm64 }}
           DARWIN_ARM64: ${{ needs.build.outputs.darwin-arm64 }}
           DARWIN_X64: ${{ needs.build.outputs.darwin-x64 }}
-          RELEASE_KEY: ${{ vars.CATALY_RELEASE_KEY }}
-          SIGNING_KEY: ${{ secrets.CATALY_SIGNING_KEY }}
         run: |
           set -euo pipefail
-          cd assets
-          test "$(sha256sum "cataly-$V-linux-x64" | cut -d' ' -f1)" = "$LINUX_X64"
-          test "$(sha256sum "cataly-$V-linux-arm64" | cut -d' ' -f1)" = "$LINUX_ARM64"
-          test "$(sha256sum "cataly-$V-darwin-arm64" | cut -d' ' -f1)" = "$DARWIN_ARM64"
-          test "$(sha256sum "cataly-$V-darwin-x64" | cut -d' ' -f1)" = "$DARWIN_X64"
-          chmod 755 "cataly-$V-linux-x64"
-          "./cataly-$V-linux-x64" extension > "cataly-$V.ts"
-          sed "s/@RELEASE_KEY@/$RELEASE_KEY/" ../install.sh > install.sh
-          cp ../LICENSE LICENSE
-          for f in $(ls | grep -Ev '^SHA256SUMS(\.sig)?$' | LC_ALL=C sort); do printf '%s  %s\n' "$(sha256sum "$f" | cut -d' ' -f1)" "$f"; done > SHA256SUMS
-          umask 077
-          printf '%s\n' "$SIGNING_KEY" > "$RUNNER_TEMP/key.pem"
-          derived=$(openssl pkey -in "$RUNNER_TEMP/key.pem" -pubout -outform DER | tail -c 32 | od -An -tx1 -v | tr -d ' \n')
-          test "$derived" = "$RELEASE_KEY" || { echo "CATALY_SIGNING_KEY does not match CATALY_RELEASE_KEY"; exit 1; }
-          openssl pkeyutl -sign -rawin -inkey "$RUNNER_TEMP/key.pem" -in SHA256SUMS -out "$RUNNER_TEMP/sig.bin"
-          rm -f "$RUNNER_TEMP/key.pem"
-          od -An -tx1 -v "$RUNNER_TEMP/sig.bin" | tr -d ' \n' > SHA256SUMS.sig
-          cat SHA256SUMS
-      - name: Install check with the signed assets
-        shell: bash
-        env:
-          V: ${{ needs.gate.outputs.version }}
-        run: |
-          set -euo pipefail
-          R=$(mktemp -d /tmp/cy.XXXXXX)
-          mkdir -p "$R/home"
-          HOME="$R/home" sh assets/install.sh "$PWD/assets"
-          HOME="$R/home" "$R/home/.local/bin/cataly" status --install
-      - name: Upgrade from the previous published release reads its config and state (IR req. 55)
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          V: ${{ needs.gate.outputs.version }}
-        run: |
-          set -euo pipefail
-          previous=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases \
-            --json tagName --jq '.[].tagName' | grep -vx "v$V" | head -n 1 || true)
-          if [ -z "$previous" ]; then
-            echo "no earlier published release yet: this check starts with the second release"
-            exit 0
-          fi
-          R=$(mktemp -d /tmp/cy.XXXXXX)
-          export HOME="$R/home" XDG_CONFIG_HOME="$R/config" XDG_STATE_HOME="$R/state" XDG_RUNTIME_DIR="$R/run"
-          mkdir -p "$HOME" "$XDG_CONFIG_HOME/cataly" "$XDG_STATE_HOME" "$XDG_RUNTIME_DIR" "$R/prev"
-          gh release download "$previous" --repo "$GITHUB_REPOSITORY" --dir "$R/prev"
-          sh "$R/prev/install.sh" "$R/prev"
-          cataly="$HOME/.local/bin/cataly"
-          printf '[hub]\nlog_level = "info"\n[update]\ncheck = false\n' > "$XDG_CONFIG_HOME/cataly/config.toml"
-          chmod 600 "$XDG_CONFIG_HOME/cataly/config.toml"
-          "$cataly" hub 2> "$R/old.err" & hub=$!
-          for _ in $(seq 500); do "$cataly" status > /dev/null 2>&1 && break; sleep 0.02; done
-          "$cataly" status --json > "$R/old.json"
-          kill -TERM "$hub"; wait "$hub" || true
-          "$cataly" update --from "$PWD/assets"
-          "$cataly" hub 2> "$R/new.err" & hub=$!
-          for _ in $(seq 500); do "$cataly" status > /dev/null 2>&1 && break; sleep 0.02; done
-          "$cataly" status --json | tee "$R/new.json"
-          kill -TERM "$hub"; wait "$hub" || true
-          grep -q "\"version\":\"$V\"" "$R/new.json"
-          grep -q '"config_error":null' "$R/new.json" || ! grep -q '"config_error"' "$R/new.json"
-          test -n "$(ls "$XDG_STATE_HOME/cataly/backup" 2>/dev/null)" || echo "no store migration between these releases"
-      - name: Draft, upload missing assets, read every asset back, publish (IR req. 46-47)
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          cd assets
-          state=$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null || echo none)
-          if [ "$state" = none ]; then
-            pre=""; case "$TAG" in *-*) pre="--prerelease" ;; esac
-            gh release create "$TAG" --draft --verify-tag --title "$TAG" --notes "Cataly ${TAG#v}. Install: curl -fsSL https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/install.sh | sh -s $TAG" $pre
-            state=true
-          fi
-          present=$(gh release view "$TAG" --json assets --jq '.assets[].name')
-          for f in *; do
-            if printf '%s\n' "$present" | grep -qx "$f"; then
-              continue
-            fi
-            test "$state" = true || { echo "published release $TAG lacks $f; nothing is replaced"; exit 1; }
-            gh release upload "$TAG" "$f"
-          done
-          back=$(mktemp -d)
-          gh release download "$TAG" --dir "$back"
-          for f in *; do
-            test "$(sha256sum "$f" | cut -d' ' -f1)" = "$(sha256sum "$back/$f" | cut -d' ' -f1)" || { echo "$f on the release differs; it is never replaced"; exit 1; }
-          done
-          test "$(ls "$back" | wc -l)" = "$(ls | wc -l)" || { echo "the release carries other assets"; exit 1; }
-          if [ "$state" = true ]; then gh release edit "$TAG" --draft=false; fi
+          next="sh scripts/publish.sh $V"
+          case "$V" in *-*) next="$next --prerelease" ;; esac
+          {
+            echo "### Cataly $V: four verified binaries"
+            echo
+            echo "| target | SHA-256 of cataly-$V-<target> |"
+            echo "| --- | --- |"
+            echo "| linux-x64 | \`$LINUX_X64\` |"
+            echo "| linux-arm64 | \`$LINUX_ARM64\` |"
+            echo "| darwin-arm64 | \`$DARWIN_ARM64\` |"
+            echo "| darwin-x64 | \`$DARWIN_X64\` |"
+            echo
+            echo "Next, on the owner's machine in a clean checkout of v$V: \`$next\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
