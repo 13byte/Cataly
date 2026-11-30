@@ -1,19 +1,19 @@
 #!/bin/sh
-# Builds and signs the release assets of one Cataly version on this Linux x64 host, with the
-# binaries of other targets built by CI:
+# Signs the release assets of one Cataly version on this Linux x64 host. The four binaries are the
+# release workflow's verified builds (artifacts binary-<target>; scripts/publish.sh downloads them
+# and runs this):
 #
-#   sh scripts/release.sh <version> [--add <target>=<binary>]...
+#   sh scripts/release.sh <version> --add linux-x64=<binary> --add linux-arm64=<binary> \
+#     --add darwin-arm64=<binary> --add darwin-x64=<binary>
 #
-# It refuses a working tree with uncommitted changes and a <version> other than Cargo.toml's.
-# The build is `cargo build --locked --release --features voice` into target/local-release, with the
-# release public key, the commit and the commit time handed to cargo through `env` (never exported
-# into this shell). Each --add names a binary of another target (linux-arm64, darwin-arm64,
-# darwin-x64), as a ci dispatch with `binaries` uploads it (artifact cataly-<version>-<target>). It cannot
-# run here, so it is checked without running it: `file` reports that target's executable format,
+# It refuses a working tree with uncommitted changes and a <version> other than Cargo.toml's, and
+# needs all four targets. Each binary is checked: `file` reports its target's executable format,
 # and its bytes hold the build stamp `cataly-build:<version>:<commit>:<key>` with this release's
-# version, this commit and the key in install.sh, so it was built from this commit with this key.
-# Into release-local/v<version>,
-# next to the repository, it writes:
+# version, this commit (HEAD) and the key in install.sh, so it was built from this commit with this
+# key. The linux-x64 binary also runs here: its version report must name this version, commit and
+# target, and it writes the extension. Beside each binary lies THIRD-PARTY-NOTICES-<target>.txt,
+# written by the same build job for that target's Rust triple. Into release-local/v<version>, next
+# to the repository, it writes:
 #
 #   cataly-<version>-<target>                 the binary of every target
 #   cataly-<version>.ts                       the OMP extension (`cataly extension`), one for all
@@ -27,7 +27,7 @@
 # published, pushed or uploaded. The key pair lives in ~/.config/cataly-release: release.pub (64
 # hex digits) and release.pem (the private key, used only by openssl).
 #
-# Needs cargo, file, git, grep, jq, npm, openssl, sha256sum and od.
+# Needs file, git, grep, jq, npm, openssl, sha256sum and od.
 set -eu
 
 fail() {
@@ -35,7 +35,8 @@ fail() {
 	exit 1
 }
 
-usage="usage: sh scripts/release.sh <version> [--add <target>=<binary>]..."
+targets="linux-x64 linux-arm64 darwin-arm64 darwin-x64"
+usage="usage: sh scripts/release.sh <version> --add <target>=<binary> (once for each of $targets)"
 [ $# -ge 1 ] || fail "$usage"
 version=$1
 shift
@@ -43,17 +44,20 @@ repo=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo"
 keys="$HOME/.config/cataly-release"
 
-# The extra binaries as space-separated "<target>=<absolute path>" words.
+# The binaries as space-separated "<target>=<absolute path>" words.
 added=""
 while [ $# -gt 0 ]; do
-	[ "$1" = --add ] && [ $# -ge 2 ] || fail "$usage"
+	if [ "$1" != --add ] || [ $# -lt 2 ]; then
+		fail "$usage"
+	fi
 	target=${2%%=*}
 	path=${2#*=}
-	[ "$target" != "$2" ] && [ -n "$path" ] || fail "--add takes <target>=<binary>, not '$2'"
-	case "$target" in
-	linux-arm64 | darwin-arm64 | darwin-x64) ;;
-	linux-x64) fail "linux-x64 is built here; --add takes linux-arm64, darwin-arm64 or darwin-x64" ;;
-	*) fail "'$target' is not a release target (linux-arm64, darwin-arm64, darwin-x64)" ;;
+	if [ "$target" = "$2" ] || [ -z "$path" ]; then
+		fail "--add takes <target>=<binary>, not '$2'"
+	fi
+	case " $targets " in
+	*" $target "*) ;;
+	*) fail "'$target' is not a release target ($targets)" ;;
 	esac
 	case " $added" in
 	*" $target="*) fail "$target is added twice" ;;
@@ -66,11 +70,17 @@ while [ $# -gt 0 ]; do
 	added="$added $target=$path"
 	shift 2
 done
+for target in $targets; do
+	case " $added" in
+	*" $target="*) ;;
+	*) fail "no binary for $target; $usage" ;;
+	esac
+done
 
-for tool in cargo file git grep jq npm openssl sha256sum od; do
+for tool in file git grep jq npm openssl sha256sum od; do
 	command -v "$tool" >/dev/null 2>&1 || fail "$tool is not installed"
 done
-[ "$(uname -s) $(uname -m)" = "Linux x86_64" ] || fail "release builds run on Linux x86_64"
+[ "$(uname -s) $(uname -m)" = "Linux x86_64" ] || fail "release.sh runs on Linux x86_64: it runs the linux-x64 binary"
 [ -z "$(git status --porcelain)" ] || fail "the working tree has uncommitted changes; commit or remove them first"
 manifest=$(sed -n '/^\[package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' Cargo.toml)
 [ "$manifest" = "$version" ] || fail "Cargo.toml's version is $manifest, not $version"
@@ -86,64 +96,57 @@ pem_key=$(openssl pkey -in "$keys/release.pem" -pubout -outform DER | tail -c 32
 # install.sh is read straight from the repository's main branch, so it must hold this key already.
 grep -q "^RELEASE_KEY=\"$key\"\$" install.sh || fail "install.sh does not hold the key in $keys/release.pub"
 commit=$(git rev-parse HEAD)
-install_key=$(sed -n 's/^RELEASE_KEY="\([0-9a-f]\{64\}\)"$/\1/p' install.sh)
 
-# check_added <target> <binary>: the format of <target>, and the build stamp of this version, commit
-# and install.sh's key inside (src/sys/release.rs, BUILD_STAMP).
-check_added() {
+# check <target> <binary>: the format of <target>, the build stamp of this version, commit and key
+# inside (src/sys/release.rs, BUILD_STAMP), and the notices the build job wrote beside it for the
+# Rust triple it built.
+check() {
 	case "$1" in
-	linux-arm64) format="ELF 64-bit LSB.*ARM aarch64" ;;
-	darwin-arm64) format="Mach-O 64-bit.*arm64" ;;
-	darwin-x64) format="Mach-O 64-bit.*x86_64" ;;
+	linux-x64) format="ELF 64-bit LSB.*x86-64" triple=x86_64-unknown-linux-musl ;;
+	linux-arm64) format="ELF 64-bit LSB.*ARM aarch64" triple=aarch64-unknown-linux-musl ;;
+	darwin-arm64) format="Mach-O 64-bit.*arm64" triple=aarch64-apple-darwin ;;
+	darwin-x64) format="Mach-O 64-bit.*x86_64" triple=x86_64-apple-darwin ;;
 	esac
 	file -b "$2" | grep -Eq "$format" || fail "$2 is not a $1 executable: $(file -b "$2")"
-	stamp="cataly-build:$version:$commit:$install_key"
+	stamp="cataly-build:$version:$commit:$key"
 	grep -aqF "$stamp" "$2" || fail "$2 lacks the build stamp $stamp: another version, commit or key"
+	notices="$(dirname "$2")/THIRD-PARTY-NOTICES-$1.txt"
+	[ -f "$notices" ] || fail "$notices is missing; it comes with the binary in the artifact binary-$1"
+	[ "$(head -n 1 "$notices")" = "Third-party software in Cataly (target $triple, features: voice)" ] ||
+		fail "$notices is not the notices of $triple"
 }
 
 for pair in $added; do
-	check_added "${pair%%=*}" "${pair#*=}"
+	check "${pair%%=*}" "${pair#*=}"
 done
 
 out="$(dirname "$repo")/release-local/v$version"
-[ ! -e "$out" ] || fail "$out exists; remove it to build $version again"
+[ ! -e "$out" ] || fail "$out exists; remove it to sign $version again"
 part="$out.part"
 rm -rf "$part"
 mkdir -p "$part"
 work=$(mktemp -d "${TMPDIR:-/tmp}/cataly-release.XXXXXX") || fail "no temporary folder"
 trap 'rm -rf "$work"' EXIT INT TERM
 
-target_dir="$repo/target/local-release"
-env CATALY_RELEASE_KEY="$key" CATALY_COMMIT="$commit" SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)" \
-	CARGO_TARGET_DIR="$target_dir" cargo build --locked --release --features voice ||
-	fail "the build failed"
-bin="$target_dir/release/cataly"
-report=$("$bin" version --json) || fail "the built binary gave no version report"
-[ "$(echo "$report" | jq -r .version)" = "$version" ] || fail "the built binary is not version $version"
-[ "$(echo "$report" | jq -r .commit)" = "$commit" ] || fail "the built binary does not name commit $commit"
-[ "$(echo "$report" | jq -r .target)" = linux-x64 ] || fail "the built binary is not for linux-x64"
-
-binary="$part/cataly-$version-linux-x64"
-cp "$bin" "$binary"
-chmod 755 "$binary"
-"$bin" extension >"$part/cataly-$version.ts"
-cp install.sh "$part/"
-cp LICENSE "$part/"
-sh scripts/third-party-notices.sh x86_64-unknown-linux-gnu "$part/THIRD-PARTY-NOTICES-linux-x64.txt"
-packs="linux-x64=$binary"
+packs=""
 for pair in $added; do
 	target=${pair%%=*}
-	cp "${pair#*=}" "$part/cataly-$version-$target"
-	chmod 755 "$part/cataly-$version-$target"
-	case "$target" in
-	linux-arm64) triple=aarch64-unknown-linux-gnu ;;
-	darwin-arm64) triple=aarch64-apple-darwin ;;
-	darwin-x64) triple=x86_64-apple-darwin ;;
-	esac
-	sh scripts/third-party-notices.sh "$triple" "$part/THIRD-PARTY-NOTICES-$target.txt"
-	packs="$packs $target=$part/cataly-$version-$target"
+	binary="$part/cataly-$version-$target"
+	cp "${pair#*=}" "$binary"
+	chmod 755 "$binary"
+	cp "$(dirname "${pair#*=}")/THIRD-PARTY-NOTICES-$target.txt" "$part/"
+	chmod 644 "$part/THIRD-PARTY-NOTICES-$target.txt"
+	packs="$packs $target=$binary"
 done
-chmod 644 "$part"/THIRD-PARTY-NOTICES-*.txt
+
+bin="$part/cataly-$version-linux-x64"
+report=$("$bin" version --json) || fail "the linux-x64 binary gave no version report"
+[ "$(echo "$report" | jq -r .version)" = "$version" ] || fail "the linux-x64 binary is not version $version"
+[ "$(echo "$report" | jq -r .commit)" = "$commit" ] || fail "the linux-x64 binary does not name commit $commit"
+[ "$(echo "$report" | jq -r .target)" = linux-x64 ] || fail "the linux-x64 binary reports another target"
+"$bin" extension >"$part/cataly-$version.ts" || fail "the linux-x64 binary wrote no extension"
+cp install.sh "$part/"
+cp LICENSE "$part/"
 # shellcheck disable=SC2086 # one word per target; release paths hold no white space
 sh scripts/npm-pack.sh "$version" "$part" $packs
 
