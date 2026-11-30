@@ -892,11 +892,7 @@ async fn start<T: Runtime>(
         shared: Arc::clone(&shared),
         receipts: AtomicBool::new(true),
     });
-    let pipeline = Arc::new(Pipeline::new(
-        relay,
-        env.parts(&shutdown),
-        shared.wake_latency.clone(),
-    ));
+    let pipeline = Arc::new(Pipeline::new(relay, env.parts(&shutdown), &shared));
     let round = Arc::new(Round::new(
         pipeline,
         env.store.clone(),
@@ -1389,7 +1385,7 @@ mod tests {
                 config,
                 stop: watch::channel(false).1,
             },
-            shared.wake_latency.clone(),
+            &shared,
         ));
         let socket = Socket {
             api,

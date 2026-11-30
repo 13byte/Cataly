@@ -80,6 +80,10 @@
 - On a slow host, the ops panel's first post after a hub start could show no workers and the lead
   as off, until its next update at least a minute later. The panel now waits until the hub knows
   the lead, the lanes and the workers, so its first post shows them.
+- Stopping the hub cut off a Discord, Telegram or Slack post that was under way whenever the rest
+  of the stop finished first, leaving the post "may already be posted" (Telegram and Slack then
+  gave up the rest of that answer). The stop now waits for that post and its record, at most as
+  long as it waits for the lead to close (30 s). No new post starts meanwhile.
 
 ### Removed
 
