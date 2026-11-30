@@ -495,7 +495,7 @@ impl<T: Runtime> Intake<T> {
                 config: env.config.clone(),
                 stop: stop.clone(),
             },
-            shared.wake_latency.clone(),
+            shared,
         ));
         shared.set(|h| {
             h.bot = Some(bot.to_string());

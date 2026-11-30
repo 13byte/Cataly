@@ -16,9 +16,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
-use tokio::sync::{Notify, watch};
+use tokio::sync::{Notify, RwLock, watch};
 
 use super::context::{self, Context};
+use super::intake::Shared;
 use super::{Inbound, PartOutcome, Relay};
 use crate::config::Config;
 use crate::host::inbox::{self, Message, Receipt, ReceiptState};
@@ -300,6 +301,8 @@ pub(crate) struct Pipeline<R: Relay, T: Runtime> {
     wake: Mutex<Option<Instant>>,
     /// The hub's stop: once raised, no new try of a part starts.
     stop: watch::Receiver<bool>,
+    /// Held by a part's try until its outcome is stored; the stop waits for it ([`Shared::tries`]).
+    tries: Arc<RwLock<()>>,
     /// Relay frame read to OMP `agent_start` (DESIGN 2.3, wake end to end).
     pub(crate) wake_latency: Latency,
 }
@@ -316,7 +319,7 @@ pub(crate) struct Parts<T: Runtime> {
 }
 
 impl<R: Relay, T: Runtime> Pipeline<R, T> {
-    pub(crate) fn new(relay: Arc<R>, parts: Parts<T>, wake_latency: Latency) -> Self {
+    pub(crate) fn new(relay: Arc<R>, parts: Parts<T>, shared: &Shared) -> Self {
         Self {
             relay,
             store: parts.store,
@@ -337,8 +340,9 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
             swept: AtomicBool::new(false),
             live: Mutex::default(),
             wake: Mutex::new(None),
-            wake_latency,
+            wake_latency: shared.wake_latency.clone(),
             stop: parts.stop,
+            tries: Arc::clone(&shared.tries),
         }
     }
 
@@ -2243,6 +2247,8 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
             }
         };
         for part in parts.iter().filter(|p| p.state == "pending") {
+            // The hub's stop waits for this try and the store of its outcome.
+            let _try = self.tries.read().await;
             match self.post_part(h, source, part, &mut target).await? {
                 PartOutcome::Posted { id, linked } => {
                     self.store

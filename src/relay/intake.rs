@@ -49,7 +49,8 @@ pub(crate) struct Health {
     pub(crate) last_error: Option<String>,
 }
 
-/// What the hub keeps of one relay's intake: health, the restart signal and the measurements.
+/// What the hub keeps of one relay's intake: health, the restart signal, the measurements and the
+/// part tries its stop waits for.
 #[derive(Default)]
 pub(crate) struct Shared {
     health: Mutex<Health>,
@@ -69,6 +70,9 @@ pub(crate) struct Shared {
     /// Wakes the handling round for a new answer.
     pub(crate) answer_wake: Notify,
     answer_ids: AtomicU64,
+    /// Held shared by each part's try from before it starts until its outcome is stored, and
+    /// exclusively by the hub's stop ([`Shared::tries_ended`]).
+    pub(crate) tries: Arc<RwLock<()>>,
 }
 
 /// An answer the lead gave with its tool's `answer` operation, waiting for the relay's round.
@@ -99,6 +103,18 @@ impl Shared {
 
     pub(crate) fn set(&self, f: impl FnOnce(&mut Health)) {
         f(&mut self.lock());
+    }
+
+    /// Waits for this relay's part try under way to end with its outcome stored. The hub's stop is
+    /// raised first, so no other try starts and the exit cuts none (DISC-OUT req. 27).
+    pub(crate) async fn tries_ended(&self, relay: &str) {
+        if self.tries.try_write().is_err() {
+            log::info(
+                "the stop waits for the answer part being posted",
+                &[("relay", &relay)],
+            );
+            drop(self.tries.write().await);
+        }
     }
 
     fn queue(&self) -> MutexGuard<'_, VecDeque<LeadAnswer>> {

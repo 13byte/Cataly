@@ -1014,7 +1014,7 @@ fn a_thread_gone_before_a_restart_moves_the_rest_as_a_reply() {
     }
 }
 
-/// A stop while an answer is being posted lets the part under way finish and starts no other post:
+/// A stop while an answer is being posted waits for the part under way and starts no other post:
 /// neither the next part nor a round for the wake-ups waiting beside the stop, so the exit cuts no
 /// try and leaves nothing in doubt. The rest goes after the restart.
 #[test]
@@ -1029,8 +1029,8 @@ fn a_stop_mid_answer_starts_no_new_post() {
     hub.start();
     ready(&hub);
     let creates = format!("/channels/{CH}/messages");
-    // The first part's answer waits until the hub is stopping; the lead's turn end and the
-    // round's own tick wake it meanwhile.
+    // The first part's answer waits until the hub's stop waits for it; the lead's turn end and the
+    // round's own tick wake the round meanwhile.
     let release = fake.hold_create(CH);
     fake.say(FakeDiscord::message(
         CH,
@@ -1043,10 +1043,11 @@ fn a_stop_mid_answer_starts_no_new_post() {
     });
     hub.signal("-TERM");
     let log = hub.state().join("logs/hub.log");
+    // The stop waits for the held try; without that wait the exit cut it once the lead had closed.
     hub.until(WAIT, || {
         std::fs::read_to_string(&log)
             .unwrap_or_default()
-            .contains("hub stopping")
+            .contains("the stop waits for the answer part being posted")
             .then_some(())
     });
     release.send(()).unwrap();
@@ -1058,6 +1059,11 @@ fn a_stop_mid_answer_starts_no_new_post() {
     );
     hub.start();
     fake.wait(WAIT, |f| (f.bot_messages(CH).len() == 2).then_some(()));
+    assert_eq!(
+        fake.calls("POST", &creates).len(),
+        2,
+        "the first part was stored as posted: only the rest is posted after the restart"
+    );
     assert!(hub.stop().success());
 }
 

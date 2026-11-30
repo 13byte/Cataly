@@ -573,8 +573,9 @@ async fn serve(paths: &Paths, config: Config, store: Store) -> u8 {
     notifier.stopping();
     log::info("hub stopping", &[("status", &code)]);
     let _ = shutdown_tx.send(true);
-    // The lead closes cleanly so the next start resumes the same session (check 12).
-    lead.shutdown().await;
+    // The lead closes cleanly so the next start resumes the same session (check 12). Beside it,
+    // each relay's part try under way ends with its outcome stored.
+    tokio::join!(lead.shutdown(), tries_ended(&hub));
     // Lanes end their input; the next hub brings them back on their files (decision 9).
     lanes.shutdown().await;
     // Then the worker connections: a worker closes what is left of its lanes when its stream ends.
@@ -586,6 +587,30 @@ async fn serve(paths: &Paths, config: Config, store: Store) -> u8 {
     hub.voice.wound_down().await;
     let _ = std::fs::remove_file(&paths.socket);
     code
+}
+
+/// Waits, within the lead's close budget, for each relay's part try under way, so the exit cuts
+/// none (DISC-OUT req. 27); one still going then stays in doubt, as after a crash.
+async fn tries_ended(hub: &Hub) {
+    let relays = [
+        (crate::relay::discord::intake::NAME, &hub.discord),
+        (crate::relay::telegram::NAME, &hub.telegram),
+        (crate::relay::slack::NAME, &hub.slack),
+    ];
+    let ended = async {
+        for (name, relay) in relays {
+            relay.tries_ended(name).await;
+        }
+    };
+    if tokio::time::timeout(crate::host::lead::STOP_BUDGET, ended)
+        .await
+        .is_err()
+    {
+        log::warn(
+            "the stop cut an answer part being posted; it stays in doubt",
+            &[],
+        );
+    }
 }
 
 /// The intake state of each relay.
