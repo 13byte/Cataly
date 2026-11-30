@@ -409,11 +409,7 @@ impl<R: Relay, T: Runtime> Round<R, T> {
                 self.turn_running.store(true, Ordering::Release);
                 self.turn_ended.store(false, Ordering::Release);
             }
-            SessionEvent::TurnEnded {
-                will_continue: false,
-            }
-            | SessionEvent::Settled { .. }
-            | SessionEvent::Quiet => {
+            event if event.ends_turn() => {
                 self.turn_running.store(false, Ordering::Release);
                 self.turn_ended.store(true, Ordering::Release);
                 self.wake.notify_one();

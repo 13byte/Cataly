@@ -822,11 +822,7 @@ impl<T: Runtime> Intake<T> {
                 self.turn_ended.store(false, Ordering::Release);
                 self.typing().await;
             }
-            SessionEvent::TurnEnded {
-                will_continue: false,
-            }
-            | SessionEvent::Settled { .. }
-            | SessionEvent::Quiet => {
+            event if event.ends_turn() => {
                 self.turn_running.store(false, Ordering::Release);
                 self.turn_ended.store(true, Ordering::Release);
                 *self.typed.lock().unwrap_or_else(PoisonError::into_inner) = None;
