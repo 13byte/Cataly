@@ -105,8 +105,6 @@ fn event(kind: &str, job: &str, at: i64, fields: Option<&str>) -> EventRecord {
         text: format!("{job} {kind}"),
         body: None,
         body_path: None,
-        lane: None,
-        thread: None,
         urgent: false,
         dry: false,
         fields: fields.map(str::to_string),
