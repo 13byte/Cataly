@@ -1,6 +1,17 @@
 # Changelog
 
-## Unreleased
+## 0.2.10 (2026-11-30)
+
+### Upgrade notes
+
+- The store gains two indexes (schema 15). They are additive: after a rollback, 0.2.9 and 0.2.8
+  still open the store.
+- Workers are updated by `cataly update` from this version on. The update from 0.2.9 itself runs
+  0.2.9's `cataly update`, which does not do that yet: once you are on 0.2.10, run
+  `cataly worker update` once.
+- A lead whose transcript already names a temporary directory such as `/tmp` needs one
+  `cataly lead start --fresh` after updating (#422).
+- OMP 19.3.0 is now the newest tested release. 19.1.1 is still the minimum.
 
 ### CI
 
