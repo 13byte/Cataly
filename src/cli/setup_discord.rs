@@ -4,10 +4,13 @@
 //! checked (`GET /users/@me`); the Message Content intent is read from the application and switched
 //! on (`PATCH /applications/@me` may set the intent flag of a bot in fewer than 100 servers); the
 //! invite link carries exactly the permissions Cataly uses; the servers the bot is in are read until
-//! it joins one; text channels named `cataly` and `cataly-ops` are found, and missing ones are
-//! created only once the owner said yes to the setup; no other channel is touched. The owner is the
-//! application's owner unless `--owner` or the config names someone. Every fact is read again on
-//! each run and a setting is written only when it differs, so a second run changes nothing.
+//! it joins one; the lead's channel and the `cataly-ops` destination the config already names are
+//! kept by their IDs, whatever their names now, and made again only when Discord says the channel
+//! is gone (unknown channel); otherwise text channels named `cataly` and `cataly-ops` are found,
+//! and missing ones are created only once the owner said yes to the setup; no other channel is
+//! touched. The owner is the application's owner unless `--owner` or the config names someone.
+//! Every fact is read again on each run and a setting is written only when it differs, so a second
+//! run changes nothing.
 //!
 //! At a terminal the token is asked for without echo; a script saves it in the token file. A step
 //! that still needs the owner ends the run with exit status 1 and names that step.
@@ -21,8 +24,8 @@ use super::args::Parsed;
 use super::out;
 use super::setup::Terminal;
 use crate::config::file;
-use crate::config::{self, Config, sha256_hex};
-use crate::relay::discord::{API, Rest, Snowflake};
+use crate::config::{self, Config, Destination, sha256_hex};
+use crate::relay::discord::{API, ChannelRef, Rest, Snowflake};
 use crate::relay::http::Base;
 use crate::sys::paths::Paths;
 
@@ -160,6 +163,8 @@ pub(super) struct Discord {
     /// The two channels; `None` until created.
     pub(super) lead: Option<Snowflake>,
     pub(super) ops: Option<Snowflake>,
+    /// Setup sets the `cataly-ops` destination: the config names none, or its channel is gone.
+    pub(super) ops_set: bool,
     pub(super) owner: Snowflake,
     pub(super) owner_source: &'static str,
 }
@@ -193,7 +198,7 @@ pub(super) async fn discover(
         found: Found::default(),
     };
     match flow.steps().await {
-        Ok((rest, (app, me), (guild, server), (lead, ops), (owner, owner_source))) => {
+        Ok((rest, (app, me), (guild, server), (lead, ops, ops_set), (owner, owner_source))) => {
             flow.found.stage = "ready";
             Ok(Discord {
                 rest,
@@ -209,6 +214,7 @@ pub(super) async fn discover(
                 server,
                 lead,
                 ops,
+                ops_set,
                 owner,
                 owner_source,
             })
@@ -222,7 +228,8 @@ type Steps = (
     // The application and the bot account.
     (Value, Value),
     (Snowflake, String),
-    (Option<Snowflake>, Option<Snowflake>),
+    // The lead's channel, the ops channel, and whether setup sets the `cataly-ops` destination.
+    (Option<Snowflake>, Option<Snowflake>, bool),
     (Snowflake, &'static str),
 );
 
@@ -515,18 +522,52 @@ impl Flow<'_> {
         None
     }
 
-    /// `#cataly` and `#cataly-ops`: the text channels with those names; `None` for one to create.
+    /// The lead's channel and `#cataly-ops`: the ones the config names, kept by their IDs whatever
+    /// their names now, else the text channels with those names; `None` for one to create. A
+    /// configured channel counts as gone only when Discord says so (unknown channel); any other
+    /// failure stops the run, so no channel is made on a guess. The flag says whether setup sets
+    /// the `cataly-ops` destination.
     async fn channels(
         &mut self,
         rest: &Rest,
         guild: Snowflake,
-    ) -> Result<(Option<Snowflake>, Option<Snowflake>), String> {
+    ) -> Result<(Option<Snowflake>, Option<Snowflake>, bool), String> {
         let all = rest
             .guild_channels(guild)
             .await
             .map_err(|e| self.stop("channels", format!("reading the server's channels: {e}")))?;
         let mut ids = Vec::new();
+        let mut ops_set = true;
         for name in [LEAD, OPS] {
+            let mut gone = None;
+            match configured(self.config, name) {
+                Configured::Nothing => {}
+                Configured::Kept => {
+                    self.found
+                        .channels
+                        .push(json!({ "name": name, "id": null, "state": "configured" }));
+                    ids.push(None);
+                    ops_set = false;
+                    continue;
+                }
+                Configured::Id(id) => {
+                    if self.exists(rest, &all, name, id).await? {
+                        self.found.channels.push(
+                            json!({ "name": name, "id": id.to_string(), "state": "configured" }),
+                        );
+                        ids.push(Some(id));
+                        if name == OPS {
+                            ops_set = false;
+                        }
+                        continue;
+                    }
+                    self.say(&format!(
+                        "#{name}: the channel {id} in the config is gone from Discord; setup finds \
+                         or makes a new #{name}"
+                    ));
+                    gone = Some(id.to_string());
+                }
+            }
             let same: Vec<Snowflake> = all
                 .iter()
                 .filter(|c| {
@@ -541,15 +582,15 @@ impl Flow<'_> {
                 .collect();
             match same.as_slice() {
                 [one] => {
-                    self.found
-                        .channels
-                        .push(json!({ "name": name, "id": one.to_string(), "state": "existing" }));
+                    self.found.channels.push(
+                        json!({ "name": name, "id": one.to_string(), "state": "existing", "gone": gone }),
+                    );
                     ids.push(Some(*one));
                 }
                 [] => {
-                    self.found
-                        .channels
-                        .push(json!({ "name": name, "id": null, "state": "missing" }));
+                    self.found.channels.push(
+                        json!({ "name": name, "id": null, "state": "missing", "gone": gone }),
+                    );
                     ids.push(None);
                 }
                 more => {
@@ -566,7 +607,36 @@ impl Flow<'_> {
         Ok((
             ids.first().copied().flatten(),
             ids.get(1).copied().flatten(),
+            ops_set,
         ))
+    }
+
+    /// Whether the configured channel `id` still exists: in the server's channel list, else as
+    /// Discord answers for it (a thread, a DM or another server's channel; a refusal means it
+    /// exists). Only Discord's unknown channel says it is gone.
+    async fn exists(
+        &mut self,
+        rest: &Rest,
+        all: &[Value],
+        name: &str,
+        id: Snowflake,
+    ) -> Result<bool, String> {
+        let shown = id.to_string();
+        if all
+            .iter()
+            .any(|c| c.get("id").and_then(Value::as_str) == Some(shown.as_str()))
+        {
+            return Ok(true);
+        }
+        match rest.channel(id).await {
+            Ok(_) => Ok(true),
+            Err(e) if e.unknown_channel() => Ok(false),
+            Err(e) if e.status == Some(403) => Ok(true),
+            Err(e) => Err(self.stop(
+                "channels",
+                format!("reading #{name} ({id}) from the config: {e}; run setup again"),
+            )),
+        }
     }
 
     /// The owner's user ID: `--owner`, else the config's, else the application's owner, else
@@ -621,15 +691,14 @@ impl Flow<'_> {
 
 impl Discord {
     /// Creates the channels that are missing (after the owner's yes); `#cataly-ops` only when
-    /// `config` has no `cataly-ops` destination yet. No other channel is changed.
+    /// setup sets the `cataly-ops` destination. No other channel is changed.
     pub(super) async fn create_missing(
         &mut self,
-        config: &Config,
     ) -> Result<(Snowflake, Option<Snowflake>), String> {
         if self.lead.is_none() {
             self.lead = Some(self.create_one(LEAD).await?);
         }
-        if self.ops.is_none() && ops_unset(config) {
+        if self.ops.is_none() && self.ops_set {
             self.ops = Some(self.create_one(OPS).await?);
         }
         self.lead
@@ -655,7 +724,8 @@ impl Discord {
                     })?;
                 for c in &mut self.found.channels {
                     if c.get("name").and_then(Value::as_str) == Some(name) {
-                        *c = json!({ "name": name, "id": id.to_string(), "state": "created" });
+                        c["id"] = json!(id.to_string());
+                        c["state"] = json!("created");
                     }
                 }
                 Ok(id)
@@ -903,14 +973,38 @@ fn read_record(state_dir: &Path, me: &Value) -> serde_json::Map<String, Value> {
         .unwrap_or_default()
 }
 
-/// Whether `config` names no `cataly-ops` destination, so setup may set it (and create the channel).
-pub(super) fn ops_unset(config: &Config) -> bool {
-    !config.destinations.contains_key(OPS)
+/// What the config says about one of setup's channels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Configured {
+    /// Nothing: setup finds the channel by name or creates it, and writes it.
+    Nothing,
+    /// This channel, kept while it exists.
+    Id(Snowflake),
+    /// A `cataly-ops` destination setup leaves as it is: a channel name, or not Discord.
+    Kept,
+}
+
+/// The lead's channel (`[discord] home`, or the one watched channel) or the `cataly-ops`
+/// destination, as `config` names it.
+fn configured(config: &Config, name: &str) -> Configured {
+    if name == LEAD {
+        return config
+            .discord
+            .home()
+            .map_or(Configured::Nothing, Configured::Id);
+    }
+    match config.destinations.get(OPS) {
+        None => Configured::Nothing,
+        Some(Destination::Discord {
+            channel: ChannelRef::Id(id),
+        }) => Configured::Id(*id),
+        Some(_) => Configured::Kept,
+    }
 }
 
 /// The config with the guild, owner, the lead's channel and the `cataly-ops` destination; a
-/// setting is written only when the file says something else, the destination only when the file
-/// names none.
+/// setting is written only when the file says something else, the destination only when setup
+/// sets it. A new lead's channel becomes the home once there are several (the old home is gone).
 pub(super) fn config_text(
     config: &Config,
     mut text: String,
@@ -929,16 +1023,16 @@ pub(super) fn config_text(
         let mut channels = c.channels.clone();
         channels.push(lead);
         text = file::set_rendered(&text, "discord", "channels", &file::string_list(&channels));
-        if channels.len() > 1 && c.home.is_none() {
+        if channels.len() > 1 {
             text = file::set_key(&text, "discord", "home", &lead.to_string());
         }
     }
-    ops_text(config, text, ops)
+    ops_text(text, ops.filter(|_| d.ops_set))
 }
 
-/// The `cataly-ops` destination set to the channel `ops`, only when `config` names none.
-fn ops_text(config: &Config, mut text: String, ops: Option<Snowflake>) -> String {
-    if let Some(ops) = ops.filter(|_| ops_unset(config)) {
+/// The `cataly-ops` destination set to the channel `ops`.
+fn ops_text(mut text: String, ops: Option<Snowflake>) -> String {
+    if let Some(ops) = ops {
         let section = format!("destinations.{OPS}");
         text = file::set_key(&text, &section, "kind", "discord");
         text = file::set_key(&text, &section, "channel", &ops.to_string());
@@ -1131,15 +1225,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_configured_ops_destination_is_kept() {
-        let ops = Snowflake::parse("222").unwrap();
-        let text = "[destinations.cataly-ops]\nkind = \"discord\"\nchannel = \"111\"\n";
+    fn the_configured_channels_are_named_by_id() {
+        let ops = Snowflake::parse("111").unwrap();
+        let text = "[discord]\nowner = \"100000000000000001\"\nchannels = [\"333\"]\n\n[destinations.cataly-ops]\nkind = \"discord\"\nchannel = \"111\"\n";
         let config = config::parse(text).unwrap();
-        assert!(!ops_unset(&config));
-        assert_eq!(ops_text(&config, text.into(), Some(ops)), text);
+        let lead = Snowflake::parse("333").unwrap();
+        assert_eq!(configured(&config, LEAD), Configured::Id(lead));
+        assert_eq!(configured(&config, OPS), Configured::Id(ops));
+        let named = "[discord]\nguild = \"100000000000000002\"\n\n[destinations.cataly-ops]\nkind = \"discord\"\nchannel = \"alerts\"\n";
+        let config = config::parse(named).unwrap();
+        assert_eq!(configured(&config, OPS), Configured::Kept);
         let fresh = Config::default();
-        assert!(ops_unset(&fresh));
-        let written = ops_text(&fresh, String::new(), Some(ops));
+        assert_eq!(configured(&fresh, LEAD), Configured::Nothing);
+        assert_eq!(configured(&fresh, OPS), Configured::Nothing);
+        let written = ops_text(String::new(), Some(Snowflake::parse("222").unwrap()));
         assert!(written.contains("[destinations.cataly-ops]") && written.contains("222"));
     }
 

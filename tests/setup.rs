@@ -327,6 +327,99 @@ fn a_configured_ops_destination_is_kept() {
     assert!(text.contains(&format!("channel = \"{alerts}\"")), "{text}");
 }
 
+/// A config that names the lead's channel `lead` and the `cataly-ops` destination `ops` by ID.
+fn with_channels(hub: &TestHub, fake: &FakeDiscord, lead: &str, ops: &str) -> String {
+    let watched = format!("channels = [\"{lead}\"]\n");
+    hub.write_config(&format!(
+        "[discord]\napi_base = \"{}\"\nguild = \"{GUILD}\"\nowner = \"100000000000000001\"\n{watched}\n[destinations.cataly-ops]\nkind = \"discord\"\nchannel = \"{ops}\"\n",
+        fake.base()
+    ));
+    fake.join(GUILD, "home");
+    watched
+}
+
+fn apply_flags(token: &Path) -> Vec<String> {
+    let mut flags = script(token);
+    flags.push("--yes".into());
+    flags
+}
+
+/// #418: the channels the config names are kept by their IDs after the owner renamed them; setup
+/// makes no new `#cataly` or `#cataly-ops` and leaves the config as it is.
+#[test]
+fn renamed_configured_channels_are_kept() {
+    let (hub, fake) = sandbox(false);
+    let token = hub.private_file("discord-token", TOKEN);
+    let watched = with_channels(&hub, &fake, LEAD, OPS);
+    fake.named(LEAD, "talk-with-the-lead", 0, GUILD);
+    fake.named(OPS, "status", 0, GUILD);
+    let before = read(&hub.config_path());
+    let (ok, done, stderr) = run_with(&hub, &apply_flags(&token), &[]);
+    assert!(ok, "{stderr}");
+    assert_eq!(creates(&fake), Vec::<String>::new(), "no channel made");
+    assert_eq!(item(&done, "channels")["change"], false, "{done}");
+    let found = done["discord"]["channels"].as_array().unwrap();
+    assert!(
+        found.len() == 2 && found.iter().all(|c| c["state"] == "configured"),
+        "{done}"
+    );
+    let text = read(&hub.config_path());
+    assert!(text.contains(&watched), "{text}");
+    assert!(!text.contains("home ="), "{text}");
+    assert!(text.contains(&format!("channel = \"{OPS}\"")), "{text}");
+    assert!(before.lines().all(|l| text.contains(l)), "{text}");
+}
+
+/// #418: a configured channel setup cannot read (outside the server's list, and Discord does not
+/// answer for it) stops the run; nothing is made on a guess.
+#[test]
+fn an_unreadable_configured_channel_stops_setup() {
+    let (hub, fake) = sandbox(false);
+    let token = hub.private_file("discord-token", TOKEN);
+    let thread = "500000000000000030";
+    with_channels(&hub, &fake, thread, OPS);
+    fake.named(OPS, "cataly-ops", 0, GUILD);
+    fake.fail_reads(&format!("/channels/{thread}"), 500);
+    let before = read(&hub.config_path());
+    let (ok, report, stderr) = run_with(&hub, &apply_flags(&token), &[]);
+    assert!(!ok);
+    assert_eq!(report["discord"]["stage"], "channels", "{report}");
+    assert!(stderr.contains(thread), "{stderr}");
+    assert_eq!(creates(&fake), Vec::<String>::new(), "no channel made");
+    assert_eq!(read(&hub.config_path()), before);
+}
+
+/// #418: only Discord's unknown channel makes a configured channel gone; setup says so, makes
+/// the channel again and points the config at the new one.
+#[test]
+fn gone_configured_channels_are_made_again() {
+    let (hub, fake) = sandbox(false);
+    let token = hub.private_file("discord-token", TOKEN);
+    with_channels(&hub, &fake, LEAD, OPS);
+    for gone in [LEAD, OPS] {
+        fake.fail_reads(&format!("/channels/{gone}"), 404);
+    }
+    let (ok, done, stderr) = run_with(&hub, &apply_flags(&token), &[]);
+    assert!(ok, "{stderr}");
+    assert_eq!(creates(&fake), ["cataly", "cataly-ops"]);
+    let found = done["discord"]["channels"].as_array().unwrap();
+    let made: Vec<&str> = found.iter().map(|c| c["id"].as_str().unwrap()).collect();
+    for (c, gone) in found.iter().zip([LEAD, OPS]) {
+        assert_eq!(c["state"], "created", "{done}");
+        assert_eq!(c["gone"], gone, "{done}");
+    }
+    let text = read(&hub.config_path());
+    for line in [
+        format!("channels = [\"{LEAD}\", \"{}\"]", made[0]),
+        format!("home = \"{}\"", made[0]),
+        format!("channel = \"{}\"", made[1]),
+    ] {
+        assert!(text.contains(&line), "{line} missing:\n{text}");
+    }
+    let check = hub.cli(&["config", "check"]);
+    assert!(check.status.success(), "{check:?}");
+}
+
 #[test]
 fn a_service_turned_off_stays_off() {
     let (hub, fake) = sandbox(true);
