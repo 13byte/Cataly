@@ -1,0 +1,712 @@
+//! The release scripts (DESIGN 11.4) against fixtures: `scripts/publish.sh --dry-run` with the fake
+//! `gh` and `npm`, which runs `scripts/release.sh` for real. A throwaway ed25519 key in a temporary
+//! `~/.config/cataly-release`, four fake release binaries carrying the build stamp (the linux-x64
+//! one a tiny ELF that executes `tests/support/fake-cataly`), a release run whose build jobs report
+//! their digests, and an earlier release to upgrade from. Checked: the folder is signed and the
+//! signature verifies, the order and arguments of the gh and npm calls, a failed run and a digest
+//! mismatch refused, an asset of a published release never added or replaced, and versions already
+//! on npm skipped. Nothing contacts GitHub or npm; every process runs with a temporary HOME and
+//! XDG_* folders.
+#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+
+mod support;
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde_json::json;
+use support::TempRoot;
+use support::release::{copy_tree, sha256};
+
+const ROOT: &str = env!("CARGO_MANIFEST_DIR");
+const V: &str = "9.9.9";
+const PREV: &str = "9.9.8";
+const TAG: &str = "v9.9.9";
+const ALL: [&str; 4] = ["linux-x64", "linux-arm64", "darwin-arm64", "darwin-x64"];
+const RUN: u64 = 42;
+const RUN_URL: &str = "https://github.com/vntrevx/Cataly/actions/runs/42";
+const API: &str = "repos_vntrevx_Cataly";
+
+/// A minimal static x86-64 (or, with `machine` 0xb7, aarch64) ELF executable: it executes `script`
+/// with its own arguments and environment (the kernel runs the script's `#!` interpreter), followed
+/// by `stamp`, which it never reads.
+fn elf(machine: u16, script: &Path, stamp: &str) -> Vec<u8> {
+    const BASE: u64 = 0x40_0000;
+    const CODE: u64 = 64 + 56;
+    // mov rdi, [rsp] (argc); lea rsi, [rsp + 8] (argv); lea rdx, [rsi + rdi * 8 + 8] (envp)
+    let mut code = vec![
+        0x48, 0x8b, 0x3c, 0x24, 0x48, 0x8d, 0x74, 0x24, 0x08, 0x48, 0x8d, 0x54, 0xfe, 0x08,
+    ];
+    // lea rdi, [rip + path]; mov eax, 59 (execve); syscall; mov edi, 127; mov eax, 60 (exit); syscall
+    let tail = [
+        0xb8, 0x3b, 0, 0, 0, 0x0f, 0x05, 0xbf, 0x7f, 0, 0, 0, 0xb8, 0x3c, 0, 0, 0, 0x0f, 0x05,
+    ];
+    code.extend([0x48, 0x8d, 0x3d]);
+    code.extend(i32::try_from(tail.len()).unwrap().to_le_bytes());
+    code.extend(tail);
+    code.extend(script.as_os_str().as_encoded_bytes());
+    code.push(0);
+    code.extend(stamp.as_bytes());
+    let size = CODE + code.len() as u64;
+    let mut out = b"\x7fELF\x02\x01\x01\0\0\0\0\0\0\0\0\0".to_vec();
+    out.extend(2u16.to_le_bytes()); // executable
+    out.extend(machine.to_le_bytes());
+    out.extend(1u32.to_le_bytes());
+    out.extend((BASE + CODE).to_le_bytes()); // entry
+    out.extend(64u64.to_le_bytes()); // program headers
+    out.extend(0u64.to_le_bytes()); // no section headers
+    out.extend(0u32.to_le_bytes());
+    for half in [64u16, 56, 1, 0, 0, 0] {
+        out.extend(half.to_le_bytes());
+    }
+    out.extend(1u32.to_le_bytes()); // PT_LOAD
+    out.extend(5u32.to_le_bytes()); // read, execute
+    for word in [0, BASE, BASE, size, size, 0x1000] {
+        out.extend(word.to_le_bytes());
+    }
+    out.extend(code);
+    out
+}
+
+/// A Mach-O 64-bit executable header for `cpu`, followed by `stamp`.
+fn macho(cpu: u32, stamp: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    for word in [0xfeed_facf, cpu, 3, 2, 0, 0, 0, 0] {
+        out.extend(u32::to_le_bytes(word));
+    }
+    out.extend(stamp.as_bytes());
+    out
+}
+
+fn sh(script: &str, dir: &Path) -> String {
+    let out = Command::new("sh")
+        .args(["-c", script])
+        .current_dir(dir)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("HOME", dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{script}: {out:?}");
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+fn write_mode(path: &Path, bytes: &[u8], mode: u32) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, bytes).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// A checkout of v9.9.9 with the release scripts, the committed notes and install.sh holding a
+/// throwaway key, whose pair is in `home/.config/cataly-release`: the repository, the key, the
+/// install.sh text and the commit.
+fn checkout(root: &Path) -> (PathBuf, String, String, String) {
+    let repo = root.join("repo");
+    for script in ["release.sh", "publish.sh", "npm-pack.sh"] {
+        let from = format!("{ROOT}/scripts/{script}");
+        write_mode(
+            &repo.join("scripts").join(script),
+            &std::fs::read(from).unwrap(),
+            0o755,
+        );
+    }
+    copy_tree(&Path::new(ROOT).join("npm"), &repo.join("npm"));
+    for file in ["README.md", "LICENSE"] {
+        std::fs::copy(format!("{ROOT}/{file}"), repo.join(file)).unwrap();
+    }
+    std::fs::write(
+        repo.join("Cargo.toml"),
+        format!("[package]\nname = \"cataly\"\nversion = \"{V}\"\n"),
+    )
+    .unwrap();
+    write_mode(
+        &repo.join(format!("release-notes/{TAG}.md")),
+        b"The notes.\n",
+        0o644,
+    );
+    let keys = root.join("home/.config/cataly-release");
+    std::fs::create_dir_all(&keys).unwrap();
+    sh("openssl genpkey -algorithm ed25519 -out release.pem", &keys);
+    let key = sh(
+        "openssl pkey -in release.pem -pubout -outform DER | tail -c 32 | od -An -v -tx1 | tr -d ' \\n'",
+        &keys,
+    );
+    std::fs::write(keys.join("release.pub"), format!("{key}\n")).unwrap();
+    let install = std::fs::read_to_string(format!("{ROOT}/install.sh")).unwrap();
+    let line = install
+        .lines()
+        .find(|l| l.starts_with("RELEASE_KEY=\""))
+        .unwrap();
+    let install = install.replacen(line, &format!("RELEASE_KEY=\"{key}\""), 1);
+    write_mode(&repo.join("install.sh"), install.as_bytes(), 0o755);
+    sh(
+        "git init -q && git add -A && git -c user.name=t -c user.email=t@t commit -q -m release \
+         && git tag v9.9.9",
+        &repo,
+    );
+    let commit = sh("git rev-parse HEAD", &repo);
+    (repo, key, install, commit)
+}
+
+/// The fake `gh` and `npm` in `bin`, their `npm pack` passed to the real npm.
+fn fakes(root: &Path) {
+    let bin = root.join("bin");
+    for (fake, data) in [("fake-gh", "gh-data"), ("fake-npm", "npm-data")] {
+        let name = fake.trim_start_matches("fake-");
+        write_mode(
+            &bin.join(name),
+            &std::fs::read(format!("{ROOT}/tests/support/{fake}")).unwrap(),
+            0o755,
+        );
+        std::fs::create_dir_all(bin.join(data)).unwrap();
+        std::fs::write(bin.join(data).join("calls.log"), "").unwrap();
+    }
+    let npm = sh("command -v npm", root);
+    std::fs::write(bin.join("npm-data/real-npm"), npm).unwrap();
+}
+
+/// The fake cataly scripts of 9.9.9 and 9.9.8, and the artifacts of the release run: each target's
+/// binary with the build stamp and its notices. Returns the binaries' digests in `ALL` order.
+fn artifacts(root: &Path, commit: &str, key: &str) -> Vec<String> {
+    let template = std::fs::read_to_string(format!("{ROOT}/tests/support/fake-cataly")).unwrap();
+    for (version, commit) in [(V, commit), (PREV, "0".repeat(40).as_str())] {
+        let text = template
+            .replace("@VERSION@", version)
+            .replace("@COMMIT@", commit);
+        write_mode(
+            &root.join(format!("fakes/cataly-{version}")),
+            text.as_bytes(),
+            0o755,
+        );
+    }
+    let stamp = format!("cataly-build:{V}:{commit}:{key}");
+    let script = root.join(format!("fakes/cataly-{V}"));
+    let mut digests = Vec::new();
+    for target in ALL {
+        let (bytes, triple) = match target {
+            "linux-x64" => (elf(0x3e, &script, &stamp), "x86_64-unknown-linux-musl"),
+            "linux-arm64" => (elf(0xb7, &script, &stamp), "aarch64-unknown-linux-musl"),
+            "darwin-arm64" => (macho(0x0100_000c, &stamp), "aarch64-apple-darwin"),
+            _ => (macho(0x0100_0007, &stamp), "x86_64-apple-darwin"),
+        };
+        let dir = root.join(format!("bin/gh-data/artifacts/binary-{target}"));
+        write_mode(&dir.join(format!("cataly-{V}-{target}")), &bytes, 0o755);
+        write_mode(
+            &dir.join(format!("THIRD-PARTY-NOTICES-{target}.txt")),
+            format!("Third-party software in Cataly (target {triple}, features: voice)\n")
+                .as_bytes(),
+            0o644,
+        );
+        digests.push(sha256(&bytes));
+    }
+    digests
+}
+
+/// The release v9.9.8 on GitHub, with the assets install.sh reads and one it does not.
+fn previous(root: &Path, install: &[u8]) {
+    let prev = root.join(format!("bin/gh-data/release-v{PREV}"));
+    let script = root.join(format!("fakes/cataly-{PREV}"));
+    let files: [(String, Vec<u8>); 3] = [
+        (format!("cataly-{PREV}-linux-x64"), elf(0x3e, &script, "")),
+        (format!("cataly-{PREV}.ts"), b"// 9.9.8\n".to_vec()),
+        ("install.sh".into(), install.to_vec()),
+    ];
+    let mut sums = Vec::new();
+    for (name, bytes) in &files {
+        write_mode(&prev.join(name), bytes, 0o755);
+        sums.push(format!("{}  {name}\n", sha256(bytes)));
+    }
+    std::fs::write(prev.join("SHA256SUMS"), sums.concat()).unwrap();
+    std::fs::write(prev.join(format!("cataly-{PREV}.tgz")), "not this").unwrap();
+}
+
+/// A checkout of the tag v9.9.9 with the release scripts, its signing key, the fakes and their
+/// answers: the release run 42 succeeded, v9.9.8 is the earlier stable release, no release v9.9.9
+/// and nothing of 9.9.9 on npm yet.
+struct Setup {
+    root: TempRoot,
+    repo: PathBuf,
+    key: String,
+    /// The SHA-256 of each target's binary, in `ALL` order.
+    digests: Vec<String>,
+}
+
+impl Setup {
+    fn new() -> Self {
+        let root = TempRoot::new("publish");
+        let (repo, key, install, commit) = checkout(&root);
+        fakes(&root);
+        let digests = artifacts(&root, &commit, &key);
+        previous(&root, install.as_bytes());
+        let setup = Self {
+            root,
+            repo,
+            key,
+            digests,
+        };
+        setup.run(&commit, "success");
+        setup.answer(
+            "releases",
+            &json!([
+                { "tag_name": "v9.9.10", "draft": true, "prerelease": false },
+                { "tag_name": "v9.9.9-rc.1", "draft": false, "prerelease": true },
+                { "tag_name": format!("v{PREV}"), "draft": false, "prerelease": false },
+                { "tag_name": "v9.9.7", "draft": false, "prerelease": false },
+                { "tag_name": "v9.10.0", "draft": false, "prerelease": false }
+            ]),
+        );
+        setup
+    }
+
+    fn data(&self, fake: &str) -> PathBuf {
+        self.root.join("bin").join(format!("{fake}-data"))
+    }
+
+    /// The answer to `gh api repos/vntrevx/Cataly/<path>`.
+    fn answer(&self, path: &str, body: &serde_json::Value) {
+        let file = format!("{API}_{}.json", path.replace('/', "_"));
+        std::fs::write(self.data("gh").join(file), body.to_string()).unwrap();
+    }
+
+    /// The release run 42 on `head_sha` with `conclusion`, its build jobs and their digests.
+    fn run(&self, head_sha: &str, conclusion: &str) {
+        self.answer(
+            "actions/workflows/release.yml/runs",
+            &json!({ "workflow_runs": [
+                { "id": 41, "head_branch": TAG, "head_sha": head_sha, "status": "completed",
+                  "conclusion": "failure", "html_url": "https://github.com/vntrevx/Cataly/actions/runs/41",
+                  "created_at": "2026-11-30T10:00:00Z" },
+                { "id": RUN, "head_branch": TAG, "head_sha": head_sha, "status": "completed",
+                  "conclusion": conclusion, "html_url": RUN_URL, "created_at": "2026-11-30T11:00:00Z" }
+            ]}),
+        );
+        let jobs: Vec<_> = (500..)
+            .zip(ALL)
+            .map(|(id, t)| json!({ "id": id, "name": format!("build twice ({t})"), "conclusion": "success" }))
+            .chain([json!({ "id": 1, "name": "summary", "conclusion": "success" })])
+            .collect();
+        self.answer(
+            &format!("actions/runs/{RUN}/jobs"),
+            &json!({ "jobs": jobs }),
+        );
+        for ((id, target), digest) in (500..).zip(ALL).zip(&self.digests) {
+            self.digest(id, target, digest);
+        }
+    }
+
+    /// The annotations of build job `id`: the digest of `target`.
+    fn digest(&self, id: u64, target: &str, digest: &str) {
+        self.answer(
+            &format!("check-runs/{id}/annotations"),
+            &json!([
+                { "title": "other", "message": "0".repeat(64), "annotation_level": "notice" },
+                { "title": format!("sha256 cataly-{V}-{target}"), "message": digest,
+                  "annotation_level": "notice" }
+            ]),
+        );
+    }
+
+    /// The release v9.9.9 on GitHub, a draft or published, with these assets from `assets`.
+    fn release(&self, draft: bool, assets: &[(String, Vec<u8>)]) {
+        let dir = self.data("gh").join(format!("release-{TAG}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, bytes) in assets {
+            std::fs::write(dir.join(name), bytes).unwrap();
+        }
+        let names: Vec<_> = assets.iter().map(|(n, _)| json!({ "name": n })).collect();
+        std::fs::write(
+            self.data("gh").join(format!("release-{TAG}.json")),
+            json!({ "isDraft": draft, "isPrerelease": false, "assets": names }).to_string(),
+        )
+        .unwrap();
+    }
+
+    /// These packages are on npm at 9.9.9 with the dist-tag latest.
+    fn on_npm(&self, packages: &[&str]) {
+        let lines: Vec<String> = packages.iter().map(|p| format!("{p}@{V}\n")).collect();
+        let lines = lines.concat();
+        std::fs::write(self.data("npm").join("published"), lines).unwrap();
+        for p in packages {
+            std::fs::write(
+                self.data("npm").join(format!("dist-tags-{p}.json")),
+                json!({ "latest": V, "next": "9.9.9-rc.1" }).to_string(),
+            )
+            .unwrap();
+        }
+    }
+
+    fn folder(&self) -> PathBuf {
+        self.root.join(format!("release-local/{TAG}"))
+    }
+
+    /// The folder's files and bytes.
+    fn signed(&self) -> Vec<(String, Vec<u8>)> {
+        let mut files: Vec<_> = std::fs::read_dir(self.folder())
+            .unwrap()
+            .map(|e| {
+                let e = e.unwrap();
+                (
+                    e.file_name().into_string().unwrap(),
+                    std::fs::read(e.path()).unwrap(),
+                )
+            })
+            .collect();
+        files.sort();
+        files
+    }
+
+    /// `publish.sh 9.9.9 --dry-run`: exit success and stdout with stderr. Every XDG folder and HOME
+    /// are temporary.
+    fn publish(&self) -> (bool, String) {
+        for data in ["gh", "npm"] {
+            std::fs::write(self.data(data).join("calls.log"), "").unwrap();
+        }
+        let path = format!(
+            "{}:{}",
+            self.root.join("bin").display(),
+            std::env::var("PATH").unwrap()
+        );
+        let xdg = self.root.join("xdg");
+        for dir in ["config", "state", "data", "cache", "run", "tmp"] {
+            std::fs::create_dir_all(xdg.join(dir)).unwrap();
+        }
+        let out = Command::new("sh")
+            .arg(self.repo.join("scripts/publish.sh"))
+            .args([V, "--dry-run"])
+            .current_dir(&self.repo)
+            .env_clear()
+            .env("PATH", path)
+            .env("HOME", self.root.join("home"))
+            .env("XDG_CONFIG_HOME", xdg.join("config"))
+            .env("XDG_STATE_HOME", xdg.join("state"))
+            .env("XDG_DATA_HOME", xdg.join("data"))
+            .env("XDG_CACHE_HOME", xdg.join("cache"))
+            .env("XDG_RUNTIME_DIR", xdg.join("run"))
+            .env("TMPDIR", xdg.join("tmp"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("NPM_CONFIG_UPDATE_NOTIFIER", "false")
+            .output()
+            .unwrap();
+        (
+            out.status.success(),
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            ),
+        )
+    }
+
+    fn calls(&self, fake: &str) -> Vec<String> {
+        std::fs::read_to_string(self.data(fake).join("calls.log"))
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn dry_runs(out: &str) -> Vec<&str> {
+        out.lines().filter(|l| l.starts_with("dry-run:")).collect()
+    }
+}
+
+fn unhex(text: &str) -> Vec<u8> {
+    (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+/// release.sh signed the folder: every asset, SHA256SUMS listing every other file, a signature
+/// that verifies with the throwaway key, each binary the one its build job reported. Returns the
+/// names in order.
+fn check_signed(s: &Setup) -> Vec<String> {
+    let files = s.signed();
+    let names: Vec<String> = files.iter().map(|(n, _)| n.clone()).collect();
+    let mut want: Vec<String> = ALL
+        .iter()
+        .flat_map(|t| {
+            [
+                format!("cataly-{V}-{t}"),
+                format!("THIRD-PARTY-NOTICES-{t}.txt"),
+                format!("cataly-{t}-{V}.tgz"),
+            ]
+        })
+        .chain([
+            format!("cataly-{V}.ts"),
+            format!("cataly-{V}.tgz"),
+            "install.sh".into(),
+            "LICENSE".into(),
+            "SHA256SUMS".into(),
+            "SHA256SUMS.sig".into(),
+        ])
+        .collect();
+    want.sort();
+    assert_eq!(names, want);
+    let file = |name: &str| &files.iter().find(|(n, _)| n == name).unwrap().1;
+    let sums = String::from_utf8(file("SHA256SUMS").clone()).unwrap();
+    for (name, bytes) in &files {
+        if !name.starts_with("SHA256SUMS") {
+            assert!(
+                sums.contains(&format!("{}  {name}\n", sha256(bytes))),
+                "{sums}"
+            );
+        }
+    }
+    let sig = std::str::from_utf8(file("SHA256SUMS.sig")).unwrap();
+    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, unhex(&s.key))
+        .verify(sums.as_bytes(), &unhex(sig))
+        .expect("the signature of SHA256SUMS verifies with the release key");
+    for (target, digest) in ALL.iter().zip(&s.digests) {
+        assert_eq!(&sha256(file(&format!("cataly-{V}-{target}"))), digest);
+    }
+    names
+}
+
+/// Only reads reached gh and npm, in this order; the temporary folders publish.sh made read <tmp>.
+fn check_reads(s: &Setup) {
+    let tmp = s.root.join("xdg/tmp").display().to_string();
+    let gh: Vec<String> = s
+        .calls("gh")
+        .into_iter()
+        .map(|l| {
+            l.split(' ')
+                .map(|w| if w.starts_with(&tmp) { "<tmp>" } else { w })
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect();
+    let mut want = vec![
+        "auth status".to_string(),
+        "api repos/vntrevx/Cataly/actions/workflows/release.yml/runs?event=push&branch=v9.9.9&per_page=100".into(),
+        "api repos/vntrevx/Cataly/actions/runs/42/jobs?per_page=100".into(),
+    ];
+    want.extend(
+        (500..504).map(|id| format!("api repos/vntrevx/Cataly/check-runs/{id}/annotations")),
+    );
+    want.extend(
+        ALL.map(|t| format!("run download 42 -R vntrevx/Cataly -n binary-{t} --dir <tmp>")),
+    );
+    want.push("api repos/vntrevx/Cataly/releases?per_page=100".into());
+    want.push(
+        "release download v9.9.8 -R vntrevx/Cataly --dir <tmp> --pattern SHA256SUMS --pattern \
+         SHA256SUMS.sig --pattern install.sh --pattern cataly-9.9.8-linux-x64 --pattern cataly-9.9.8.ts"
+            .into(),
+    );
+    want.push("release view v9.9.9 -R vntrevx/Cataly --json isDraft,isPrerelease,assets".into());
+    assert_eq!(gh, want);
+
+    // npm: logged in, each version looked up, the dist-tag of the one already there checked.
+    let mut want = vec!["whoami".to_string()];
+    want.extend(
+        [
+            "cataly-linux-x64",
+            "cataly-linux-arm64",
+            "cataly-darwin-arm64",
+            "cataly-darwin-x64",
+            "cataly",
+        ]
+        .map(|p| format!("view {p}@{V} version")),
+    );
+    want.push("view cataly-linux-x64@9.9.9 version".into());
+    want.push("view cataly-linux-x64 dist-tags --json".into());
+    let npm: Vec<String> = s
+        .calls("npm")
+        .into_iter()
+        .filter(|l| !l.starts_with("pack "))
+        .collect();
+    assert_eq!(npm, want);
+}
+
+#[test]
+fn a_dry_run_signs_checks_both_installs_and_prints_every_change_in_order() {
+    let s = Setup::new();
+    s.on_npm(&["cataly-linux-x64"]);
+    let (ok, out) = s.publish();
+    assert!(ok, "{out}");
+
+    let names = check_signed(&s);
+
+    // Both installs ran: fresh, and the upgrade from 9.9.8 (not the newer 9.10.0, the draft or the
+    // prerelease).
+    assert!(
+        out.contains("publish: 3/6 installs in empty homes"),
+        "{out}"
+    );
+    assert!(out.contains("publish:   upgrade from v9.9.8\n"), "{out}");
+
+    check_reads(&s);
+    let folder = s.folder();
+
+    // Every change, printed in order: the draft with the committed notes, each asset, publishing
+    // as latest, then the npm packages not yet there, platforms first.
+    let notes = s.repo.join("release-notes/v9.9.9.md");
+    let mut want = vec![format!(
+        "dry-run: 'gh' 'release' 'create' 'v9.9.9' '-R' 'vntrevx/Cataly' '--draft' '--verify-tag' \
+         '--title' 'v9.9.9' '--notes-file' '{}'",
+        notes.display()
+    )];
+    want.extend(names.iter().map(|n| {
+        format!(
+            "dry-run: 'gh' 'release' 'upload' 'v9.9.9' '-R' 'vntrevx/Cataly' '{}/{n}'",
+            folder.display()
+        )
+    }));
+    want.push(
+        "dry-run: 'gh' 'release' 'edit' 'v9.9.9' '-R' 'vntrevx/Cataly' '--draft=false' '--latest'"
+            .into(),
+    );
+    for p in [
+        "cataly-linux-arm64",
+        "cataly-darwin-arm64",
+        "cataly-darwin-x64",
+        "cataly",
+    ] {
+        want.push(format!(
+            "dry-run: 'npm' 'publish' '{}/{p}-{V}.tgz' '--tag' 'latest'",
+            folder.display()
+        ));
+    }
+    assert_eq!(Setup::dry_runs(&out), want, "{out}");
+    assert!(
+        out.contains("publish:   cataly-linux-x64@9.9.9 is already on npm"),
+        "{out}"
+    );
+
+    // A rerun keeps the signed folder and checks it instead of signing again.
+    let before = s.signed();
+    let (ok, out) = s.publish();
+    assert!(ok, "{out}");
+    assert!(
+        out.contains("kept from an earlier run; checking it"),
+        "{out}"
+    );
+    assert_eq!(s.signed(), before);
+    assert!(!s.calls("gh").iter().any(|l| l.starts_with("run download")));
+}
+
+#[test]
+fn a_failed_run_is_refused() {
+    let s = Setup::new();
+    let commit = sh("git rev-parse HEAD", &s.repo);
+    s.run(&commit, "failure");
+    let (ok, out) = s.publish();
+    assert!(!ok, "{out}");
+    assert!(
+        out.contains(&format!(
+            "publish: the release run {RUN_URL} ended 'failure'; nothing of it is published"
+        )),
+        "{out}"
+    );
+    // A successful run of another commit is refused as well.
+    s.run(&"f".repeat(40), "success");
+    let (ok, out) = s.publish();
+    assert!(!ok, "{out}");
+    assert!(out.contains("built another commit than v9.9.9"), "{out}");
+    assert!(!s.calls("gh").iter().any(|l| l.starts_with("run download")));
+    assert!(!s.folder().exists());
+}
+
+#[test]
+fn a_digest_mismatch_is_refused() {
+    let s = Setup::new();
+    s.digest(503, "darwin-x64", &"a".repeat(64));
+    let (ok, out) = s.publish();
+    assert!(!ok, "{out}");
+    assert!(
+        out.contains(&format!(
+            "publish: cataly-{V}-darwin-x64 from {RUN_URL} has SHA-256 {}; its build job reported {}",
+            s.digests[3],
+            "a".repeat(64)
+        )),
+        "{out}"
+    );
+    assert!(!s.folder().exists());
+    assert!(Setup::dry_runs(&out).is_empty(), "{out}");
+
+    // A build job that reported no digest is refused before any download.
+    s.answer("check-runs/502/annotations", &json!([]));
+    let (ok, out) = s.publish();
+    assert!(!ok, "{out}");
+    assert!(out.contains("the darwin-arm64 build job of"), "{out}");
+    assert!(!s.calls("gh").iter().any(|l| l.starts_with("run download")));
+}
+
+#[test]
+fn a_published_release_is_never_added_to_or_replaced() {
+    let s = Setup::new();
+    let all = [
+        "cataly-linux-x64",
+        "cataly-linux-arm64",
+        "cataly-darwin-arm64",
+        "cataly-darwin-x64",
+        "cataly",
+    ];
+    s.on_npm(&all);
+    let (ok, out) = s.publish();
+    assert!(ok, "{out}");
+    let files = s.signed();
+
+    // Published with every asset: nothing to upload, publish or put on npm.
+    s.release(false, &files);
+    let (ok, out) = s.publish();
+    assert!(ok, "{out}");
+    assert!(Setup::dry_runs(&out).is_empty(), "{out}");
+    assert!(out.contains("publish:   read back"), "{out}");
+    assert!(out.contains("already published"), "{out}");
+
+    // Published without one asset: refused, nothing uploaded.
+    let lacking: Vec<_> = files
+        .iter()
+        .filter(|(n, _)| n != "LICENSE")
+        .cloned()
+        .collect();
+    s.release(false, &lacking);
+    let (ok, out) = s.publish();
+    assert!(!ok, "{out}");
+    assert!(
+        out.contains(
+            "the published release v9.9.9 lacks LICENSE; nothing is added to a published release"
+        ),
+        "{out}"
+    );
+    assert!(Setup::dry_runs(&out).is_empty(), "{out}");
+
+    // An asset that differs, on a published release or a draft: refused, never replaced.
+    let mut changed = files.clone();
+    changed.iter_mut().find(|(n, _)| n == "LICENSE").unwrap().1 = b"another licence".to_vec();
+    for draft in [false, true] {
+        s.release(draft, &changed);
+        let (ok, out) = s.publish();
+        assert!(!ok, "{out}");
+        assert!(
+            out.contains("LICENSE on the release v9.9.9 differs"),
+            "{out}"
+        );
+        assert!(Setup::dry_runs(&out).is_empty(), "{out}");
+    }
+
+    // A draft lacking assets: only those are uploaded, then it is published.
+    s.release(true, &lacking);
+    let (ok, out) = s.publish();
+    assert!(ok, "{out}");
+    assert_eq!(
+        Setup::dry_runs(&out),
+        [
+            format!(
+                "dry-run: 'gh' 'release' 'upload' 'v9.9.9' '-R' 'vntrevx/Cataly' '{}/LICENSE'",
+                s.folder().display()
+            ),
+            "dry-run: 'gh' 'release' 'edit' 'v9.9.9' '-R' 'vntrevx/Cataly' '--draft=false' '--latest'"
+                .into()
+        ],
+        "{out}"
+    );
+}

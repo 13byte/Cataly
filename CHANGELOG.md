@@ -21,6 +21,12 @@
   any target gets the issue "OMP vX.Y.Z breaks the contract suite", with the failing tests,
   targets, run link and log excerpts. An open pull request or issue for that release is updated,
   never duplicated. All targets of one run now test the same latest OMP release.
+- Releases are lighter. The release workflow reuses a green CI run of the tagged commit instead
+  of running the whole test matrix again (it still runs it when there is none), and ends once the
+  four binaries are built twice, compared and uploaded with their digests. The owner then runs
+  `sh scripts/publish.sh <version>`: it checks those digests, signs on his machine, tests a fresh
+  install and an upgrade, and publishes the GitHub release and the npm packages. Every step can
+  be run again after a failure.
 
 ### Workers
 

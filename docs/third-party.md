@@ -67,9 +67,10 @@ binary (normal dependencies, not build scripts, proc macros or dev-dependencies)
 licence, and the licence and notice files the crate ships. It needs cargo and jq. The release
 workflow's build job runs it once per target with that target's Rust triple and ships the file
 beside the binary as `THIRD-PARTY-NOTICES-<target>.txt` (`linux-x64`, `linux-arm64`, `darwin-arm64`,
-`darwin-x64`); the publish job adds `LICENSE`. Both are listed in `SHA256SUMS` like every other
-asset. `scripts/release.sh` writes the same files for the targets it packs, and each npm package
-`cataly-<target>` carries its target's file as `THIRD-PARTY-NOTICES.txt`.
+`darwin-x64`) in the artifact `binary-<target>`. `scripts/release.sh` takes each file from beside its
+binary, checks that it names that target's triple, and adds `LICENSE`. Both are listed in
+`SHA256SUMS` like every other asset, and each npm package `cataly-<target>` carries its target's file
+as `THIRD-PARTY-NOTICES.txt`.
 
 ```yaml
       - name: Third-party notices

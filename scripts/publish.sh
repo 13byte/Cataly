@@ -1,0 +1,399 @@
+#!/bin/sh
+# Publishes one Cataly version after the release workflow built it (DESIGN 11.4). Run it on the
+# owner's Linux x64 machine, in a clean checkout of the tag v<version>:
+#
+#   sh scripts/publish.sh <version> [--prerelease] [--dry-run] [--notes <file>]
+#
+#   1. The release workflow run for the tag v<version> must have succeeded on this commit. Its four
+#      artifacts binary-<target> are downloaded and each binary must have the SHA-256 its build job
+#      reported: the check-run annotation "sha256 cataly-<version>-<target>" of the job
+#      "build twice (<target>)", read through the GitHub API.
+#   2. scripts/release.sh signs them into release-local/v<version>, next to the repository. An
+#      existing folder from an earlier run is kept and checked instead: install.sh as in this
+#      checkout, every file listed in SHA256SUMS with its hash, the signature against the key in
+#      install.sh, each binary with its reported SHA-256.
+#   3. Two installs, each under `env -i` with its own temporary HOME and XDG_* folders: install.sh
+#      from the folder, then `cataly status --install`; and the newest earlier stable release, its
+#      hub started and stopped with a minimal config, `cataly update --from` the folder, the hub
+#      started again and reporting this version.
+#   4. The GitHub release: a draft is created (notes from release-notes/v<version>.md or
+#      --notes <file>) unless the release exists, in which case it is continued. Only missing assets
+#      are uploaded; an asset already there is never replaced, and a published release gets
+#      nothing. Every asset is downloaded back and must equal the folder's file; the count must
+#      match and the downloaded SHA256SUMS must carry a valid signature by the key in install.sh.
+#   5. The draft is published, marked latest (or as a prerelease with --prerelease).
+#   6. npm: cataly-<target> for each target, then cataly, with the dist-tag latest (next with
+#      --prerelease); a version already on the registry is skipped. Then it waits for the registry
+#      and checks each package's version and dist-tag.
+#
+# Every step can run again: a rerun after a failure continues where it stopped. --dry-run changes
+# nothing on GitHub or npm and prints each such command instead; the local steps (downloads,
+# release.sh, the installs) still run. It stops at the first failure.
+#
+# Needs gh (logged in to GitHub), npm (logged in to npm), git, jq, openssl, sha256sum, od and
+# what release.sh needs.
+set -eu
+
+fail() {
+	echo "publish: $*" >&2
+	exit 1
+}
+
+say() {
+	echo "publish: $*"
+}
+
+repo_slug=vntrevx/Cataly
+targets="linux-x64 linux-arm64 darwin-arm64 darwin-x64"
+usage="usage: sh scripts/publish.sh <version> [--prerelease] [--dry-run] [--notes <file>]"
+[ $# -ge 1 ] || fail "$usage"
+version=$1
+shift
+pre=false
+dry=false
+notes=""
+while [ $# -gt 0 ]; do
+	case "$1" in
+	--prerelease) pre=true ;;
+	--dry-run) dry=true ;;
+	--notes)
+		[ $# -ge 2 ] || fail "$usage"
+		[ -f "$2" ] || fail "$2 is not a file"
+		notes=$(cd "$(dirname "$2")" && pwd)/$(basename "$2")
+		shift
+		;;
+	*) fail "$usage" ;;
+	esac
+	shift
+done
+echo "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$' || fail "'$version' is not a version such as 1.2.3"
+case "$version" in
+*-*) [ "$pre" = true ] || fail "$version is a prerelease version; pass --prerelease" ;;
+esac
+tag="v$version"
+dist=latest
+[ "$pre" = false ] || dist=next
+
+for tool in gh git jq npm openssl sha256sum od; do
+	command -v "$tool" >/dev/null 2>&1 || fail "$tool is not installed"
+done
+[ "$(uname -s) $(uname -m)" = "Linux x86_64" ] || fail "publish.sh runs on Linux x86_64: it installs the linux-x64 binary"
+repo=$(cd "$(dirname "$0")/.." && pwd)
+cd "$repo"
+out="$(dirname "$repo")/release-local/$tag"
+if [ -z "$notes" ] && [ -f "release-notes/$tag.md" ]; then
+	notes="$repo/release-notes/$tag.md"
+fi
+commit=$(git rev-parse HEAD)
+tagged=$(git rev-parse -q --verify "refs/tags/$tag^{commit}") || fail "there is no tag $tag here; run git fetch --tags"
+[ "$tagged" = "$commit" ] || fail "HEAD is $commit, not $tag ($tagged); run git checkout $tag"
+key=$(sed -n 's/^RELEASE_KEY="\([0-9a-f]\{64\}\)"$/\1/p' install.sh)
+[ -n "$key" ] || fail "install.sh holds no release key"
+gh auth status >/dev/null 2>&1 || fail "gh is not logged in; run gh auth login"
+npm whoami >/dev/null 2>&1 || fail "npm is not logged in; run npm login"
+
+work=$(mktemp -d "${TMPDIR:-/tmp}/cataly-publish.XXXXXX") || fail "no temporary folder"
+case "$work" in
+*[[:space:]]*) fail "the temporary folder $work holds white space; set TMPDIR to a plain path" ;;
+esac
+hub=""
+cleanup() {
+	if [ -n "$hub" ]; then
+		kill -TERM "$hub" 2>/dev/null || true
+		wait "$hub" 2>/dev/null || true
+	fi
+	rm -rf "$work"
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+
+# Runs a command that changes GitHub or npm, or with --dry-run prints it.
+act() {
+	if [ "$dry" = true ]; then
+		printf 'dry-run:'
+		printf " '%s'" "$@"
+		echo
+	else
+		"$@"
+	fi
+}
+
+sha256() {
+	sha256sum "$1" | cut -d' ' -f1
+}
+
+# verify_signature <SHA256SUMS> <SHA256SUMS.sig>: the hex ed25519 signature against install.sh's key.
+verify_signature() {
+	sig=$(tr -d ' \n' <"$2")
+	echo "$sig" | grep -Eq '^[0-9a-f]{128}$' || fail "$2 is not a hex ed25519 signature"
+	# An ed25519 public key in DER: the SubjectPublicKeyInfo prefix, then the 32 key bytes.
+	unhex "302a300506032b6570032100$key" >"$work/release.der"
+	unhex "$sig" >"$work/sig.bin"
+	openssl pkeyutl -verify -pubin -keyform DER -inkey "$work/release.der" -rawin -in "$1" \
+		-sigfile "$work/sig.bin" >/dev/null 2>&1 || fail "the signature of $1 does not verify with the key in install.sh"
+}
+
+# unhex <hex>: the bytes.
+unhex() {
+	echo "$1" | sed 's/../& /g' | tr ' ' '\n' | while read -r byte; do
+		[ -z "$byte" ] || printf '%b' "\\0$(printf %o "$((0x$byte))")"
+	done
+}
+
+# names <folder>: the names of the files in <folder>, one per line, sorted.
+names() {
+	for path in "$1"/*; do
+		[ ! -e "$path" ] || echo "${path##*/}"
+	done | LC_ALL=C sort
+}
+
+# digest <target>: the SHA-256 the build job of <target> reported.
+digest() {
+	echo " $digests" | sed "s/.* $1=\([0-9a-f]*\).*/\1/"
+}
+
+say "1/6 the release workflow run of $tag"
+runs=$(gh api "repos/$repo_slug/actions/workflows/release.yml/runs?event=push&branch=$tag&per_page=100") ||
+	fail "the release workflow runs could not be read"
+run=$(echo "$runs" | jq -c --arg tag "$tag" '[.workflow_runs[] | select(.head_branch == $tag)] | sort_by(.created_at) | last // empty')
+[ -n "$run" ] || fail "no release workflow run for $tag; push the tag first"
+run_id=$(echo "$run" | jq -r .id)
+run_url=$(echo "$run" | jq -r .html_url)
+[ "$(echo "$run" | jq -r .status)" = completed ] || fail "the release run $run_url is still running; publish after it ends"
+conclusion=$(echo "$run" | jq -r .conclusion)
+[ "$conclusion" = success ] || fail "the release run $run_url ended '$conclusion'; nothing of it is published"
+[ "$(echo "$run" | jq -r .head_sha)" = "$commit" ] || fail "the release run $run_url built another commit than $tag ($commit)"
+jobs=$(gh api "repos/$repo_slug/actions/runs/$run_id/jobs?per_page=100") || fail "the jobs of $run_url could not be read"
+digests=""
+for target in $targets; do
+	job=$(echo "$jobs" | jq -r --arg n "build twice ($target)" '[.jobs[] | select(.name == $n and .conclusion == "success") | .id] | first // empty')
+	[ -n "$job" ] || fail "the release run $run_url has no successful job 'build twice ($target)'"
+	annotations=$(gh api "repos/$repo_slug/check-runs/$job/annotations") || fail "the annotations of the $target build job could not be read"
+	hash=$(echo "$annotations" | jq -r --arg t "sha256 cataly-$version-$target" '[.[] | select(.title == $t) | .message] | if length == 1 then .[0] else empty end')
+	echo "$hash" | grep -Eq '^[0-9a-f]{64}$' || fail "the $target build job of $run_url reported no single SHA-256 of cataly-$version-$target"
+	digests="$digests $target=$hash"
+	say "  $target: $hash"
+done
+say "  run $run_url"
+
+say "2/6 the signed folder $out"
+if [ -e "$out" ]; then
+	say "  kept from an earlier run; checking it"
+else
+	set --
+	for target in $targets; do
+		gh run download "$run_id" -R "$repo_slug" -n "binary-$target" --dir "$work/$target" >/dev/null ||
+			fail "the artifact binary-$target of $run_url could not be downloaded (artifacts expire after 90 days)"
+		binary="$work/$target/cataly-$version-$target"
+		[ -f "$binary" ] || fail "the artifact binary-$target holds no cataly-$version-$target"
+		got=$(sha256 "$binary")
+		[ "$got" = "$(digest "$target")" ] ||
+			fail "cataly-$version-$target from $run_url has SHA-256 $got; its build job reported $(digest "$target")"
+		set -- "$@" --add "$target=$binary"
+	done
+	sh scripts/release.sh "$version" "$@"
+fi
+cmp -s install.sh "$out/install.sh" || fail "$out/install.sh differs from this checkout's install.sh"
+for file in SHA256SUMS SHA256SUMS.sig; do
+	[ -f "$out/$file" ] || fail "$out lacks $file"
+done
+(cd "$out" && sha256sum -c --quiet --strict SHA256SUMS) || fail "a file in $out does not match SHA256SUMS"
+listed=$(cut -c67- "$out/SHA256SUMS" | LC_ALL=C sort)
+files=$(names "$out" | grep -v '^SHA256SUMS')
+[ "$listed" = "$files" ] || fail "SHA256SUMS in $out does not list exactly the files there"
+verify_signature "$out/SHA256SUMS" "$out/SHA256SUMS.sig"
+for target in $targets; do
+	[ "$(sha256 "$out/cataly-$version-$target")" = "$(digest "$target")" ] ||
+		fail "$out/cataly-$version-$target is not the binary the $target build job reported"
+done
+say "  signed by $key; every file matches"
+
+# A sandbox for one install: its own HOME and XDG_* folders, nothing else from this environment
+# but PATH.
+sandbox=""
+new_sandbox() {
+	sandbox="$work/$1"
+	mkdir -p "$sandbox/home" "$sandbox/config/cataly" "$sandbox/state" "$sandbox/data" "$sandbox/cache" "$sandbox/run" "$sandbox/tmp"
+	chmod 700 "$sandbox/run"
+}
+# isolated <command>...: runs it in the sandbox. Call it in a subshell: it replaces the shell.
+isolated() {
+	exec env -i PATH="$PATH" HOME="$sandbox/home" XDG_CONFIG_HOME="$sandbox/config" \
+		XDG_STATE_HOME="$sandbox/state" XDG_DATA_HOME="$sandbox/data" XDG_CACHE_HOME="$sandbox/cache" \
+		XDG_RUNTIME_DIR="$sandbox/run" TMPDIR="$sandbox/tmp" "$@"
+}
+# hub_start <name>: the sandbox's hub, until it answers (10 s at most).
+hub_start() {
+	(isolated "$sandbox/home/.local/bin/cataly" hub 2>"$sandbox/hub-$1.err") &
+	hub=$!
+	tries=0
+	until (isolated "$sandbox/home/.local/bin/cataly" status >/dev/null 2>&1); do
+		if ! kill -0 "$hub" 2>/dev/null; then
+			cat "$sandbox/hub-$1.err" >&2
+			hub=""
+			fail "the $1 hub ended at its start"
+		fi
+		tries=$((tries + 1))
+		[ "$tries" -le 100 ] || fail "the $1 hub did not answer within 10 s"
+		sleep 0.1
+	done
+}
+hub_stop() {
+	kill -TERM "$hub"
+	wait "$hub" || true
+	hub=""
+}
+# hub_status <name>: the hub's status, which must name <version> and no config error.
+hub_status() {
+	(isolated "$sandbox/home/.local/bin/cataly" status --json) >"$sandbox/status-$1.json" ||
+		fail "cataly status --json failed against the $1 hub"
+	jq -e --arg v "$2" '.version == $v and .config_error == null' "$sandbox/status-$1.json" >/dev/null ||
+		fail "the $1 hub does not report version $2 without a config error: $(cat "$sandbox/status-$1.json")"
+}
+
+say "3/6 installs in empty homes"
+new_sandbox fresh
+(isolated sh "$out/install.sh" "$out") || fail "install.sh from $out failed in an empty home"
+(isolated "$sandbox/home/.local/bin/cataly" status --install) || fail "cataly status --install failed after a fresh install"
+releases=$(gh api "repos/$repo_slug/releases?per_page=100") || fail "the release list could not be read"
+previous=$(echo "$releases" | jq -r --arg v "${version%%-*}" '
+	($v | split(".") | map(tonumber)) as $this
+	| [.[] | select((.draft | not) and (.prerelease | not) and (.tag_name | test("^v[0-9]+\\.[0-9]+\\.[0-9]+$")))
+	  | {tag: .tag_name, n: (.tag_name | ltrimstr("v") | split(".") | map(tonumber))}
+	  | select(.n < $this)]
+	| sort_by(.n) | last | .tag // empty')
+if [ -z "$previous" ]; then
+	say "  no earlier stable release: the upgrade check starts with the second release"
+else
+	say "  upgrade from $previous"
+	new_sandbox upgrade
+	prev=${previous#v}
+	gh release download "$previous" -R "$repo_slug" --dir "$sandbox/prev" --pattern SHA256SUMS --pattern SHA256SUMS.sig \
+		--pattern install.sh --pattern "cataly-$prev-linux-x64" --pattern "cataly-$prev.ts" >/dev/null ||
+		fail "release $previous could not be downloaded"
+	(isolated sh "$sandbox/prev/install.sh" "$sandbox/prev") || fail "install.sh of $previous failed in an empty home"
+	printf '[update]\ncheck = false\n\n[omp]\npath = "%s"\n' "$sandbox/no-omp" >"$sandbox/config/cataly/config.toml"
+	chmod 600 "$sandbox/config/cataly/config.toml"
+	hub_start "$previous"
+	hub_status "$previous" "$prev"
+	hub_stop
+	(isolated "$sandbox/home/.local/bin/cataly" update --from "$out") || fail "cataly update --from $out failed over $previous"
+	hub_start "$tag"
+	hub_status "$tag" "$version"
+	hub_stop
+fi
+
+say "4/6 the GitHub release $tag"
+if view=$(gh release view "$tag" -R "$repo_slug" --json isDraft,isPrerelease,assets 2>"$work/view.err"); then
+	draft=$(echo "$view" | jq -r .isDraft)
+	[ "$(echo "$view" | jq -r .isPrerelease)" = "$pre" ] ||
+		fail "the release $tag has prerelease $(echo "$view" | jq -r .isPrerelease), not $pre; change it or the --prerelease flag"
+	present=$(echo "$view" | jq -r '.assets[].name')
+	if [ "$draft" = true ]; then
+		say "  continuing the draft"
+	else
+		say "  already published"
+	fi
+else
+	grep -q 'not found' "$work/view.err" || fail "gh release view $tag failed: $(cat "$work/view.err")"
+	[ -n "$notes" ] || fail "there is no release $tag yet: commit release-notes/$tag.md or pass --notes <file>"
+	if [ "$pre" = true ]; then
+		act gh release create "$tag" -R "$repo_slug" --draft --verify-tag --title "$tag" --notes-file "$notes" --prerelease
+	else
+		act gh release create "$tag" -R "$repo_slug" --draft --verify-tag --title "$tag" --notes-file "$notes"
+	fi
+	draft=true
+	present=""
+fi
+for name in $present; do
+	[ -f "$out/$name" ] || fail "the release $tag carries $name, which $out lacks"
+done
+pending=0
+for name in $(names "$out"); do
+	if printf '%s\n' "$present" | grep -qxF "$name"; then
+		continue
+	fi
+	[ "$draft" = true ] || fail "the published release $tag lacks $name; nothing is added to a published release"
+	act gh release upload "$tag" -R "$repo_slug" "$out/$name"
+	pending=$((pending + 1))
+done
+back="$work/back"
+mkdir "$back"
+if [ "$dry" = false ] || [ -n "$present" ]; then
+	gh release download "$tag" -R "$repo_slug" --dir "$back" >/dev/null || fail "the assets of $tag could not be downloaded back"
+fi
+for name in $(names "$back"); do
+	[ -f "$out/$name" ] || fail "the release $tag carries $name, which $out lacks"
+	[ "$(sha256 "$back/$name")" = "$(sha256 "$out/$name")" ] ||
+		fail "$name on the release $tag differs from $out/$name; it is never replaced (delete it from the draft by hand)"
+done
+count=$(names "$back" | wc -l)
+total=$(names "$out" | wc -l)
+if [ "$dry" = true ]; then
+	[ $((count + pending)) -eq "$total" ] || fail "the release would carry $((count + pending)) assets, not $total"
+	[ ! -f "$back/SHA256SUMS.sig" ] || verify_signature "$back/SHA256SUMS" "$back/SHA256SUMS.sig"
+	say "  read back $count of $total assets (dry run)"
+else
+	[ "$count" -eq "$total" ] || fail "the release $tag carries $count assets, not $total"
+	(cd "$back" && sha256sum -c --quiet --strict SHA256SUMS) || fail "an asset of $tag does not match its SHA256SUMS"
+	verify_signature "$back/SHA256SUMS" "$back/SHA256SUMS.sig"
+	say "  read back all $total assets; SHA256SUMS is signed by $key"
+fi
+
+say "5/6 publish $tag"
+if [ "$draft" = true ]; then
+	if [ "$pre" = true ]; then
+		act gh release edit "$tag" -R "$repo_slug" --draft=false --prerelease
+	else
+		act gh release edit "$tag" -R "$repo_slug" --draft=false --latest
+	fi
+	if [ "$dry" = false ]; then
+		[ "$(gh release view "$tag" -R "$repo_slug" --json isDraft --jq .isDraft)" = false ] ||
+			fail "the release $tag is still a draft"
+	fi
+else
+	say "  already published"
+fi
+
+say "6/6 npm ($dist)"
+# on_npm <package>: whether <package>@<version> is on the registry.
+on_npm() {
+	if got=$(npm view "$1@$version" version 2>"$work/npm.err"); then
+		[ "$got" = "$version" ]
+	else
+		grep -q E404 "$work/npm.err" || fail "npm view $1@$version failed: $(cat "$work/npm.err")"
+		return 1
+	fi
+}
+packages=""
+for target in $targets; do
+	packages="$packages cataly-$target"
+done
+packages="$packages cataly"
+published=""
+for package in $packages; do
+	if on_npm "$package"; then
+		say "  $package@$version is already on npm"
+		published="$published $package"
+		continue
+	fi
+	act npm publish "$out/$package-$version.tgz" --tag "$dist"
+	[ "$dry" = true ] || published="$published $package"
+done
+for package in $published; do
+	tries=0
+	until on_npm "$package"; do
+		tries=$((tries + 1))
+		[ "$tries" -le 60 ] || fail "$package@$version did not appear on npm within 5 minutes"
+		sleep 5
+	done
+	tagged_version=$(npm view "$package" dist-tags --json | jq -r --arg t "$dist" '.[$t] // empty')
+	[ "$tagged_version" = "$version" ] ||
+		fail "npm's dist-tag $dist of $package is '$tagged_version', not $version (npm dist-tag add $package@$version $dist)"
+done
+if [ "$dry" = false ]; then
+	[ "$(npm view "cataly@$version" version)" = "$version" ] || fail "npm view cataly@$version does not report $version"
+	say "Cataly $version is published: $run_url, npm $dist"
+else
+	say "dry run done: nothing on GitHub or npm was changed"
+fi
