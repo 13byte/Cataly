@@ -7,6 +7,11 @@
 - On macOS, `cataly service refresh` (which update runs) no longer leaves the hub's launchd agent
   removed when launchd refuses the rewritten one: the previous agent is put back and loaded, and
   the error says so. If that fails too, the error gives the command that loads it (#408).
+- Leads and lanes started in the home directory now stay there and can resume the same session.
+  OMP previously moved them to a temporary directory, which could fail Cataly's exact-resume
+  check. If your lead's transcript already names a shared temporary directory such as `/tmp`
+  and Cataly refuses to resume it, start the lead once with `cataly lead start --fresh` after
+  updating. The old transcript is kept, but its conversation does not carry over.
 
 ## 0.2.9 (2026-11-29)
 
