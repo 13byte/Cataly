@@ -224,12 +224,9 @@ impl DiscordSettings {
     }
 }
 
-/// What `cataly config check` and `cataly health` say about an obsolete key at `path`.
+/// What `cataly config check` says about an obsolete key at `path`.
 pub(crate) fn obsolete_notice(path: &str) -> String {
-    format!(
-        "{path} no longer does anything and can be deleted; the hub removes the line at start \
-         when it can write the file"
-    )
+    format!("{path} no longer does anything and can be deleted")
 }
 
 /// What `cataly config check` says about a setting of a removed feature at `path`.
@@ -239,7 +236,7 @@ pub(crate) fn retired_notice(path: &str) -> String {
 
 impl Config {
     /// The obsolete `hold` keys still in quota job sections, by setting path (`jobs.<name>.hold`).
-    /// They are accepted and ignored; the hub removes them at start when it can write the file.
+    /// They are accepted and ignored.
     pub(crate) fn obsolete_hold(&self) -> Vec<String> {
         self.jobs
             .values()

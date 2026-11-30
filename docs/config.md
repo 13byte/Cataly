@@ -972,10 +972,9 @@ ops panel show every limit.
 | `providers` | list of strings | `[]` (all OMP reports) | | Providers watched. |
 | `levels` | list of integers | `[70, 85, 95]` | 1–100, at least one; sorted, duplicates dropped | Alert levels in per cent. |
 
-`hold` (before 0.2.4) no longer does anything. The hub removes its line when it starts, keeping
-the file as it was in `config.toml.before-0.2.4` next to it and recording a `config.cleaned`
-event. When it cannot write the file (read-only, permission denied) the line stays, ignored, and
-`cataly health` and `cataly config check` name it; `cataly config check` never writes.
+`hold` (before 0.2.4) no longer does anything. It is still accepted and ignored, and
+`cataly config check` warns about it; delete the line. The hub no longer removes it at start
+(it did from 0.2.4 to 0.2.9, keeping `config.toml.before-0.2.4`).
 
 Events: `quota.level` (`limit`, `provider`, `account`, `percent`, `window`, `reset_in`),
 `quota.recovered` (`limit`, `provider`, `account`, `percent`).

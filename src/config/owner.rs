@@ -61,8 +61,8 @@ pub(crate) struct Quota {
     pub(crate) providers: Vec<String>,
     /// Alert levels in per cent, ascending.
     pub(crate) levels: Vec<u8>,
-    /// The obsolete `hold` key is still in the section: accepted and ignored. The hub removes the
-    /// line at start; `cataly health` and `cataly config check` name it while it stays.
+    /// The obsolete `hold` key is still in the section: accepted and ignored; `cataly config
+    /// check` names it.
     pub(crate) obsolete_hold: bool,
 }
 

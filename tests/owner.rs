@@ -260,12 +260,10 @@ fn quota_warns_once_per_level_and_recovers_once() {
     assert!(hub.stop().success());
 }
 
-/// 0.2.4 dropped quota jobs' `hold`. At start the hub removes its line, keeps every other line, the
-/// mode and the original next to the file, and records one quiet event; `config check` only
-/// reports. A read-only file keeps the line: the hub still starts and `cataly health` names it.
+/// 0.2.4 dropped quota jobs' `hold`: the key stays accepted, `config check` warns about it once,
+/// and the hub starts without touching the file.
 #[test]
-fn the_hub_removes_an_obsolete_hold_line_or_names_it() {
-    use std::os::unix::fs::PermissionsExt as _;
+fn the_retired_hold_key_is_accepted_with_one_warning() {
     let mut hub = hub_with_fake_omp(|_| {
         "# my quota job\n[jobs.q]\nkind = \"quota\"\nhold = 85 # gate\nenabled = false\n".into()
     });
@@ -273,57 +271,17 @@ fn the_hub_removes_an_obsolete_hold_line_or_names_it() {
     let old = std::fs::read_to_string(&path).unwrap();
     let check = hub.cli(&["config", "check"]);
     assert!(check.status.success(), "{check:?}");
-    assert!(
-        String::from_utf8_lossy(&check.stdout)
-            .contains("warning: jobs.q.hold no longer does anything"),
+    let stdout = String::from_utf8_lossy(&check.stdout);
+    assert_eq!(
+        stdout
+            .matches("warning: jobs.q.hold no longer does anything")
+            .count(),
+        1,
         "{check:?}"
     );
-    assert_eq!(
-        std::fs::read_to_string(&path).unwrap(),
-        old,
-        "check never writes"
-    );
-
-    hub.start();
-    assert_eq!(
-        std::fs::read_to_string(&path).unwrap(),
-        old.replace("hold = 85 # gate\n", "")
-    );
-    let backup = std::path::PathBuf::from(format!("{}.before-0.2.4", path.display()));
-    assert_eq!(std::fs::read_to_string(&backup).unwrap(), old);
-    for p in [&path, &backup] {
-        let mode = std::fs::metadata(p).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600, "{}", p.display());
-    }
-    let cleaned = hub.until(Duration::from_secs(10), || {
-        hub.events()
-            .into_iter()
-            .find(|e| e["kind"] == "config.cleaned")
-    });
-    let text = cleaned["text"].as_str().unwrap();
-    assert!(
-        text.contains("jobs.q.hold") && text.contains(".before-0.2.4"),
-        "{text}"
-    );
-    assert!(hub.stop().success());
-
-    // A read-only file: the line stays, ignored, and health names it.
-    hub.write_config(&old);
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
     hub.start();
     assert_eq!(std::fs::read_to_string(&path).unwrap(), old);
-    let health = hub.cli(&["health", "--json"]);
-    let report: Value = serde_json::from_slice(&health.stdout).unwrap();
-    let named: Vec<&Value> = report["checks"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|c| c["name"] == "jobs.q.hold")
-        .collect();
-    assert_eq!(named.len(), 1, "{report}");
-    assert_eq!(named[0]["level"], "info");
     assert!(hub.stop().success());
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
 }
 
 fn git(dir: &std::path::Path, args: &[&str]) {

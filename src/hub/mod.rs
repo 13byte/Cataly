@@ -27,7 +27,6 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{mpsc, watch};
 
 use crate::cli::exit;
-use crate::config::file::{Cleanup, remove_obsolete_hold};
 use crate::config::session::RuntimeKind;
 use crate::config::{self, Config};
 use crate::host::headless::Headless;
@@ -345,8 +344,6 @@ pub(crate) fn run(paths: &Paths) -> ExitCode {
             return ExitCode::from(exit::FAILED);
         }
     };
-    // 0.2.4 dropped quota jobs' `hold`: its line goes before the config is read, the original kept.
-    let cleanup = clean_config(&paths.config_file);
     let config = match config::load(&paths.config_file) {
         Ok(config) => config,
         Err(errors) => {
@@ -386,7 +383,7 @@ pub(crate) fn run(paths: &Paths) -> ExitCode {
             return ExitCode::from(exit::FAILED);
         }
     };
-    let code = runtime.block_on(serve(&paths, config, store, cleanup));
+    let code = runtime.block_on(serve(&paths, config, store));
     runtime.shutdown_timeout(Duration::from_secs(1));
     if code == RESTART {
         return restart();
@@ -444,7 +441,7 @@ fn stream_cwd(config: &Config) -> std::path::PathBuf {
 }
 
 #[allow(clippy::too_many_lines)]
-async fn serve(paths: &Paths, config: Config, store: Store, cleanup: Cleanup) -> u8 {
+async fn serve(paths: &Paths, config: Config, store: Store) -> u8 {
     let (signals, listener) = match open(paths) {
         Ok(opened) => opened,
         Err(code) => return code,
@@ -558,7 +555,7 @@ async fn serve(paths: &Paths, config: Config, store: Store, cleanup: Cleanup) ->
     if let Err(e) = start_detector(heartbeat, Arc::clone(&notifier), marker.clone()) {
         log::warn("stall detector not started", &[("error", &e)]);
     }
-    announce(&jobs, &marker, job_count, cleanup).await;
+    announce(&jobs, &marker, job_count).await;
     notifier.ready();
     log::info(
         "hub ready",
@@ -1062,36 +1059,7 @@ fn spawn_release_tasks(hub: &Arc<Hub>, supervisor: &Supervisor, shutdown: &watch
     });
 }
 
-/// Removes obsolete lines from the config file and logs what happened; a file the hub cannot write
-/// keeps them, ignored, and `cataly health` names them.
-fn clean_config(path: &Path) -> Cleanup {
-    let cleanup = remove_obsolete_hold(path);
-    match &cleanup {
-        Cleanup::Nothing => {}
-        Cleanup::Removed { keys, backup } => log::info(
-            "obsolete config lines removed",
-            &[
-                ("settings", &keys.join(", ")),
-                ("backup", &backup.display()),
-            ],
-        ),
-        Cleanup::Kept { keys, why } => log::warn(
-            "obsolete config lines kept and ignored",
-            &[("settings", &keys.join(", ")), ("why", why)],
-        ),
-    }
-    cleanup
-}
-
-async fn announce(jobs: &Jobs, marker: &Path, job_count: usize, cleanup: Cleanup) {
-    if let Cleanup::Removed { keys, backup } = cleanup {
-        let emit = Emit::new(EventKind::ConfigCleaned, Severity::Info, false, "config")
-            .with("removed", keys.join(", "))
-            .with("backup", backup.display());
-        if let Err(e) = jobs.hub_event(emit).await {
-            log::warn("clean-up event not recorded", &[("error", &e)]);
-        }
-    }
+async fn announce(jobs: &Jobs, marker: &Path, job_count: usize) {
     if let Ok(Some(bytes)) = crate::sys::fs::read_private(marker, 256) {
         let at = String::from_utf8_lossy(&bytes).trim().to_string();
         let emit = Emit::new(EventKind::HubStalled, Severity::Warning, false, "hub").with("at", at);
