@@ -1812,6 +1812,10 @@ pub(crate) mod tests {
                 "Models"
             ]
         );
+    }
+
+    #[test]
+    fn panel_reflects_host_activity_lead_sleep_and_muted_alerts() {
         let mut calm = sample();
         calm.limits = Some(Vec::new());
         assert_eq!(
