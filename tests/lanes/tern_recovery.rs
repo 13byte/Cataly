@@ -203,9 +203,10 @@ fn terminal_owner_pause_needs_an_explicit_resume_before_delivering_an_answer() {
     let alert = hub.until(WAIT, || {
         events_of(&hub, "lane.alert")
             .into_iter()
-            .find(|event| event.to_string().contains("messages undelivered"))
+            .find(|event| event.to_string().contains("아직 받지 못하고"))
     });
-    assert!(alert.to_string().contains("terminal"), "{alert}");
+    let detail = alert_detail(&hub, "아직 받지 못하고").unwrap();
+    assert!(detail.contains("terminal"), "{alert} {detail}");
     lane(
         &hub,
         "pause",

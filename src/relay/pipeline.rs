@@ -650,8 +650,9 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
     /// origin, data lines the owner did not write, attachments, then the owner's own words quoted.
     pub(crate) fn envelope(inbound: &Inbound) -> String {
         let mut text = format!(
-            "{} request from the owner (authenticated), room {}",
+            "{}{} (authenticated), room {}",
             Self::tag(&inbound.room, &inbound.message),
+            transcript::REQUEST_FROM_OWNER,
             inbound.room
         );
         if let Some(parent) = &inbound.parent {
@@ -1762,10 +1763,11 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
     /// only once both its hand-off and the lead's last work (`worked`) are older than the owed
     /// window: while a turn runs, an unfinished turn (`Pending`) and a request still queued behind
     /// it (`NotFound`) keep waiting, and a request queued behind it keeps the window after the turn
-    /// ends to reach the transcript. The next input entering the transcript ends the wait sooner
-    /// (DISC-OUT req. 21-22).
+    /// ends to reach the transcript (DISC-OUT req. 21-22). A request a later one joined in its turn
+    /// is answered by that turn's final message, posted as the later one's reply: it is settled as
+    /// posted with its done mark, so nothing reminds the lead of it.
     async fn settle_reply(
-        &self,
+        self: &Arc<Self>,
         h: &HandoffRow,
         reply: Reply,
         worked: Option<i64>,
@@ -1810,11 +1812,12 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
                         .map_err(|e| e.to_string())?;
                 }
             },
-            Reply::Abandoned => {
+            Reply::Joined => {
                 self.store
-                    .relay(answer("abandoned"))
+                    .relay(answer("posted"))
                     .await
                     .map_err(|e| e.to_string())?;
+                self.mark_done(&h.room, &h.message);
             }
             // With the lead idle that long, `Pending` is a turn that ended without an answer and
             // `NotFound` a request that never reached this transcript (another session file, or
@@ -1848,7 +1851,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
             }
             Reply::Pending => false,
             // A request handed for an `answer` call (21a) has no later turns to post.
-            Reply::NotFound | Reply::Abandoned | Reply::Tool => true,
+            Reply::NotFound | Reply::Joined | Reply::Tool => true,
         };
         if ended {
             self.later().ended = Some(h.message.clone());

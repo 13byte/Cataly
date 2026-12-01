@@ -76,22 +76,15 @@ pub(crate) fn admission(s: &Sample, p: &Pressure) -> Vec<String> {
 
 /// Takes one sample with a session count of 0; a lane start puts the live count in its place.
 pub(crate) async fn sample(disk_path: &Path) -> Sample {
-    #[allow(clippy::cast_precision_loss)]
-    let load_percent = host::load()
-        .await
-        .ok()
-        .map(|l| l.one / l.cores.max(1) as f64 * 100.0);
-    #[allow(clippy::cast_precision_loss)]
+    use crate::proto::{HostDisk, HostLoad, HostMemory};
+    let load_percent = host::load().await.ok().map(|l| HostLoad::from(l).percent());
     let memory_free_percent = host::memory()
         .await
         .ok()
-        .and_then(|m| match m.level_percent {
-            Some(level) => Some(f64::from(level)),
-            None if m.total > 0 => Some(m.available as f64 / m.total as f64 * 100.0),
-            None => None,
-        });
-    #[allow(clippy::cast_precision_loss)]
-    let disk_free_gb = host::disk(disk_path).ok().map(|d| d.available as f64 / 1e9);
+        .and_then(|m| HostMemory::from(m).free_percent());
+    let disk_free_gb = host::disk(disk_path)
+        .ok()
+        .map(|d| HostDisk::from(d).free_gb());
     Sample {
         load_percent,
         memory_free_percent,

@@ -835,7 +835,7 @@ fn the_first_panel_shows_the_people_the_hub_wires_late() {
 }
 
 /// Each shown worker has its own details button, the rest one select. Only the owner's press or
-/// choice is answered, from what the hub already knows: no worker is contacted for it.
+/// choice is answered, from what the hub knows; the owner's also starts the worker's check.
 #[test]
 fn worker_details_answer_the_owner_only() {
     let fake = FakeDiscord::start();
@@ -894,7 +894,7 @@ fn worker_details_answer_the_owner_only() {
         .as_str()
         .unwrap();
     assert!(
-        facts.starts_with("상태: ⚪ 쉬는 중\nCataly: 모름\n"),
+        facts.starts_with("상태: ") && facts.contains("\nCataly: 모름\n"),
         "{facts}"
     );
     let picker = press(&fake, OWNER, &message, "ops:workers");
@@ -906,6 +906,12 @@ fn worker_details_answer_the_owner_only() {
         .collect();
     assert_eq!(values, ["w5", "w6"]);
     assert_eq!(heading(&pick(OWNER, &["w6"])), "## 🛰️ w6");
-    assert!(!hub.root.join("bin/ssh-data/log").exists());
+    // The owner's press checked w1: the fake `ssh` was asked to reach it.
+    hub.until(WAIT, || {
+        std::fs::read_to_string(hub.root.join("bin/ssh-data/log"))
+            .unwrap_or_default()
+            .contains("dev@w1:22")
+            .then_some(())
+    });
     assert!(hub.stop().success());
 }

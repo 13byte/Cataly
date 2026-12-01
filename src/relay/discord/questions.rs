@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use super::form::{Field, FieldKind, Form};
 use super::intake::{Intake, NAME};
 use super::types::Press;
-use super::{Rest, Snowflake, nonce};
+use super::{Rest, Snowflake, nonce, rooms};
 use crate::config::Language;
 use crate::host::dialogs::DialogKind;
 use crate::host::dialogs::Question;
@@ -116,6 +116,14 @@ struct Card {
     draft: Vec<panel::Val>,
     /// Further messages of a card that one message cannot hold.
     extra: Vec<Snowflake>,
+    /// A lane's eval approval: the lane's key and its session's dialog ID. Its card key is
+    /// [`lane_card`], so it never meets a lead dialog's ID.
+    lane: Option<(String, String)>,
+}
+
+/// The card key of a lane's dialog.
+fn lane_card(key: &str, dialog: &str) -> String {
+    format!("lane:{key}:{dialog}")
 }
 
 /// The open cards of this run.
@@ -706,13 +714,23 @@ impl<T: Runtime> Intake<T> {
         }
     }
 
-    /// Keeps the cards in step with the lead's dialogs: new ones are posted, gone ones closed.
+    /// Keeps the cards in step with the lead's dialogs and the lanes' eval approvals: new ones are
+    /// posted, gone ones closed.
     pub(super) async fn sync_cards(self: &Arc<Self>) {
         let snapshot = self.lead.snapshot();
         let dialogs: Vec<Dialog> = snapshot
             .as_ref()
             .map_or_else(Vec::new, |s| s.dialogs.clone());
-        let live: HashSet<&str> = dialogs.iter().map(|d| d.id.as_str()).collect();
+        let lanes = self.lanes.eval_approvals().await;
+        let lane_keys: Vec<String> = lanes
+            .iter()
+            .map(|(key, _, d)| lane_card(key, &d.id))
+            .collect();
+        let live: HashSet<&str> = dialogs
+            .iter()
+            .map(|d| d.id.as_str())
+            .chain(lane_keys.iter().map(String::as_str))
+            .collect();
         if snapshot.is_some() {
             self.cards.keep_skipped(&live);
         }
@@ -738,31 +756,120 @@ impl<T: Runtime> Intake<T> {
             self.close(&card, &format!("{}\n\n{status}", card.body))
                 .await;
         }
+        let known = |key: &str| {
+            let inner = self.cards.lock();
+            inner.open.contains_key(key) || inner.skipped.contains(key)
+        };
         for dialog in dialogs {
-            let known = {
-                let inner = self.cards.lock();
-                inner.open.contains_key(&dialog.id) || inner.skipped.contains(&dialog.id)
-            };
-            if !known {
+            if !known(&dialog.id) {
                 self.post_card(&dialog).await;
+            }
+        }
+        for ((key, thread, dialog), card_key) in lanes.into_iter().zip(lane_keys) {
+            if !known(&card_key) {
+                self.post_lane_card(&key, thread.as_deref(), &dialog, card_key)
+                    .await;
+            }
+        }
+    }
+
+    /// Posts a lane's eval approval as an owner-only card in the lane's thread (else the home
+    /// channel); the lead never answers it (`lane.answer` refuses its approval). Without remote
+    /// approvals, buttons or a room it stays for `cataly lane answer` at the machine, which the
+    /// lane's dialog alert names; nothing here denies it.
+    async fn post_lane_card(&self, key: &str, thread: Option<&str>, dialog: &Dialog, card: String) {
+        let skip = |me: &Self| {
+            me.cards.lock().skipped.insert(card.clone());
+        };
+        if !self.settings().remote_approvals || !self.buttons {
+            return skip(self);
+        }
+        let prefix = format!("{NAME}:");
+        let channel = thread
+            .and_then(|t| t.strip_prefix(prefix.as_str()))
+            .and_then(Snowflake::parse)
+            .or_else(|| self.settings().home());
+        let Some(channel) = channel else {
+            return skip(self);
+        };
+        let (head, choices) = approval::lane_card(dialog, self.language, key);
+        let body = self.body(&head, &choices, None, &Kind::Approval);
+        if body.chars().count() > SUMMARY_MAX {
+            return skip(self);
+        }
+        let stamp = self.stamp(true, None, &card);
+        let components = buttons(&stamp, &choices, None, true, "");
+        let keyed = Dialog {
+            id: card.clone(),
+            ..dialog.clone()
+        };
+        let Some(message) = self
+            .first_message(&keyed, channel, None, &body, &stamp, Some(&components))
+            .await
+        else {
+            return skip(self);
+        };
+        let posted = Card {
+            dialog: card.clone(),
+            channel,
+            message,
+            kind: Kind::Approval,
+            choices,
+            body,
+            stamp,
+            state: State::Open,
+            items: None,
+            draft: Vec::new(),
+            extra: Vec::new(),
+            lane: Some((key.to_string(), dialog.id.clone())),
+        };
+        self.cards.lock().open.insert(card, posted);
+        self.mark_question(channel, message, true).await;
+    }
+
+    /// The open dialog a card answers: the lead's, or a lane's.
+    fn live_dialog(&self, card: &Card) -> Option<Dialog> {
+        match &card.lane {
+            None => self
+                .lead
+                .snapshot()
+                .and_then(|s| s.dialogs.iter().find(|d| d.id == card.dialog).cloned()),
+            Some((key, id)) => self.lanes.pending_dialog(key, id),
+        }
+    }
+
+    /// Answers a card's dialog as the owner.
+    async fn answer_live(&self, card: &Card, answer: &Value) -> Result<(), String> {
+        match &card.lane {
+            None => self.lead.answer(&card.dialog, answer).await,
+            Some((key, id)) => {
+                let op = json!({ "op": "answer", "key": key, "dialog": id, "answer": answer });
+                self.lanes
+                    .call(crate::lanes::Caller::Owner, &op)
+                    .await
+                    .map(|_| ())
             }
         }
     }
 
     /// An approval answers the request that started the run; a question goes to the home channel.
+    /// A run no owner request started takes both to the room of the lane events that woke it
+    /// ([`rooms::of_run`]); with none known, a question still goes home and an approval nowhere.
     async fn route(&self, approval: bool) -> Option<(Snowflake, Option<Snowflake>)> {
-        if !approval {
-            return self.settings().home().map(|c| (c, None));
-        }
         let open = self
             .store
             .read(|r| r.answers_open(NAME))
             .await
             .unwrap_or_default();
-        open.into_iter()
-            .rev()
-            .find(|h| h.answer == "waiting")
-            .and_then(|h| Some((Snowflake::parse(&h.room)?, Snowflake::parse(&h.message))))
+        let home = || self.settings().home().map(|c| (c, None));
+        if let Some(h) = open.into_iter().rev().find(|h| h.answer == "waiting") {
+            if !approval {
+                return home();
+            }
+            return Some((Snowflake::parse(&h.room)?, Snowflake::parse(&h.message)));
+        }
+        let run = rooms::of_run(&self.store).await.map(|c| (c, None));
+        if approval { run } else { run.or_else(home) }
     }
 
     /// The question text with its choices and, for a recommended choice, when it is used.
@@ -894,8 +1001,9 @@ impl<T: Runtime> Intake<T> {
         false
     }
 
-    /// Marks a dialog local only and says so once, in the room of the request that started the run
-    /// (else the home channel): what waits and how to answer it on the machine (review 6). A dialog
+    /// Marks a dialog local only and says so once, in the room an approval would go to
+    /// ([`Intake::route`]), else the home channel: what waits and how to answer it on the machine
+    /// (review 6). A dialog
     /// left local without a notice would block the run with nothing said in the chat.
     async fn stay_local(&self, dialog: &Dialog) {
         if !self.cards.lock().skipped.insert(dialog.id.clone()) {
@@ -1013,6 +1121,7 @@ impl<T: Runtime> Intake<T> {
             draft: items.as_deref().map_or_default(panel::draft),
             items,
             extra: Vec::new(),
+            lane: None,
         };
         self.cards.lock().open.insert(dialog.id.clone(), card);
         self.mark_question(channel, message, true).await;
@@ -1220,10 +1329,7 @@ impl<T: Runtime> Intake<T> {
 
     /// Submits choice `index` of a taken card and closes the card.
     async fn submit(&self, card: Card, index: usize, done: String) {
-        let live = self
-            .lead
-            .snapshot()
-            .and_then(|s| s.dialogs.iter().find(|d| d.id == card.dialog).cloned());
+        let live = self.live_dialog(&card);
         if let Some(answer) = live.as_ref().and_then(|d| answer_of(&card, d, index)) {
             self.submit_value(card, answer, done).await;
         } else {
@@ -1235,12 +1341,8 @@ impl<T: Runtime> Intake<T> {
 
     /// Submits an answer of a taken card and closes the card.
     async fn submit_value(&self, card: Card, answer: Value, done: String) {
-        let live = self
-            .lead
-            .snapshot()
-            .is_some_and(|s| s.dialogs.iter().any(|d| d.id == card.dialog));
-        let outcome = if live {
-            self.lead.answer(&card.dialog, &answer).await
+        let outcome = if self.live_dialog(&card).is_some() {
+            self.answer_live(&card, &answer).await
         } else {
             Err("the question was already answered".into())
         };
@@ -1548,6 +1650,7 @@ mod tests {
             draft: items.as_deref().map_or_default(panel::draft),
             items,
             extra: Vec::new(),
+            lane: None,
         }
     }
 

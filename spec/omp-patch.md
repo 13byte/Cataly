@@ -88,10 +88,12 @@ it by kind. These rules extend the extension's delivery rules in the extension s
    different session's file, the record becomes "misdelivered". The daemon does not resend it, writes one log line
    with both session IDs (not the text), and tells the owner once through the usual alert channel, because text from
    one conversation reached another.
-10. When a "sent" record has no receipt within 30 s of its session being idle, it becomes "in doubt". A busy
-    session (in a turn or a dialog) writes a follow-up's entry only when its running tool call or dialog is
-    over, so while the same process is busy the record waits, for at most 6 h; the 30 s run from the end of the
-    turn a follow-up waited behind, and from the write of a wake. The daemon then searches the target session
+10. When a "sent" record has no receipt within 30 s of its session being idle, it becomes "in doubt". OMP writes a
+    steer's or follow-up's entry only when it takes the message in (a steer at the turn's next tool boundary, a
+    follow-up when the turn would end), so while the same process is busy (in a turn or a dialog) or its queue
+    still holds the message, the record waits however long that takes: time alone never makes it in doubt.
+    The 30 s run from the end of the turn a steer or follow-up went into, and from the write of a wake. The
+    daemon then searches the target session
     file for the delivery ID (bounded to the last 8 MiB of the file and a 2 s budget). Found: delivered. Not
     found: handled by rule 11 (same session still current) or rule 13 (it is not).
 11. Resend policy for an unconfirmed record whose target is still the current session: resend once with the same

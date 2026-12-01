@@ -5,6 +5,72 @@
 - The Discord ops panel lets the owner change the running lead or a lane to a suggested model or
   enter a model ID. Cataly checks the new model with OMP and saves it for the next session start.
 
+### Upgrade notes
+
+- Browser and computer use are on by default. The lead and lanes now have OMP's `eval` tool
+  (where OMP's `browser` and `computer` helpers run), and every eval run waits for your
+  approval; nothing runs eval without it. Set `eval = "deny"` under `[lead]` or `[lanes]` to turn
+  it off again. The setting takes effect when the hub restarts.
+
+### Browser and computer use
+
+- `[lead] eval` and `[lanes] eval` (`ask`, the default, or `deny`). With `ask`, each eval cell
+  asks you first, in every OMP approval mode; no approval covers the next cell. Approval cards
+  show the cell's code in a code block. A lane's eval approval is posted as a card in the lane's
+  thread that only you can press (with `[discord] remote_approvals`; otherwise answer it with
+  `cataly lane answer`). The lead may deny a lane's eval approval but never approve it. A lane's
+  subagents cannot answer an approval, so their eval calls are refused. Look-only lanes never
+  have eval. With `deny`, eval is hidden and refused as before, and the lead and lanes know to
+  tell you how to turn it on. `cataly setup` shows the setting in its summary.
+- Each launch now reads its `PI_PY`/`PI_JS` pins from the overlay file it names, so the pins always
+  match that overlay, also on Tern and workers.
+
+### Fixes
+
+- A message to the lead or a lane that is in the middle of a turn now reaches it at its next tool
+  step instead of when the turn ends. Before, a lane that worked for hours in one turn got the
+  lead's messages only at the end, all at once, and after 6 hours the hub wrongly called a message
+  "in doubt" and fenced the lane. Now a message is never called in doubt just because a turn runs
+  long; only a real sign (the turn ended without it, OMP stopped, the session changed) does that.
+  Nothing is sent while the session waits on a question to you, so a message never answers it.
+- When you write to the lead again while it is still working on your last message, its one answer
+  covers both: it is posted as the reply to your latest message, and the earlier one is marked done
+  with no reminder about it.
+- Lane alerts now reach you where you follow the lane: in its own thread, or in the room it
+  started from when it has no thread. Your home room gets one only when the lane has neither, or
+  when that post fails. `[lanes] owner_alerts` keeps its meaning: off, only urgent alerts reach
+  you. A report, kickoff or recovery result that could not be posted in the thread is still told
+  in your home room.
+- Lane alerts read as one or two plain sentences in your `[hub] language`, like the hub's other
+  notices: for example `lane-alerts: 41분째 보고도 작업 변화도 없습니다. 마지막 보고(3분 전): …`
+  instead of `lane lane-alerts stall: no new evidence for 41 min (since 2026-12-01T08:51:59Z);
+  reminders sent 0; …`. A quoted report is cut at a sentence or a word, with "…". Times,
+  counters, the session and the reasons stay out of your copy; the lead still gets them.
+- A lane busy working is no longer called stalled or stuck. Besides a report with new evidence, a
+  new commit or a changed file in the lane's worktrees now starts a new progress round, for the
+  stall alert and for the stuck alert alike: a lane editing files in one long turn is not stuck;
+  one whose turn runs past `[lanes.oversight] busy` while nothing changes for `quiet` still is.
+  The lane's own turns also hold off the stall alert: a running turn up to `busy`, else its last
+  turn. Turns that only answer the hub's reminders do not count, so a lane that stays idle is
+  still reported stalled after `stall` (40 minutes by default).
+- A question the lead records with no room or thread now goes to its request's room, or to the
+  lane it names (`source: "lane:<key>"`): that lane's thread, else the room it started from. In a
+  lead turn that lane events woke, OMP's questions and approval requests go to that lane's thread
+  instead of the home channel. Home is used only when no room is known; an approval with no room
+  is still denied. A lead turn started only by Cataly's own notices posts no text by itself, by
+  design: the lead answers with its tool.
+
+### Workers on the ops panel
+
+- A worker no lane keeps connected is checked every 10 minutes (`[workers.<name>] check`, jittered,
+  one at a time): the hub connects, reads its Cataly, protocol, OS and OMP versions and its load,
+  free memory and disk, and closes the connection again. A lane's connection is never checked over
+  a second one. The panel shows such a worker as "쉬는 중 (연결 가능)" with its figures, its details
+  show when it was last checked, and pressing its details button checks it at once.
+- A worker whose connection ends while nothing runs on it stays idle instead of turning offline; a
+  worker is offline only when its connection or check failed, or its connection dropped under a lane.
+
+
 ## 0.2.10 (2026-11-30)
 
 ### Upgrade notes

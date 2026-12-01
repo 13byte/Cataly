@@ -102,6 +102,25 @@ pub(crate) struct Watch {
     /// Why the owner's or the lead's messages wait undelivered, once the lead heard it.
     #[serde(default)]
     pub(crate) held_back: Option<String>,
+    /// The lane's last turn before the round's first reminder: turns after it may only answer it.
+    #[serde(default)]
+    pub(crate) own_ms: i64,
+    /// The SHA-256 of the lane's work as last sampled (commits and working trees), and when (WS
+    /// req. 20-21).
+    #[serde(default)]
+    pub(crate) work: Option<String>,
+    #[serde(default)]
+    pub(crate) sampled_ms: i64,
+}
+
+impl Watch {
+    /// New evidence or new work starts a new progress round (COORD req. 7).
+    pub(crate) fn new_round(&mut self, now: i64) {
+        self.round_ms = now;
+        self.reminders = 0;
+        self.alerted = false;
+        self.stuck = false;
+    }
 }
 
 /// The lane record, stored as JSON (LANE req. 28, "State that must survive a restart").
@@ -180,6 +199,21 @@ impl Record {
     /// Where the lane's per-machine work runs: here, or on its worker.
     pub(crate) fn place(&self) -> crate::worker::Place {
         crate::worker::Place::of(self.worker.as_deref())
+    }
+
+    /// The lane's Discord room, where the owner follows it: its thread, else the room of the
+    /// message it started from. `None` for a lane with neither, or one from Telegram or Slack.
+    pub(crate) fn room(&self) -> Option<&str> {
+        self.thread
+            .as_deref()
+            .and_then(|t| t.strip_prefix("discord:"))
+            .or_else(|| {
+                self.origin
+                    .as_deref()
+                    .and_then(|o| o.strip_prefix("discord:"))
+                    .and_then(|o| o.split_once('/'))
+                    .map(|(room, _)| room)
+            })
     }
 
     /// The text of the state for listings.

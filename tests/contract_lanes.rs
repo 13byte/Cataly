@@ -445,9 +445,11 @@ fn tool_results(model: &FakeModel) -> Vec<(String, String)> {
     out
 }
 
-/// Stock OMP subagents no longer inherit retired lane deny patterns; the eval overlay still holds.
+/// Stock OMP subagents no longer inherit retired lane deny patterns. Under the default
+/// `[lanes] eval = "ask"` a subagent's eval cell needs an approval a headless subagent cannot get,
+/// so OMP refuses it, even while the owner approves every dialog the lane shows.
 #[test]
-fn a_lane_subagent_ignores_retired_shell_rules_but_keeps_eval_deny_in_stock_omp() {
+fn a_lane_subagent_ignores_retired_shell_rules_and_cannot_run_eval_in_stock_omp() {
     if !enabled() {
         return;
     }
@@ -520,10 +522,80 @@ fn a_lane_subagent_ignores_retired_shell_rules_but_keeps_eval_deny_in_stock_omp(
             assert!(result.contains("cataly-denied-in-subagent"), "{result}");
         } else {
             assert!(
-                result.contains("blocked by user policy") || result.contains("not found"),
-                "{result}"
+                result.contains("approval"),
+                "refused for want of one: {result}"
             );
         }
+    }
+    assert!(l.hub.stop().success());
+}
+
+/// The answers to a lane's pending dialogs, as the owner gives them with `cataly lane answer`:
+/// waits for one dialog, answers it with its first option starting with `answer`, returns it.
+fn owner_answers(l: &Lanes, key: &str, answer: &str) -> Value {
+    let dialog = l.hub.until(WAIT, || {
+        let read = l.lane("read", &json!({ "key": key, "count": 1 })).ok()?;
+        read["dialogs"].as_array()?.first().cloned()
+    });
+    let option = dialog["options"]
+        .as_array()
+        .and_then(|o| {
+            o.iter()
+                .filter_map(Value::as_str)
+                .find(|o| o.starts_with(answer))
+        })
+        .unwrap_or_else(|| panic!("no {answer} option: {dialog}"));
+    let id = dialog["id"].as_str().unwrap();
+    let params = json!({ "key": key, "dialog": id, "answer": { "value": option } });
+    l.lane("answer", &params).unwrap();
+    dialog
+}
+
+/// A lane's own eval cell under the default `[lanes] eval = "ask"`: it waits for the owner's
+/// answer, a denial holds, an approval runs that one cell, and the next cell asks again.
+#[test]
+fn a_lanes_eval_cell_waits_for_the_owner_in_stock_omp() {
+    if !enabled() {
+        return;
+    }
+    let mut l = Lanes::new();
+    l.start();
+    l.open("ev-1");
+    l.hub.until(WAIT, || {
+        let r = l.record("ev-1");
+        (r["live"] == true && r["state"] == "running").then_some(())
+    });
+    let cell = json!({ "language": "js", "code": "console.log('EVAL' + '-RAN')" });
+    let answers = [("Deny", false), ("Approve", true), ("Deny", false)];
+    for (seen, (answer, runs)) in answers.into_iter().enumerate() {
+        let text = format!("Run this.\nCALL eval {cell}");
+        l.lane("send", &json!({ "key": "ev-1", "text": text }))
+            .unwrap();
+        let dialog = owner_answers(&l, "ev-1", answer);
+        assert!(
+            dialog["title"]
+                .as_str()
+                .is_some_and(|t| t.contains("Allow tool: eval") && t.contains("EVAL")),
+            "{dialog}"
+        );
+        // Each request repeats the conversation: the first one holding this cell's result.
+        let result = l.hub.until(WAIT, || {
+            l.model.bodies().iter().find_map(|body| {
+                let messages = body["messages"].as_array()?;
+                let results: Vec<String> = messages
+                    .iter()
+                    .zip(messages.iter().skip(1))
+                    .filter(|(call, result)| {
+                        call["tool_calls"][0]["function"]["name"] == "eval"
+                            && result["role"] == "tool"
+                    })
+                    .map(|(_, result)| result["content"].to_string())
+                    .collect();
+                results.get(seen).cloned()
+            })
+        });
+        eprintln!("lane eval answered {answer}: {result}");
+        assert_eq!(result.contains("EVAL-RAN"), runs, "{answer}: {result}");
     }
     assert!(l.hub.stop().success());
 }

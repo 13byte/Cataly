@@ -7,6 +7,7 @@
 //! lead run lifecycle operations; a lane, through its bridge connection, only reports, records steps,
 //! claims completion and registers worktrees for itself (LANE req. 1, 53; OPC-57).
 
+mod alerts;
 pub(crate) mod attach;
 pub(crate) mod board;
 pub(crate) mod checks;
@@ -117,11 +118,24 @@ pub(crate) struct Env<R: Runtime> {
     pub(crate) threads: Arc<dyn Threads>,
 }
 
+/// The refusal when the lead approves a lane's eval approval: only the owner's answer runs eval.
+const EVAL_OWNERS: &str = "Not answered: an eval approval is the owner's own. He answers it with \
+the buttons on its card in the lane's thread (remote approvals on) or with `cataly lane answer` \
+at the machine. You may deny it; otherwise tell him it waits.";
+
 /// Who calls (DESIGN 9.1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Caller {
     Owner,
     Lead,
+}
+
+/// Whether `caller` may give `answer` to the lane's pending `dialog`: an eval approval is the
+/// owner's own, so the lead may deny one (or cancel it) but never approve it.
+fn may_answer(caller: &Caller, dialog: Option<&crate::host::Dialog>, answer: &Value) -> bool {
+    *caller == Caller::Owner
+        || !dialog.is_some_and(crate::host::Dialog::asks_eval)
+        || answer["value"].as_str().is_none_or(|v| v == "Deny")
 }
 
 /// The lanes of this hub.
@@ -141,6 +155,8 @@ pub(crate) struct Lanes<R: Runtime> {
     spend: Mutex<HashMap<String, crate::omp::transcript::SpendTree>>,
     /// Wakes oversight early (a report, a state change, a claim).
     pub(crate) nudge: Notify,
+    /// Wakes the Discord relay when a lane's dialog opens or closes, for its eval approval cards.
+    pub(crate) approvals: Notify,
     /// Spawn to kickoff confirmed (plan milestone 3a measure).
     pub(crate) start_latency: Latency,
     /// Named slots for heavy commands (LANE-10).
@@ -187,6 +203,7 @@ impl<R: Runtime> Lanes<R> {
             overlay: OnceLock::new(),
             spend: Mutex::new(HashMap::new()),
             nudge: Notify::new(),
+            approvals: Notify::new(),
             start_latency: Latency::default(),
             slots,
             resumed: OnceLock::new(),
@@ -215,6 +232,61 @@ impl<R: Runtime> Lanes<R> {
         self.live_map().get(key).filter(|s| s.alive()).cloned()
     }
 
+    /// The live lanes' pending eval approvals, each with the lane's key and thread (`relay:room`),
+    /// for the owner's approval cards. Dialog IDs are each lane session's own.
+    pub(crate) async fn eval_approvals(
+        &self,
+    ) -> Vec<(String, Option<String>, crate::host::Dialog)> {
+        let pending: Vec<(String, crate::host::Dialog)> = self
+            .live_map()
+            .iter()
+            .filter(|(_, s)| s.alive())
+            .flat_map(|(key, s)| {
+                let dialogs = s.snapshot().dialogs.clone();
+                dialogs
+                    .into_iter()
+                    .filter(crate::host::Dialog::asks_eval)
+                    .map(|d| (key.clone(), d))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        if pending.is_empty() {
+            return Vec::new();
+        }
+        let rows = self
+            .env
+            .store
+            .read(|r| r.lanes(true))
+            .await
+            .unwrap_or_default();
+        pending
+            .into_iter()
+            .map(|(key, dialog)| {
+                let thread = rows
+                    .iter()
+                    .find(|r| r.key == key)
+                    .and_then(|r| r.thread.clone());
+                (key, thread, dialog)
+            })
+            .collect()
+    }
+
+    /// A lane's pending dialog `id`, if it is still open.
+    pub(crate) fn pending_dialog(&self, key: &str, id: &str) -> Option<crate::host::Dialog> {
+        self.session(key)?
+            .snapshot()
+            .dialogs
+            .iter()
+            .find(|d| d.id == id)
+            .cloned()
+    }
+
+    /// A lane's dialog opened or closed: oversight and the approval cards look again.
+    pub(super) fn dialogs_changed(&self) {
+        self.nudge.notify_one();
+        self.approvals.notify_one();
+    }
+
     /// Live lanes that may not be stopped now, with the reason.
     pub(crate) fn busy(&self) -> Vec<(String, crate::host::Busy)> {
         self.live_map()
@@ -233,22 +305,6 @@ impl<R: Runtime> Lanes<R> {
 
     fn emit(&self, emit: Emit) {
         (self.env.events)(emit);
-    }
-
-    /// A lane alert reaches the lead and the owner's home room. With `[lanes] owner_alerts` off,
-    /// only an urgent one (a hold, a ceiling, a dialog waiting, a delivery in doubt, a stall) still
-    /// posts there, so the owner learns of a held lane even while no lead runs; the rest reach him
-    /// through the lead. The setting changes only where an alert goes, not its wording.
-    fn alert(&self, key: &str, what: &str, detail: &str, urgent: bool) {
-        let emit = Emit::new(EventKind::LaneAlert, Severity::Warning, urgent, key)
-            .with("lane", key)
-            .with("what", what)
-            .with("detail", detail);
-        self.emit(if urgent || self.cfg().lanes.owner_alerts {
-            emit.for_owner()
-        } else {
-            emit.for_owner_via_lead()
-        });
     }
 
     /// The lane's turn: actions on one lane run one at a time (LANE req. 31).
@@ -434,7 +490,7 @@ impl<R: Runtime> Lanes<R> {
                 }
                 continue;
             }
-            self.alert_doubt(key, rows.len(), &reason);
+            self.alert_doubt(key, rows.len(), &reason).await;
         }
     }
 
@@ -449,7 +505,7 @@ impl<R: Runtime> Lanes<R> {
     }
 
     /// Reports a newly uncertain delivery after its fence has been stored, and raises a lane alert.
-    fn alert_doubt(&self, key: &str, count: usize, reason: &str) {
+    async fn alert_doubt(&self, key: &str, count: usize, reason: &str) {
         self.doubt_event(key, count, reason);
         self.alert(
             key,
@@ -459,10 +515,12 @@ impl<R: Runtime> Lanes<R> {
                  resent. Read the lane, then lane.release it; lane.send waits until then"
             ),
             true,
-        );
+        )
+        .await;
     }
 
-    /// Both lane profiles, written once per hub run; workers use these same files.
+    /// Both lane profiles, written once per hub run with `[lanes] eval` as it stood then; workers
+    /// use these same files.
     fn overlay(&self, config: &Config) -> Result<(), String> {
         if self.overlay.get().is_some() {
             return Ok(());
@@ -471,8 +529,13 @@ impl<R: Runtime> Lanes<R> {
             crate::omp::tools::Role::Lane,
             crate::omp::tools::Role::LookOnly,
         ] {
-            crate::omp::launch::write_overlay(&self.env.state_dir, &config.fallback, role)
-                .map_err(|e| e.to_string())?;
+            crate::omp::launch::write_overlay(
+                &self.env.state_dir,
+                &config.fallback,
+                role,
+                config.lanes.eval,
+            )
+            .map_err(|e| e.to_string())?;
         }
         self.overlay.get_or_init(|| ());
         Ok(())
@@ -651,6 +714,7 @@ impl<R: Runtime> Lanes<R> {
                     key()?,
                     p::DIALOG.some(input)?,
                     p::ANSWER.raw(input).unwrap_or(&Value::Null),
+                    &caller,
                 )
                 .await
                 .map(|()| json!("answered")),
@@ -957,7 +1021,7 @@ impl<R: Runtime> Lanes<R> {
             "pinned {pin}; OMP is on {on} at thinking {}",
             fact("thinking")
         );
-        self.alert(&rec.key, "model hold", &detail, true);
+        self.alert(&rec.key, "model hold", &detail, true).await;
         (
             false,
             format!(
@@ -1325,7 +1389,8 @@ impl<R: Runtime> Lanes<R> {
                 self.keep(key, |r| r.watch.thread_post_ms = Some(now)).await;
             }
             Posted::Rejected(why) | Posted::Uncertain(why) => {
-                self.alert(key, "kickoff not posted", &why, false);
+                self.alert_home(key, "kickoff not posted", &why, false)
+                    .await;
             }
         }
     }
@@ -1410,7 +1475,7 @@ impl<R: Runtime> Lanes<R> {
         let _ = self
             .save(rec, Some(rev), Some(format!("start unconfirmed: {why}")))
             .await;
-        self.alert(&rec.key, "start unconfirmed", why, true);
+        self.alert(&rec.key, "start unconfirmed", why, true).await;
         format!("unconfirmed: {why}")
     }
 
@@ -1442,7 +1507,8 @@ impl<R: Runtime> Lanes<R> {
             "goal not set",
             &format!("{refused}; the lane runs without a goal"),
             false,
-        );
+        )
+        .await;
         Ok(())
     }
 
@@ -1633,7 +1699,7 @@ impl<R: Runtime> Lanes<R> {
         #[cfg(debug_assertions)]
         crate::sys::fault::point("steer_written");
         match &out {
-            DeliverOutcome::InDoubt(reason) => self.alert_doubt(key, 1, reason),
+            DeliverOutcome::InDoubt(reason) => self.alert_doubt(key, 1, reason).await,
             definite => {
                 self.env
                     .store
@@ -1705,12 +1771,24 @@ impl<R: Runtime> Lanes<R> {
         Ok((rec, rev, session))
     }
 
-    /// Answers the lane's pending dialog (LANE req. 34).
-    async fn answer(&self, key: &str, dialog: &str, answer: &Value) -> Result<(), String> {
+    /// Answers the lane's pending dialog (LANE req. 34). An eval approval is the owner's own: the
+    /// lead may deny one, never approve it.
+    async fn answer(
+        &self,
+        key: &str,
+        dialog: &str,
+        answer: &Value,
+        caller: &Caller,
+    ) -> Result<(), String> {
         let session = self.session(key).ok_or("the lane has no live session")?;
         let (rec, _) = self.load(key).await?;
-        if !rec.open() || rec.intent.is_some() || session.snapshot().session_id != rec.session_id {
+        let snapshot = session.snapshot();
+        if !rec.open() || rec.intent.is_some() || snapshot.session_id != rec.session_id {
             return Err("the lane is closed, closing or bound to another session".into());
+        }
+        let asked = snapshot.dialogs.iter().find(|d| d.id == dialog);
+        if !may_answer(caller, asked, answer) {
+            return Err(EVAL_OWNERS.into());
         }
         let id = rec.session_id.unwrap_or_default();
         session.answer(&id, dialog, answer).await
@@ -2272,5 +2350,41 @@ mod tests {
         a.unwrap();
         b.unwrap();
         assert_eq!(writes(&next), 1, "the batch was resent twice");
+    }
+
+    /// An eval approval waits for the owner: the lead may deny or cancel it, never approve it;
+    /// any other dialog, and every answer of the owner's, goes through.
+    #[test]
+    fn the_lead_never_approves_a_lanes_eval_approval() {
+        use crate::host::dialogs::DialogKind;
+        let dialog = |title: &str| crate::host::Dialog {
+            id: "d".into(),
+            title: Some(title.into()),
+            message: None,
+            kind: DialogKind::Approval,
+            options: Some(vec!["Approve".into(), "Deny".into()]),
+            secret: false,
+            questions: None,
+            html: None,
+        };
+        let eval = dialog("Allow tool: eval\nLanguage: javascript\nCode:\nconsole.log(1)");
+        let bash = dialog("Allow tool: bash\nCommand: ls");
+        let approve = json!({ "value": "Approve" });
+        let deny = json!({ "value": "Deny" });
+        let cancel = json!({ "cancelled": true });
+        assert!(!may_answer(&Caller::Lead, Some(&eval), &approve));
+        assert!(!may_answer(
+            &Caller::Lead,
+            Some(&eval),
+            &json!({ "value": "Approve Once" })
+        ));
+        assert!(may_answer(&Caller::Lead, Some(&eval), &deny));
+        assert!(may_answer(&Caller::Lead, Some(&eval), &cancel));
+        assert!(may_answer(&Caller::Owner, Some(&eval), &approve));
+        assert!(may_answer(&Caller::Lead, Some(&bash), &approve));
+        assert!(
+            may_answer(&Caller::Lead, None, &approve),
+            "no such dialog: the session says so"
+        );
     }
 }

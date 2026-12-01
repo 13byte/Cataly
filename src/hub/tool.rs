@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use super::Hub;
 use crate::params as p;
 use crate::relay::discord::questions::ledger;
+use crate::relay::discord::rooms;
 use crate::store::lead::{LeadDone, LeadWrite, QuestionRow, RequestRow};
 use crate::sys::now_ms;
 
@@ -339,6 +340,37 @@ async fn show_as_is(hub: &Arc<Hub>, input: &Value) -> Result<String, String> {
     }
 }
 
+/// The room of a question that names none: its `discord:<id>` thread, else its request-log item's
+/// room, else the room of the lane its `source` names (`lane:<key>`), else that of the lane events
+/// that woke the lead's run ([`rooms::of_run`]), else the home channel.
+async fn default_room(
+    hub: &Arc<Hub>,
+    input: &Value,
+    thread: Option<&str>,
+    source: &str,
+) -> Option<crate::relay::discord::Snowflake> {
+    if let Some(room) = thread
+        .and_then(|t| t.strip_prefix("discord:"))
+        .and_then(crate::relay::discord::Snowflake::parse)
+    {
+        return Some(room);
+    }
+    if let Some(id) = p::REQUEST.int(input)
+        && let Some(room) = rooms::of_request(&hub.store, id).await
+    {
+        return Some(room);
+    }
+    if let Some(key) = source.trim().strip_prefix(rooms::LANE_SOURCE)
+        && let Some(room) = rooms::of_lane(&hub.store, key).await
+    {
+        return Some(room);
+    }
+    match rooms::of_run(&hub.store).await {
+        Some(room) => Some(room),
+        None => hub.config().discord.home(),
+    }
+}
+
 /// Records a question and posts it, bound to its message (EVR req. 34-36).
 async fn ask(hub: &Arc<Hub>, input: &Value) -> Result<String, String> {
     let text = p::TEXT.need(input, 1000, true)?;
@@ -368,16 +400,13 @@ async fn ask(hub: &Arc<Hub>, input: &Value) -> Result<String, String> {
     }
     let id = crate::host::random_hex(4);
     let body = ledger::body(&id, text, &options, recommended);
-    let config = hub.config();
-    let snowflake = crate::relay::discord::Snowflake::parse;
     let named = p::ROOM.text(input).map(str::trim).filter(|r| !r.is_empty());
     let room = match named {
-        Some(r) => Some(snowflake(r).ok_or("room: a Discord channel ID is required")?),
-        None => thread
-            .as_deref()
-            .and_then(|t| t.strip_prefix("discord:"))
-            .and_then(snowflake)
-            .or_else(|| config.discord.home()),
+        Some(r) => Some(
+            crate::relay::discord::Snowflake::parse(r)
+                .ok_or("room: a Discord channel ID is required")?,
+        ),
+        None => default_room(hub, input, thread.as_deref(), source).await,
     };
     let mut uncertain = false;
     let posted = match (room, hub.discord_rest()) {

@@ -12,7 +12,7 @@ use tokio::sync::watch;
 
 use super::attach;
 use super::evidence::{self, ReportInput};
-use super::record::{Record, State};
+use super::record::{Record, State, Watch};
 use super::{Lanes, Posted};
 use crate::config::lanes::Oversight;
 use crate::host::dialogs::GoalStatus;
@@ -56,6 +56,19 @@ fn ms(d: Duration) -> i64 {
     i64::try_from(d.as_millis()).unwrap_or(i64::MAX)
 }
 
+/// The lane's own turns, which hold off the stall but not the stuck verdict: a running turn counts
+/// until the busy threshold (then the stuck verdict speaks), else the last turn. Once a reminder
+/// went out a turn may only answer it, so the last turn before it stands.
+fn own(w: &Watch, f: &Facts<'_>, o: &Oversight) -> i64 {
+    if w.reminders > 0 {
+        return w.own_ms;
+    }
+    let turn = f
+        .working_since
+        .map_or(0, |since| f.now.min(since.saturating_add(ms(o.busy))));
+    w.active_ms.max(turn)
+}
+
 /// COORD req. 8-10 and WS req. 22 for a lane that is running or rejected.
 pub(crate) fn decide(w: &super::record::Watch, f: &Facts<'_>, o: &Oversight) -> Due {
     let mut due = Due::default();
@@ -65,7 +78,7 @@ pub(crate) fn decide(w: &super::record::Watch, f: &Facts<'_>, o: &Oversight) -> 
         }
     };
     let progress = f.progress_ms.max(w.round_ms);
-    let stall_at = progress.saturating_add(ms(o.stall));
+    let stall_at = progress.max(own(w, f, o)).saturating_add(ms(o.stall));
     if !w.alerted {
         if f.now >= stall_at {
             due.stall = true;
@@ -202,13 +215,7 @@ impl<R: Runtime> Lanes<R> {
     /// New evidence from a report or a step starts a new progress round (COORD req. 7).
     async fn new_round(&self, key: &str, new_items: i64) {
         if new_items > 0 {
-            self.keep(key, |x| {
-                x.watch.round_ms = now_ms();
-                x.watch.reminders = 0;
-                x.watch.alerted = false;
-                x.watch.stuck = false;
-            })
-            .await;
+            self.keep(key, |x| x.watch.new_round(now_ms())).await;
         }
     }
 
@@ -236,7 +243,8 @@ impl<R: Runtime> Lanes<R> {
                     "report held",
                     &format!("report {}#{}: {reason}", row.key, row.number),
                     false,
-                );
+                )
+                .await;
             }
             let _ = self.env.store.lanes(set(format!("held: {reason}"))).await;
             return;
@@ -274,12 +282,13 @@ impl<R: Runtime> Lanes<R> {
                     .await;
             }
             Posted::Rejected(why) | Posted::Uncertain(why) => {
-                self.alert(
+                self.alert_home(
                     &rec.key,
                     "report not posted",
                     &format!("report {}#{}: {why}", row.key, row.number),
                     false,
-                );
+                )
+                .await;
             }
         }
     }
@@ -490,7 +499,12 @@ impl<R: Runtime> Lanes<R> {
             .read(move |r| r.progress_mark(&k, &run))
             .await
             .ok()
-            .flatten();
+            .flatten()
+            .unwrap_or(rec.opened_ms)
+            .max(rec.opened_ms);
+        let mut watch = self
+            .work_moved(rec, rec.watch.clone(), o, progress, now)
+            .await;
         let activity = rec
             .watch
             .active_ms
@@ -501,36 +515,90 @@ impl<R: Runtime> Lanes<R> {
             .flatten();
         let mut facts = Facts {
             now,
-            progress_ms: progress.unwrap_or(rec.opened_ms).max(rec.opened_ms),
+            progress_ms: progress,
             activity_ms: activity,
             idle: snap.status == Status::Idle,
             working_since,
             last_kind: last.as_ref().map(|r| r.kind.as_str()),
             sample_complete: true,
         };
-        let mut due = decide(&rec.watch, &facts, o);
+        let mut due = decide(&watch, &facts, o);
+        // Before a stall or stuck alert, the work is looked at now, however recently it was.
+        if (due.stall || due.stuck) && watch.sampled_ms != now {
+            watch.sampled_ms = 0;
+            watch = self.work_moved(rec, watch, o, progress, now).await;
+            due = decide(&watch, &facts, o);
+        }
         if due.stuck {
             facts.sample_complete = super::git::sample(&rec.place(), Path::new(&rec.cwd))
                 .await
                 .is_some();
-            due = decide(&rec.watch, &facts, o);
+            due = decide(&watch, &facts, o);
         }
         if let Some(n) = due.remind {
             self.remind(rec, n, facts.progress_ms, now).await;
         }
         if due.stall {
-            self.stall(rec, facts.progress_ms, now, last.as_ref()).await;
+            let since = progress.max(watch.round_ms).max(own(&watch, &facts, o));
+            self.stall(rec, &watch, since, now, last.as_ref()).await;
         }
         if due.stuck {
-            self.alert(
-                &rec.key,
-                "stuck",
-                "busy on one turn past the busy threshold with no new evidence",
-                true,
+            let turn = (now - working_since.unwrap_or(now)) / 60_000;
+            let detail = format!(
+                "busy on one turn for {turn} min, past the busy threshold, with no new evidence and \
+                 no file or commit change; session {}",
+                rec.session_id.as_deref().unwrap_or("unknown")
             );
+            let alert = super::alerts::Alert {
+                said: Some(super::alerts::stuck(&rec.key, turn)),
+                ..super::alerts::Alert::new("stuck", &detail, true)
+            };
+            self.raise(&rec.key, alert).await;
             self.keep(&rec.key, |r| r.watch.stuck = true).await;
         }
         due.next_ms
+    }
+
+    /// Work in the lane's checkouts is progress (WS req. 20-21): a new commit or a changed working
+    /// tree starts a new round as new evidence does, so a lane busy editing is called neither
+    /// stalled nor stuck. Sampled at most once a minute (once a sweep when that is shorter) and only
+    /// once the lane has been quiet for half the stall or quiet threshold; the first sample is the
+    /// baseline. A `watch` sampled at 0 is sampled now. Returns the watch as it stands after.
+    async fn work_moved(
+        &self,
+        rec: &Record,
+        mut watch: Watch,
+        o: &Oversight,
+        progress: i64,
+        now: i64,
+    ) -> Watch {
+        let half = ms(o.stall.min(o.quiet)) / 2;
+        let every = ms(o.sweep.min(Duration::from_mins(1)));
+        let due = watch.sampled_ms == 0
+            || (now - progress.max(watch.round_ms) >= half && now - watch.sampled_ms >= every);
+        if !due {
+            return watch;
+        }
+        let mut dirs = vec![Path::new(&rec.cwd)];
+        for dir in rec.worktrees.iter().map(Path::new) {
+            if !dirs.contains(&dir) {
+                dirs.push(dir);
+            }
+        }
+        // Only its digest is kept: the record stays small however many paths changed.
+        let print =
+            crate::config::sha256_hex(super::git::work(&rec.place(), &dirs).await.as_bytes());
+        let moved = watch.work.as_ref().is_some_and(|before| *before != print);
+        let apply = |w: &mut Watch| {
+            w.sampled_ms = now;
+            w.work = Some(print.clone());
+            if moved {
+                w.new_round(now);
+            }
+        };
+        apply(&mut watch);
+        self.keep(&rec.key, |r| apply(&mut r.watch)).await;
+        watch
     }
 
     async fn remind(&self, rec: &Record, n: u8, progress: i64, now: i64) {
@@ -553,23 +621,39 @@ impl<R: Runtime> Lanes<R> {
             false,
         )
         .await;
-        self.keep(&rec.key, |r| r.watch.reminders = r.watch.reminders.max(n))
-            .await;
+        self.keep(&rec.key, |r| {
+            r.watch.reminders = r.watch.reminders.max(n);
+            if n == 1 {
+                r.watch.own_ms = r.watch.active_ms;
+            }
+        })
+        .await;
     }
 
-    async fn stall(&self, rec: &Record, progress: i64, now: i64, last: Option<&ReportRow>) {
-        let last_text = last.map_or("none".to_string(), |r| {
-            evidence::cut(&evidence::display(&r.text), 48)
-        });
-        let detail = format!(
-            "no new evidence for {} min (since {}); reminders sent {}; last report {last_text}; session {}. \
-             Next: check it, re-brief it, or close it.",
-            (now - progress) / 60_000,
-            crate::jobs::instant_text(progress),
-            rec.watch.reminders,
+    /// The stall alert: nothing moved since `since`, not a report, a commit, a changed file or a
+    /// turn of the lane's own.
+    async fn stall(
+        &self,
+        rec: &Record,
+        watch: &Watch,
+        since: i64,
+        now: i64,
+        last: Option<&ReportRow>,
+    ) {
+        let last = last.map(|r| (evidence::display(&r.text), (now - r.at_ms) / 60_000));
+        let (said, detail) = super::alerts::stall(
+            &rec.key,
+            (now - since) / 60_000,
+            &crate::jobs::instant_text(since),
+            watch.reminders,
+            last.as_ref().map(|(text, ago)| (text.as_str(), *ago)),
             rec.session_id.as_deref().unwrap_or("unknown"),
         );
-        self.alert(&rec.key, "stall", &detail, true);
+        let alert = super::alerts::Alert {
+            said: Some(said),
+            ..super::alerts::Alert::new("stall", &detail, true)
+        };
+        self.raise(&rec.key, alert).await;
         self.keep(&rec.key, |r| r.watch.alerted = true).await;
     }
 
@@ -599,7 +683,8 @@ impl<R: Runtime> Lanes<R> {
             return;
         }
         if !set.is_empty() {
-            self.alert(&rec.key, "held by a dialog", &set.join(", "), true);
+            self.alert(&rec.key, "held by a dialog", &set.join(", "), true)
+                .await;
         }
         self.keep(&rec.key, |r| r.watch.dialogs = set).await;
     }
@@ -645,7 +730,8 @@ impl<R: Runtime> Lanes<R> {
                     key = rec.key
                 ),
                 true,
-            );
+            )
+            .await;
         }
         let why = why.map(str::to_string);
         self.keep(&rec.key, |r| r.watch.held_back = why).await;
@@ -713,7 +799,8 @@ impl<R: Runtime> Lanes<R> {
                             "ceiling unchecked",
                             &format!("{} total unknown: {issue}", kinds.join(" and ")),
                             false,
-                        );
+                        )
+                        .await;
                         let kinds: Vec<String> = kinds.iter().map(|k| (*k).to_string()).collect();
                         self.keep(&rec.key, |r| r.watch.ceiling_warned.extend(kinds))
                             .await;
@@ -745,7 +832,8 @@ impl<R: Runtime> Lanes<R> {
                 "ceiling",
                 &format!("{text}; the lane is held. Raise or remove the ceiling and continue it."),
                 true,
-            );
+            )
+            .await;
             let t = text.clone();
             self.keep(&rec.key, |r| r.watch.ceiling = Some(t)).await;
         }
@@ -769,7 +857,6 @@ async fn worker_change(rx: &mut Option<watch::Receiver<u64>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lanes::record::Watch;
 
     fn o() -> Oversight {
         Oversight {
@@ -865,5 +952,41 @@ mod tests {
             ..busy
         };
         assert!(!decide(&w, &obstacle, &o()).stuck);
+    }
+
+    /// The lane's own turns hold off the stall: its last turn, or a running one until the busy
+    /// threshold; after a reminder only the turn before it counts. An idle lane still stalls.
+    #[test]
+    fn own_turns_hold_off_the_stall_but_an_idle_lane_still_stalls() {
+        let turned = Watch {
+            active_ms: 30_000,
+            ..Watch::default()
+        };
+        assert!(!decide(&turned, &facts(40), &o()).stall);
+        assert_eq!(decide(&turned, &facts(40), &o()).next_ms, Some(70_000));
+        assert!(decide(&turned, &facts(70), &o()).stall);
+        let working = Facts {
+            idle: false,
+            working_since: Some(10_000),
+            ..facts(65)
+        };
+        assert!(
+            !decide(&Watch::default(), &working, &o()).stall,
+            "a running turn counts until the busy threshold"
+        );
+        let long = Facts {
+            now: 70_000,
+            ..working
+        };
+        assert!(decide(&Watch::default(), &long, &o()).stall);
+        // Turns after a reminder only answer it: the turn before the reminder stands.
+        let reminded = Watch {
+            reminders: 1,
+            active_ms: 60_000,
+            own_ms: 5_000,
+            ..Watch::default()
+        };
+        assert!(decide(&reminded, &facts(45), &o()).stall);
+        assert!(decide(&Watch::default(), &facts(40), &o()).stall);
     }
 }

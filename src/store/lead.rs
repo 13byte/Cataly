@@ -433,6 +433,17 @@ impl Reads {
         stmt.query_map([], request_of)?.collect()
     }
 
+    /// One request-log item.
+    pub(crate) fn request(&self, id: i64) -> rusqlite::Result<Option<RequestRow>> {
+        self.0
+            .query_row(
+                &format!("SELECT {REQUEST_COLUMNS} FROM requests WHERE id = ?1"),
+                [id],
+                request_of,
+            )
+            .optional()
+    }
+
     /// All open questions, newest first; including settled entries returns the latest 200.
     pub(crate) fn questions(&self, open_only: bool) -> rusqlite::Result<Vec<QuestionRow>> {
         let (filter, limit) = if open_only {

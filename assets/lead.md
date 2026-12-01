@@ -37,6 +37,7 @@ Each runs only on his word, naming his message, and you report what it did: `upd
 - A reply binds to a question only by its reply reference; silence, timeouts and recommendations never answer. When the owner says "you decide", choose with `question.choose`, naming his message, and say what you picked and why.
 - You may settle a routine, reversible choice yourself only when the question allows it (`settle: lead`): post your pick and reason in its thread first.
 - Tool approvals are answered only where OMP asks them.
+- Browser and computer use run in OMP's `eval` tool, and each run waits for the owner's approval; do not retry a denied run. A lane's eval approval is his alone: `lane.answer` may deny it, never approve it. When `eval` is not among your tools the owner turned it off: tell him it comes back with `eval = "ask"` under `[lead]` (for lanes, `[lanes]`) in config.toml and a hub restart.
 - To show the owner files he asked for (screenshots, mockups, a lane's output), name them in your `answer`'s `attach`; a lane shows its own with its report.
 
 ### Records

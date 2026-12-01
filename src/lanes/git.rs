@@ -124,6 +124,8 @@ pub(crate) async fn unsent(place: &Place, dir: &Path) -> Option<String> {
 /// The work fingerprint (WS req. 21): changed paths with size and modification time. `None` is an
 /// incomplete sample (over 256 paths or a git failure); "not a git work tree" is an empty sample.
 /// On a worker the paths are read without their stamps: one `stat` per path would not be light.
+/// The status takes no optional lock, so it never makes the lane's own git commands fail on
+/// `index.lock`.
 pub(crate) async fn sample(place: &Place, dir: &Path) -> Option<String> {
     match git(place, dir, &["rev-parse", "--is-inside-work-tree"], SAMPLE).await {
         Ok((true, out)) if out.trim() == "true" => {}
@@ -133,7 +135,12 @@ pub(crate) async fn sample(place: &Place, dir: &Path) -> Option<String> {
     let (ok, out) = git(
         place,
         dir,
-        &["status", "--porcelain", "--untracked-files=all"],
+        &[
+            "--no-optional-locks",
+            "status",
+            "--porcelain",
+            "--untracked-files=all",
+        ],
         SAMPLE,
     )
     .await
@@ -160,4 +167,22 @@ pub(crate) async fn sample(place: &Place, dir: &Path) -> Option<String> {
         let _ = writeln!(fingerprint, "{p}:{stamp:?}");
     }
     Some(fingerprint)
+}
+
+/// The lane's work as oversight compares it (WS req. 20): per checkout its commit and its work
+/// fingerprint ([`sample`]), so a new commit or a changed working tree shows. An incomplete
+/// fingerprint (over 256 paths) still shows a new commit.
+pub(crate) async fn work(place: &Place, dirs: &[&Path]) -> String {
+    let mut print = String::new();
+    for dir in dirs {
+        let head = match git(place, dir, &["rev-parse", "HEAD"], SAMPLE).await {
+            Ok((true, out)) => out.trim().to_string(),
+            _ => String::new(),
+        };
+        let tree = sample(place, dir)
+            .await
+            .unwrap_or_else(|| "incomplete".into());
+        let _ = write!(print, "{}\n{head}\n{tree}\n", dir.display());
+    }
+    print
 }

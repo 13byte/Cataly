@@ -56,9 +56,14 @@ dispatch takes `os` = `linux`, `macos` or `all` (the default) to pick the Linux 
 Every job sets up through `.github/actions/setup`: the toolchain from `rust-toolchain.toml`, the
 Cargo cache per OS, CPU, target and `Cargo.lock`, and Bun with its cache per `extension/bun.lock`.
 
-- `build (<target>)`: the format check, clippy and the tests with and without voice, the Bun
-  tests and type check of the extension, both release builds, binary size and idle memory.
-- `cargo deny`: advisories, bans, licences and sources.
+- `build (<target>)`: the format check, clippy and the tests without voice, the Bun tests and
+  type check of the extension. `build with voice (<target>)`, beside it: clippy and the tests of
+  the workspace with voice. The tests run through `scripts/ci-test.sh`: one build, then each test
+  target as its own `cargo test`, one per CPU at once on GitHub's Linux runners and one at a
+  time on macOS and on the self-hosted runners below.
+- `release build (<target>)`: both release builds, binary size and idle memory, beside `build`.
+- `cargo deny`: advisories, bans, licences and sources (cargo-deny 0.22.1, checked against its
+  published SHA-256).
 - `contract against OMP (<target>)`: every `contract*` test against stock OMP 19.1.1, the
   minimum supported release.
 - `contract against latest OMP (<target>)`: the same tests against the latest stock release,
@@ -73,6 +78,22 @@ Cargo cache per OS, CPU, target and `Cargo.lock`, and Bun with its cache per `ex
 A newer push to a pull request cancels its running checks. On macOS the tests' waits for
 something to happen are three times as long (`CATALY_TEST_PATIENCE`, read by `tests/support`);
 what they check is the same on every target. Windows is not a target.
+
+With the repository variable `CUE_RUNNER` set to `on`, every Linux x64 job of this workflow
+(`targets`, `cargo deny` and every `linux-x64` job) runs on the owner's self-hosted runners
+(labels `self-hosted`, `linux`, `x64`, `cue`; several instances on one machine) instead of
+`ubuntu-latest`, for pushes and for pull requests from branches of this repository. A fork's pull
+request, and the CI that `release.yml` calls, always run on GitHub's runners. Each runner keeps
+its own Cargo target folders on the machine's disk (`~/.cache/cataly-ci/targets`), per job,
+target, `Cargo.lock` and branch, at most 5 per runner; one unused for 7 days goes, and while less
+than a quarter of the disk is free the least recently used go first. The machine needs, besides
+the Actions runner: `rustup` owned by the runner user, a C toolchain with `cmake`, `git`, `curl`,
+`unzip`, `jq`, `gh`, `openssl` and `flock`. Unset the variable (or set it to anything else) and
+the jobs go back to `ubuntu-latest`.
+
+In a fork, no workflow runs (each would spend the fork owner's Actions minutes, macOS at ten
+times the rate) unless the fork sets the repository variable `FORK_CI` to `on`. A pull request
+from a fork into `vntrevx/Cataly` still runs the full CI here, in this repository.
 
 ### Following OMP releases
 

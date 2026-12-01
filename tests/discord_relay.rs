@@ -228,8 +228,10 @@ fn owner_message_is_answered_in_linked_parts() {
     assert!(hub.stop().success());
 }
 
-/// Check 2: a second message while the lead works is answered after the first. It meets the lead
-/// as the first turn ends; it goes when the lead turns idle, not at the 5 s backstop tick.
+/// Check 2, with steering: a second message while the lead works is steered into its running turn
+/// at the next tool boundary, not held to the turn's end. The turn's one final answer covers both:
+/// it is posted as the reply to the second (the latest owner message of the turn), and the first
+/// is settled by it with its done mark and its owed reply closed. Nothing is posted twice.
 #[test]
 fn busy_lead_answers_in_order() {
     let fake = FakeDiscord::start();
@@ -249,24 +251,83 @@ fn busy_lead_answers_in_order() {
         OWNER,
         "second",
     ));
-    fake.wait_creates(1, WAIT);
-    let first = std::time::Instant::now();
-    let creates = fake.wait_creates(2, WAIT);
-    let gap = first.elapsed();
-    eprintln!("MEASURE second_answer_after_first={gap:?}");
-    // The second turn itself takes 2 s; the backstop tick would add up to 5 s more.
-    assert!(gap < Duration::from_millis(4_000), "{gap:?}");
+    let creates = fake.wait_creates(1, WAIT);
     assert_eq!(
         reference(&creates[0]).as_deref(),
-        Some("800000000000000011")
-    );
-    assert_eq!(
-        reference(&creates[1]).as_deref(),
         Some("800000000000000012")
     );
     let asked = requests(&hub);
     assert_eq!(asked.len(), 2, "{asked:?}");
     assert!(asked[0].contains("> first") && asked[1].contains("> second"));
+    // Steered, and taken in before the turn's final message.
+    assert_eq!(prompts_with(&hub, &["\"type\":\"steer\"", "> second"]), 1);
+    let entries = std::fs::read_to_string(session_file(&hub)).unwrap();
+    let second_at = entries.find("> second").unwrap();
+    let answer_at = entries.find("\"role\":\"assistant\"").unwrap();
+    assert!(second_at < answer_at, "{entries}");
+    fake.wait(WAIT, |f| {
+        ["800000000000000011", "800000000000000012"]
+            .iter()
+            .all(|m| reactions(f, m) == REPLACED)
+            .then_some(())
+    });
+    hub.until(WAIT, || {
+        (owed_settled(&hub, "800000000000000011") && owed_settled(&hub, "800000000000000012"))
+            .then_some(())
+    });
+    assert_eq!(answer_state(&hub, "800000000000000011"), "posted");
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(fake.creates().len(), 1);
+    assert!(hub.stop().success());
+}
+
+/// Whether the owed reply of one Discord message is settled.
+fn owed_settled(hub: &TestHub, message: &str) -> bool {
+    let db = rusqlite::Connection::open_with_flags(
+        hub.state().join("cataly.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    db.query_row(
+        "SELECT settled_ms IS NOT NULL FROM owed_replies WHERE relay = 'discord' AND message = ?1",
+        [message],
+        |r| r.get(0),
+    )
+    .unwrap_or(false)
+}
+
+/// A message a later one joined in the lead's turn is answered by that turn: past the minute the
+/// owed-reply reminder waits (and its next 15 s round), the lead gets no reminder of it.
+#[test]
+fn a_message_answered_with_a_later_one_brings_no_reminder() {
+    let fake = FakeDiscord::start();
+    let mut hub = relay_hub(&fake, &["slow"], "");
+    hub.start();
+    ready(&hub);
+    fake.say(FakeDiscord::message(
+        CH,
+        800_000_000_000_000_013,
+        OWNER,
+        "first",
+    ));
+    let said = std::time::Instant::now();
+    std::thread::sleep(Duration::from_millis(500));
+    fake.say(FakeDiscord::message(
+        CH,
+        800_000_000_000_000_014,
+        OWNER,
+        "second",
+    ));
+    let creates = fake.wait_creates(1, WAIT);
+    assert_eq!(
+        reference(&creates[0]).as_deref(),
+        Some("800000000000000014")
+    );
+    std::thread::sleep(Duration::from_secs(80).saturating_sub(said.elapsed()));
+    let text = std::fs::read_to_string(session_file(&hub)).unwrap();
+    assert!(!text.contains("[reminder]"), "{text}");
+    assert_eq!(fake.creates().len(), 1);
+    assert!(owed_settled(&hub, "800000000000000013"));
     assert!(hub.stop().success());
 }
 
@@ -323,9 +384,10 @@ fn start_aging_handoffs(hub: &mut TestHub) {
     ready(hub);
 }
 
-/// A request whose turn outlasts the 30 min owed window, and a request queued behind that turn,
-/// keep waiting while the lead works; each answer is posted once its turn ends (DISC-OUT req.
-/// 21-22). The hand-offs are aged in the store rather than waited out.
+/// A request whose turn outlasts the 30 min owed window, and a request steered into that turn,
+/// keep waiting while the lead works; the turn's final answer is posted as the later one's reply
+/// once the turn ends and covers both (DISC-OUT req. 21-22). The hand-offs are aged in the store
+/// rather than waited out.
 #[test]
 fn answers_wait_for_a_turn_longer_than_the_owed_window() {
     let fake = FakeDiscord::start();
@@ -354,9 +416,9 @@ fn answers_wait_for_a_turn_longer_than_the_owed_window() {
         OWNER,
         "then this",
     ));
-    // Handed to the lead, it waits behind the turn, not in the transcript yet (NotFound).
+    // Handed to the lead, it is steered into the running turn at its next tool boundary.
     hub.until(WAIT, || (aged_handoffs(&hub) == 2).then_some(()));
-    assert_eq!(requests(&hub).len(), 1);
+    hub.until(WAIT, || (requests(&hub).len() == 2).then_some(()));
     // Typing renews every 8 s while a request waits and the turn runs: the second renewal comes
     // from a round that began after the hand-offs aged.
     let typing = format!("/channels/{CH}/typing");
@@ -366,15 +428,14 @@ fn answers_wait_for_a_turn_longer_than_the_owed_window() {
     });
     assert_eq!(answer_state(&hub, long), "waiting");
     assert_eq!(answer_state(&hub, queued), "waiting");
-    assert_eq!(requests(&hub).len(), 1);
     hub.fixture("omp", "release", Some(""));
-    let creates = fake.wait_creates(2, WAIT);
-    assert_eq!(reference(&creates[0]).as_deref(), Some(long));
-    assert_eq!(reference(&creates[1]).as_deref(), Some(queued));
+    let creates = fake.wait_creates(1, WAIT);
+    assert_eq!(reference(&creates[0]).as_deref(), Some(queued));
     hub.until(WAIT, || {
         (answer_state(&hub, long) == "posted" && answer_state(&hub, queued) == "posted")
             .then_some(())
     });
+    assert_eq!(fake.creates().len(), 1);
     assert!(hub.stop().success());
 }
 
@@ -1334,7 +1395,7 @@ fn a_lane_thread_goes_on_after_a_hand_off_in_doubt() {
     let alerts = hub
         .events()
         .into_iter()
-        .filter(|e| e["kind"] == "lane.alert" && e.to_string().contains("delivery in doubt"))
+        .filter(|e| e["kind"] == "lane.alert" && e.to_string().contains("닿았는지 확실하지 않아"))
         .count();
     assert_eq!(alerts, 0, "{kinds:?}");
     assert!(hub.stop().success());
@@ -3990,6 +4051,94 @@ fn a_remote_approval_press_reaches_omp_once() {
     assert!(hub.stop().success());
 }
 
+/// A lane's eval cell waits for the owner alone: its approval becomes an owner-only card in the
+/// lane's thread, naming the lane and showing the code; the lead's `lane.answer` may not approve
+/// it; someone else's press is refused; the owner's press reaches the lane's OMP once.
+#[test]
+fn a_lanes_eval_approval_is_the_owners_card_in_its_thread() {
+    let fake = FakeDiscord::start();
+    let mut hub = relay_hub(&fake, &["evalask"], "remote_approvals = true\n");
+    let work = hub.root.join("work");
+    let config = std::fs::read_to_string(hub.config_path()).unwrap();
+    hub.write_config(&format!(
+        "{config}[lanes]\nmodel = \"fake/primary\"\ncwd = \"{}\"\n",
+        work.display()
+    ));
+    hub.start();
+    ready(&hub);
+    let source = "800000000000000501";
+    fake.put(FakeDiscord::message(
+        CH,
+        800_000_000_000_000_501,
+        OWNER,
+        "lane work",
+    ));
+    fake.start_thread(CH, source, support::discord::BOT);
+    let params = json!({
+        "key": "w-1",
+        "title": "Work w-1",
+        "brief": "Do the work.",
+        "checks": [{ "kind": "command", "argv": ["true"] }],
+        "thread": format!("discord:{source}"),
+        "cwd": work,
+    });
+    let out = hub.cli(&["lane", "open", "--json", "--params", &params.to_string()]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let send = json!({ "key": "w-1", "text": "run the EVALASK cell" });
+    let out = hub.cli(&["lane", "send", "--json", "--params", &send.to_string()]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let card = fake.wait(WAIT, |f| {
+        f.bot_messages(source)
+            .into_iter()
+            .find(|m| m["components"].as_array().is_some_and(|c| !c.is_empty()))
+    });
+    let content = card["content"].as_str().unwrap();
+    assert!(
+        content.contains("`w-1`")
+            && content.contains("`eval`")
+            && content.contains("console.log(1)"),
+        "{content}"
+    );
+    let responses = || {
+        std::fs::read_to_string(hub.root.join("bin/omp-data/responses"))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>()
+    };
+    // The lead may not approve it; the refusal says whose it is.
+    let mut lead = ToolBridge::connect(&hub);
+    let (said, error) = lead.tool(&json!({
+        "op": "lane.answer", "key": "w-1", "dialog": "eval-1", "answer": { "value": "Approve" },
+    }));
+    assert!(error && said.contains("owner's own"), "{said}");
+    assert!(
+        responses().is_empty(),
+        "the lead's approval never reached OMP"
+    );
+    let id = card["id"].as_str().unwrap().to_string();
+    fake.press(OTHER, source, &id, &button(&card, 0));
+    let refused = fake.wait(WAIT, |f| f.calls("POST", "/callback").into_iter().next());
+    assert_eq!(refused.body["type"], 4, "someone else's press is refused");
+    assert_eq!(responses(), Vec::<Value>::new());
+    fake.press(OWNER, source, &id, &button(&card, 0));
+    let approved = json!({ "type": "extension_ui_response", "id": "eval-1", "value": "Approve" });
+    hub.until(WAIT, || (responses() == [approved.clone()]).then_some(()));
+    fake.press(OWNER, source, &id, &button(&card, 0));
+    let late = fake.wait(WAIT, |f| f.calls("POST", "/callback").into_iter().nth(2));
+    assert_eq!(late.body["type"], 4, "a second press is refused");
+    assert_eq!(responses(), [approved], "OMP got the approval once");
+    assert!(hub.stop().success());
+}
+
 /// A press on a question near Discord's size limit (1000 characters, four options of 200): the
 /// lead's event still names the whole chosen option, and the closed message still says which
 /// option the owner chose, its question cut short to make room.
@@ -5431,4 +5580,120 @@ fn an_answer_moved_from_its_named_room_resumes_in_the_channel_after_a_restart() 
         "nothing in the named room"
     );
     assert!(hub.stop().success());
+}
+
+/// A hub with lanes on `model`, which work in its `work` folder; that folder.
+fn lane_hub(fake: &FakeDiscord, fixtures: &[&str], model: &str) -> (TestHub, PathBuf) {
+    let mut hub = relay_hub(fake, fixtures, "");
+    let cwd = hub.root.join("work");
+    let config = std::fs::read_to_string(hub.config_path()).unwrap();
+    hub.write_config(&format!(
+        "{config}[lanes]\nmodel = \"{model}\"\ncwd = \"{}\"\n",
+        cwd.display()
+    ));
+    hub.start();
+    ready(&hub);
+    (hub, cwd)
+}
+
+/// Opens lane `w-1` in the thread started from the owner message `id` in `CH`; the thread's ID.
+fn lane_in_thread(hub: &TestHub, fake: &FakeDiscord, id: u64, cwd: &std::path::Path) -> String {
+    let thread = id.to_string();
+    fake.put(FakeDiscord::message(CH, id, OWNER, "lane work"));
+    fake.start_thread(CH, &thread, BOT);
+    let params = json!({
+        "key": "w-1",
+        "title": "Work w-1",
+        "brief": "Do the work.",
+        "checks": [{ "kind": "command", "argv": ["true"] }],
+        "thread": format!("discord:{thread}"),
+        "cwd": cwd,
+    });
+    let out = hub.cli(&["lane", "open", "--json", "--params", &params.to_string()]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    thread
+}
+
+/// A question the lead records naming no room or thread goes where its subject is: the thread of
+/// the lane its `source` names, the room of its request-log item; with neither, the home channel.
+#[test]
+fn a_recorded_question_goes_to_the_room_of_its_subject() {
+    let fake = FakeDiscord::start();
+    let (mut hub, work) = lane_hub(&fake, &[], "fake/primary");
+    let lane = lane_in_thread(&hub, &fake, 800_000_000_000_000_501, &work);
+    let item = "800000000000000502";
+    fake.put(FakeDiscord::message(
+        CH,
+        800_000_000_000_000_502,
+        OWNER,
+        "the item",
+    ));
+    fake.start_thread(CH, item, BOT);
+    let (mut lead, _) = LeadBridge::connect(&hub);
+    let (added, error) = lead.tool(&json!({ "op": "request.add", "title": "The item",
+        "source": format!("discord:{item}/1") }));
+    assert!(!error, "{added}");
+    let id: i64 = added.split_whitespace().nth(2).unwrap().parse().unwrap();
+    for (input, room) in [
+        (json!({ "source": "lane:w-1" }), lane.as_str()),
+        (json!({ "source": "discord:1:2", "request": id }), item),
+        (json!({ "source": "lane:gone" }), CH),
+    ] {
+        let mut input = input;
+        input["op"] = json!("question.ask");
+        input["text"] = json!("Which?");
+        let (said, error) = lead.tool(&input);
+        assert!(
+            !error && said.contains(&format!("posted in {room}")),
+            "{input}: {said}"
+        );
+    }
+    let asked = |room: &str| {
+        fake.bot_messages(room)
+            .iter()
+            .filter(|m| m["content"].as_str().is_some_and(|t| t.contains("Which?")))
+            .count()
+    };
+    assert_eq!((asked(&lane), asked(item), asked(CH)), (1, 1, 1));
+    drop(lead);
+    assert!(hub.stop().success());
+}
+
+/// OMP's question or approval in a run that lane events woke, with no owner message, goes to the
+/// lane's thread instead of the home channel. The lane runs on a model named ASK or APPROVE, so
+/// its start event in the lead's batch opens the fake lead's dialog; the lane never sees the word.
+#[test]
+fn a_dialog_of_a_run_lane_events_woke_goes_to_the_lanes_thread() {
+    for (fixture, word, said) in [
+        ("ask", "ASK", "Pick a color"),
+        ("approve", "APPROVE", "Waiting on the machine"),
+    ] {
+        let fake = FakeDiscord::start();
+        let (mut hub, work) = lane_hub(&fake, &[fixture], &format!("fake/{word}"));
+        recap_delivered(&hub);
+        let lane = lane_in_thread(&hub, &fake, 800_000_000_000_000_511, &work);
+        // The lane's close wakes the lead with its start note.
+        let out = hub.cli(&[
+            "lane",
+            "abandon",
+            "--params",
+            r#"{"key":"w-1","reason":"not needed"}"#,
+        ]);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let shows = |m: &Value| m["content"].as_str().is_some_and(|t| t.contains(said));
+        fake.wait(WAIT, |f| f.bot_messages(&lane).into_iter().find(shows));
+        assert!(
+            !fake.bot_messages(CH).iter().any(shows),
+            "nothing in the home channel: {word}"
+        );
+        assert!(hub.stop().success());
+    }
 }

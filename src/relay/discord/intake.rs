@@ -399,6 +399,7 @@ pub(crate) struct Intake<T: Runtime> {
     pub(super) pipeline: Arc<Pipeline<DiscordRelay, T>>,
     pub(super) store: Store,
     pub(super) lead: Arc<Lead<T>>,
+    /// The lanes, for their eval approval cards.
     pub(super) lanes: Arc<crate::lanes::Lanes<T>>,
     pub(super) jobs: crate::jobs::Jobs,
     shared: Arc<Shared>,
@@ -775,6 +776,7 @@ impl<T: Runtime> Intake<T> {
                 _ = shutdown.changed() => return Stop::Shutdown,
                 () = self.wake.notified() => {}
                 () = self.shared.answer_wake.notified() => {}
+                () = self.lanes.approvals.notified() => {}
                 event = events.recv() => match event {
                     Ok(event) => self.on_event(&event).await,
                     Err(broadcast::error::RecvError::Lagged(_)) => {}

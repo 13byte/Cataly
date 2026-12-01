@@ -106,7 +106,7 @@ pub(crate) fn child_surface(host: &Hosted, name: &str) -> Surface {
 
 pub(crate) fn print_profile(host: &Hosted, role: Role, extra: &[&str]) -> Surface {
     let mut overlay = serde_json::Map::new();
-    policy::apply(&mut overlay, role);
+    policy::apply(&mut overlay, role, policy::Eval::Deny);
     let path = host.hub.root.join("optional-overlay.json");
     std::fs::write(&path, Value::Object(overlay).to_string()).unwrap();
     let selection = policy::selection(role);

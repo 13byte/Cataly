@@ -62,7 +62,7 @@ impl Hosted {
 
     pub(crate) fn standalone(&self, control: Control, prompt: &str) {
         let mut overlay = serde_json::Map::new();
-        policy::apply(&mut overlay, Role::Lead);
+        policy::apply(&mut overlay, Role::Lead, policy::Eval::Deny);
         let mut overlay = Value::Object(overlay);
         match control {
             Control::PythonGate => {

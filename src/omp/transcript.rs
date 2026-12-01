@@ -704,22 +704,26 @@ fn user_text_has(entry: &Value, marker: &str) -> bool {
 pub(crate) enum Reply {
     /// No user entry carries the tag in the searched part of the file.
     NotFound,
-    /// The turn has not ended yet.
+    /// The turn has not given its final message yet.
     Pending,
-    /// `text` is the final assistant text of the turn the request started; `more` the final text
-    /// of each later turn OMP started by itself (a background job's result) before another input,
-    /// in order. `open` while no input followed, so more such turns may come.
+    /// `text` is the final assistant text of the turn the request is the latest request of; `more`
+    /// the final text of each later turn OMP started by itself (a background job's result) before
+    /// another input, in order. `open` while no input followed, so more such turns may come.
     Answer {
         text: String,
         more: Vec<String>,
         open: bool,
     },
-    /// Another input entered the transcript before an answer: the answer would belong to mixed work.
-    Abandoned,
+    /// A later request entered the same turn (steered in, or in the same batch) before its final
+    /// message: that message answers the later request and covers this one.
+    Joined,
     /// The request was handed for an answer with the lead's tool (a line of its text is its
     /// [`tool_request`]): no turn text answers it.
     Tool,
 }
+
+/// What follows the request tag on the first line of a relay's hand-off envelope.
+pub(crate) const REQUEST_FROM_OWNER: &str = " request from the owner";
 
 /// The line a request handed for an answer with the lead's tool carries (`[lead] answers =
 /// "tool"`, DISC-OUT req. 21a), naming it as `<relay>:<room>/<message>` (`id`: `<room>/<message>`).
@@ -1037,14 +1041,16 @@ fn message_lines(
     }
 }
 
-/// The answer to each request tag. `prefix` starts every request tag, so a later request in the same
-/// user entry (one batch) takes the answer; `settled` means the session is idle, so a final message
-/// at the end of the file has ended its turn rather than being a step of one still running.
+/// The answer to each request tag. `prefix` starts every request tag; `settled` means the session is
+/// idle, so a final message at the end of the file has ended its turn rather than being a step of
+/// one still running.
 ///
-/// A turn ends with its final message, so the first final message after the request ends the turn
-/// the request started. Every later final message before the next input ends a turn OMP started by
-/// itself (a background job's result): it never replaces the answer. A request handed for an answer
-/// with the lead's tool takes none of them.
+/// A turn runs on to its first final message: input steered into it before then (OMP takes it in at
+/// a tool boundary) is part of it. That final message answers the latest request of the turn, and
+/// covers every earlier one ([`Reply::Joined`]), also earlier requests of the same user entry (one
+/// batch). Every later final message before the next input ends a turn OMP started by itself (a
+/// background job's result): it never replaces the answer. A request handed for an answer with the
+/// lead's tool takes none of them, and never takes the answer from an earlier request.
 pub(crate) fn replies(
     path: &Path,
     tags: &[String],
@@ -1094,54 +1100,95 @@ fn replies_from_entries(
                 .find(tag.as_str())
                 .and_then(|i| request.text.get(i + tag.len()..))
                 .unwrap_or_default();
-            if rest.contains(prefix) {
-                offsets.tags.remove(tag);
-                return Reply::Abandoned;
-            }
             let span = entries.get(at + 1..).unwrap_or_default();
-            let end = span.iter().position(|e| e.user);
+            if tool_line(tag).is_some_and(|line| handed_for_tool(rest, &line)) {
+                if span.iter().any(|e| e.user) {
+                    offsets.tags.remove(tag);
+                } else {
+                    offsets.remember(tag, ReplyPosition::Request(request.offset));
+                }
+                return Reply::Tool;
+            }
+            // A final message counts once anything follows it or the session is idle.
+            let counts = |part: &[Said], i: usize, ended: bool| {
+                part.get(i).is_some_and(|e| {
+                    !e.user
+                        && e.stop.as_deref() == Some("stop")
+                        && !e.tool_call
+                        && !e.text.trim().is_empty()
+                        && (settled || ended || i + 1 < part.len())
+                })
+            };
+            let Some(answer) = (0..span.len()).find(|&i| counts(span, i, false)) else {
+                offsets.remember(tag, ReplyPosition::Request(request.offset));
+                return Reply::Pending;
+            };
+            let turn = span.get(..answer).unwrap_or_default();
+            if takes_answer(rest, prefix)
+                || turn.iter().any(|e| e.user && takes_answer(&e.text, prefix))
+            {
+                offsets.tags.remove(tag);
+                return Reply::Joined;
+            }
+            let after = span.get(answer + 1..).unwrap_or_default();
+            let end = after.iter().position(|e| e.user);
             if end.is_some() {
                 offsets.tags.remove(tag);
             } else {
                 offsets.remember(tag, ReplyPosition::Request(request.offset));
             }
-            // Its own line, never a quote of it (the owner's text is quoted line by line).
-            let tool = tag
-                .strip_prefix('[')
-                .and_then(|t| t.strip_suffix(']'))
-                .and_then(|t| t.split_once(' '))
-                .map(|(relay, id)| tool_request(relay, id));
-            if tool.is_some_and(|line| rest.lines().any(|l| l.trim_end() == line)) {
-                return Reply::Tool;
-            }
-            let turns = span.get(..end.unwrap_or(span.len())).unwrap_or_default();
-            // A final message counts once anything follows it or the session is idle.
-            let mut finals: Vec<String> = turns
-                .iter()
-                .enumerate()
-                .filter(|(i, e)| {
-                    e.stop.as_deref() == Some("stop")
-                        && !e.tool_call
-                        && !e.text.trim().is_empty()
-                        && (settled || end.is_some() || i + 1 < turns.len())
-                })
-                .map(|(_, e)| e.text.clone())
-                .collect();
-            if finals.is_empty() {
-                return if end.is_some() {
-                    Reply::Abandoned
-                } else {
-                    Reply::Pending
-                };
-            }
-            let text = finals.remove(0);
+            let later = after.get(..end.unwrap_or(after.len())).unwrap_or_default();
             Reply::Answer {
-                text,
-                more: finals,
+                text: span
+                    .get(answer)
+                    .map_or_else(String::new, |e| e.text.clone()),
+                more: (0..later.len())
+                    .filter(|&i| counts(later, i, end.is_some()))
+                    .filter_map(|i| later.get(i).map(|e| e.text.clone()))
+                    .collect(),
                 open: end.is_none(),
             }
         })
         .collect()
+}
+
+/// The line a request with `tag` (`[<relay> <room>/<message>]`) carries when it was handed for an
+/// answer with the lead's tool.
+fn tool_line(tag: &str) -> Option<String> {
+    tag.strip_prefix('[')
+        .and_then(|t| t.strip_suffix(']'))
+        .and_then(|t| t.split_once(' '))
+        .map(|(relay, id)| tool_request(relay, id))
+}
+
+/// Whether `rest` (a request's text after its tag) hands it for the lead's tool: `line` on a line of
+/// its own, never a quote of it (the owner's text is quoted line by line).
+fn handed_for_tool(rest: &str, line: &str) -> bool {
+    rest.lines().any(|l| l.trim_end() == line)
+}
+
+/// Whether `text` carries a request of `prefix` that the turn's final message answers: a hand-off
+/// (its tag starts a line followed by [`REQUEST_FROM_OWNER`], as the envelope puts it; a reminder
+/// or recap only names a tag) not handed for the lead's tool.
+fn takes_answer(text: &str, prefix: &str) -> bool {
+    let mut at = 0;
+    text.split_inclusive('\n').any(|line| {
+        let start = at;
+        at += line.len();
+        let Some(tag) = line
+            .starts_with(prefix)
+            .then(|| line.find(']').and_then(|end| line.get(..=end)))
+            .flatten()
+            .filter(|tag| {
+                line.get(tag.len()..)
+                    .is_some_and(|r| r.starts_with(REQUEST_FROM_OWNER))
+            })
+        else {
+            return false;
+        };
+        let rest = text.get(start + tag.len()..).unwrap_or_default();
+        !tool_line(tag).is_some_and(|tool| handed_for_tool(rest, &tool))
+    })
 }
 
 /// [`replies`] on the blocking pool.
@@ -1498,37 +1545,46 @@ mod tests {
 
     #[test]
     fn replies_follow_the_turn_a_request_started() {
+        use serde_json::json;
         let dir = crate::sys::fs::tests::scratch("replies");
         let path = dir.join("s.jsonl");
         let user = |t: &str| {
-            format!(
-                r#"{{"type":"message","message":{{"role":"user","content":[{{"type":"text","text":"{t}"}}]}}}}"#
-            )
+            json!({"type": "message", "message": {"role": "user", "content": [{"type": "text", "text": t}]}}).to_string()
         };
         let said = |t: &str, stop: &str, tool: bool| {
-            let tool = if tool {
-                r#",{"type":"toolCall","id":"c","name":"bash","arguments":{}}"#
-            } else {
-                ""
-            };
-            format!(
-                r#"{{"type":"message","message":{{"role":"assistant","content":[{{"type":"text","text":"{t}"}}{tool}],"stopReason":"{stop}"}}}}"#
-            )
+            let mut content = vec![json!({"type": "text", "text": t})];
+            if tool {
+                content
+                    .push(json!({"type": "toolCall", "id": "c", "name": "bash", "arguments": {}}));
+            }
+            json!({"type": "message", "message": {"role": "assistant", "content": content, "stopReason": stop}}).to_string()
+        };
+        let request = |id: &str, text: &str| {
+            format!("[d {id}]{REQUEST_FROM_OWNER}, room r\nThe owner wrote:\n> {text}")
         };
         let lines = [
             r#"{"type":"session","id":"x"}"#.to_string(),
-            user("[d a] one"),
+            user(&format!("[cataly:1] from owner\n{}", request("a", "one"))),
             said("looking", "toolUse", true),
+            // Steered into the running turn at a tool boundary, then a hub notice the same way;
+            // a recap names a request without handing one on.
+            user(&format!("[cataly:2] from owner\n{}", request("b", "two"))),
+            said("still looking", "toolUse", true),
+            user("[cataly:3] from cataly\nlane ci reported:\n[d x] was answered earlier"),
             said("first answer", "stop", false),
             // A tern delivery is a request; another extension's custom message is not.
-            r#"{"type":"custom_message","customType":"cataly-delivery","content":"[d b] two","display":true}"#.to_string(),
+            json!({"type": "custom_message", "customType": "cataly-delivery", "content": format!("[cataly:4] from owner\n{}", request("c", "three")), "display": true}).to_string(),
             said("thinking", "toolUse", true),
-            r#"{"type":"custom_message","customType":"other","content":"[d y] note","display":true}"#.to_string(),
-            user("[d c] three [d e] five"),
+            r#"{"type":"custom_message","customType":"other","content":"[d y] request from the owner","display":true}"#.to_string(),
+            user(&format!(
+                "[cataly:5] 2 messages arrived while you were busy:\n\n1. from owner at 10:01 UTC:\n{}\n\n2. from owner at 10:02 UTC:\n{}",
+                request("e", "five"),
+                request("f", "six")
+            )),
             said("done", "stop", false),
         ];
         std::fs::write(&path, lines.join("\n") + "\n").unwrap();
-        let tags: Vec<String> = ["[d a]", "[d b]", "[d c]", "[d e]", "[d z]"]
+        let tags: Vec<String> = ["[d a]", "[d b]", "[d c]", "[d e]", "[d f]", "[d z]"]
             .map(String::from)
             .to_vec();
         let answer = |text: &str, open: bool| Reply::Answer {
@@ -1538,17 +1594,65 @@ mod tests {
         };
         let mut offsets = ReplyOffsets::default();
         let got = replies(&path, &tags, "[d ", false, &mut offsets).unwrap();
-        assert_eq!(got[0], answer("first answer", false));
-        assert_eq!(got[1], Reply::Abandoned, "steered before an answer");
         assert_eq!(
-            got[2],
-            Reply::Abandoned,
-            "a later request in the same batch takes it"
+            got[0],
+            Reply::Joined,
+            "a later request steered into its turn"
         );
-        assert_eq!(got[3], Reply::Pending, "the session still works");
-        assert_eq!(got[4], Reply::NotFound);
+        assert_eq!(
+            got[1],
+            answer("first answer", false),
+            "the latest request of the turn, past a notice naming a request"
+        );
+        assert_eq!(got[2], Reply::Pending, "the session still works");
+        assert_eq!(got[3], Reply::Pending);
+        assert_eq!(got[4], Reply::Pending);
+        assert_eq!(got[5], Reply::NotFound);
         let got = replies(&path, &tags, "[d ", true, &mut offsets).unwrap();
-        assert_eq!(got[3], answer("done", true));
+        assert_eq!(got[2], Reply::Joined, "a later batch entered its turn");
+        assert_eq!(got[3], Reply::Joined, "a later request in the same batch");
+        assert_eq!(got[4], answer("done", true));
+    }
+
+    /// A request handed for the lead's tool takes no turn text, and never takes the final message
+    /// from an earlier request of its turn.
+    #[test]
+    fn a_tool_request_in_a_turn_leaves_its_answer_to_the_earlier_request() {
+        use serde_json::json;
+        let dir = crate::sys::fs::tests::scratch("replies-tool");
+        let path = dir.join("s.jsonl");
+        let user = |t: &str| {
+            json!({"type": "message", "message": {"role": "user", "content": [{"type": "text", "text": t}]}}).to_string()
+        };
+        let said = |t: &str, stop: &str| {
+            json!({"type": "message", "message": {"role": "assistant", "content": [{"type": "text", "text": t}], "stopReason": stop}}).to_string()
+        };
+        let lines = [
+            r#"{"type":"session","id":"x"}"#.to_string(),
+            user(&format!(
+                "[cataly:1] from owner\n[d i]{REQUEST_FROM_OWNER}, room r\n> nine"
+            )),
+            said("working", "toolUse"),
+            user(&format!(
+                "[cataly:2] from owner\n[d j]{REQUEST_FROM_OWNER}, room r\n> ten\n{}",
+                tool_request("d", "j")
+            )),
+            said("final", "stop"),
+        ];
+        std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+        let tags = vec!["[d i]".to_string(), "[d j]".to_string()];
+        let got = replies(&path, &tags, "[d ", true, &mut ReplyOffsets::default()).unwrap();
+        assert_eq!(
+            got,
+            [
+                Reply::Answer {
+                    text: "final".into(),
+                    more: Vec::new(),
+                    open: true
+                },
+                Reply::Tool
+            ]
+        );
     }
 
     #[test]

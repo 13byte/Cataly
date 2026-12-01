@@ -161,6 +161,10 @@ fn first_run_at_a_terminal_then_a_second_run_changes_nothing() {
         shown.contains("Message Content intent: switched on"),
         "{shown}"
     );
+    assert!(
+        shown.contains("browser/computer use: on, each run needs your approval"),
+        "eval is on by default, every run asked:\n{shown}"
+    );
     assert_eq!(fake.app_flags(), (1 << 23) | (1 << 19));
     assert!(
         shown.contains("permissions=2252126234414160"),

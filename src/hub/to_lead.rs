@@ -105,9 +105,16 @@ async fn cursor(hub: &Hub) -> Result<i64, String> {
     }
 }
 
-/// The text the lead receives for one event.
+/// The text the lead receives for one event. A lane alert's owner words leave out the facts the
+/// lead needs (the reason, times, the session); they follow as its detail.
 fn text_of(hub: &Hub, e: &EventRecord) -> String {
     let mut text = format!("[event {}] {}", e.kind, e.text);
+    if e.kind == EventKind::LaneAlert.name()
+        && let Some(detail) = crate::jobs::event::field(e.fields.as_deref(), "detail")
+            .filter(|d| !d.trim().is_empty())
+    {
+        let _ = write!(text, "\nDetail: {detail}");
+    }
     if let Some(body) = e.body.as_deref().filter(|b| !b.trim().is_empty()) {
         if body.len() <= BODY_INLINE {
             text.push('\n');

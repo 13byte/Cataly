@@ -85,6 +85,8 @@ pub(crate) struct ReadState {
     /// Streaming or compacting.
     pub(crate) foreground: bool,
     pub(crate) streaming: bool,
+    /// OMP's `queuedMessageCount`: steers and follow-ups it holds until it takes them in. A session
+    /// that holds any is not idle, so a batch OMP still holds never meets the idle doubt rule.
     pub(crate) queued: u64,
     pub(crate) model: Option<String>,
     pub(crate) thinking: Option<String>,
@@ -184,6 +186,17 @@ impl Dialog {
             questions: None,
             html: None,
         }
+    }
+
+    /// An approval OMP asks before an `eval` call (its prompt's `Allow tool: eval` line).
+    pub(crate) fn asks_eval(&self) -> bool {
+        self.kind == DialogKind::Approval
+            && [&self.title, &self.message]
+                .into_iter()
+                .flatten()
+                .flat_map(|text| text.lines())
+                .filter_map(|line| line.trim().strip_prefix("Allow tool:"))
+                .any(|tool| tool.trim().trim_matches('`') == "eval")
     }
 
     /// Every visible word of the dialog, lower-cased, for the spend-offer test.

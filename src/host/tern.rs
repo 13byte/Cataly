@@ -88,9 +88,11 @@ pub(crate) struct Tern {
 }
 
 impl Tern {
-    /// `tern new tab [SESSION] --cwd DIR -- /usr/bin/env CATALY_LAUNCH=.. CATALY_SOCKET=.. omp ..`.
-    fn argv(&self, tern: &Path, spec: &StartSpec, token: &str) -> Vec<String> {
+    /// `tern new tab [SESSION] --cwd DIR -- /usr/bin/env CATALY_LAUNCH=.. CATALY_SOCKET=.. omp ..`;
+    /// refused when the role's overlay cannot give its pins.
+    fn argv(&self, tern: &Path, spec: &StartSpec, token: &str) -> Result<Vec<String>, String> {
         let overlay = crate::omp::launch::overlay_path(&self.state, spec.tool_role());
+        let pins = crate::omp::launch::policy_env(&overlay)?;
         let omp = Launch {
             exe: &self.omp,
             model: &spec.model,
@@ -115,16 +117,16 @@ impl Tern {
             format!("CATALY_SOCKET={}", self.socket.display()),
         ]);
         // The probe's variables (notifications off, profile overrides), as headless sessions get them,
-        // then the role's policy pins: the tab inherits the terminal's environment, and OMP ranks a
-        // bound variable above `--config` and fills an unset one from `.env` (DESIGN 12.2 A13).
+        // then the overlay's policy pins: the tab inherits the terminal's environment, and OMP ranks
+        // a bound variable above `--config` and fills an unset one from `.env` (DESIGN 12.2 A13).
         argv.extend(
             crate::omp::child_env()
                 .into_iter()
-                .chain(crate::omp::launch::policy_env(spec.tool_role()))
+                .chain(pins)
                 .map(|(k, v)| format!("{k}={v}")),
         );
         argv.extend(omp);
-        argv
+        Ok(argv)
     }
 
     async fn open_block(
@@ -140,7 +142,7 @@ impl Tern {
             cleanup: super::startup::Cleanup::Unknown,
             detail,
         };
-        let argv = self.argv(tern, spec, token);
+        let argv = self.argv(tern, spec, token).map_err(StartError::Refused)?;
         let done = command::run(&tern_spec(&argv, Some(&spec.cwd)))
             .await
             .map_err(|error| failed(format!("tern: {error}")))?;
@@ -418,14 +420,6 @@ fn goal_from(v: Option<&Value>) -> Option<Goal> {
     })
 }
 
-/// The delivery ID a batch carries in its first-line marker, `[cataly:<id>]`.
-fn delivery_id(text: &str) -> Option<&str> {
-    text.strip_prefix("[cataly:")?
-        .split_once(']')
-        .map(|(id, _)| id)
-        .filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric()))
-}
-
 impl Port {
     fn new(
         spec: &StartSpec,
@@ -469,6 +463,7 @@ impl Port {
                 requested_model: spec.model.clone(),
                 turn_started_ms: None,
                 turn_ended_ms: None,
+                streaming: false,
                 reason: None,
                 quota_blocked: None,
                 dialogs: Vec::new(),
@@ -543,6 +538,8 @@ impl Port {
             requested_model: self.requested_model.clone(),
             turn_started_ms: st.turn_started_ms,
             turn_ended_ms: st.turn_ended_ms,
+            // The bridge steers only a turn OMP streams: between its start and its end.
+            streaming: !st.idle && st.turn_started_ms.is_some(),
             reason: st.fault.clone().or_else(|| st.held.clone()).or_else(|| {
                 st.lost
                     .then(|| "lost: the bridge was silent for 45 s".to_string())
@@ -1258,7 +1255,8 @@ impl Control for Session {
         if d.steer && idle {
             return DeliverOutcome::Refused("no running turn to steer".into());
         }
-        let id = delivery_id(&d.text).map_or_else(|| super::random_hex(8), str::to_string);
+        let id =
+            super::inbox::delivery_id(&d.text).map_or_else(|| super::random_hex(8), str::to_string);
         let text = match self.port.fit(d.text, &id) {
             Ok(text) => text,
             Err(e) => return DeliverOutcome::Refused(format!("spill file: {e}")),

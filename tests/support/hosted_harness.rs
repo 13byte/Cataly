@@ -66,11 +66,13 @@ impl Hosted {
         std::fs::write(agent.join("extensions/witness.ts"), OBSERVER).unwrap();
         let tern = hub.install_fake("tern");
         hub.env.push(("PI_CODING_AGENT_DIR".into(), agent));
+        // The hosted-tool contracts prove the hidden surface, so eval is `deny` here; its default
+        // `ask` (offered, every cell asked) is proved by `contract_session` and `contract_lanes`.
         hub.write_config(&format!(
             "[omp]\npath = \"{}\"\n[sessions]\nruntime = \"{runtime}\"\ntern = \"{}\"\n\
              extra_flags = [\"--no-skills\", \"--no-rules\", \"--no-context-files\"]\n\
-             [lead]\nmodel = \"fake/primary\"\ncwd = \"{}\"\n\
-             [lanes]\nmodel = \"fake/primary\"\ncwd = \"{}\"\nobjection = \"2s\"\n\
+             [lead]\nmodel = \"fake/primary\"\ncwd = \"{}\"\neval = \"deny\"\n\
+             [lanes]\nmodel = \"fake/primary\"\ncwd = \"{}\"\nobjection = \"2s\"\neval = \"deny\"\n\
              [lanes.shell]\ndeny = [\"echo cataly-denied.*\"]\n",
             installed_omp().display(),
             tern.display(),
