@@ -2,24 +2,28 @@
 //! from session files (PATCH-01 headless rules 1-5, 8-11, 15-17; DESIGN 9.3).
 //!
 //! A message is stored first, then delivered when its target can read: idle gets a wake (`prompt`),
-//! working gets a follow-up, anything else waits. A target that takes no input (held, a dialog, a
-//! paused goal) gets no batch at all until it takes input again. Quiet notes never wake a session;
-//! they go out with the next wake. Pending messages go out in arrival-ordered batches of at most
-//! 256 KiB, including the envelope. Every batch is a delivery whose text starts with the marker
+//! a turn that streams gets a steer (OMP takes it in at the turn's next tool boundary), a turn that
+//! only waits for background work gets a follow-up (with nothing streaming, OMP starts a run for
+//! either at once, and the terminal runtime's bridge steers only a streaming turn), anything else
+//! waits. A target that takes no input (held, a dialog, a paused goal) gets no batch at all until
+//! it takes input again: a steer would answer the dialog. Quiet notes never wake a session; they go
+//! out with the next wake. Pending messages go out in arrival-ordered batches of at most 256 KiB,
+//! including the envelope. Every batch is a delivery whose text starts with the marker
 //! `[cataly:<id>]`; it is delivered only when a user entry carrying the marker is found in the
-//! target session file. OMP sends a user message's event before it appends the entry, so the
-//! session's owner checks the batch again 100, 300 and 700 ms after that event ([`Rechecks`]), and
-//! every 5 s while it is unconfirmed. While a written batch is unconfirmed nothing else is sent to
-//! that target. With the same OMP process still running, a busy session (in a turn or a dialog)
-//! writes a follow-up's entry only when its tool call or dialog is over, so the batch waits (at
-//! most 6 h); once the session is idle, 30 s without the entry (counted from the end of the turn
-//! the batch waited behind) make the batch in doubt: never resent, the lead told once,
-//! the owner alerted. When the process that held it is gone and the file lacks the entry, it is
-//! resent once with the same ID into the same session, except on a worker: there the process ends
-//! with the connection, out of the hub's sight, so the batch is in doubt (docs/design/workers.md
-//! 2.4). A batch that carries an owner message a relay handed on is resent once in doubt as well,
-//! into the same session (DESIGN 9.3): a copy may arrive twice, none may be lost. A resend is
-//! recorded before it is written, so no stop leads to a third write.
+//! target session file (OMP's answer to a steer or follow-up only says it was queued). OMP sends a
+//! user message's event before it appends the entry, so the session's owner checks the batch again
+//! 100, 300 and 700 ms after that event ([`Rechecks`]), and every 5 s while it is unconfirmed.
+//! While a written batch is unconfirmed nothing else is sent to that target. With the same OMP
+//! process still running, the batch waits for as long as OMP's input queue holds it or the session
+//! is busy (in a turn or a dialog), since OMP writes a queued entry only when it takes the message
+//! in; once the session is idle, 30 s without the entry (counted from the end of the turn a steer
+//! or follow-up went into) make the batch in doubt: never resent, the lead told once, the owner
+//! alerted. When the process that held it is gone and the file lacks the entry, it is resent once
+//! with the same ID into the same session, except on a worker: there the process ends with the
+//! connection, out of the hub's sight, so the batch is in doubt (docs/design/workers.md 2.4). A
+//! batch that carries an owner message a relay handed on is resent once in doubt as well, into the
+//! same session (DESIGN 9.3): a copy may arrive twice, none may be lost. A resend is recorded
+//! before it is written, so no stop leads to a third write.
 
 use std::fmt::Write as _;
 use std::time::{Duration, Instant};
@@ -37,8 +41,6 @@ pub(crate) const LEAD: &str = "lead";
 /// A written batch without its entry is in doubt after this long with its session idle (PATCH-01
 /// rules 4 and 10).
 pub(crate) const CONFIRM_WITHIN_MS: i64 = 30_000;
-/// A written batch without its entry is in doubt after this long even while its session stays busy.
-const BUSY_KEEP_MS: i64 = 6 * 60 * 60 * 1000;
 /// A written batch is checked again this long after its session's user-message event (plan R3):
 /// OMP sends that event before it appends the entry, so a check at the event misses it. The 5 s
 /// check while a batch is unconfirmed stays the backstop.
@@ -164,6 +166,14 @@ pub(crate) fn digest(kind: &str, text: &str) -> String {
 /// The marker that identifies a delivery in the session file.
 pub(crate) fn marker(delivery_id: &str) -> String {
     format!("[cataly:{delivery_id}]")
+}
+
+/// The delivery ID a batch carries in its first-line marker, `[cataly:<id>]`.
+pub(crate) fn delivery_id(text: &str) -> Option<&str> {
+    text.strip_prefix("[cataly:")?
+        .split_once(']')
+        .map(|(id, _)| id)
+        .filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric()))
 }
 
 /// The delivery ID of an owner request's early wake (decision 15), derived from the target and the
@@ -297,7 +307,7 @@ fn outgoing(batch: &DeliveryRow, timing: Timing) -> (String, Delivery) {
             expected_session: batch.session_id.clone(),
             text: batch.text.clone(),
             timing,
-            steer: false,
+            steer: batch.kind == "steer",
             fresh: false,
         },
     )
@@ -316,32 +326,32 @@ enum Check {
 }
 
 /// A written batch with no entry in the file of the same process (PATCH-01 rules 4 and 10). While
-/// the session is busy ([`super::Snapshot::in_turn`]; OMP writes a follow-up's entry only once the
-/// running tool call or the dialog is over) it waits, up to [`BUSY_KEEP_MS`] after it was written.
-/// Once the session is idle it has [`CONFIRM_WITHIN_MS`]: a follow-up, which waited behind the
-/// running turn, from the end of the last turn (`turn_ended_ms`), a wake from its write.
+/// OMP's input queue holds it or the session is busy ([`super::Snapshot::in_turn`]) it waits, however
+/// long: OMP writes a steer's or a follow-up's entry only when it takes the message in (at a tool
+/// boundary, or once the turn would end), and a dialog holds both. Once the session is idle and OMP
+/// holds it no more it has [`CONFIRM_WITHIN_MS`]: a steer or follow-up from the end of the turn it
+/// went into (`turn_ended_ms`), a wake from its write.
 fn unconfirmed(
     sent_ms: i64,
-    follow_up: bool,
+    queued: bool,
     now: i64,
     busy: bool,
     turn_ended_ms: Option<i64>,
 ) -> Check {
     if busy {
-        return if now - sent_ms < BUSY_KEEP_MS {
-            Check::Wait
-        } else {
-            Check::InDoubt("no entry in the session file within 6 h of a busy session".into())
-        };
+        return Check::Wait;
     }
     let since = match turn_ended_ms {
-        Some(ended) if follow_up => ended.max(sent_ms),
+        Some(ended) if queued => ended.max(sent_ms),
         _ => sent_ms,
     };
     if now - since < CONFIRM_WITHIN_MS {
         Check::Wait
     } else {
-        Check::InDoubt("no entry in the session file within 30 s".into())
+        Check::InDoubt(
+            "its session went idle and no entry carrying it reached the session file within 30 s"
+                .into(),
+        )
     }
 }
 
@@ -905,8 +915,14 @@ impl Mailbox {
             } else if left {
                 Check::Failed("its session was not current again within 24 h".into())
             } else {
-                let follow_up = d.kind == "follow_up";
-                match unconfirmed(d.sent_ms, follow_up, now, s.in_turn(), s.turn_ended_ms) {
+                // OMP's queue holding it keeps the session busy: its readback counts the queue.
+                match unconfirmed(
+                    d.sent_ms,
+                    d.kind != "wake",
+                    now,
+                    s.in_turn(),
+                    s.turn_ended_ms,
+                ) {
                     Check::InDoubt(why) if d.resent => {
                         Check::InDoubt(format!("{why}, after its one resend; not resent again"))
                     }
@@ -1005,7 +1021,8 @@ impl Mailbox {
                 expected_session: d.session_id.clone(),
                 text: d.text.clone(),
                 timing: Timing::Any,
-                steer: false,
+                // A streaming turn takes it at its next tool boundary, as a first write would.
+                steer: session.snapshot().streaming,
                 fresh: refreshed.is_ok(),
             })
             .await;
@@ -1067,14 +1084,18 @@ impl Mailbox {
         };
         // A session that takes no input (a hold, a dialog, a paused goal) would refuse the batch:
         // none is built, so none is recorded and superseded per try; the batch waits until the
-        // session takes input again.
+        // session takes input again. A steer must never reach an open dialog: OMP's `ask` takes a
+        // user's steer as leaving the question.
         if !snapshot.takes_input() {
             return Ok(None);
         }
         // The timing matches what the snapshot showed; a change in between makes it not ready, and
-        // the batch waits for the next turn end.
+        // the batch waits for the next turn end. A streaming turn is steered, so the message
+        // arrives at its next tool boundary rather than when the turn ends; a turn that only waits
+        // for background work streams nothing, and a follow-up starts its run at once.
         let (kind, timing) = match snapshot.status {
             Status::Idle => ("wake", Timing::Idle),
+            Status::Working if snapshot.streaming => ("steer", Timing::Working),
             Status::Working => ("follow_up", Timing::Working),
             _ => return Ok(None),
         };
@@ -1392,20 +1413,44 @@ mod tests {
         assert_eq!(fake.seen("prompt").len(), 1);
     }
 
-    /// A message offered mid-turn (status known only from `agent_start`) goes out as a follow-up.
+    /// A message offered mid-turn (status known only from `agent_start`) is steered: OMP queues it
+    /// (its readback lists it) and takes it in at the turn's next tool boundary, where its entry
+    /// confirms it long before the turn ends. Past 30 s in the queue it is not in doubt.
     #[tokio::test]
-    async fn a_message_mid_turn_goes_out_as_a_follow_up() {
+    async fn a_message_mid_turn_is_steered_in_at_the_next_tool_boundary() {
         let (mailbox, fake, session, _dir) = box_and_session("inbox-midturn").await;
-        fake.set(|s| s.streaming = true);
-        fake.push(serde_json::json!({"type": "agent_start"}));
-        fake.wait_for(&session, |s| s.status == Status::Working)
-            .await;
-        mailbox
+        streaming(&fake, &session).await;
+        let (_, id, notes) = mailbox
             .deliver(&owner("hello", None), Some(&*session), false)
             .await
             .unwrap();
-        assert_eq!(fake.seen("follow_up").len(), 1);
-        assert_eq!(fake.seen("prompt").len(), 0);
+        assert!(matches!(notes.as_slice(), [Note::Sent { .. }]), "{notes:?}");
+        let steer = fake.wait_seen("steer", 1).await;
+        assert!(
+            steer["message"]
+                .as_str()
+                .unwrap()
+                .contains("from owner\nhello")
+        );
+        assert_eq!(
+            (fake.seen("follow_up").len(), fake.seen("prompt").len()),
+            (0, 0)
+        );
+        age(&mailbox, CONFIRM_WITHIN_MS + 1).await;
+        session.refresh().await.unwrap();
+        let notes = mailbox.flush(Some(&*session), false).await.unwrap();
+        assert!(notes.is_empty(), "{notes:?}");
+        assert!(fake.boundary().is_some());
+        let notes = mailbox.flush(Some(&*session), false).await.unwrap();
+        assert!(
+            matches!(notes.as_slice(), [Note::Confirmed { .. }]),
+            "{notes:?}"
+        );
+        assert_eq!(
+            mailbox.receipt(None, id.unwrap()).await.state,
+            ReceiptState::Delivered
+        );
+        assert_eq!(session.snapshot().status, Status::Working);
     }
 
     /// The wake path: the message and the batch that carries it (with a waiting quiet note) are
@@ -1671,23 +1716,32 @@ mod tests {
         );
     }
 
-    /// PATCH-01 rules 4 and 10 with a busy session: no doubt while it works, up to 6 h; once it is
-    /// idle, 30 s, for a follow-up counted from the end of the turn it waited behind.
+    /// PATCH-01 rules 4 and 10 with a busy session: no doubt while it works, however long (OMP holds
+    /// the steer or follow-up until it takes it in); once it is idle, 30 s, for a steer or follow-up
+    /// counted from the end of the turn it went into.
     #[test]
     fn a_busy_session_holds_off_doubt_until_its_turn_ends() {
         const SENT: i64 = 1_000_000;
         const ENDED: i64 = SENT + 600_000;
         const WITHIN: i64 = CONFIRM_WITHIN_MS;
-        // (follow-up, now, busy, last turn end, in doubt)
+        const DAY: i64 = 24 * 60 * 60 * 1000;
+        // (steer or follow-up, now, busy, last turn end, in doubt)
         let cases = [
-            // Busy: waits long past 30 s, in doubt at the cap.
+            // Busy: waits long past 30 s, and past 6 h (the incident of 2026-12-01: 6.5 h).
             (true, ENDED, true, None, false),
-            (false, SENT + BUSY_KEEP_MS - 1, true, Some(SENT - 5), false),
-            (true, SENT + BUSY_KEEP_MS, true, None, true),
+            (
+                true,
+                SENT + 6 * 60 * 60 * 1000 + 30 * 60 * 1000,
+                true,
+                None,
+                false,
+            ),
+            (false, SENT + DAY, true, Some(SENT - 5), false),
+            (true, SENT + 30 * DAY, true, Some(SENT - 5), false),
             // Idle with no turn since: 30 s from the write, as before.
             (true, SENT + WITHIN - 1, false, None, false),
             (true, SENT + WITHIN, false, None, true),
-            // A follow-up behind a turn that ended 10 min after it: 30 s from that end.
+            // A steer or follow-up into a turn that ended 10 min after it: 30 s from that end.
             (true, ENDED + WITHIN - 1, false, Some(ENDED), false),
             (true, ENDED + WITHIN, false, Some(ENDED), true),
             // A turn that ended before the write gives nothing more.
@@ -1695,8 +1749,8 @@ mod tests {
             // A wake's entry comes as its own turn starts: 30 s from the write.
             (false, ENDED + 1, false, Some(ENDED), true),
         ];
-        for (n, (follow_up, now, busy, ended, doubt)) in cases.into_iter().enumerate() {
-            let check = unconfirmed(SENT, follow_up, now, busy, ended);
+        for (n, (queued, now, busy, ended, doubt)) in cases.into_iter().enumerate() {
+            let check = unconfirmed(SENT, queued, now, busy, ended);
             let found = match check {
                 Check::InDoubt(_) => true,
                 Check::Wait => false,
@@ -1706,74 +1760,251 @@ mod tests {
         }
     }
 
-    /// The owner writes while the lead is in a long tool call: OMP queues the follow-up and writes
-    /// its entry only when the call is over. Past 30 s it is not in doubt (which would hold the
-    /// owner's room); the turn's end starts the 30 s, and the entry then confirms it. With the
-    /// session busy for 6 h and no entry, it is in doubt.
+    /// Moves every batch of the lead's inbox `by_ms` into the past.
+    async fn age(mailbox: &Mailbox, by_ms: i64) {
+        mailbox
+            .store
+            .host(HostWrite::Age {
+                target: LEAD.into(),
+                by_ms,
+            })
+            .await
+            .unwrap();
+    }
+
+    /// The lead in a turn OMP streams, read back as working.
+    async fn streaming(fake: &Fake, session: &Session) {
+        std::fs::write(fake.file(), "{\"type\":\"session\"}\n").unwrap();
+        fake.set(|s| s.streaming = true);
+        fake.push(serde_json::json!({"type": "agent_start"}));
+        fake.wait_for(session, |s| {
+            s.turn_started_ms.is_some() && s.status == Status::Working
+        })
+        .await;
+    }
+
+    /// The incident of 2026-12-01 replayed: one turn runs for hours (a lane waiting on CI) while a
+    /// message comes in. It goes out as a steer, not a follow-up held to the turn's end; OMP holds
+    /// it until the next tool boundary, and 7 h of that turn put nothing in doubt (the 6 h guess is
+    /// gone). The boundary takes it in and its entry confirms it while the turn still runs.
     #[tokio::test]
-    async fn a_follow_up_to_a_busy_session_waits_for_its_turn() {
-        for (tag, cap) in [("inbox-busy", false), ("inbox-busy-cap", true)] {
-            let (mailbox, fake, session, _dir) = box_and_session(tag).await;
-            std::fs::write(fake.file(), "{\"type\":\"session\"}\n").unwrap();
-            fake.set(|s| s.streaming = true);
-            fake.push(serde_json::json!({"type": "agent_start"}));
-            fake.wait_for(&session, |s| s.turn_started_ms.is_some())
-                .await;
+    async fn a_steer_into_a_turn_of_many_hours_is_never_in_doubt_from_time_alone() {
+        let (mailbox, fake, session, _dir) = box_and_session("inbox-incident").await;
+        streaming(&fake, &session).await;
+        let (_, id, notes) = mailbox
+            .deliver(&owner("while busy", None), Some(&*session), false)
+            .await
+            .unwrap();
+        let id = id.unwrap();
+        assert!(matches!(notes.as_slice(), [Note::Sent { .. }]), "{notes:?}");
+        fake.wait_seen("steer", 1).await;
+        assert_eq!(fake.seen("follow_up").len(), 0);
+        for _ in 0..7 {
+            age(&mailbox, 60 * 60 * 1000).await;
             session.refresh().await.unwrap();
-            let age = |by_ms| {
-                mailbox.store.host(HostWrite::Age {
-                    target: LEAD.into(),
-                    by_ms,
-                })
-            };
-            let state = |id| mailbox.receipt(None, id);
-            let (_, id, notes) = mailbox
-                .deliver(&owner("while busy", None), Some(&*session), false)
-                .await
-                .unwrap();
-            let id = id.unwrap();
-            assert!(matches!(notes.as_slice(), [Note::Sent { .. }]), "{notes:?}");
-            let text = fake.wait_seen("follow_up", 1).await["message"]
+            let notes = mailbox.flush(Some(&*session), false).await.unwrap();
+            assert!(notes.is_empty(), "{notes:?}");
+            assert_eq!(mailbox.receipt(None, id).await.state, ReceiptState::Sent);
+        }
+        assert!(fake.boundary().is_some());
+        let notes = mailbox.flush(Some(&*session), false).await.unwrap();
+        assert!(
+            matches!(notes.as_slice(), [Note::Confirmed { .. }]),
+            "{notes:?}"
+        );
+        assert_eq!(
+            mailbox.receipt(None, id).await.state,
+            ReceiptState::Delivered
+        );
+        assert_eq!(session.snapshot().status, Status::Working);
+        assert_eq!(fake.seen("steer").len(), 1);
+    }
+
+    /// A message while the turn waits on a dialog is not sent at all: a steer would reach the
+    /// dialog (OMP's `ask` takes a user's steer as leaving the question). Once the dialog is over
+    /// and the turn streams on, the message is steered into it.
+    #[tokio::test]
+    async fn a_message_waits_out_a_dialog_and_then_steers_the_turn() {
+        let (mailbox, fake, session, _dir) = box_and_session("inbox-dialog").await;
+        streaming(&fake, &session).await;
+        fake.push(
+            serde_json::json!({"type": "extension_ui_request", "id": "approval-1",
+            "method": "select", "title": "Approve this fake write?",
+            "options": ["Approve Once", "Approve for this session", "Deny"]}),
+        );
+        fake.wait_for(&session, |s| !s.dialogs.is_empty()).await;
+        let (_, id, notes) = mailbox
+            .deliver(&owner("meanwhile", None), Some(&*session), false)
+            .await
+            .unwrap();
+        assert!(notes.is_empty(), "{notes:?}");
+        let written = || ["steer", "follow_up", "prompt"].map(|k| fake.seen(k).len());
+        assert_eq!(written(), [0, 0, 0]);
+        assert_eq!(
+            mailbox.receipt(None, id.unwrap()).await.state,
+            ReceiptState::Waiting
+        );
+        fake.push(
+            serde_json::json!({"type": "extension_ui_request", "id": "c1",
+            "method": "cancel", "targetId": "approval-1"}),
+        );
+        fake.wait_for(&session, |s| s.dialogs.is_empty()).await;
+        session.refresh().await.unwrap();
+        let notes = mailbox.flush(Some(&*session), false).await.unwrap();
+        assert!(matches!(notes.as_slice(), [Note::Sent { .. }]), "{notes:?}");
+        assert_eq!(written(), [1, 0, 0]);
+        assert!(
+            fake.seen("steer")[0]["message"]
                 .as_str()
                 .unwrap()
-                .to_string();
-            if cap {
-                age(BUSY_KEEP_MS).await.unwrap();
-                let notes = mailbox.flush(Some(&*session), false).await.unwrap();
-                assert!(
-                    matches!(notes.as_slice(), [Note::InDoubt { notify: true, .. }]),
-                    "{notes:?}"
-                );
-                assert_eq!(state(id).await.state, ReceiptState::InDoubt);
-                continue;
-            }
-            age(CONFIRM_WITHIN_MS + 1).await.unwrap();
-            let notes = mailbox.flush(Some(&*session), false).await.unwrap();
-            assert!(notes.is_empty(), "{notes:?}");
-            assert_eq!(state(id).await.state, ReceiptState::Sent);
-            // The turn ends with the entry not yet in the file: the 30 s start now.
-            fake.set(|s| s.streaming = false);
-            fake.push(serde_json::json!({"type": "agent_end", "isTerminal": true}));
-            fake.wait_for(&session, |s| {
-                s.turn_started_ms.is_none() && s.status == Status::Idle
-            })
+                .contains("from owner\nmeanwhile")
+        );
+    }
+
+    /// A turn that gave its answer and only waits for background work streams nothing: OMP starts a
+    /// run for a follow-up (or a steer) at once, and the terminal runtime's bridge steers only a
+    /// streaming turn, so it gets a follow-up, confirmed by the run it starts. Once a run streams
+    /// again, the next message is steered.
+    #[tokio::test]
+    async fn a_turn_awaiting_background_work_gets_a_follow_up_and_a_streaming_one_a_steer() {
+        let (mailbox, fake, session, _dir) = box_and_session("inbox-awaiting").await;
+        streaming(&fake, &session).await;
+        fake.set(|s| {
+            s.streaming = false;
+            s.awaiting = true;
+        });
+        fake.push(serde_json::json!({"type": "agent_end", "isTerminal": false,
+            "yielded": true, "awaitingAsyncWork": true}));
+        fake.wait_for(&session, |s| s.fresh && s.status == Status::Working)
             .await;
-            let notes = mailbox.flush(Some(&*session), false).await.unwrap();
-            assert!(notes.is_empty(), "{notes:?}");
-            assert_eq!(state(id).await.state, ReceiptState::Sent);
-            let entry = serde_json::json!({"type": "message", "message": {"role": "user", "content": [{"type": "text", "text": text}]}});
-            let mut file = std::fs::OpenOptions::new()
-                .append(true)
-                .open(fake.file())
-                .unwrap();
-            std::io::Write::write_all(&mut file, format!("{entry}\n").as_bytes()).unwrap();
-            let notes = mailbox.flush(Some(&*session), false).await.unwrap();
-            assert!(
-                matches!(notes.as_slice(), [Note::Confirmed { .. }]),
-                "{notes:?}"
-            );
-            assert_eq!(state(id).await.state, ReceiptState::Delivered);
+        mailbox
+            .deliver(&owner("first", None), Some(&*session), false)
+            .await
+            .unwrap();
+        assert!(
+            fake.wait_seen("follow_up", 1).await["message"]
+                .as_str()
+                .unwrap()
+                .contains("first")
+        );
+        assert_eq!(fake.seen("steer").len(), 0);
+        let notes = mailbox.flush(Some(&*session), false).await.unwrap();
+        assert!(
+            matches!(notes.as_slice(), [Note::Confirmed { .. }]),
+            "{notes:?}"
+        );
+        // The background work's result starts a run of its own.
+        streaming(&fake, &session).await;
+        mailbox
+            .deliver(&owner("second", None), Some(&*session), false)
+            .await
+            .unwrap();
+        assert!(
+            fake.wait_seen("steer", 1).await["message"]
+                .as_str()
+                .unwrap()
+                .contains("second")
+        );
+        assert_eq!(fake.seen("follow_up").len(), 1);
+    }
+
+    /// Messages that wait behind an unconfirmed steer go together in the next one, in arrival order,
+    /// each under its sender; every batch is confirmed exactly once by its own entry.
+    #[tokio::test]
+    async fn waiting_messages_steer_in_order_and_each_is_confirmed_once() {
+        let (mailbox, fake, session, _dir) = box_and_session("inbox-steer-order").await;
+        streaming(&fake, &session).await;
+        let lane = |text: &str| Message {
+            sender: "lane ci".into(),
+            urgent: true,
+            owner: false,
+            ..owner(text, None)
+        };
+        let mut ids = Vec::new();
+        for m in [owner("one", None), owner("two", None), lane("three")] {
+            let (_, id, _) = mailbox.deliver(&m, Some(&*session), false).await.unwrap();
+            ids.push(id.unwrap());
         }
+        assert_eq!(fake.seen("steer").len(), 1, "the rest wait for its entry");
+        let mut confirmed = 0;
+        for _ in 0..2 {
+            assert!(fake.boundary().is_some());
+            let notes = mailbox.flush(Some(&*session), false).await.unwrap();
+            confirmed += notes
+                .iter()
+                .filter(|n| matches!(n, Note::Confirmed { .. }))
+                .count();
+        }
+        let steers: Vec<String> = fake
+            .seen("steer")
+            .iter()
+            .map(|s| s["message"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(steers.len(), 2, "{steers:?}");
+        assert!(steers[0].ends_with("from owner\none"), "{steers:?}");
+        let second = &steers[1];
+        assert!(
+            second.contains("2 messages arrived while you were busy:"),
+            "{second}"
+        );
+        let at = |part: &str| second.find(part).unwrap_or_else(|| panic!("{part}"));
+        assert!(at("1. from owner at ") < at("\ntwo") && at("\ntwo") < at("2. from lane ci at "));
+        assert!(second.ends_with("\nthree"), "{second}");
+        assert_ne!(delivery_id(&steers[0]), delivery_id(second));
+        assert_eq!(confirmed, 2);
+        assert!(
+            mailbox
+                .flush(Some(&*session), false)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        for id in ids {
+            assert_eq!(
+                mailbox.receipt(None, id).await.state,
+                ReceiptState::Delivered
+            );
+        }
+        assert_eq!(fake.seen("steer").len(), 2);
+    }
+
+    /// The real doubt: OMP dies after the steer line is written and before its answer. Nothing says
+    /// whether it took the message in, so the batch is in doubt and never written again, also not
+    /// into the session's next process.
+    #[tokio::test]
+    async fn a_steer_whose_process_dies_before_its_answer_is_in_doubt_and_not_resent() {
+        let (mailbox, fake, session, _dir) = box_and_session("inbox-steer-killed").await;
+        streaming(&fake, &session).await;
+        fake.set(|s| s.answer_queued = false);
+        let deliver = {
+            let (mailbox, session) = (mailbox.clone(), Arc::clone(&session));
+            tokio::spawn(async move {
+                mailbox
+                    .deliver(&owner("lost", None), Some(&*session), false)
+                    .await
+                    .unwrap()
+            })
+        };
+        fake.wait_seen("steer", 1).await;
+        fake.exit();
+        let (_, id, notes) = deliver.await.unwrap();
+        assert!(
+            matches!(notes.as_slice(), [Note::InDoubt { notify: true, .. }]),
+            "{notes:?}"
+        );
+        let id = id.unwrap();
+        assert_eq!(mailbox.receipt(None, id).await.state, ReceiptState::InDoubt);
+        let (next, resumed) = resumed(&fake, "h2", false).await;
+        assert!(
+            mailbox
+                .flush(Some(&*resumed), false)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let written = ["steer", "follow_up", "prompt"].map(|k| next.seen(k).len());
+        assert_eq!(written, [0, 0, 0]);
+        assert_eq!(mailbox.receipt(None, id).await.state, ReceiptState::InDoubt);
     }
 
     /// The session's file after its process ended: a complete header, plus `tail` as written.

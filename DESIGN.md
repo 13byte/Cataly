@@ -637,14 +637,20 @@ path, including remote workers and shared MCP/LSP brokers. This credential isola
 - Hub notices in doubt are never resent; the lead is told once and may confirm or release (COORD-13).
   Lead-to-lane messages in doubt fence the lane's inbox until the lead releases it (EVR req. 62).
 - A message found in another session's file is "misdelivered": never resent, owner told once.
-- A delivery into a busy session (in a turn or a dialog) is not in doubt while it works: OMP writes a
-  follow-up's entry only when the running tool call is over. The 30 s for its entry run once the session is
-  idle, from the end of the turn it waited behind; a session busy for 6 h without it ends it in doubt
-  (PATCH-01 rule 10). The lead and each lane check an unconfirmed batch every 5 s; a lane only while one is
-  unconfirmed, re-armed by its session's next event. OMP sends a user message's event before it appends the
-  entry, so both also check again 100, 300 and 700 ms after that event. Each inbox takes one flush or
-  delivery at a time, so two never write the same rows; a lane's inbox lock is taken after its turn lock,
-  never before.
+- A message to a busy session goes in at its next tool boundary, not at the end of its turn: a turn OMP
+  streams gets a `steer`, a turn that only waits for background work a `follow_up` (with nothing streaming,
+  OMP starts a run for either at once, and the terminal runtime's bridge steers only a streaming turn), an
+  idle session a `prompt`, and a session waiting on a dialog nothing (a steer would end OMP's `ask`). OMP's
+  answer to a steer or follow-up only says it was queued; the entry in the session file confirms it, and
+  OMP writes that entry only when it takes the message in. So a written batch is not in doubt while OMP
+  still holds it (its readback counts the queue, which keeps the session busy) or the session is busy (in
+  a turn or a dialog), however long that takes; doubt needs a real signal: the 30 s for its entry run once
+  the session is idle, from the end of the turn the batch went into (PATCH-01 rule 10), and a process that
+  ended or a session that changed is decided as below. The lead and each lane check an unconfirmed batch
+  every 5 s; a lane only while one is unconfirmed, re-armed by its session's next event. OMP sends a user
+  message's event before it appends the entry, so both also check again 100, 300 and 700 ms after that
+  event. Each inbox takes one flush or delivery at a time, so two never write the same rows; a lane's inbox
+  lock is taken after its turn lock, never before.
 - A session that takes no input (held for its model, a dialog open, its goal paused or blocked) gets no batch:
   nothing is recorded or written for it, and its waiting messages are not polled. The lead's inbox is flushed
   again when the session takes input again (an accepted model, a resumed goal, an answered dialog).
@@ -1036,7 +1042,7 @@ numbers are kept from the first draft so references stay stable; decided rows mo
 | A12 | Worktrees without a list (LANE Q6) | No migration exists (IR-43), so unrecorded worktrees are always kept | — |
 | A13 | Hosted tools and approval mode (HOST-05) | Owner decision 19 (`docs/decisions.md`): approvals follow the owner's OMP settings, with no forced `--approval-mode` or `bash.patterns`. One hosted-tool policy table renders `eval` from `[lead] eval` and `[lanes] eval`: `ask` (default) turns both kernels on with `tools.approval.eval: prompt`, so every cell waits for the owner (a lane's on an owner-only card in its thread; the lead may deny but never approve it), and `deny` hides and denies it (both kernels disabled), removing unavailable helper guidance; look-only lanes always deny, and `archive.enabled: false` holds either way. Each launch reads the stock variables bound to those pins (`PI_PY`, `PI_JS`) from the overlay file it names and sets them last in every launch environment, headless, Tern and worker, because they outrank `--config` and `.env` files refill an unset one. Debug and LSP remain offered when owner-enabled, without overriding approvals. Owner-installed MCP and extensions are trusted and their live non-stock tools reported at startup. Cataly's tools remain `loadMode: essential`, `policy: allow`; shell misuse points to direct calls. The shell veto is an accidental-command guard, not a sandbox; `NO_REDEEM` stops only OMP's automatic redemption. Hard no-spend needs credential isolation, which is not built (9.2). Dialogs go to the lead (LANE-31) and, when enabled, owner-only approval cards. Print reviewers keep `always-ask`. Latest-stock-OMP contracts gate PRs and releases alongside the minimum. | Forcing approvals duplicates the owner's OMP configuration; hostile-code containment requires a separate credential and OS boundary, not more tool bans. |
 | A14 | OMP's automatic rotation between the owner's own logged-in accounts | Not controlled by Cataly (no documented switch); allowed like a configured fallback | If the owner counts it as "switching account", keep one login per provider. |
-| A15 | Discord: all-channels mode, lookup, auto resend, busy lead, rejected intents (DISC-IN Q1-5) | Dropped; lookup opt-in and off; auto resend when the file is final; follow-up while busy; intake stays down | Each is a small switch except REST polling, which stays out. |
+| A15 | Discord: all-channels mode, lookup, auto resend, busy lead, rejected intents (DISC-IN Q1-5) | Dropped; lookup opt-in and off; auto resend when the file is final; a busy lead is steered (its next tool boundary), the turn's final answer covering every request in it; intake stays down | Each is a small switch except REST polling, which stays out. |
 | A16 | Hub posts final answers (DISC-OUT Q1) | Yes, lead and lanes | Model-driven replies need the stop-gate machinery as the main path. |
 | A17 | Form timing (DISC-OUT Q2) | 3 minutes for a single recommended choice; no timeout otherwise | Config. |
 | A18 | Remote approvals by button (DISC-OUT Q3) | Built, off by default, fail closed | Removing it deletes one card type. |

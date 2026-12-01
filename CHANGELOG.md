@@ -24,6 +24,15 @@
 
 ### Fixes
 
+- A message to the lead or a lane that is in the middle of a turn now reaches it at its next tool
+  step instead of when the turn ends. Before, a lane that worked for hours in one turn got the
+  lead's messages only at the end, all at once, and after 6 hours the hub wrongly called a message
+  "in doubt" and fenced the lane. Now a message is never called in doubt just because a turn runs
+  long; only a real sign (the turn ended without it, OMP stopped, the session changed) does that.
+  Nothing is sent while the session waits on a question to you, so a message never answers it.
+- When you write to the lead again while it is still working on your last message, its one answer
+  covers both: it is posted as the reply to your latest message, and the earlier one is marked done
+  with no reminder about it.
 - Lane alerts now reach you where you follow the lane: in its own thread, or in the room it
   started from when it has no thread. Your home room gets one only when the lane has neither, or
   when that post fails. `[lanes] owner_alerts` keeps its meaning: off, only urgent alerts reach

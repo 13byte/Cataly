@@ -228,8 +228,10 @@ fn owner_message_is_answered_in_linked_parts() {
     assert!(hub.stop().success());
 }
 
-/// Check 2: a second message while the lead works is answered after the first. It meets the lead
-/// as the first turn ends; it goes when the lead turns idle, not at the 5 s backstop tick.
+/// Check 2, with steering: a second message while the lead works is steered into its running turn
+/// at the next tool boundary, not held to the turn's end. The turn's one final answer covers both:
+/// it is posted as the reply to the second (the latest owner message of the turn), and the first
+/// is settled by it with its done mark and its owed reply closed. Nothing is posted twice.
 #[test]
 fn busy_lead_answers_in_order() {
     let fake = FakeDiscord::start();
@@ -249,24 +251,83 @@ fn busy_lead_answers_in_order() {
         OWNER,
         "second",
     ));
-    fake.wait_creates(1, WAIT);
-    let first = std::time::Instant::now();
-    let creates = fake.wait_creates(2, WAIT);
-    let gap = first.elapsed();
-    eprintln!("MEASURE second_answer_after_first={gap:?}");
-    // The second turn itself takes 2 s; the backstop tick would add up to 5 s more.
-    assert!(gap < Duration::from_millis(4_000), "{gap:?}");
+    let creates = fake.wait_creates(1, WAIT);
     assert_eq!(
         reference(&creates[0]).as_deref(),
-        Some("800000000000000011")
-    );
-    assert_eq!(
-        reference(&creates[1]).as_deref(),
         Some("800000000000000012")
     );
     let asked = requests(&hub);
     assert_eq!(asked.len(), 2, "{asked:?}");
     assert!(asked[0].contains("> first") && asked[1].contains("> second"));
+    // Steered, and taken in before the turn's final message.
+    assert_eq!(prompts_with(&hub, &["\"type\":\"steer\"", "> second"]), 1);
+    let entries = std::fs::read_to_string(session_file(&hub)).unwrap();
+    let second_at = entries.find("> second").unwrap();
+    let answer_at = entries.find("\"role\":\"assistant\"").unwrap();
+    assert!(second_at < answer_at, "{entries}");
+    fake.wait(WAIT, |f| {
+        ["800000000000000011", "800000000000000012"]
+            .iter()
+            .all(|m| reactions(f, m) == REPLACED)
+            .then_some(())
+    });
+    hub.until(WAIT, || {
+        (owed_settled(&hub, "800000000000000011") && owed_settled(&hub, "800000000000000012"))
+            .then_some(())
+    });
+    assert_eq!(answer_state(&hub, "800000000000000011"), "posted");
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(fake.creates().len(), 1);
+    assert!(hub.stop().success());
+}
+
+/// Whether the owed reply of one Discord message is settled.
+fn owed_settled(hub: &TestHub, message: &str) -> bool {
+    let db = rusqlite::Connection::open_with_flags(
+        hub.state().join("cataly.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    db.query_row(
+        "SELECT settled_ms IS NOT NULL FROM owed_replies WHERE relay = 'discord' AND message = ?1",
+        [message],
+        |r| r.get(0),
+    )
+    .unwrap_or(false)
+}
+
+/// A message a later one joined in the lead's turn is answered by that turn: past the minute the
+/// owed-reply reminder waits (and its next 15 s round), the lead gets no reminder of it.
+#[test]
+fn a_message_answered_with_a_later_one_brings_no_reminder() {
+    let fake = FakeDiscord::start();
+    let mut hub = relay_hub(&fake, &["slow"], "");
+    hub.start();
+    ready(&hub);
+    fake.say(FakeDiscord::message(
+        CH,
+        800_000_000_000_000_013,
+        OWNER,
+        "first",
+    ));
+    let said = std::time::Instant::now();
+    std::thread::sleep(Duration::from_millis(500));
+    fake.say(FakeDiscord::message(
+        CH,
+        800_000_000_000_000_014,
+        OWNER,
+        "second",
+    ));
+    let creates = fake.wait_creates(1, WAIT);
+    assert_eq!(
+        reference(&creates[0]).as_deref(),
+        Some("800000000000000014")
+    );
+    std::thread::sleep(Duration::from_secs(80).saturating_sub(said.elapsed()));
+    let text = std::fs::read_to_string(session_file(&hub)).unwrap();
+    assert!(!text.contains("[reminder]"), "{text}");
+    assert_eq!(fake.creates().len(), 1);
+    assert!(owed_settled(&hub, "800000000000000013"));
     assert!(hub.stop().success());
 }
 
@@ -323,9 +384,10 @@ fn start_aging_handoffs(hub: &mut TestHub) {
     ready(hub);
 }
 
-/// A request whose turn outlasts the 30 min owed window, and a request queued behind that turn,
-/// keep waiting while the lead works; each answer is posted once its turn ends (DISC-OUT req.
-/// 21-22). The hand-offs are aged in the store rather than waited out.
+/// A request whose turn outlasts the 30 min owed window, and a request steered into that turn,
+/// keep waiting while the lead works; the turn's final answer is posted as the later one's reply
+/// once the turn ends and covers both (DISC-OUT req. 21-22). The hand-offs are aged in the store
+/// rather than waited out.
 #[test]
 fn answers_wait_for_a_turn_longer_than_the_owed_window() {
     let fake = FakeDiscord::start();
@@ -354,9 +416,9 @@ fn answers_wait_for_a_turn_longer_than_the_owed_window() {
         OWNER,
         "then this",
     ));
-    // Handed to the lead, it waits behind the turn, not in the transcript yet (NotFound).
+    // Handed to the lead, it is steered into the running turn at its next tool boundary.
     hub.until(WAIT, || (aged_handoffs(&hub) == 2).then_some(()));
-    assert_eq!(requests(&hub).len(), 1);
+    hub.until(WAIT, || (requests(&hub).len() == 2).then_some(()));
     // Typing renews every 8 s while a request waits and the turn runs: the second renewal comes
     // from a round that began after the hand-offs aged.
     let typing = format!("/channels/{CH}/typing");
@@ -366,15 +428,14 @@ fn answers_wait_for_a_turn_longer_than_the_owed_window() {
     });
     assert_eq!(answer_state(&hub, long), "waiting");
     assert_eq!(answer_state(&hub, queued), "waiting");
-    assert_eq!(requests(&hub).len(), 1);
     hub.fixture("omp", "release", Some(""));
-    let creates = fake.wait_creates(2, WAIT);
-    assert_eq!(reference(&creates[0]).as_deref(), Some(long));
-    assert_eq!(reference(&creates[1]).as_deref(), Some(queued));
+    let creates = fake.wait_creates(1, WAIT);
+    assert_eq!(reference(&creates[0]).as_deref(), Some(queued));
     hub.until(WAIT, || {
         (answer_state(&hub, long) == "posted" && answer_state(&hub, queued) == "posted")
             .then_some(())
     });
+    assert_eq!(fake.creates().len(), 1);
     assert!(hub.stop().success());
 }
 
