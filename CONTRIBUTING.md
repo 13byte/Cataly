@@ -83,10 +83,11 @@ With the repository variable `CUE_RUNNER` set to `on`, every Linux x64 job of th
 (labels `self-hosted`, `linux`, `x64`, `cue`; several instances on one machine) instead of
 `ubuntu-latest`, for pushes and for pull requests from branches of this repository. A fork's pull
 request, and the CI that `release.yml` calls, always run on GitHub's runners. Each runner keeps
-its own Cargo target folder on the machine's disk, per job, target, `Cargo.lock`, branch and
-runner. The machine needs, besides the Actions runner: `rustup` owned by the runner user, a C
-toolchain with `cmake`, `git`, `curl`, `unzip`, `jq`, `gh`, `openssl` and `flock`. Unset the
-variable (or set it to anything else) and the jobs go back to `ubuntu-latest`.
+its own Cargo target folders on the machine's disk (`~/.cache/cataly-ci/targets`), per job,
+target, `Cargo.lock` and branch; one unused for 7 days goes, and below 40 GB free the least
+recently used go first. The machine needs, besides the Actions runner: `rustup` owned by the
+runner user, a C toolchain with `cmake`, `git`, `curl`, `unzip`, `jq`, `gh`, `openssl` and
+`flock`. Unset the variable (or set it to anything else) and the jobs go back to `ubuntu-latest`.
 
 In a fork, no workflow runs (each would spend the fork owner's Actions minutes, macOS at ten
 times the rate) unless the fork sets the repository variable `FORK_CI` to `on`. A pull request
