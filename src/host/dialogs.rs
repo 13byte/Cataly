@@ -85,6 +85,8 @@ pub(crate) struct ReadState {
     /// Streaming or compacting.
     pub(crate) foreground: bool,
     pub(crate) streaming: bool,
+    /// OMP's `queuedMessageCount`: steers and follow-ups it holds until it takes them in. A session
+    /// that holds any is not idle, so a batch OMP still holds never meets the idle doubt rule.
     pub(crate) queued: u64,
     pub(crate) model: Option<String>,
     pub(crate) thinking: Option<String>,

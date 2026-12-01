@@ -304,6 +304,10 @@ pub(crate) struct Snapshot {
     /// behind the running turn, from there (`host::inbox`).
     #[serde(skip)]
     pub(crate) turn_ended_ms: Option<i64>,
+    /// A model run streams now (OMP's `isStreaming`): a steer reaches it at its next tool boundary.
+    /// A turn that only waits for background work does not stream.
+    #[serde(skip)]
+    pub(crate) streaming: bool,
     /// Fault or hold reason.
     pub(crate) reason: Option<String>,
     pub(crate) quota_blocked: Option<String>,
