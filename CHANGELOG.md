@@ -48,6 +48,12 @@
   is still denied. A lead turn started only by Cataly's own notices posts no text by itself, by
   design: the lead answers with its tool.
 
+### Setup
+
+- `cataly setup` now creates `#cataly` and `#cataly-ops` inside a `Cataly` category (#278). The
+  category is made once and found by its name on every later run. Channels that already exist stay
+  where they are: setup moves nothing, and makes no category when there is no channel to create.
+
 ## 0.2.10 (2026-11-30)
 
 ### Upgrade notes

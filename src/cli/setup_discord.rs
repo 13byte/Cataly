@@ -66,6 +66,8 @@ const VOICE_NEEDS: [(u64, &str); 3] = [
 /// The lead's channel and the job notices' channel (also the name of the destination for it).
 pub(super) const LEAD: &str = "cataly";
 pub(super) const OPS: &str = "cataly-ops";
+/// The category `#cataly` and `#cataly-ops` are created in (issue #278). One fixed name.
+pub(super) const CATEGORY: &str = "Cataly";
 /// How often the server list is read while waiting for the bot to join.
 const POLL: Duration = Duration::from_secs(3);
 /// How long a run at a terminal waits for the bot to join, unless `--wait` says otherwise.
@@ -87,6 +89,9 @@ pub(super) struct Found {
     guilds: Vec<Value>,
     guild: Option<Value>,
     channels: Vec<Value>,
+    /// The category new channels go in: its ID (`null` until made) and state. Set when a channel
+    /// is to be created or the category exists.
+    category: Option<Value>,
     owner: Option<Value>,
 }
 
@@ -103,6 +108,7 @@ impl Found {
             "guilds": self.guilds,
             "guild": self.guild,
             "channels": self.channels,
+            "category": self.category,
             "owner": self.owner,
         })
     }
@@ -165,6 +171,8 @@ pub(super) struct Discord {
     pub(super) ops: Option<Snowflake>,
     /// Setup sets the `cataly-ops` destination: the config names none, or its channel is gone.
     pub(super) ops_set: bool,
+    /// The `Cataly` category; `None` until it exists.
+    category: Option<Snowflake>,
     pub(super) owner: Snowflake,
     pub(super) owner_source: &'static str,
 }
@@ -198,7 +206,18 @@ pub(super) async fn discover(
         found: Found::default(),
     };
     match flow.steps().await {
-        Ok((rest, (app, me), (guild, server), (lead, ops, ops_set), (owner, owner_source))) => {
+        Ok((
+            rest,
+            (app, me),
+            (guild, server),
+            Channels {
+                lead,
+                ops,
+                ops_set,
+                category,
+            },
+            (owner, owner_source),
+        )) => {
             flow.found.stage = "ready";
             Ok(Discord {
                 rest,
@@ -215,6 +234,7 @@ pub(super) async fn discover(
                 lead,
                 ops,
                 ops_set,
+                category,
                 owner,
                 owner_source,
             })
@@ -223,13 +243,23 @@ pub(super) async fn discover(
     }
 }
 
+/// What the channel step found.
+struct Channels {
+    /// The lead's channel and the ops channel; `None` for one to create.
+    lead: Option<Snowflake>,
+    ops: Option<Snowflake>,
+    /// Whether setup sets the `cataly-ops` destination.
+    ops_set: bool,
+    /// The `Cataly` category, when it exists.
+    category: Option<Snowflake>,
+}
+
 type Steps = (
     Rest,
     // The application and the bot account.
     (Value, Value),
     (Snowflake, String),
-    // The lead's channel, the ops channel, and whether setup sets the `cataly-ops` destination.
-    (Option<Snowflake>, Option<Snowflake>, bool),
+    Channels,
     (Snowflake, &'static str),
 );
 
@@ -526,12 +556,9 @@ impl Flow<'_> {
     /// their names now, else the text channels with those names; `None` for one to create. A
     /// configured channel counts as gone only when Discord says so (unknown channel); any other
     /// failure stops the run, so no channel is made on a guess. The flag says whether setup sets
-    /// the `cataly-ops` destination.
-    async fn channels(
-        &mut self,
-        rest: &Rest,
-        guild: Snowflake,
-    ) -> Result<(Option<Snowflake>, Option<Snowflake>, bool), String> {
+    /// the `cataly-ops` destination. Also the category named `Cataly`, where channels to create
+    /// go; existing channels stay where they are.
+    async fn channels(&mut self, rest: &Rest, guild: Snowflake) -> Result<Channels, String> {
         let all = rest
             .guild_channels(guild)
             .await
@@ -604,11 +631,54 @@ impl Flow<'_> {
                 }
             }
         }
-        Ok((
-            ids.first().copied().flatten(),
-            ids.get(1).copied().flatten(),
+        let lead = ids.first().copied().flatten();
+        let ops = ids.get(1).copied().flatten();
+        let category = self.category_of(&all, lead.is_none() || (ops.is_none() && ops_set))?;
+        Ok(Channels {
+            lead,
+            ops,
             ops_set,
-        ))
+            category,
+        })
+    }
+
+    /// The `Cataly` category among `all`, a type 4 channel matched by its exact name (a category
+    /// keeps its case). It is reported when it exists or when `to_make` says a channel needs it;
+    /// two of that name stop the run only then.
+    fn category_of(&mut self, all: &[Value], to_make: bool) -> Result<Option<Snowflake>, String> {
+        let same: Vec<Snowflake> = all
+            .iter()
+            .filter(|c| {
+                c.get("type").and_then(Value::as_u64) == Some(4)
+                    && c.get("name").and_then(Value::as_str) == Some(CATEGORY)
+            })
+            .filter_map(|c| {
+                c.get("id")
+                    .and_then(Value::as_str)
+                    .and_then(Snowflake::parse)
+            })
+            .collect();
+        let category = match same.as_slice() {
+            [one] => Some(*one),
+            more if to_make && more.len() > 1 => {
+                return Err(self.stop(
+                    "channels",
+                    format!(
+                        "{} categories are named {CATEGORY}; rename all but one, then run setup again",
+                        more.len()
+                    ),
+                ));
+            }
+            _ => None,
+        };
+        if category.is_some() || to_make {
+            self.found.category = Some(json!({
+                "name": CATEGORY,
+                "id": category.map(|id| id.to_string()),
+                "state": if category.is_some() { "existing" } else { "missing" },
+            }));
+        }
+        Ok(category)
     }
 
     /// Whether the configured channel `id` still exists: in the server's channel list, else as
@@ -690,29 +760,74 @@ impl Flow<'_> {
 }
 
 impl Discord {
-    /// Creates the channels that are missing (after the owner's yes); `#cataly-ops` only when
-    /// setup sets the `cataly-ops` destination. No other channel is changed.
+    /// Creates the channels that are missing, inside the `Cataly` category (made first when it is
+    /// missing), after the owner's yes; `#cataly-ops` only when setup sets the `cataly-ops`
+    /// destination. An existing channel is never moved, and no other channel is changed.
     pub(super) async fn create_missing(
         &mut self,
     ) -> Result<(Snowflake, Option<Snowflake>), String> {
-        if self.lead.is_none() {
-            self.lead = Some(self.create_one(LEAD).await?);
-        }
-        if self.ops.is_none() && self.ops_set {
-            self.ops = Some(self.create_one(OPS).await?);
+        if self.lead.is_none() || (self.ops.is_none() && self.ops_set) {
+            let parent = self.settle_category().await?;
+            if self.lead.is_none() {
+                self.lead = Some(self.create_one(LEAD, parent).await?);
+            }
+            if self.ops.is_none() && self.ops_set {
+                self.ops = Some(self.create_one(OPS, parent).await?);
+            }
         }
         self.lead
             .map(|lead| (lead, self.ops))
             .ok_or_else(|| "the channels could not be settled".into())
     }
 
-    async fn create_one(&mut self, name: &'static str) -> Result<Snowflake, String> {
+    /// The `Cataly` category: the one found, else made now. Never made twice: after an uncertain
+    /// answer the next run finds it by name.
+    async fn settle_category(&mut self) -> Result<Snowflake, String> {
+        if let Some(id) = self.category {
+            return Ok(id);
+        }
+        match self.rest.create_category(self.guild, CATEGORY).await {
+            Ok(v) => {
+                let id = v
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .and_then(Snowflake::parse)
+                    .filter(|_| v.get("name").and_then(Value::as_str) == Some(CATEGORY))
+                    .ok_or_else(|| {
+                        format!("Discord's answer named no category {CATEGORY}; run setup again, it finds the category if it was made")
+                    })?;
+                self.found.category =
+                    Some(json!({ "name": CATEGORY, "id": id.to_string(), "state": "created" }));
+                self.category = Some(id);
+                Ok(id)
+            }
+            Err(e) if e.status == Some(403) => Err(format!(
+                "the bot may not create channels ({e}): give it Manage Channels by opening {}, \
+                 or create the category {CATEGORY} yourself, then run setup again",
+                self.found.invite.as_deref().unwrap_or(INVITE)
+            )),
+            Err(e) if e.uncertain => Err(format!(
+                "Discord did not confirm the category {CATEGORY} ({e}); run setup again, it finds the category if it was made"
+            )),
+            Err(e) => Err(format!("creating the category {CATEGORY}: {e}")),
+        }
+    }
+
+    async fn create_one(
+        &mut self,
+        name: &'static str,
+        parent: Snowflake,
+    ) -> Result<Snowflake, String> {
         let topic = if name == LEAD {
             "Talk with Cataly's lead here."
         } else {
             "Cataly's status panel and alerts."
         };
-        match self.rest.create_text_channel(self.guild, name, topic).await {
+        match self
+            .rest
+            .create_text_channel(self.guild, name, topic, parent)
+            .await
+        {
             Ok(v) => {
                 let id = v
                     .get("id")

@@ -587,15 +587,21 @@ fn decide(
             }
             _ => false,
         };
+        let makes = d.lead.is_none() || (d.ops.is_none() && d.ops_set);
         items.push(Item::new(
             "channels",
             format!(
-                "{} for the lead, {} for job notices",
+                "{} for the lead, {} for job notices{}",
                 shown(discord::LEAD, d.lead),
                 if d.ops_set {
                     shown(discord::OPS, d.ops)
                 } else {
                     format!("the configured {} destination", discord::OPS)
+                },
+                if makes {
+                    format!("; new ones go in the {} category", discord::CATEGORY)
+                } else {
+                    String::new()
                 }
             ),
             !settled,

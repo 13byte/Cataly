@@ -87,9 +87,11 @@ fn config_dir(hub: &TestHub) -> PathBuf {
     hub.root.join("config/cataly")
 }
 
+/// The names of the channels created; categories are counted by `categories`.
 fn creates(fake: &FakeDiscord) -> Vec<String> {
     fake.calls("POST", "/guilds/")
         .into_iter()
+        .filter(|s| s.body["type"] != 4)
         .map(|s| s.body["name"].as_str().unwrap_or_default().to_string())
         .collect()
 }
@@ -636,7 +638,13 @@ fn voice_on_needs_a_key_then_fills_every_missing_key() {
     assert!(cost.contains("30 minutes and 3.0 USD a day"), "{cost}");
     assert_eq!(creates(&fake), ["cataly-ops", "Cataly"]);
     let made = fake.calls("POST", "/guilds/");
-    assert_eq!(made[1].body["type"], 2);
+    assert_eq!(
+        made.iter()
+            .map(|p| p.body["type"].clone())
+            .collect::<Vec<_>>(),
+        [4, 0, 2],
+        "the category, #cataly-ops, then the voice channel"
+    );
     let text = read(&hub.config_path());
     for line in [
         "enabled = true",
@@ -810,4 +818,115 @@ fn voice_on_stops_when_the_bot_cannot_join() {
     );
     assert!(!enabled(&hub));
     assert_eq!(creates(&fake), Vec::<String>::new());
+}
+
+const CATEGORY_ID: &str = "500000000000000020";
+
+/// The categories (channel type 4) created.
+fn categories(fake: &FakeDiscord) -> Vec<Value> {
+    fake.calls("POST", "/guilds/")
+        .into_iter()
+        .filter(|s| s.body["type"] == 4)
+        .map(|s| s.body)
+        .collect()
+}
+
+/// A server the bot joined, the token saved, and the flags of a scripted run that applies.
+fn scripted() -> (TestHub, FakeDiscord, Vec<String>) {
+    let (hub, fake) = sandbox(false);
+    let token = hub.private_file("discord-token", TOKEN);
+    fake.join(GUILD, "home");
+    let flags = apply_flags(&token);
+    (hub, fake, flags)
+}
+
+#[test]
+fn a_fresh_server_gets_one_category_holding_both_new_channels() {
+    let (hub, fake, flags) = scripted();
+    let (ok, done, stderr) = run_with(&hub, &flags, &[]);
+    assert!(ok, "{stderr}");
+    assert_eq!(done["applied"], true);
+    assert_eq!(categories(&fake).len(), 1);
+    assert_eq!(categories(&fake)[0]["name"], "Cataly");
+    assert_eq!(creates(&fake), ["cataly", "cataly-ops"]);
+    assert_eq!(done["discord"]["category"]["state"], "created", "{done}");
+    let category = done["discord"]["category"]["id"].as_str().unwrap();
+    let posts = fake.calls("POST", "/guilds/");
+    assert_eq!(posts[0].body["type"], 4, "the category comes first");
+    for post in &posts[1..] {
+        assert_eq!(post.body["parent_id"], category, "{:?}", post.body);
+    }
+    assert!(fake.calls("PATCH", "/channels/").is_empty());
+}
+
+#[test]
+fn a_second_run_makes_no_second_category_and_no_second_channel() {
+    let (hub, fake, flags) = scripted();
+    let (ok, _, stderr) = run_with(&hub, &flags, &[]);
+    assert!(ok, "{stderr}");
+    assert_eq!(fake.calls("POST", "/guilds/").len(), 3);
+    let (ok, again, stderr) = run_with(&hub, &flags, &[]);
+    assert!(ok, "{stderr}");
+    assert_eq!(again["action"], "keep", "{again}");
+    assert_eq!(fake.calls("POST", "/guilds/").len(), 3);
+    assert_eq!(again["discord"]["category"]["state"], "existing", "{again}");
+    assert!(fake.calls("PATCH", "/channels/").is_empty());
+}
+
+#[test]
+fn an_existing_category_is_reused() {
+    let (hub, fake, flags) = scripted();
+    fake.named(CATEGORY_ID, "Cataly", 4, GUILD);
+    let (ok, done, stderr) = run_with(&hub, &flags, &[]);
+    assert!(ok, "{stderr}");
+    assert!(categories(&fake).is_empty(), "no second category");
+    assert_eq!(done["discord"]["category"]["state"], "existing", "{done}");
+    let posts = fake.calls("POST", "/guilds/");
+    assert_eq!(posts.len(), 2);
+    for post in &posts {
+        assert_eq!(post.body["parent_id"], CATEGORY_ID, "{:?}", post.body);
+    }
+}
+
+#[test]
+fn two_categories_with_the_name_stop_before_anything_is_made() {
+    let (hub, fake, flags) = scripted();
+    fake.named(CATEGORY_ID, "Cataly", 4, GUILD);
+    fake.named("500000000000000021", "Cataly", 4, GUILD);
+    let (ok, _, stderr) = run_with(&hub, &flags, &[]);
+    assert!(!ok);
+    assert!(stderr.contains("2 categories are named Cataly"), "{stderr}");
+    assert!(fake.calls("POST", "/guilds/").is_empty());
+}
+
+/// Channels that already exist stay where they are, in or out of a category: setup moves nothing
+/// and, with nothing to create, makes no category either.
+#[test]
+fn existing_channels_are_never_moved_and_need_no_category() {
+    let (hub, fake, flags) = scripted();
+    fake.named(LEAD, "cataly", 0, GUILD);
+    fake.named(OPS, "cataly-ops", 0, GUILD);
+    let (ok, done, stderr) = run_with(&hub, &flags, &[]);
+    assert!(ok, "{stderr}");
+    assert_eq!(done["applied"], true);
+    assert!(fake.calls("POST", "/guilds/").is_empty());
+    assert!(fake.calls("PATCH", "/channels/").is_empty());
+    assert!(done["discord"]["category"].is_null(), "{done}");
+}
+
+/// One channel is missing: only it is made, inside a new category; the existing one stays at the
+/// root.
+#[test]
+fn a_missing_channel_goes_in_the_category_and_the_existing_one_stays() {
+    let (hub, fake, flags) = scripted();
+    fake.named(LEAD, "cataly", 0, GUILD);
+    let (ok, done, stderr) = run_with(&hub, &flags, &[]);
+    assert!(ok, "{stderr}");
+    assert_eq!(creates(&fake), ["cataly-ops"]);
+    let category = done["discord"]["category"]["id"].as_str().unwrap();
+    assert_eq!(
+        fake.calls("POST", "/guilds/")[1].body["parent_id"],
+        category
+    );
+    assert!(fake.calls("PATCH", "/channels/").is_empty());
 }
