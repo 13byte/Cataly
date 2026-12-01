@@ -934,9 +934,19 @@ fn ops_people(
                 .into_iter()
                 .collect();
             models.extend(counts.models);
+            // On a fallback the panel names the configured model first, then the fallback.
+            let fallback = view.session.as_ref().and_then(|s| s.fallback.clone());
+            let model = view.session.as_ref().and_then(|s| {
+                if fallback.is_some() {
+                    Some(s.requested_model.clone())
+                } else {
+                    s.model.clone()
+                }
+            });
             People {
                 lead: state,
-                model: view.session.and_then(|s| s.model),
+                model,
+                fallback,
                 running: counts.running,
                 waiting: counts.waiting,
                 models,

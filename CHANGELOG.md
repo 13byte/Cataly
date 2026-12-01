@@ -56,6 +56,14 @@
   instead of the home channel. Home is used only when no room is known; an approval with no room
   is still denied. A lead turn started only by Cataly's own notices posts no text by itself, by
   design: the lead answers with its tool.
+- After Claude refuses one message, the lead (or a lane) goes back to your configured model for
+  its next turn. Before, OMP's fallback for a refusal stuck for good, so the lead stayed on the
+  fallback model for a day although Claude was fine. A fallback because the model hit its usage or
+  rate limit still waits for the limit's cooldown, as before. The fallback notice now says which
+  of the two it is (`until its next turn` or `until the limit's cooldown ends`), the hub tells you
+  when the configured model is back, and while a fallback lasts the panel and `cataly lead status`
+  name your configured model first: `리드: 대기 · claude-opus-5-5 (대체 중: deepseek-v4.1-flash,
+  Refusal (cyber))`.
 
 ### Workers on the ops panel
 

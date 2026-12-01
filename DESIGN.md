@@ -401,9 +401,14 @@ Every timed or watching behaviour is a row in one `jobs` table plus a built-in *
 expected after a quota wall, so the `model` job reports, it does not repair: one quiet event per distinct
 fallback (`retry_fallback_applied`: from, to, reason), one note when the requested model serves again, and an
 urgent event only for "no model" or for a model OMP did not report as a fallback. Returning to the requested
-model is OMP's own `cooldown-expiry` revert, pinned in the overlay (OJ-11); the hub has no second return path,
-and the old 10/20/40-minute recovery ladder is not built. If a session is still off model an hour after the
-requested provider's reset time from the quota job, the owner is told once. The lane model pin follows the
+model is OMP's own `cooldown-expiry` revert, pinned in the overlay (OJ-11), for every fallback OMP reverts: a
+usage or rate limit, whose cooldown OMP holds. OMP 19.x never reverts a refusal's fallback (it pins it and sets
+no cooldown), although a refusal concerns one message and not the model's availability. So for a fallback whose
+reason names no usage or rate limit the hub returns the session to its requested model through OMP's public
+`set_model` before the next turn it starts, which ends OMP's fallback state before OMP's own check at that
+prompt, so the two never race. The old 10/20/40-minute recovery ladder is not built. If a session is still off
+model an hour after the requested provider's reset time from the quota job, the owner is told once. The lane
+model pin follows the
 same rule: the bridge's barrier (EXT-14) accepts the requested model and any model OMP itself announced as the
 fallback target in that session, and aborts on anything else. The start-time readback (HOST req. 27) still
 requires the requested model exactly.
@@ -1031,7 +1036,7 @@ numbers are kept from the first draft so references stay stable; decided rows mo
 | C19 | Extension loading: `-e <path>` (HOST req. 19) vs global link (IR-23, EXT-01) | Global link only; a missing link fails health and start | Passing `-e` with `--no-extensions` would disable the owner's other extensions. |
 | C20 | TELE-15 merges into a "recall spec" that does not exist | Telegram turns feed the earlier-conversation store of DISC-IN-18 | None. |
 | C21 | Voice spends money; the spend rules of decision 7 | Those rules cover OMP resets, credits and overage; voice is a separate owner-capped budget (VOICE-19) | — |
-| C22 | Hub-driven return to the requested model (OJ-11, OJ req. 30-31) vs OMP's own `cooldown-expiry` revert | OMP's revert only; the hub reports (6.1), so one implementation per concern (decision 13) | A hub return path would be a second mechanism that can race OMP's. |
+| C22 | Hub-driven return to the requested model (OJ-11, OJ req. 30-31) vs OMP's own `cooldown-expiry` revert | OMP's revert for a limit's fallback; the hub's `set_model` before the next turn only for a fallback OMP never reverts (a refusal) | OMP pins a refusal's fallback for good, so without the hub a refused message would keep the session off its model. |
 | A2 | Personal-account Discord features (OJ Q2) | Dropped | — (DROP verdicts) |
 | A3 | Quota hold scope and level (OJ Q3) | Dropped in 0.2.4 (owner decision): usage alerts only | — |
 | A6 | Lead resume after an unclean stop (HOST Q4) | Resume when the lease shows the transcript free and it exists; else fresh, saying why | Always fresh after a crash. |
