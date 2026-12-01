@@ -170,12 +170,13 @@ fn a_failed_check_shows_the_worker_offline() {
     assert!(facts.starts_with("상태: 🔴 연결 끊김\n"), "{facts}");
     assert!(!facts.contains("🔄"), "{facts}");
     assert_eq!(connections(&hub), tries);
-    let offline = hub
-        .event_kinds()
-        .iter()
-        .filter(|k| *k == "worker.offline")
-        .count();
-    assert_eq!(offline, 1);
+    // The event is recorded after the state the panel shows: wait for it, then count.
+    let kinds = hub.until(WAIT, || {
+        let kinds = hub.event_kinds();
+        kinds.iter().any(|k| k == "worker.offline").then_some(kinds)
+    });
+    let offline = kinds.iter().filter(|k| *k == "worker.offline").count();
+    assert_eq!(offline, 1, "{kinds:?}");
     assert!(hub.stop().success());
 }
 
@@ -208,4 +209,51 @@ fn a_check_reuses_a_lanes_connection() {
     assert_eq!(rec["live"], true, "{rec}");
     assert!(rec["lost"].is_null(), "{rec}");
     hub.stop();
+}
+
+/// The owner's case: the connection a `worker doctor` left open ends while nothing runs on it, as
+/// when a second `worker add` starts a new `serve` of this hub, which ends the older one with TERM.
+/// The worker stays idle, with no `worker.offline` event, and its check, due at once, reaches it
+/// again and closes that connection.
+#[test]
+fn an_idle_connection_that_ends_leaves_the_worker_idle() {
+    let mut hub = hub();
+    let w = WorkerBox::new(&hub, "box", 22);
+    let hub_id = enrol(&hub, &w, "dev@box", &[]);
+    hub.start();
+    let doctor = hub.cli(&["worker", "doctor", "box"]);
+    assert!(doctor.status.success(), "{doctor:?}");
+    assert_eq!(listed(&hub)["state"], "online");
+    // Past the 10 s that make a connection idle, its `serve` ends.
+    std::thread::sleep(Duration::from_secs(11));
+    let tries = connections(&hub);
+    let ended = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
+    let pid = w.serve_pid(&hub_id).unwrap();
+    let term = Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .status()
+        .unwrap();
+    assert!(term.success());
+    let after_end = hub.until(WAIT, || {
+        let v = listed(&hub);
+        (v["state"] != "online").then_some(v)
+    });
+    assert_eq!(after_end["state"], "idle", "{after_end}");
+    assert!(after_end["reason"].is_null(), "{after_end}");
+    let checked = hub.until(CHECKED, || {
+        let v = listed(&hub);
+        v["checked_ms"]
+            .as_u64()
+            .is_some_and(|at| u128::from(at) > ended)
+            .then_some(v)
+    });
+    assert_eq!(checked["state"], "idle", "closed again: {checked}");
+    assert!(checked["resources"]["load"].is_u64(), "{checked}");
+    assert_eq!(connections(&hub), tries + 1);
+    let kinds = hub.event_kinds();
+    assert!(!kinds.iter().any(|k| k == "worker.offline"), "{kinds:?}");
+    assert!(hub.stop().success());
 }

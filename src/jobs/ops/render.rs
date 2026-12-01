@@ -2130,7 +2130,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn messages_stay_within_discord_limits() {
         let mut big = sample();
         big.limits = Some(
@@ -2217,7 +2216,12 @@ pub(crate) mod tests {
             assert!(total(&table["data"]) <= TEXT_TOTAL_MAX);
             assert_eq!(table["data"]["flags"], EPHEMERAL | COMPONENTS_V2);
         }
-        // A total over 6000 shortens the longest values until it fits.
+    }
+
+    /// An embed whose total is over 6000 shortens its longest values until it fits; an alert's
+    /// title stays within its limit.
+    #[test]
+    fn embeds_stay_within_discord_limits() {
         let fat = json!({ "title": "t", "description": "d".repeat(3000), "fields": [
             { "name": "a", "value": "a".repeat(1024) }, { "name": "b", "value": "b".repeat(1024) },
             { "name": "c", "value": "c".repeat(1024) }, { "name": "d", "value": "d".repeat(1024) }] });
