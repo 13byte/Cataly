@@ -1804,7 +1804,13 @@ pub(crate) mod tests {
         let labels: Vec<&str> = buttons(&en).into_iter().map(|b| b.0).collect();
         assert_eq!(
             labels,
-            ["Details", "Refresh", "Mute 1 hour", "Watched channels", "Models"]
+            [
+                "Details",
+                "Refresh",
+                "Mute 1 hour",
+                "Watched channels",
+                "Models"
+            ]
         );
         let mut calm = sample();
         calm.limits = Some(Vec::new());

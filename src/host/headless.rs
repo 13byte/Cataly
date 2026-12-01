@@ -26,7 +26,7 @@ use super::dialogs::{
     self, AnswerFrame, Dialog, Facts, ReadState, RecentOutput, Ring, Status, UiFrame, read_state,
     same_model, spend_offer,
 };
-use super::model::{Proof, Resolution};
+use super::model::{ChangeTarget, Proof, Resolution};
 use super::startup::{Cleanup, STARTUP_BUDGET, StartupOutcome, StartupStage};
 use super::{
     Control, DeliverOutcome, Delivery, EventPage, Role, Runtime, SessionEvent, Snapshot,
@@ -493,6 +493,33 @@ struct State {
     updated_ms: i64,
 }
 
+impl State {
+    fn check_model_session(&self, target: ChangeTarget<'_>) -> Result<(), String> {
+        let current = self.latest.as_ref().filter(|s| {
+            self.bound
+                .as_ref()
+                .is_some_and(|(id, _)| id == &s.session_id)
+                && self.fault.is_none()
+                && !self.stopping
+                && self.stop.is_none()
+        });
+        target.check_session(current.map(|s| s.session_id.as_str()))
+    }
+
+    fn idle_for_model(&self, target: Option<ChangeTarget<'_>>) -> Result<&ReadState, String> {
+        if let Some(target) = target {
+            self.check_model_session(target)?;
+        }
+        if self.fault.is_some() || self.held.is_some() || !self.dialogs.is_empty() {
+            return Err("the session is held".into());
+        }
+        self.latest
+            .as_ref()
+            .filter(|s| s.idle())
+            .ok_or_else(|| "the session is not idle".into())
+    }
+}
+
 /// One `retry_fallback_applied` report.
 struct FallbackReport {
     from: String,
@@ -956,6 +983,7 @@ fn placeholder(spec: &StartSpec, now: i64) -> Snapshot {
         session_file: None,
         goal: None,
         model: None,
+        thinking: None,
         requested_model: spec.model.clone(),
         turn_started_ms: None,
         turn_ended_ms: None,
@@ -1013,6 +1041,7 @@ impl Inner {
             session_file: identity.map(|(_, file)| file.clone()),
             goal: latest.map(|s| s.goal.clone()),
             model: latest.and_then(|s| s.model.clone()),
+            thinking: latest.and_then(|s| s.thinking.clone()),
             requested_model: self.requested_model.clone(),
             turn_started_ms: st.turn_started_ms,
             turn_ended_ms: st.turn_ended_ms,
@@ -1709,25 +1738,20 @@ impl Control for Session {
     /// Moves the session to what OMP resolves `selector` to (HOST req. 27): the base model, then
     /// the level its suffix requests, each read back. A bridge that cannot resolve it changes
     /// nothing.
-    async fn set_model(&self, selector: &str) -> Result<Resolution, String> {
+    async fn set_model_for(
+        &self,
+        selector: &str,
+        target: Option<ChangeTarget<'_>>,
+    ) -> Result<Resolution, String> {
         let _busy = self.begin()?;
         let inner = &self.inner;
         if selector.len() > 256 || !crate::omp::transcript::model_selector(selector) {
             return Err("expected provider/id without spaces, at most 256 characters".into());
         }
         inner.readback().await?;
-        let current = {
-            let st = inner.lock();
-            if st.fault.is_some() || st.held.is_some() || !st.dialogs.is_empty() {
-                return Err("the session is held".into());
-            }
-            if !st.latest.as_ref().is_some_and(ReadState::idle) {
-                return Err("the session is not idle".into());
-            }
-            st.latest.clone()
-        };
+        let mut current = inner.lock().idle_for_model(target)?.clone();
         let until = tokio::time::Instant::now() + RESPONSE_TIMEOUT;
-        let r = match inner
+        let mut r = match inner
             .settings
             .links
             .resolve_model(&inner.handle, selector, None, (until, until))
@@ -1738,7 +1762,12 @@ impl Control for Session {
                 return Err(format!("model unverified: {why}; nothing was changed"));
             }
         };
-        let (model, thinking) = current.map_or((None, None), |s| (s.model, s.thinking));
+        if target.is_some() {
+            // Resolution waits on the bridge. Check the live RPC binding again before writing.
+            inner.readback().await?;
+            current = inner.lock().idle_for_model(target)?.clone();
+        }
+        let (model, thinking) = (current.model, current.thinking);
         let mut calls = Vec::new();
         if !model.as_deref().is_some_and(|m| same_model(m, &r.model())) {
             calls.push((
@@ -1753,7 +1782,13 @@ impl Control for Session {
         {
             calls.push(("set_thinking_level", vec![("level", json!(level))]));
         }
+        if let Some(target) = target {
+            target.authorize()?;
+        }
         for (kind, fields) in calls {
+            if let Some(target) = target {
+                inner.lock().check_model_session(target)?;
+            }
             match inner.call(kind, &fields).await {
                 Ok(reply) if reply.success => {}
                 Ok(reply) => {
@@ -1769,6 +1804,9 @@ impl Control for Session {
             // A change asked for here is no fallback and becomes the expected model; the
             // readback after it must be new.
             let mut st = inner.lock();
+            if let Some(target) = target {
+                st.check_model_session(target)?;
+            }
             st.fallback_report = None;
             st.asked_model = Some(selector.to_string());
             st.resolution = Some(r.clone());
@@ -1776,19 +1814,21 @@ impl Control for Session {
             inner.publish(&mut st);
         }
         inner.readback().await?;
-        let (model, thinking) = inner
-            .lock()
-            .latest
-            .clone()
-            .map_or((None, None), |s| (s.model, s.thinking));
-        match r.judge(model.as_deref(), thinking.as_deref()) {
-            None => {
-                // Only a confirmed change moves the pin the lane barrier holds turns to.
-                inner.settings.links.resolved(&inner.handle, r.clone());
-                Ok(r)
-            }
-            Some(reason) => Err(format!("model readback: {reason}")),
+        let mut st = inner.lock();
+        if let Some(target) = target {
+            st.check_model_session(target)?;
         }
+        let (model, thinking) = st.latest.as_ref().map_or((None, None), |s| {
+            (s.model.as_deref(), s.thinking.as_deref())
+        });
+        if let Some(reason) = r.judge(model, thinking) {
+            return Err(format!("model readback: {reason}"));
+        }
+        r.observed = thinking.map(str::to_owned);
+        st.resolution = Some(r.clone());
+        // Only a confirmed change moves the pin the lane barrier holds turns to.
+        inner.settings.links.resolved(&inner.handle, r.clone());
+        Ok(r)
     }
 
     async fn goal(&self, op: &str, objective: Option<&str>) -> Result<dialogs::Goal, String> {
@@ -2618,12 +2658,12 @@ mod tests {
 
         let fake = Fake::start();
         let session = started(&fake).await;
-        assert_eq!(
-            session.set_model("fake/other:low").await.unwrap().model(),
-            "fake/other"
-        );
+        let changed = session.set_model("fake/other:low").await.unwrap();
+        assert_eq!(changed.model(), "fake/other");
+        assert_eq!(changed.observed.as_deref(), Some("low"));
         assert_eq!(fake.seen("set_model")[0]["modelId"], "other");
         assert_eq!(fake.seen("set_thinking_level")[0]["level"], "low");
+        assert_eq!(session.snapshot().thinking.as_deref(), Some("low"));
     }
 
     /// The lane model barrier pins what the registry holds: only a change read back as asked

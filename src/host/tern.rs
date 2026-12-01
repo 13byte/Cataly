@@ -30,7 +30,7 @@ use super::dialogs::{
     self, Dialog, DialogKind, Entry, EntryKind, Facts, Goal, GoalStatus, ReadState, RecentOutput,
     Ring, Status,
 };
-use super::model::Proof;
+use super::model::{ChangeTarget, Proof, Resolution};
 use super::{
     Control, DeliverOutcome, Delivery, EventPage, Role, Runtime, SessionEvent, Snapshot,
     StartError, StartSpec, Started, StopRecord, Timing,
@@ -306,6 +306,8 @@ struct State {
     bound: Option<(String, String)>,
     /// The session the bridge says is current (a user may switch).
     current: Option<(String, String)>,
+    /// Changes whenever the bridge moves to a different conversation.
+    current_revision: u64,
     /// The bridge reported its state since the link came up.
     known: bool,
     idle: bool,
@@ -337,6 +339,32 @@ struct State {
     log: VecDeque<(u64, SessionEvent)>,
     updated_ms: i64,
     attached: Option<oneshot::Sender<()>>,
+}
+
+impl State {
+    fn current_id(&self) -> Option<&str> {
+        self.current.as_ref().map(|(id, _)| id.as_str())
+    }
+
+    fn set_current(&mut self, current: (String, String)) -> bool {
+        if self.current.as_ref() == Some(&current) {
+            return false;
+        }
+        self.current = Some(current);
+        self.current_revision = self.current_revision.wrapping_add(1);
+        self.thinking = None;
+        true
+    }
+
+    fn check_model_session(&self, target: ChangeTarget<'_>, revision: u64) -> Result<(), String> {
+        target.check_session(self.current_id().filter(|_| {
+            self.current_revision == revision
+                && self.wire.is_some()
+                && self.fault.is_none()
+                && !self.stopping
+                && self.stop.is_none()
+        }))
+    }
 }
 
 /// The view token: changes with every start (HOST req. 78).
@@ -437,6 +465,7 @@ impl Port {
                 session_file: None,
                 goal: None,
                 model: None,
+                thinking: None,
                 requested_model: spec.model.clone(),
                 turn_started_ms: None,
                 turn_ended_ms: None,
@@ -510,6 +539,7 @@ impl Port {
             session_file: current.map(|(_, file)| file.clone()),
             goal: st.goal.clone().filter(|_| current.is_some()),
             model: st.model.clone(),
+            thinking: st.thinking.clone().filter(|_| current.is_some()),
             requested_model: self.requested_model.clone(),
             turn_started_ms: st.turn_started_ms,
             turn_ended_ms: st.turn_ended_ms,
@@ -629,9 +659,7 @@ impl Port {
             if pid.is_none() || st.pid != pid {
                 return Err("a reconnect from another OMP process".into());
             }
-            if !continuing
-                && st.current.as_ref().map(|(id, _)| id.as_str()) != Some(session.as_str())
-            {
+            if !continuing && st.current_id() != Some(session.as_str()) {
                 drop(st);
                 self.record_stop(
                     "exited".into(),
@@ -645,7 +673,7 @@ impl Port {
             st.bound = Some((session.clone(), file.clone()));
         }
         st.pid = pid;
-        st.current = Some((session, file));
+        st.set_current((session, file));
         st.wire = Some(Wire {
             key: key.to_string(),
             tx,
@@ -682,9 +710,7 @@ impl Port {
         if let Some(model) = text_of(v, "model") {
             st.model = Some(model.to_string());
         }
-        if let Some(thinking) = text_of(v, "thinking") {
-            st.thinking = Some(thinking.to_string());
-        }
+        st.thinking = text_of(v, "thinking").map(str::to_string);
         if let Some(goal) = goal_from(v.get("goal")) {
             st.goal = Some(goal);
         }
@@ -781,7 +807,12 @@ impl Port {
         let mut st = self.lock();
         st.last_rx = Some(Instant::now());
         match kind {
-            "snapshot" => Self::read_facts(&mut st, params),
+            "snapshot" => {
+                if text_of(params, "session").is_some_and(|id| st.current_id() != Some(id)) {
+                    return;
+                }
+                Self::read_facts(&mut st, params);
+            }
             "agent_start" => {
                 st.idle = false;
                 st.turns = st.turns.wrapping_add(1);
@@ -837,12 +868,9 @@ impl Port {
             "session_switch" | "session_branch" | "session_tree" | "session_current" => {
                 if let (Some(id), Some(file)) =
                     (text_of(params, "session"), text_of(params, "file"))
+                    && st.set_current((id.to_string(), file.to_string()))
                 {
-                    let pair = (id.to_string(), file.to_string());
-                    if st.current.as_ref() != Some(&pair) {
-                        Self::notice(&mut st, format!("the terminal moved to session {id}"));
-                        st.current = Some(pair);
-                    }
+                    Self::notice(&mut st, format!("the terminal moved to session {id}"));
                 }
             }
             "session_clear" => Self::notice(&mut st, "the transcript was cleared".into()),
@@ -943,10 +971,22 @@ impl Port {
     }
 
     /// Sends one numbered command and waits for its reply; `Err` when nothing came back.
-    async fn command(&self, op: &str, mut fields: Value) -> Result<Value, String> {
+    async fn command(&self, op: &str, fields: Value) -> Result<Value, String> {
+        self.command_for(op, fields, None).await
+    }
+
+    async fn command_for(
+        &self,
+        op: &str,
+        mut fields: Value,
+        target: Option<(ChangeTarget<'_>, u64)>,
+    ) -> Result<Value, String> {
         let (tx, rx) = oneshot::channel();
         let (wire, n) = {
             let mut st = self.lock();
+            if let Some((target, revision)) = target {
+                st.check_model_session(target, revision)?;
+            }
             let Some(wire) = st.wire.as_ref().map(|w| w.tx.clone()) else {
                 return Err("the bridge is not connected".into());
             };
@@ -956,20 +996,30 @@ impl Port {
             if let Some(map) = fields.as_object_mut() {
                 map.insert("n".into(), json!(n));
                 map.insert("op".into(), json!(op));
-                if let Some((id, _)) = &st.current {
+                if let Some((target, _)) = target {
+                    map.insert("session".into(), json!(target.session_id));
+                } else if let Some(id) = st.current_id() {
                     map.entry("session").or_insert_with(|| json!(id));
                 }
             }
             (wire, n)
         };
-        let sent = timeout(
-            COMMAND_WAIT,
-            wire.send(Response::item(0, json!({ "cmd": fields }))),
-        )
-        .await;
-        if !matches!(sent, Ok(Ok(()))) {
+        let send_error = "the bridge connection did not take the command";
+        let sent = timeout(COMMAND_WAIT, async {
+            let permit = wire.reserve().await.map_err(|_| send_error.to_string())?;
+            // The bridge queue can fill while the selected conversation or authority changes.
+            if let Some((target, revision)) = target {
+                self.lock().check_model_session(target, revision)?;
+                target.authorize()?;
+            }
+            permit.send(Response::item(0, json!({ "cmd": fields })));
+            Ok(())
+        })
+        .await
+        .unwrap_or_else(|_| Err(send_error.into()));
+        if let Err(reason) = sent {
             self.lock().pending.remove(&n);
-            return Err("the bridge connection did not take the command".into());
+            return Err(reason);
         }
         if let Ok(Ok(reply)) = timeout(COMMAND_WAIT, rx).await {
             return Ok(reply);
@@ -1129,19 +1179,29 @@ impl Control for Session {
     }
 
     async fn refresh(&self) -> Result<(), String> {
-        let turns = self.port.lock().turns;
+        let (turns, revision, generation) = {
+            let st = self.port.lock();
+            (st.turns, st.current_revision, st.generation)
+        };
         let mut reply = self.port.command("state", json!({})).await?;
         let mut st = self.port.lock();
+        // A late state reply must not roll the port back to a previous conversation.
+        if st.current_revision != revision || st.generation != generation {
+            return Err("the session changed".into());
+        }
+        if let Some(reason) = Self::refused(&reply) {
+            return Err(reason);
+        }
         // A turn that started after the bridge answered makes the answer's `idle` stale.
         if st.turns != turns
             && let Some(fields) = reply.as_object_mut()
         {
             fields.remove("idle");
         }
-        Port::read_facts(&mut st, &reply);
         if let (Some(id), Some(file)) = (text_of(&reply, "session"), text_of(&reply, "file")) {
-            st.current = Some((id.to_string(), file.to_string()));
+            st.set_current((id.to_string(), file.to_string()));
         }
+        Port::read_facts(&mut st, &reply);
         self.port.publish(&mut st);
         Ok(())
     }
@@ -1260,17 +1320,28 @@ impl Control for Session {
     /// the base model and the level its suffix requests, and answers with the resolution, which
     /// must match what OMP then runs (a literal colon ID stays whole). A bridge too old to
     /// resolve the selector is not asked to change anything.
-    async fn set_model(&self, selector: &str) -> Result<super::model::Resolution, String> {
+    async fn set_model_for(
+        &self,
+        selector: &str,
+        target: Option<ChangeTarget<'_>>,
+    ) -> Result<Resolution, String> {
         let _busy = self.begin()?;
-        if self.snapshot().status != Status::Idle {
-            return Err("refused while a turn is running".into());
-        }
-        if let Some(why) = self.port.lock().unresolvable.clone() {
-            return Err(format!("model unverified: {why}; nothing was changed"));
-        }
+        let target = {
+            let st = self.port.lock();
+            if let Some(target) = target {
+                st.check_model_session(target, st.current_revision)?;
+            }
+            if Port::status_of(&st).0 != Status::Idle {
+                return Err("refused while a turn is running".into());
+            }
+            if let Some(why) = &st.unresolvable {
+                return Err(format!("model unverified: {why}; nothing was changed"));
+            }
+            target.map(|target| (target, st.current_revision))
+        };
         let reply = self
             .port
-            .command("model", json!({ "model": selector }))
+            .command_for("model", json!({ "model": selector }), target)
             .await?;
         if let Some(r) = Self::refused(&reply) {
             return Err(r);
@@ -1281,6 +1352,10 @@ impl Control for Session {
             Proof::Unverified(why) => return Err(format!("model unverified: {why}")),
         };
         let mut st = self.port.lock();
+        // The terminal may have switched after the bridge applied and sent the model reply.
+        if let Some((target, revision)) = target {
+            st.check_model_session(target, revision)?;
+        }
         st.model = Some(observed.clone());
         st.thinking.clone_from(&r.observed);
         st.asked_model = Some(selector.to_string());
@@ -1293,7 +1368,6 @@ impl Control for Session {
         let mismatch = r.judge(Some(&observed), r.observed.as_deref());
         st.resolution = Some(r.clone());
         self.port.publish(&mut st);
-        drop(st);
         match mismatch {
             None => {
                 // Only a confirmed change moves the pin the lane barrier holds turns to.

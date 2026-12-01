@@ -641,7 +641,10 @@ impl<R: Runtime> Lanes<R> {
             }
             "model" => {
                 let model = p::MODEL.some(input)?;
-                text(self.set_model(key()?, p::REVISION.text(input), model).await?)
+                text(
+                    self.set_model(key()?, p::REVISION.text(input), model)
+                        .await?,
+                )
             }
             "answer" => self
                 .answer(

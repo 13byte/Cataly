@@ -68,8 +68,8 @@ pub(crate) struct Ops {
     voice: OnceLock<VoiceFn>,
     /// The owner asked for a refresh.
     refresh: AtomicBool,
-    /// Keeps panel lead switches in order through their config reload.
-    lead_model: AsyncMutex<()>,
+    /// Serializes panel config edits through reload, including the live lead switch.
+    config_edit: AsyncMutex<()>,
     /// The last reason the panel could not be kept, logged once.
     trouble: Mutex<Option<String>>,
     /// Whether the panel is pinned, for this hub run.
@@ -956,16 +956,26 @@ impl Jobs {
         &self,
         lead: &Lead<R>,
         handle: &str,
+        session_id: &str,
         selector: &str,
+        authorized: impl Fn() -> bool + Send + Sync,
     ) -> Result<String, String> {
-        let _change = self.ctx.ops.lead_model.lock().await;
+        let _edit = self.ctx.ops.config_edit.lock().await;
         let config = self.ctx.config();
-        let observed = config.lead.as_ref().ok_or("the hub has no [lead] settings")?;
-        let resolved = lead.set_panel_model(handle, selector).await?;
+        let observed = config
+            .lead
+            .as_ref()
+            .ok_or("the hub has no [lead] settings")?;
+        if !authorized() {
+            return Err(refusal(config.hub.language).into());
+        }
+        let resolved = lead
+            .set_panel_model(handle, session_id, selector, &authorized)
+            .await?;
         let mut expected = observed.clone();
         expected.model = resolved.model();
-        let thinking = resolved.requested.as_deref();
-        let selected = match thinking {
+        expected.thinking = resolved.requested;
+        let selected = match expected.thinking.as_deref() {
             Some(level) => format!("{}:{level}", expected.model),
             None => expected.model.clone(),
         };
@@ -973,21 +983,19 @@ impl Jobs {
         file::edit(&self.ctx.config_file, "", |text| {
             let current = crate::config::parse(text)
                 .map_err(|e| format!("invalid current config ({})", crate::config::describe(&e)))?;
-            let on_disk = current.lead.as_ref().ok_or("[lead] was removed from the config")?;
+            let on_disk = current
+                .lead
+                .as_ref()
+                .ok_or("[lead] was removed from the config")?;
             if on_disk != observed || self.ctx.config().lead.as_ref() != Some(observed) {
                 return Err("[lead] settings changed during the model switch".into());
             }
-            let text = file::set_key(text, "lead", "model", &expected.model);
-            Ok(match thinking {
-                Some(level) => file::set_key(&text, "lead", "thinking", level),
-                None => text,
-            })
+            file::set_lead_model(text, &expected.model, expected.thinking.as_deref())
         })
-        .map_err(|e| format!("Live lead model changed to {selected}. Saving [lead] failed ({e})."))?;
+        .map_err(|e| {
+            format!("Live lead model changed to {selected}. Saving [lead] failed ({e}).")
+        })?;
 
-        if let Some(level) = resolved.requested {
-            expected.thinking = Some(level);
-        }
         self.reload().await.map_err(|e| {
             format!(
                 "Live lead model changed to {selected}. [lead] was saved and reload failed ({e})."
@@ -1135,6 +1143,15 @@ impl Jobs {
             log::info("watched channels refused", &[("error", &why)]);
             return render::watch_failed(&why, lang);
         }
+        let Ok(_edit) = self.ctx.ops.config_edit.try_lock() else {
+            let why = match lang {
+                Language::Korean => "다른 설정을 변경하는 중이에요. 감시 채널을 다시 열어 주세요.",
+                Language::English => {
+                    "a config change is in progress. Reopen Watched channels and try again."
+                }
+            };
+            return render::watch_failed(why, lang);
+        };
         let mut applied = Picked::default();
         let written = file::edit(&self.ctx.config_file, "", |text| {
             let now = crate::config::parse(text)

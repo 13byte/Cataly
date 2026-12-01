@@ -16,6 +16,31 @@ pub(crate) const VERSION: u64 = 1;
 const MISMATCH: &str = "model mismatch";
 const UNVERIFIED: &str = "model unverified";
 
+/// The conversation selected on a panel and the check to run before sending a change.
+#[derive(Clone, Copy)]
+pub(crate) struct ChangeTarget<'a> {
+    pub(crate) session_id: &'a str,
+    pub(crate) authorized: &'a (dyn Fn() -> bool + Sync),
+}
+
+impl ChangeTarget<'_> {
+    pub(crate) fn check_session(self, current: Option<&str>) -> Result<(), String> {
+        if current == Some(self.session_id) {
+            Ok(())
+        } else {
+            Err("the session changed".into())
+        }
+    }
+
+    pub(crate) fn authorize(self) -> Result<(), String> {
+        if (self.authorized)() {
+            Ok(())
+        } else {
+            Err("the model change is no longer authorized".into())
+        }
+    }
+}
+
 /// The model OMP resolved a selector to, and the thinking levels it requests and runs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Resolution {

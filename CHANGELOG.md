@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- The Discord ops panel lets the owner change the running lead or a lane to a suggested model or
+  enter a model ID. Cataly checks the new model with OMP and saves it for the next session start.
+
 ## 0.2.10 (2026-11-30)
 
 ### Upgrade notes

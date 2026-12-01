@@ -346,6 +346,7 @@ async fn interrupt_model_goal_and_shutdown_are_bridge_commands() {
         "fake/second"
     );
     assert_eq!(session.snapshot().model.as_deref(), Some("fake/second"));
+    assert_eq!(session.snapshot().thinking.as_deref(), Some("high"));
     let goal = session.goal("pause", None).await.unwrap();
     assert_eq!(goal.status, GoalStatus::Paused);
     assert_eq!(
@@ -479,6 +480,72 @@ async fn a_user_switch_moves_the_current_session_and_deliveries_follow_it() {
         session.deliver(delivery("[cataly:aa] x", false)).await,
         DeliverOutcome::NotReady(..)
     ));
+}
+
+#[tokio::test]
+async fn a_panel_model_change_refuses_the_old_conversation_in_the_same_process() {
+    let (session, seen) = bound(|cmd| {
+        let mut reply = resolution(cmd["model"].as_str().unwrap(), None);
+        reply["model"] = json!("fake/second");
+        reply
+    })
+    .await;
+    let selected = session.snapshot();
+    session
+        .port
+        .event(&json!({ "kind": "session_branch", "session": "s2", "file": "/tmp/s2.jsonl" }));
+    let current = session.snapshot();
+    assert_eq!(current.handle, selected.handle);
+    assert_eq!(current.session_id.as_deref(), Some("s2"));
+
+    let target = ChangeTarget {
+        session_id: selected.session_id.as_deref().unwrap(),
+        authorized: &|| true,
+    };
+    let result = session.set_model_for("fake/second", Some(target)).await;
+
+    assert_eq!(result.unwrap_err(), "the session changed");
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_late_panel_model_reply_cannot_update_a_new_conversations_facts_or_pin() {
+    let (port, attached) = port();
+    let bridge = Arc::clone(&port);
+    let (_, tx) = fake_bridge(&port, move |cmd| {
+        bridge
+            .event(&json!({ "kind": "session_branch", "session": "s2", "file": "/tmp/s2.jsonl" }));
+        bridge.event(&json!({ "kind": "snapshot", "session": "s2", "idle": true,
+            "model": "fake/other", "thinking": "medium" }));
+        let mut reply = resolution(cmd["model"].as_str().unwrap(), None);
+        reply["model"] = json!("fake/second");
+        reply
+    });
+    port.attach(&hello("s1", 42), "k1", tx, false).unwrap();
+    attached.await.unwrap();
+    port.bind(&spec("t1", None)).await.unwrap();
+    let links = Arc::new(super::super::bridge::Links::default());
+    links.connect("t1", Role::Lane, "k1", "s1");
+    port.share_resolution(&links);
+    let session = Session { port, links };
+    let target = ChangeTarget {
+        session_id: "s1",
+        authorized: &|| true,
+    };
+
+    let result = session
+        .set_model_for("fake/second:high", Some(target))
+        .await;
+
+    assert_eq!(result.unwrap_err(), "the session changed");
+    let current = session.snapshot();
+    assert_eq!(current.session_id.as_deref(), Some("s2"));
+    assert_eq!(current.model.as_deref(), Some("fake/other"));
+    assert_eq!(current.thinking.as_deref(), Some("medium"));
+    assert_eq!(
+        session.links.resolution("t1").unwrap().model(),
+        "fake/primary"
+    );
 }
 
 #[tokio::test]

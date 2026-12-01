@@ -298,6 +298,9 @@ pub(crate) struct Snapshot {
     pub(crate) session_file: Option<String>,
     pub(crate) goal: Option<Goal>,
     pub(crate) model: Option<String>,
+    /// The latest thinking level reported by OMP for this conversation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) thinking: Option<String>,
     pub(crate) requested_model: String,
     pub(crate) turn_started_ms: Option<i64>,
     /// When the last turn was seen over. Delivery confirmation times a follow-up, which waited
@@ -401,6 +404,14 @@ pub(crate) trait Control: Send + Sync + 'static {
     fn set_model(
         &self,
         selector: &str,
+    ) -> impl Future<Output = Result<model::Resolution, String>> + Send {
+        self.set_model_for(selector, None)
+    }
+    /// Checks a panel's selected conversation and authority at the live mutation boundary.
+    fn set_model_for(
+        &self,
+        selector: &str,
+        target: Option<model::ChangeTarget<'_>>,
     ) -> impl Future<Output = Result<model::Resolution, String>> + Send;
     /// One OMP goal operation (`create`, `pause`, `resume`, `drop`, `get`) followed by a fresh
     /// readback; returns the goal the readback shows (HOST-19).

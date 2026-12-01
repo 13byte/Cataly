@@ -1,5 +1,4 @@
-//! Line-preserving edits of the config file, shared by `cataly setup` and the hub: one setting's
-//! line is replaced or added and everything else (comments, unknown keys, order) is kept. A write
+//! Text-preserving edits of the config file, shared by the hub and `cataly setup`. A write
 //! snapshots the file (identity and bytes), validates the result as `cataly config check` does,
 //! re-checks the snapshot just before an atomic replace (or a create that never overwrites), and
 //! reads the file back, so a hand edit made meanwhile is never clobbered.
@@ -10,6 +9,10 @@ use std::path::Path;
 
 use super::{FILE_MAX, describe, parse, sha256_hex};
 use crate::sys::fs::{create_atomic, read_private, write_atomic};
+
+mod lead_model;
+
+pub(crate) use lead_model::set_lead_model;
 
 /// Device, inode, mode, owner, group, size and the modification and change times.
 type Identity = (u64, u64, u32, u32, u32, u64, i64, i64, i64, i64);

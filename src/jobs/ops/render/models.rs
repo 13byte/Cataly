@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use super::{PICKER_MAX, PRIMARY, SECONDARY, button, cut, plain, t};
 use crate::config::Language;
@@ -23,23 +23,36 @@ const MODEL_INPUT_MAX: usize = 256;
 // Leave room for the session name and for escaping the selector within 2,000 UTF-16 units.
 const MODEL_DISPLAY_MAX: usize = 800;
 
-/// A session offered to the owner by its current process handle.
+/// A process and OMP conversation offered together in a private session picker.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Target {
     /// The lane key, or the reserved lead key.
     pub(crate) key: String,
-    /// The opaque snapshot handle, short enough to append to a Discord custom ID.
+    /// The live process handle.
     pub(crate) handle: String,
+    /// The selected OMP conversation in that process.
+    pub(crate) session_id: String,
     /// The current selector, empty when OMP has not reported a model.
     pub(crate) model: String,
+}
+
+impl Target {
+    /// A bounded wire identifier for both pieces, even for long provider session IDs.
+    pub(crate) fn binding(&self) -> String {
+        let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+        hash.update(self.handle.as_bytes());
+        hash.update(&[0]);
+        hash.update(self.session_id.as_bytes());
+        crate::sys::hex(hash.finish().as_ref())
+    }
 }
 
 fn name(target: &Target, lang: Language) -> String {
     if target.key == LEAD {
         return t(lang, "리드", "Lead").into();
     }
-    let lane = t(lang, "레인", "Lane");
-    let name = format!("{lane} {}", target.key);
+    let label = t(lang, "레인", "Lane");
+    let name = format!("{label} {}", target.key);
     if utf16_len(&name) <= OPTION_MAX {
         return name;
     }
@@ -54,7 +67,7 @@ fn name(target: &Target, lang: Language) -> String {
     shortened
 }
 
-fn select_row(custom_id: &str, placeholder: &str, options: Vec<Value>) -> Value {
+fn select_row(custom_id: &str, placeholder: &str, options: &[Value]) -> Value {
     json!({"type": 1, "components": [{
         "type": 3,
         "custom_id": custom_id,
@@ -65,34 +78,38 @@ fn select_row(custom_id: &str, placeholder: &str, options: Vec<Value>) -> Value 
     }]})
 }
 
-fn message(content: &str, components: Vec<Value>) -> Value {
-    json!({"content": content, "components": components, "allowed_mentions": {"parse": []}})
+fn message(content: &str, components: &[Value]) -> Map<String, Value> {
+    Map::from_iter([
+        ("content".into(), json!(content)),
+        ("components".into(), json!(components)),
+        ("allowed_mentions".into(), json!({"parse": []})),
+    ])
 }
 
 /// One page of live sessions as Discord message data. Page numbers in button IDs are zero-based.
-pub(crate) fn targets(all: &[Target], page: usize, lang: Language) -> Value {
+pub(crate) fn targets(all: &[Target], page: usize, lang: Language) -> Map<String, Value> {
     let pages = all.len().div_ceil(PICKER_MAX);
     if pages == 0 {
         return message(
             t(lang, "실행 중인 세션이 없어요.", "No sessions are running."),
-            vec![],
+            &[],
         );
     }
     let page = page.min(pages - 1);
-    let options = all
+    let options: Vec<_> = all
         .iter()
         .skip(page * PICKER_MAX)
         .take(PICKER_MAX)
-        .map(|target| json!({"label": name(target, lang), "value": target.handle}))
+        .map(|target| json!({"label": name(target, lang), "value": target.binding()}))
         .collect();
-    let mut rows = vec![select_row(TARGET, t(lang, "세션", "Session"), options)];
+    let mut rows = vec![select_row(TARGET, t(lang, "세션", "Session"), &options)];
     let prompt = t(
         lang,
         "모델을 바꿀 세션을 고르세요.",
         "Choose a session to change its model.",
     );
     if pages == 1 {
-        return message(prompt, rows);
+        return message(prompt, &rows);
     }
     let mut navigation = Vec::with_capacity(2);
     if page > 0 {
@@ -112,11 +129,12 @@ pub(crate) fn targets(all: &[Target], page: usize, lang: Language) -> Value {
         ));
     }
     rows.push(json!({"type": 1, "components": navigation}));
-    message(&format!("{prompt} ({}/{pages})", page + 1), rows)
+    message(&format!("{prompt} ({}/{pages})", page + 1), &rows)
 }
 
 /// The selected session's current model and the owner's choices as Discord message data.
 pub(crate) fn choices(target: &Target, suggestions: &[String], lang: Language) -> Value {
+    let binding = target.binding();
     let mut seen = HashSet::new();
     let options: Vec<Value> = suggestions
         .iter()
@@ -133,15 +151,15 @@ pub(crate) fn choices(target: &Target, suggestions: &[String], lang: Language) -
     let mut rows = Vec::with_capacity(2);
     if !options.is_empty() {
         rows.push(select_row(
-            &format!("{PICK}{}", target.handle),
+            &format!("{PICK}{binding}"),
             t(lang, "추천 모델", "Suggested models"),
-            options,
+            &options,
         ));
     }
     rows.push(json!({"type": 1, "components": [button(
         t(lang, "직접 입력", "Enter model"),
         "⌨️",
-        &format!("{TYPE}{}", target.handle),
+        &format!("{TYPE}{binding}"),
         PRIMARY,
     )]}));
     let name = plain(&name(target, lang));
@@ -151,13 +169,13 @@ pub(crate) fn choices(target: &Target, suggestions: &[String], lang: Language) -
     } else {
         plain(&cut(&target.model, MODEL_DISPLAY_MAX))
     };
-    message(&format!("**{name}**\n{current} · {model}"), rows)
+    Value::Object(message(&format!("**{name}**\n{current} · {model}"), &rows))
 }
 
 /// The modal response for entering a model directly for this session.
 pub(crate) fn modal(target: &Target, lang: Language) -> Value {
     json!({"type": 9, "data": {
-        "custom_id": format!("{SUBMIT}{}", target.handle),
+        "custom_id": format!("{SUBMIT}{}", target.binding()),
         "title": t(lang, "모델 변경", "Change model"),
         "components": [{
             "type": 18,
@@ -183,17 +201,19 @@ mod tests {
         Target {
             key: LEAD.into(),
             handle: "abcd1234".into(),
+            session_id: "conversation-1".into(),
             model: "openai-codex/gpt-5:high".into(),
         }
     }
 
     #[test]
-    fn every_session_is_selectable_by_its_handle_across_pages() {
+    fn every_session_is_selectable_across_pages() {
         let all: Vec<_> = std::iter::once(lead())
             .chain((1..52).map(|n| Target {
                 key: format!("test-lane-{n}"),
                 handle: format!("{n:016x}"),
                 model: "anthropic/claude".into(),
+                session_id: format!("conversation-{n}"),
             }))
             .collect();
         let navigation: [&[&str]; 3] = [
@@ -206,9 +226,12 @@ mod tests {
             let data = targets(&all, page, Language::English);
             let menu = &data["components"][0]["components"][0];
             let options = menu["options"].as_array().unwrap();
-            let values: Vec<_> = options.iter().map(|o| o["value"].as_str().unwrap()).collect();
-            let handles: Vec<_> = sessions.iter().map(|s| s.handle.as_str()).collect();
-            assert_eq!(values, handles);
+            let values: Vec<_> = options
+                .iter()
+                .map(|o| o["value"].as_str().unwrap())
+                .collect();
+            let bindings: Vec<_> = sessions.iter().map(Target::binding).collect();
+            assert_eq!(values, bindings);
             let links: Vec<_> = data["components"][1]["components"]
                 .as_array()
                 .unwrap()
@@ -278,7 +301,7 @@ mod tests {
             assert_eq!(rows.len(), 1);
             let button = &rows[0]["components"][0];
             assert_eq!(button["type"], 2);
-            assert_eq!(button["custom_id"], "ops:model:type:abcd1234");
+            assert_eq!(button["custom_id"], format!("{TYPE}{}", target.binding()));
             assert_eq!(button["label"], direct);
         }
     }
@@ -295,4 +318,3 @@ mod tests {
         assert_eq!(label["component"]["max_length"], 256);
     }
 }
-

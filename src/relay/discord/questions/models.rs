@@ -1,4 +1,4 @@
-//! Owner controls on the ops panel. Every private menu names a session start by its handle.
+//! Owner controls on the ops panel. Each menu names both a process and its conversation.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -50,25 +50,33 @@ impl<'a> Action<'a> {
     }
 }
 
-fn target(key: String, snapshot: &Snapshot) -> ui::Target {
-    let reported = snapshot.model.as_deref().unwrap_or_default();
-    let model = match snapshot.requested_model.rsplit_once(':') {
-        Some((base, level))
-            if base == reported && crate::config::session::THINKING.contains(&level) =>
-        {
-            snapshot.requested_model.clone()
-        }
-        _ => reported.to_string(),
+fn target(key: String, snapshot: &Snapshot) -> Option<ui::Target> {
+    let session_id = snapshot.session_id.as_ref()?;
+    let model = match (&snapshot.model, &snapshot.thinking) {
+        (Some(model), Some(level)) => format!("{model}:{level}"),
+        (Some(model), None) => model.clone(),
+        (None, _) => String::new(),
     };
-    ui::Target {
+    Some(ui::Target {
         key,
         handle: snapshot.handle.clone(),
+        session_id: session_id.clone(),
         model,
-    }
+    })
+}
+
+fn ops_destination(config: &Config) -> Option<Destination> {
+    config
+        .ops
+        .destination
+        .as_deref()
+        .and_then(|name| config.destination(name))
 }
 
 fn line(content: &str) -> Value {
-    json!({"content": render::cut(content, 2000), "components": [], "allowed_mentions": {"parse": []}})
+    // At most two UTF-16 units per scalar, including the ellipsis added by cut.
+    let text = render::cut(content, crate::relay::text::DISCORD_LIMIT / 2);
+    json!({"content": text, "components": [], "allowed_mentions": {"parse": []}})
 }
 
 impl<T: Runtime> Intake<T> {
@@ -77,26 +85,34 @@ impl<T: Runtime> Intake<T> {
         lanes.sort_by(|left, right| left.0.cmp(&right.0));
         self.lead
             .snapshot()
-            .filter(|s| s.stop.is_none() && s.session_id.is_some())
-            .map(|s| target(LEAD.into(), &s))
+            .filter(|s| s.stop.is_none())
+            .and_then(|s| target(LEAD.into(), &s))
             .into_iter()
-            .chain(lanes.into_iter().map(|(key, s)| target(key, &s)))
+            .chain(lanes.into_iter().filter_map(|(key, s)| target(key, &s)))
             .collect()
     }
 
     /// Called after the application and owner check, including for a modal submission.
     pub(super) async fn model_press(&self, press: &Press, lang: Language) {
         let config = Arc::clone(&self.jobs.ctx().config.borrow());
-        let destination = config
-            .ops
-            .destination
-            .as_deref()
-            .and_then(|name| config.destination(name));
-        let allowed = match destination {
-            Some(Destination::Discord { channel })
-                if config.discord.guild.is_none() || press.guild == config.discord.guild =>
-            {
-                matches!(tokio::time::timeout(Duration::from_secs(1), self.rest.resolve(&channel)).await,
+        let destination = ops_destination(&config);
+        let authorized = || {
+            let active = self.jobs.ctx().config.borrow();
+            active
+                .discord
+                .owner
+                .is_some_and(|owner| press.by_owner(self.application, owner))
+                && active.discord.guild == config.discord.guild
+                && active
+                    .discord
+                    .guild
+                    .is_none_or(|id| press.guild == Some(id))
+                && active.ops.destination == config.ops.destination
+                && ops_destination(&active) == destination
+        };
+        let allowed = match &destination {
+            Some(Destination::Discord { channel }) if authorized() => {
+                matches!(tokio::time::timeout(Duration::from_secs(1), self.rest.resolve(channel)).await,
                     Ok(Ok(id)) if id == press.channel)
             }
             _ => false,
@@ -119,7 +135,7 @@ impl<T: Runtime> Intake<T> {
         let (handle, requested) = match action {
             Action::Open => {
                 let mut data = ui::targets(&targets, 0, lang);
-                data["flags"] = json!(64);
+                data.insert("flags".into(), json!(64));
                 self.reply(press, json!({"type": 4, "data": data})).await;
                 return;
             }
@@ -133,7 +149,7 @@ impl<T: Runtime> Intake<T> {
             }
             Action::Session(handle, requested) => (handle, requested),
         };
-        let Some(chosen) = targets.iter().find(|t| t.handle == handle) else {
+        let Some(chosen) = targets.iter().find(|t| t.binding() == handle) else {
             let text = match lang {
                 Language::Korean => {
                     "선택한 세션이 종료되었거나 다시 시작됐어요. 모델 버튼에서 다시 선택해 주세요."
@@ -157,19 +173,48 @@ impl<T: Runtime> Intake<T> {
                 return;
             }
             SessionAction::Apply(selector) => {
-                let working = match lang {
-                    Language::Korean => "세션의 모델을 변경하고 확인하는 중입니다.",
-                    Language::English => "Changing the session model and checking the result…",
-                };
-                if !self
-                    .reply(press, json!({"type": 7, "data": line(working)}))
-                    .await
-                {
+                if !self.acknowledge_model_change(press, lang).await {
                     return;
                 }
-                self.apply_panel_model(chosen, selector, lang).await
+                self.apply_panel_model(chosen, selector, lang, authorized)
+                    .await
             }
         };
+        self.edit_model_result(press, data).await;
+    }
+
+    /// Each submitted change has its own private result, even when two menus overlap.
+    async fn acknowledge_model_change(&self, press: &Press, lang: Language) -> bool {
+        let working = match lang {
+            Language::Korean => "세션의 모델을 변경하고 확인하는 중입니다.",
+            Language::English => "Changing the session model and checking the result…",
+        };
+        let Err(error) = self
+            .rest
+            .callback(&press.id, &press.token, render::private(working))
+            .await
+        else {
+            return true;
+        };
+        log::info(
+            "model submission acknowledgement failed",
+            &[("error", &error)],
+        );
+        if error.uncertain {
+            let text = match lang {
+                Language::Korean => {
+                    "Discord의 접수 확인이 오지 않아 모델 변경을 실행하지 않았어요. 다시 선택해 주세요."
+                }
+                Language::English => {
+                    "Discord did not confirm the submission. The model switch was not attempted. Select it again."
+                }
+            };
+            self.edit_model_result(press, line(text)).await;
+        }
+        false
+    }
+
+    async fn edit_model_result(&self, press: &Press, data: Value) {
         if let Err(why) = self
             .rest
             .edit_original(self.application, &press.token, data)
@@ -206,6 +251,7 @@ impl<T: Runtime> Intake<T> {
         target: &ui::Target,
         selector: &str,
         lang: Language,
+        authorized: impl Fn() -> bool + Send + Sync,
     ) -> Value {
         let changed = if selector.len() > 256
             || crate::lanes::record::model_error(selector).is_some()
@@ -216,11 +262,23 @@ impl<T: Runtime> Intake<T> {
             })
         } else if target.key == LEAD {
             self.jobs
-                .change_panel_lead(&self.lead, &target.handle, selector)
+                .change_panel_lead(
+                    &self.lead,
+                    &target.handle,
+                    &target.session_id,
+                    selector,
+                    authorized,
+                )
                 .await
         } else {
             self.lanes
-                .change_panel_model(&target.key, &target.handle, selector)
+                .change_panel_model(
+                    &target.key,
+                    &target.handle,
+                    &target.session_id,
+                    selector,
+                    authorized,
+                )
                 .await
         };
         let text = match changed {

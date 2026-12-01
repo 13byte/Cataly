@@ -96,8 +96,12 @@ impl Control for Hosting {
         each!(self, s => s.interrupt().await)
     }
 
-    async fn set_model(&self, selector: &str) -> Result<super::model::Resolution, String> {
-        each!(self, s => s.set_model(selector).await)
+    async fn set_model_for(
+        &self,
+        selector: &str,
+        target: Option<super::model::ChangeTarget<'_>>,
+    ) -> Result<super::model::Resolution, String> {
+        each!(self, s => s.set_model_for(selector, target).await)
     }
 
     async fn goal(&self, op: &str, objective: Option<&str>) -> Result<Goal, String> {

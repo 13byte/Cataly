@@ -774,9 +774,11 @@ with every limit), 🔄 refresh (once a minute at most), 🔕 mute (silences new
 while muted it turns green and unmutes; the panel keeps updating), 📡 watched channels, and Models.
 
 **Models** opens a private list of the running lead and lanes. Select a session, then a configured
-model, or enter an exact `provider/id` with an optional thinking level such as `:high`. Cataly verifies
-the idle session's model with OMP. It saves a lead change in `[lead]` and a lane change in that
-lane's record for the next start. If the session restarts while the menu is open, select it again.
+model, or enter an exact `provider/id` with an optional thinking level such as `:high`. Cataly checks
+the idle session's model with OMP and sends the result privately. The lead's next start reads
+`[lead]`, and a lane's next start reads its saved model. Select a thinking level to pin it for
+the next start. A bare model uses OMP's default level on restart. Reopen Models if the process
+restarts or the selected conversation changes.
 
 **📡 Watched channels** opens a private channel picker (text and forum channels, up to 25) with
 the watched channels already chosen. On submit the hub first asks Discord, once per newly picked

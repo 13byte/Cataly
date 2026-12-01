@@ -61,7 +61,9 @@ struct Interaction {
     id: String,
     application: String,
     channel: String,
+    /// The message the component or modal was opened from.
     source: String,
+    /// The new reply for type 4, or the source message for type 6 or 7.
     original: Option<String>,
 }
 
@@ -387,7 +389,8 @@ impl FakeDiscord {
         self.hold("POST", &format!("/channels/{channel}/messages"))
     }
 
-    /// Holds the next response for this route until the sender is sent or dropped.
+    /// Holds the next HTTP response for this route after applying the request. Sending or dropping
+    /// the sender lets the client receive the response.
     pub fn hold(&self, method: &str, path: &str) -> oneshot::Sender<()> {
         let (tx, rx) = oneshot::channel();
         self.state
@@ -432,10 +435,16 @@ impl FakeDiscord {
         }
     }
 
-    /// The current original message of an acknowledged interaction, including its private flags.
+    /// The message this interaction token can edit as `@original`, including its private flags.
     pub fn original(&self, token: &str) -> Option<Value> {
         let state = self.state.lock().unwrap();
         let id = state.interactions.get(token)?.original.as_ref()?;
+        state.interaction_messages.get(id).cloned()
+    }
+
+    /// Looks up an interaction message by ID, independently of any later submissions from it.
+    pub fn interaction_message(&self, id: &str) -> Option<Value> {
+        let state = self.state.lock().unwrap();
         state.interaction_messages.get(id).cloned()
     }
 
@@ -1193,7 +1202,11 @@ fn edit_original(
     token: &str,
     body: &Value,
 ) -> Response<Full<Bytes>> {
-    let Some(interaction) = s.interactions.get(token).filter(|i| i.application == application) else {
+    let Some(interaction) = s
+        .interactions
+        .get(token)
+        .filter(|i| i.application == application)
+    else {
         return reply(404, &json!({"message": "Unknown Webhook", "code": 10015}));
     };
     let Some(message) = interaction
