@@ -86,7 +86,9 @@ With the repository variable `CUE_RUNNER` set to `on`, every Linux x64 job of th
 request, and the CI that `release.yml` calls, always run on GitHub's runners. Each runner keeps
 its own Cargo target folders on the machine's disk (`~/.cache/cataly-ci/targets`), per job,
 target, `Cargo.lock` and branch, at most 5 per runner; one unused for 7 days goes, and while less
-than a quarter of the disk is free the least recently used go first. The machine needs, besides
+than 30 GiB or a quarter of the disk is free, whichever is more, the least recently used go
+first. The machine needs a disk with room for that floor besides the system, so that three jobs
+starting together on a new branch do not fill it. It also needs, besides
 the Actions runner: `rustup` owned by the runner user, a C toolchain with `cmake`, `git`, `curl`,
 `unzip`, `jq`, `gh`, `openssl` and `flock`. Unset the variable (or set it to anything else) and
 the jobs go back to `ubuntu-latest`.
