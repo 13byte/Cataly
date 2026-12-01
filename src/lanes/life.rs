@@ -877,7 +877,7 @@ impl<R: Runtime> Lanes<R> {
                     self.nudge.notify_one();
                 }
                 SessionEvent::DialogOpened { .. } | SessionEvent::DialogClosed { .. } => {
-                    self.nudge.notify_one();
+                    self.dialogs_changed();
                 }
                 SessionEvent::LinkLost => {
                     let why = "the terminal session's bridge was silent for 45 s";

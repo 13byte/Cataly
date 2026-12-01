@@ -146,6 +146,7 @@ async fn cancelled_terminal_start_requires_a_confirmed_block_close() {
 
     for (exit, expected) in [(0, Cleanup::LocalReaped), (1, Cleanup::Unknown)] {
         let dir = crate::sys::fs::tests::scratch("tern-cleanup");
+        lead_overlay(&dir);
         let program = dir.join("tern");
         let opened = dir.join("opened");
         std::fs::write(&program, format!(
@@ -195,11 +196,12 @@ async fn cancelled_terminal_start_requires_a_confirmed_block_close() {
 
 #[test]
 fn the_block_runs_omp_with_the_token_and_without_rpc_flags() {
+    let state = crate::sys::fs::tests::scratch("tern-argv");
     let tern = Tern {
         program: Some("/bin/tern".into()),
         block_session: Some("work".into()),
         omp: "/bin/omp".into(),
-        state: "/state".into(),
+        state: state.to_path_buf(),
         socket: "/run/hub.sock".into(),
         spill: "/state/files".into(),
         extra_flags: Vec::new(),
@@ -207,7 +209,24 @@ fn the_block_runs_omp_with_the_token_and_without_rpc_flags() {
         links: Arc::default(),
     };
     let s = spec("t2", None);
-    let argv = tern.argv(Path::new("/bin/tern"), &s, "tok");
+    assert!(
+        tern.argv(Path::new("/bin/tern"), &s, "tok").is_err(),
+        "no overlay, no pins: refused"
+    );
+    let lead = crate::omp::tools::Role::Lead;
+    let fallback = crate::config::session::FallbackSettings::default();
+    crate::omp::launch::write_overlay(&state, &fallback, lead, crate::omp::tools::Eval::Ask)
+        .unwrap();
+    let asked = tern.argv(Path::new("/bin/tern"), &s, "tok").unwrap();
+    let exe = asked.iter().position(|a| a == "/bin/omp").unwrap();
+    assert_eq!(
+        asked[exe - 2..exe],
+        ["PI_PY=1", "PI_JS=1"],
+        "eval = \"ask\""
+    );
+    crate::omp::launch::write_overlay(&state, &fallback, lead, crate::omp::tools::Eval::Deny)
+        .unwrap();
+    let argv = tern.argv(Path::new("/bin/tern"), &s, "tok").unwrap();
     let head: Vec<&str> = argv.iter().take(5).map(String::as_str).collect();
     assert_eq!(head, ["/bin/tern", "new", "tab", "work", "--json"]);
     let at = argv.iter().position(|a| a == "--").unwrap();
@@ -526,6 +545,7 @@ async fn a_detached_terminal_process_exit_emits_a_confirmed_stop() {
 async fn a_failed_terminal_open_does_not_claim_no_writer_was_spawned() {
     use std::os::unix::fs::PermissionsExt as _;
     let dir = crate::sys::fs::tests::scratch("tern-open-failed");
+    lead_overlay(&dir);
     let program = dir.join("tern");
     std::fs::write(&program, "#!/bin/sh\nexit 7\n").unwrap();
     std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -662,4 +682,15 @@ async fn only_a_confirmed_model_change_moves_the_barrier_pin() {
         ("fake/second".into(), Some("high".into())),
         "a refused or mismatched change keeps the old model flowing"
     );
+}
+
+/// The lead's overlay in `state`, as the hub writes it before any start.
+fn lead_overlay(state: &Path) {
+    crate::omp::launch::write_overlay(
+        state,
+        &crate::config::session::FallbackSettings::default(),
+        crate::omp::tools::Role::Lead,
+        crate::omp::tools::Eval::default(),
+    )
+    .unwrap();
 }

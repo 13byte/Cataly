@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::{ConfigError, Section};
+use crate::omp::tools::Eval;
 use crate::omp::transcript::model_selector;
 
 /// Live OMP children allowed by default (HOST req. 89).
@@ -131,6 +132,8 @@ pub(crate) struct LeadSettings {
     pub(crate) answers: Answers,
     /// Who takes the owner's messages in a lane's thread.
     pub(crate) lane_threads: LaneThreads,
+    /// The lead's eval setting: `ask` (default) holds every cell for the owner, `deny` hides eval.
+    pub(crate) eval: Eval,
 }
 
 /// `[lead] answers`: who posts the lead's answer to an owner message.
@@ -173,6 +176,19 @@ fn lane_threads(errors: &mut Vec<ConfigError>, l: &mut Section<'_>) -> LaneThrea
         Some(_) => {
             errors.push(l.error("lane_threads", "expected lane or lead"));
             LaneThreads::Lane
+        }
+    }
+}
+
+/// `[lead] eval` and `[lanes] eval`: `ask` (the default) or `deny`. An invalid value refuses the
+/// whole file, so neither is ever guessed.
+pub(super) fn eval(errors: &mut Vec<ConfigError>, s: &mut Section<'_>) -> Eval {
+    match s.string(errors, "eval") {
+        None | Some("ask") => Eval::Ask,
+        Some("deny") => Eval::Deny,
+        Some(_) => {
+            errors.push(s.error("eval", "expected ask or deny"));
+            Eval::Deny
         }
     }
 }
@@ -295,6 +311,7 @@ fn lead_section(errors: &mut Vec<ConfigError>, mut l: Section<'_>) -> Option<Lea
     let idle_sleep = idle_sleep(errors, &mut l);
     let answers = answers(errors, &mut l);
     let lane_threads = lane_threads(errors, &mut l);
+    let eval = eval(errors, &mut l);
     l.finish(errors);
     let model = model.filter(|m| model_selector(m))?;
     Some(LeadSettings {
@@ -307,6 +324,7 @@ fn lead_section(errors: &mut Vec<ConfigError>, mut l: Section<'_>) -> Option<Lea
         idle_sleep,
         answers,
         lane_threads,
+        eval,
     })
 }
 
@@ -430,6 +448,14 @@ mod tests {
         assert!(
             crate::config::parse("[lead]\nmodel = \"p/m\"\nlane_threads = \"both\"\n").is_err()
         );
+        assert_eq!(config.lead.as_ref().unwrap().eval, Eval::Ask);
+        let deny = crate::config::parse("[lead]\nmodel = \"p/m\"\neval = \"deny\"\n").unwrap();
+        assert_eq!(deny.lead.unwrap().eval, Eval::Deny);
+        for bad in ["\"allow\"", "\"yolo\"", "true"] {
+            let errors = crate::config::parse(&format!("[lead]\nmodel = \"p/m\"\neval = {bad}\n"))
+                .unwrap_err();
+            assert!(errors.iter().any(|e| e.path == "lead.eval"), "{bad}");
+        }
         let errors = crate::config::parse(
             "[sessions]\ncap = 99\ncredentials = [\"CATALY_X\"]\n[lead]\nmodel = \"bad\"\n\
              [fallback]\non = \"never\"\n[fallback.chains]\ndefault = [\"x\"]\n",

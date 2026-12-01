@@ -116,11 +116,24 @@ pub(crate) struct Env<R: Runtime> {
     pub(crate) threads: Arc<dyn Threads>,
 }
 
+/// The refusal when the lead approves a lane's eval approval: only the owner's answer runs eval.
+const EVAL_OWNERS: &str = "Not answered: an eval approval is the owner's own. He answers it with \
+the buttons on its card in the lane's thread (remote approvals on) or with `cataly lane answer` \
+at the machine. You may deny it; otherwise tell him it waits.";
+
 /// Who calls (DESIGN 9.1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Caller {
     Owner,
     Lead,
+}
+
+/// Whether `caller` may give `answer` to the lane's pending `dialog`: an eval approval is the
+/// owner's own, so the lead may deny one (or cancel it) but never approve it.
+fn may_answer(caller: &Caller, dialog: Option<&crate::host::Dialog>, answer: &Value) -> bool {
+    *caller == Caller::Owner
+        || !dialog.is_some_and(crate::host::Dialog::asks_eval)
+        || answer["value"].as_str().is_none_or(|v| v == "Deny")
 }
 
 /// The lanes of this hub.
@@ -140,6 +153,8 @@ pub(crate) struct Lanes<R: Runtime> {
     spend: Mutex<HashMap<String, crate::omp::transcript::SpendTree>>,
     /// Wakes oversight early (a report, a state change, a claim).
     pub(crate) nudge: Notify,
+    /// Wakes the Discord relay when a lane's dialog opens or closes, for its eval approval cards.
+    pub(crate) approvals: Notify,
     /// Spawn to kickoff confirmed (plan milestone 3a measure).
     pub(crate) start_latency: Latency,
     /// Named slots for heavy commands (LANE-10).
@@ -186,6 +201,7 @@ impl<R: Runtime> Lanes<R> {
             overlay: OnceLock::new(),
             spend: Mutex::new(HashMap::new()),
             nudge: Notify::new(),
+            approvals: Notify::new(),
             start_latency: Latency::default(),
             slots,
             resumed: OnceLock::new(),
@@ -212,6 +228,61 @@ impl<R: Runtime> Lanes<R> {
 
     fn session(&self, key: &str) -> Option<Arc<R::Session>> {
         self.live_map().get(key).filter(|s| s.alive()).cloned()
+    }
+
+    /// The live lanes' pending eval approvals, each with the lane's key and thread (`relay:room`),
+    /// for the owner's approval cards. Dialog IDs are each lane session's own.
+    pub(crate) async fn eval_approvals(
+        &self,
+    ) -> Vec<(String, Option<String>, crate::host::Dialog)> {
+        let pending: Vec<(String, crate::host::Dialog)> = self
+            .live_map()
+            .iter()
+            .filter(|(_, s)| s.alive())
+            .flat_map(|(key, s)| {
+                let dialogs = s.snapshot().dialogs.clone();
+                dialogs
+                    .into_iter()
+                    .filter(crate::host::Dialog::asks_eval)
+                    .map(|d| (key.clone(), d))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        if pending.is_empty() {
+            return Vec::new();
+        }
+        let rows = self
+            .env
+            .store
+            .read(|r| r.lanes(true))
+            .await
+            .unwrap_or_default();
+        pending
+            .into_iter()
+            .map(|(key, dialog)| {
+                let thread = rows
+                    .iter()
+                    .find(|r| r.key == key)
+                    .and_then(|r| r.thread.clone());
+                (key, thread, dialog)
+            })
+            .collect()
+    }
+
+    /// A lane's pending dialog `id`, if it is still open.
+    pub(crate) fn pending_dialog(&self, key: &str, id: &str) -> Option<crate::host::Dialog> {
+        self.session(key)?
+            .snapshot()
+            .dialogs
+            .iter()
+            .find(|d| d.id == id)
+            .cloned()
+    }
+
+    /// A lane's dialog opened or closed: oversight and the approval cards look again.
+    pub(super) fn dialogs_changed(&self) {
+        self.nudge.notify_one();
+        self.approvals.notify_one();
     }
 
     /// Live lanes that may not be stopped now, with the reason.
@@ -461,7 +532,8 @@ impl<R: Runtime> Lanes<R> {
         );
     }
 
-    /// Both lane profiles, written once per hub run; workers use these same files.
+    /// Both lane profiles, written once per hub run with `[lanes] eval` as it stood then; workers
+    /// use these same files.
     fn overlay(&self, config: &Config) -> Result<(), String> {
         if self.overlay.get().is_some() {
             return Ok(());
@@ -470,8 +542,13 @@ impl<R: Runtime> Lanes<R> {
             crate::omp::tools::Role::Lane,
             crate::omp::tools::Role::LookOnly,
         ] {
-            crate::omp::launch::write_overlay(&self.env.state_dir, &config.fallback, role)
-                .map_err(|e| e.to_string())?;
+            crate::omp::launch::write_overlay(
+                &self.env.state_dir,
+                &config.fallback,
+                role,
+                config.lanes.eval,
+            )
+            .map_err(|e| e.to_string())?;
         }
         self.overlay.get_or_init(|| ());
         Ok(())
@@ -650,6 +727,7 @@ impl<R: Runtime> Lanes<R> {
                     key()?,
                     p::DIALOG.some(input)?,
                     p::ANSWER.raw(input).unwrap_or(&Value::Null),
+                    &caller,
                 )
                 .await
                 .map(|()| json!("answered")),
@@ -1733,12 +1811,24 @@ impl<R: Runtime> Lanes<R> {
         Ok(done)
     }
 
-    /// Answers the lane's pending dialog (LANE req. 34).
-    async fn answer(&self, key: &str, dialog: &str, answer: &Value) -> Result<(), String> {
+    /// Answers the lane's pending dialog (LANE req. 34). An eval approval is the owner's own: the
+    /// lead may deny one, never approve it.
+    async fn answer(
+        &self,
+        key: &str,
+        dialog: &str,
+        answer: &Value,
+        caller: &Caller,
+    ) -> Result<(), String> {
         let session = self.session(key).ok_or("the lane has no live session")?;
         let (rec, _) = self.load(key).await?;
-        if !rec.open() || rec.intent.is_some() || session.snapshot().session_id != rec.session_id {
+        let snapshot = session.snapshot();
+        if !rec.open() || rec.intent.is_some() || snapshot.session_id != rec.session_id {
             return Err("the lane is closed, closing or bound to another session".into());
+        }
+        let asked = snapshot.dialogs.iter().find(|d| d.id == dialog);
+        if !may_answer(caller, asked, answer) {
+            return Err(EVAL_OWNERS.into());
         }
         let id = rec.session_id.unwrap_or_default();
         session.answer(&id, dialog, answer).await
@@ -2300,5 +2390,41 @@ mod tests {
         a.unwrap();
         b.unwrap();
         assert_eq!(writes(&next), 1, "the batch was resent twice");
+    }
+
+    /// An eval approval waits for the owner: the lead may deny or cancel it, never approve it;
+    /// any other dialog, and every answer of the owner's, goes through.
+    #[test]
+    fn the_lead_never_approves_a_lanes_eval_approval() {
+        use crate::host::dialogs::DialogKind;
+        let dialog = |title: &str| crate::host::Dialog {
+            id: "d".into(),
+            title: Some(title.into()),
+            message: None,
+            kind: DialogKind::Approval,
+            options: Some(vec!["Approve".into(), "Deny".into()]),
+            secret: false,
+            questions: None,
+            html: None,
+        };
+        let eval = dialog("Allow tool: eval\nLanguage: javascript\nCode:\nconsole.log(1)");
+        let bash = dialog("Allow tool: bash\nCommand: ls");
+        let approve = json!({ "value": "Approve" });
+        let deny = json!({ "value": "Deny" });
+        let cancel = json!({ "cancelled": true });
+        assert!(!may_answer(&Caller::Lead, Some(&eval), &approve));
+        assert!(!may_answer(
+            &Caller::Lead,
+            Some(&eval),
+            &json!({ "value": "Approve Once" })
+        ));
+        assert!(may_answer(&Caller::Lead, Some(&eval), &deny));
+        assert!(may_answer(&Caller::Lead, Some(&eval), &cancel));
+        assert!(may_answer(&Caller::Owner, Some(&eval), &approve));
+        assert!(may_answer(&Caller::Lead, Some(&bash), &approve));
+        assert!(
+            may_answer(&Caller::Lead, None, &approve),
+            "no such dialog: the session says so"
+        );
     }
 }

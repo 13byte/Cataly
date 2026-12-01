@@ -8,6 +8,10 @@ mod hosted_harness;
 mod hosted_red;
 #[path = "support/hosted_surface.rs"]
 mod hosted_surface;
+#[expect(
+    dead_code,
+    reason = "launch environment pins are the environment contract's"
+)]
 #[path = "../src/omp/tools.rs"]
 mod policy;
 #[path = "support/hosted_schema.rs"]

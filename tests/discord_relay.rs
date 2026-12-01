@@ -3990,6 +3990,94 @@ fn a_remote_approval_press_reaches_omp_once() {
     assert!(hub.stop().success());
 }
 
+/// A lane's eval cell waits for the owner alone: its approval becomes an owner-only card in the
+/// lane's thread, naming the lane and showing the code; the lead's `lane.answer` may not approve
+/// it; someone else's press is refused; the owner's press reaches the lane's OMP once.
+#[test]
+fn a_lanes_eval_approval_is_the_owners_card_in_its_thread() {
+    let fake = FakeDiscord::start();
+    let mut hub = relay_hub(&fake, &["evalask"], "remote_approvals = true\n");
+    let work = hub.root.join("work");
+    let config = std::fs::read_to_string(hub.config_path()).unwrap();
+    hub.write_config(&format!(
+        "{config}[lanes]\nmodel = \"fake/primary\"\ncwd = \"{}\"\n",
+        work.display()
+    ));
+    hub.start();
+    ready(&hub);
+    let source = "800000000000000501";
+    fake.put(FakeDiscord::message(
+        CH,
+        800_000_000_000_000_501,
+        OWNER,
+        "lane work",
+    ));
+    fake.start_thread(CH, source, support::discord::BOT);
+    let params = json!({
+        "key": "w-1",
+        "title": "Work w-1",
+        "brief": "Do the work.",
+        "checks": [{ "kind": "command", "argv": ["true"] }],
+        "thread": format!("discord:{source}"),
+        "cwd": work,
+    });
+    let out = hub.cli(&["lane", "open", "--json", "--params", &params.to_string()]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let send = json!({ "key": "w-1", "text": "run the EVALASK cell" });
+    let out = hub.cli(&["lane", "send", "--json", "--params", &send.to_string()]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let card = fake.wait(WAIT, |f| {
+        f.bot_messages(source)
+            .into_iter()
+            .find(|m| m["components"].as_array().is_some_and(|c| !c.is_empty()))
+    });
+    let content = card["content"].as_str().unwrap();
+    assert!(
+        content.contains("`w-1`")
+            && content.contains("`eval`")
+            && content.contains("console.log(1)"),
+        "{content}"
+    );
+    let responses = || {
+        std::fs::read_to_string(hub.root.join("bin/omp-data/responses"))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>()
+    };
+    // The lead may not approve it; the refusal says whose it is.
+    let mut lead = ToolBridge::connect(&hub);
+    let (said, error) = lead.tool(&json!({
+        "op": "lane.answer", "key": "w-1", "dialog": "eval-1", "answer": { "value": "Approve" },
+    }));
+    assert!(error && said.contains("owner's own"), "{said}");
+    assert!(
+        responses().is_empty(),
+        "the lead's approval never reached OMP"
+    );
+    let id = card["id"].as_str().unwrap().to_string();
+    fake.press(OTHER, source, &id, &button(&card, 0));
+    let refused = fake.wait(WAIT, |f| f.calls("POST", "/callback").into_iter().next());
+    assert_eq!(refused.body["type"], 4, "someone else's press is refused");
+    assert_eq!(responses(), Vec::<Value>::new());
+    fake.press(OWNER, source, &id, &button(&card, 0));
+    let approved = json!({ "type": "extension_ui_response", "id": "eval-1", "value": "Approve" });
+    hub.until(WAIT, || (responses() == [approved.clone()]).then_some(()));
+    fake.press(OWNER, source, &id, &button(&card, 0));
+    let late = fake.wait(WAIT, |f| f.calls("POST", "/callback").into_iter().nth(2));
+    assert_eq!(late.body["type"], 4, "a second press is refused");
+    assert_eq!(responses(), [approved], "OMP got the approval once");
+    assert!(hub.stop().success());
+}
+
 /// A press on a question near Discord's size limit (1000 characters, four options of 200): the
 /// lead's event still names the whole chosen option, and the closed message still says which
 /// option the owner chose, its question cut short to make room.

@@ -186,6 +186,17 @@ impl Dialog {
         }
     }
 
+    /// An approval OMP asks before an `eval` call (its prompt's `Allow tool: eval` line).
+    pub(crate) fn asks_eval(&self) -> bool {
+        self.kind == DialogKind::Approval
+            && [&self.title, &self.message]
+                .into_iter()
+                .flatten()
+                .flat_map(|text| text.lines())
+                .filter_map(|line| line.trim().strip_prefix("Allow tool:"))
+                .any(|tool| tool.trim().trim_matches('`') == "eval")
+    }
+
     /// Every visible word of the dialog, lower-cased, for the spend-offer test.
     fn text(&self) -> String {
         let mut all = String::new();

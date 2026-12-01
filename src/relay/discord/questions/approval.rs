@@ -20,6 +20,7 @@ const DETAIL_MAX: usize = 300;
 pub(super) struct Words {
     head: &'static str,
     tool: &'static str,
+    lane: &'static str,
     reason: &'static str,
     command: &'static str,
     /// The note under a cut command; `{}` is the count of characters shown.
@@ -35,6 +36,7 @@ pub(super) struct Words {
 const KOREAN: Words = Words {
     head: "권한 요청",
     tool: "도구",
+    lane: "레인",
     reason: "사유",
     command: "명령",
     cut: "(명령이 길어 앞부분 {}자만 보여 줍니다)",
@@ -46,6 +48,7 @@ const KOREAN: Words = Words {
 const ENGLISH: Words = Words {
     head: "Permission asked",
     tool: "Tool",
+    lane: "Lane",
     reason: "Reason",
     command: "Command",
     cut: "(long command: the first {} characters are shown)",
@@ -114,6 +117,18 @@ pub(super) fn card(dialog: &Dialog, language: Language) -> (String, Vec<String>)
     (text(&prompt.join("\n"), language), buttons)
 }
 
+/// The card for a lane's approval dialog: [`card`] with the lane named under the head.
+pub(super) fn lane_card(dialog: &Dialog, language: Language, lane: &str) -> (String, Vec<String>) {
+    let (text, buttons) = card(dialog, language);
+    let w = words(language);
+    let named = format!("**{}**\n**{}:** `{}`", w.head, w.lane, short(lane, 80));
+    let text = match text.split_once('\n') {
+        Some((_, rest)) => format!("{named}\n{rest}"),
+        None => named,
+    };
+    (text, buttons)
+}
+
 /// The card's text for OMP's approval prompt `prompt` (its title and message, line by line).
 fn text(prompt: &str, language: Language) -> String {
     let w = words(language);
@@ -128,8 +143,11 @@ fn text(prompt: &str, language: Language) -> String {
         } else if let Some(reason) = line.strip_prefix("Reason: ") {
             let reason = short(&neutral(reason), DETAIL_MAX);
             let _ = write!(out, "\n**{}:** {reason}", w.reason);
-        } else if let Some(first) = line.strip_prefix("Command:") {
-            // The command runs to the end of the prompt; OMP puts it last.
+        } else if let Some(first) = line
+            .strip_prefix("Command:")
+            .or_else(|| line.strip_prefix("Code:"))
+        {
+            // The command (an eval cell's code) runs to the end of the prompt; OMP puts it last.
             let mut all = first.trim_start().to_string();
             for rest in lines.by_ref() {
                 all.push('\n');
@@ -185,6 +203,34 @@ mod tests {
         let english = text(OWNER_LINE, Language::English);
         assert!(english.starts_with("**Permission asked**\n**Tool:** `bash`\n**Command:**\n```\n"));
         assert_eq!(words(Language::English).buttons, ["Approve once", "Deny"]);
+    }
+
+    #[test]
+    fn an_eval_cell_shows_its_code_in_a_code_block_and_a_lane_card_names_its_lane() {
+        // The prompt stock OMP 19.4 asks before an eval cell.
+        let prompt = "Allow tool: eval\nLanguage: javascript\nCode:\nconsole.log('a')\nawait b()";
+        let card = text(prompt, Language::English);
+        assert_eq!(
+            card,
+            "**Permission asked**\n**Tool:** `eval`\nLanguage: javascript\n**Command:**\n```\nconsole.log('a')\nawait b()\n```"
+        );
+        let dialog = Dialog {
+            id: "d".into(),
+            title: Some(prompt.into()),
+            message: None,
+            kind: crate::host::dialogs::DialogKind::Approval,
+            options: Some(vec!["Approve".into(), "Deny".into()]),
+            secret: false,
+            questions: None,
+            html: None,
+        };
+        assert!(dialog.asks_eval());
+        let (lane, buttons) = lane_card(&dialog, Language::Korean, "web-1");
+        assert!(
+            lane.starts_with("**권한 요청**\n**레인:** `web-1`\n**도구:** `eval`"),
+            "{lane}"
+        );
+        assert_eq!(buttons, ["이번만 허용", "거부"]);
     }
 
     #[test]

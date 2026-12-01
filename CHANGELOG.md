@@ -1,5 +1,27 @@
 # Changelog
 
+## Unreleased
+
+### Upgrade notes
+
+- Browser and computer use are on by default. The lead and lanes now have OMP's `eval` tool
+  (where OMP's `browser` and `computer` helpers run), and every eval run waits for your
+  approval; nothing runs eval without it. Set `eval = "deny"` under `[lead]` or `[lanes]` to turn
+  it off again. The setting takes effect when the hub restarts.
+
+### Browser and computer use
+
+- `[lead] eval` and `[lanes] eval` (`ask`, the default, or `deny`). With `ask`, each eval cell
+  asks you first, in every OMP approval mode; no approval covers the next cell. Approval cards
+  show the cell's code in a code block. A lane's eval approval is posted as a card in the lane's
+  thread that only you can press (with `[discord] remote_approvals`; otherwise answer it with
+  `cataly lane answer`). The lead may deny a lane's eval approval but never approve it. A lane's
+  subagents cannot answer an approval, so their eval calls are refused. Look-only lanes never
+  have eval. With `deny`, eval is hidden and refused as before, and the lead and lanes know to
+  tell you how to turn it on. `cataly setup` shows the setting in its summary.
+- Each launch now reads its `PI_PY`/`PI_JS` pins from the overlay file it names, so the pins always
+  match that overlay, also on Tern and workers.
+
 ## 0.2.10 (2026-11-30)
 
 ### Upgrade notes

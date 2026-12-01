@@ -19,6 +19,10 @@ mod hosted_surface;
 mod modes;
 #[path = "support/hosted_optional.rs"]
 mod optional;
+#[expect(
+    dead_code,
+    reason = "launch environment pins are the environment contract's"
+)]
 #[path = "../src/omp/tools.rs"]
 mod policy;
 mod support;

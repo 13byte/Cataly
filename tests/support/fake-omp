@@ -37,6 +37,9 @@
 #                               with omp-data/approve a message containing APPROVE opens the approval
 #                               select stock OMP sends under always-ask, ended the same way (after
 #                               omp-data/release when the message also matches omp-data/hold);
+#                               with omp-data/evalask a message containing EVALASK opens the approval
+#                               stock OMP 19.4 asks before an eval cell under `tools.approval.eval:
+#                               prompt`, ended the same way;
 #                               with omp-data/limit (a text) a message containing that text ends its
 #                               turn with no answer and a usage-limit error in prompt_result.
 #                               Every prompt, follow-up and steer line is appended to omp-data/prompts.
@@ -172,6 +175,11 @@ turn() {
             return
         fi
         echo "$approval"
+        return
+    fi
+    if [ -f "$dir/evalask" ] && printf '%s' "$msg" | grep -q EVALASK; then
+        asked=$2
+        printf '%s\n' '{"type":"extension_ui_request","id":"eval-1","method":"select","title":"Allow tool: eval\nLanguage: javascript\nCode:\nconsole.log(1)","options":["Approve","Deny"]}'
         return
     fi
     if [ -f "$dir/limit" ] && printf '%s' "$msg" | grep -qF "$(cat "$dir/limit")"; then
