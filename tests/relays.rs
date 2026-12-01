@@ -111,6 +111,18 @@ fn slack_posts_in(slack: &FakeSlack, channel: &str, thread: &str) -> Vec<fake_sl
         .collect()
 }
 
+/// Waits until the done mark replaced the seen mark on each of `messages`. Both follow the answer
+/// in the background, and taking the seen mark off is the last request for a request.
+fn slack_done(slack: &FakeSlack, messages: &[&str]) {
+    slack.wait(WAIT, |f| {
+        let removed = f.calls("reactions.remove");
+        messages
+            .iter()
+            .all(|m| removed.iter().any(|s| s.body["timestamp"] == *m))
+            .then_some(())
+    });
+}
+
 /// Check 5: a Telegram and a Slack request each get the lead's answer in place with a seen mark,
 /// then a done mark. Also measures intake latency per relay and Telegram receive lag.
 #[test]
@@ -325,6 +337,8 @@ fn slack_threads_allowlist_acks_and_uploads() {
     slack.wait(WAIT, |f| {
         (slack_posts_in(f, GEN, &root).len() >= 2).then_some(())
     });
+    // Wait for both done marks, so any request counted below comes from the uploads.
+    slack_done(&slack, &[&root, &reply]);
     assert_eq!(
         requests(&hub, &format!("[slack {GEN}:{root}/{reply}]")).len(),
         1
