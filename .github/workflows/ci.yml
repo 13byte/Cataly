@@ -82,8 +82,10 @@ jobs:
           ]'
           linux_runner=$(jq -nc --argjson cue "$CUE" 'if $cue then ["self-hosted", "linux", "x64", "cue"] else "ubuntu-latest" end')
           echo "linux_runner=$linux_runner" >> "$GITHUB_OUTPUT"
-          matrix=$(echo "$all" | jq -c --arg os "$OS" --argjson linux "$linux_runner" '{include: [.[] | select($os == "all" or .family == $os) |
-            . + {runs_on: (if .target == "linux-x64" then $linux else .os end)}]}')
+          # The cue machine (8 CPUs) runs three runners at once, so a build job there runs two test
+          # targets at a time rather than one per CPU.
+          matrix=$(echo "$all" | jq -c --arg os "$OS" --argjson cue "$CUE" --argjson linux "$linux_runner" '{include: [.[] | select($os == "all" or .family == $os) |
+            if .target == "linux-x64" then . + {runs_on: $linux, test_jobs: (if $cue then "2" else .test_jobs end)} else . + {runs_on: .os} end]}')
           echo "$matrix"
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
           build_matrix=$(echo "$matrix" | jq -c '{include: [.include[] | . + {voice: false}, . + {voice: true}]}')
@@ -122,7 +124,6 @@ jobs:
         with:
           target: ${{ matrix.target }}
           variant: ${{ matrix.voice && 'voice' || '' }}
-          bun: ${{ !matrix.voice }}
       - name: Format
         if: ${{ !matrix.voice }}
         run: cargo fmt --check

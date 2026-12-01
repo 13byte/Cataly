@@ -66,6 +66,11 @@ runs:
         fi
         mkdir -p "$dir"
         touch "$dir"
+        # Cargo builds into the folder by its real path, so a test binary and the `cataly` it starts
+        # see one path (tests compare `current_exe` with CARGO_BIN_EXE_cataly); the link serves the
+        # workflow's own `target/release/cataly`.
+        dir=$(cd "$dir" && pwd -P)
+        echo "CARGO_TARGET_DIR=$dir" >> "$GITHUB_ENV"
         rm -rf target
         ln -s "$dir" target
         echo "target -> $dir"
