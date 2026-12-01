@@ -9,6 +9,9 @@ inputs:
   target:
     description: The release target this job builds (linux-x64, linux-arm64, darwin-arm64, darwin-x64).
     required: true
+  variant:
+    description: Set by jobs of one name that build differently (`voice`); added to the cache key.
+    default: ""
   bun:
     description: Whether the job needs Bun.
     default: "true"
@@ -16,38 +19,50 @@ inputs:
 runs:
   using: composite
   steps:
-    - name: Toolchain (rust-toolchain.toml)
+    - if: runner.environment != 'self-hosted'
+      name: Toolchain (rust-toolchain.toml)
       shell: bash
       run: rustup show active-toolchain || rustup toolchain install
+    # Several runners share the machine's rustup; one installs at a time.
+    - if: runner.environment == 'self-hosted'
+      name: Toolchain (rust-toolchain.toml), one runner at a time
+      shell: bash
+      run: |
+        mkdir -p "$HOME/.cache/cataly-ci"
+        flock "$HOME/.cache/cataly-ci/rustup.lock" sh -c 'rustup show active-toolchain || rustup toolchain install'
     # Downloaded crates and compiled dependencies only (the workspace's own crates are always
     # rebuilt); every build and test step runs as it would without the cache. The action keys on
-    # the job, the OS, the CPU, rustc and Cargo.lock; the target is added here.
+    # the job, the OS, the CPU, rustc and Cargo.lock; the target and variant are added here.
     - if: runner.environment != 'self-hosted'
       uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       with:
-        key: ${{ inputs.target }}
-    # A self-hosted runner keeps `target` on its own disk: one folder per job, target, Cargo.lock
-    # with rust-toolchain.toml, and branch, where a branch's first run starts from a copy of main's.
-    # `target` in the checkout is a link to it (checkout's clean removes the link, not the folder).
-    # Folders unused for 7 days are removed. Cargo's fingerprints decide what rebuilds, as on a
-    # developer's machine; ~/.cargo keeps the downloaded crates.
+        key: ${{ inputs.target }}${{ inputs.variant && '-' || '' }}${{ inputs.variant }}
+    # A self-hosted runner keeps `target` on its own disk: one folder per job, target, variant,
+    # Cargo.lock with rust-toolchain.toml, branch and runner, so the runners sharing the machine
+    # never share a folder; a branch's first run starts from a copy of the same runner's folder for
+    # main. `target` in the checkout is a link to it (checkout's clean removes the link, not the
+    # folder). Folders unused for 7 days are removed. Cargo's fingerprints decide what rebuilds, as
+    # on a developer's machine; ~/.cargo keeps the downloaded crates.
     - if: runner.environment == 'self-hosted'
       name: Target folder kept on the self-hosted runner
       shell: bash
       env:
-        TARGET: ${{ inputs.target }}
+        TARGET: ${{ inputs.target }}${{ inputs.variant && '-' || '' }}${{ inputs.variant }}
         BRANCH: ${{ github.head_ref || github.ref_name }}
       run: |
         set -euo pipefail
         root="$HOME/.cache/cataly-ci/target"
         lock=$(cat Cargo.lock rust-toolchain.toml | sha256sum | cut -c1-12)
         base="$root/$GITHUB_JOB-$TARGET-$lock"
-        dir="$base-$(printf '%s' "$BRANCH" | tr -c 'A-Za-z0-9._-' '_')"
+        slug() { printf '%s' "$1" | tr -c 'A-Za-z0-9._-' '_'; }
+        dir="$base-$(slug "$BRANCH")@$(slug "$RUNNER_NAME")"
+        seed="$base-main@$(slug "$RUNNER_NAME")"
         mkdir -p "$root"
         find "$root" -mindepth 1 -maxdepth 1 -type d -mtime +7 -exec rm -rf {} +
-        if [ ! -d "$dir" ] && [ -d "$base-main" ]; then
-          cp -a "$base-main" "$dir.tmp.$$"
-          mv "$dir.tmp.$$" "$dir"
+        if [ ! -d "$dir" ] && [ -d "$seed" ]; then
+          rm -rf "$dir.tmp"
+          cp -a "$seed" "$dir.tmp"
+          mv "$dir.tmp" "$dir"
         fi
         mkdir -p "$dir"
         touch "$dir"
@@ -58,7 +73,8 @@ runs:
       uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
       with:
         bun-version: 1.4.0
-    - if: inputs.bun == 'true'
+    # The self-hosted runner keeps Bun's package cache on its disk.
+    - if: inputs.bun == 'true' && runner.environment != 'self-hosted'
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ~/.bun/install/cache

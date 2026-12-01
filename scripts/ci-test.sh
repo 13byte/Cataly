@@ -7,36 +7,42 @@
 # One build of every test target, then one `cargo test` with the same options per target (the
 # libraries' unit tests, the binaries', each integration test file, the doc tests). The unit tests
 # run first and alone: some of them time a few hundred milliseconds and assume a quiet machine. The
-# other targets then run several at once. Cargo builds nothing more for those runs and starts each
-# test binary as a single `cargo test` does, with the same environment and working folder; a
-# binary's own tests run in parallel as before. What changes is that binaries cargo would start one
-# after another overlap: most of their time is spent waiting on the hubs, workers and fake servers
-# they start, whose waits the tests stretch by CATALY_TEST_PATIENCE. The options must not select
-# targets (`--test`, `--lib` and the like); each run adds its own.
+# other targets then run a few at once, the integration test files with the most source first (a
+# rough stand-in for the longest). Cargo builds nothing more for those runs and starts each test
+# binary as a single `cargo test` does, with the same environment and working folder; a binary's
+# own tests run in parallel as before. What changes is that binaries cargo would start one after
+# another overlap: most of their time is spent waiting on the hubs, workers and fake servers they
+# start. Many tests time those, so overlap costs reliability once the CPUs are busy: one target per
+# CPU at most. The options must not select targets (`--test`, `--lib` and the like); each run adds
+# its own.
 #
-# CATALY_TEST_JOBS sets how many targets run at once; the default is twice the CPU count. Every
-# target runs even when another failed; the output is each target's log in turn, failing ones
-# last and outside a collapsed group, and the exit status is 1 when any failed.
+# CATALY_TEST_JOBS sets how many targets run at once; the default is the CPU count. Every target
+# runs even when another failed; the output is each target's log in turn, failing ones last and
+# outside a collapsed group, and the exit status is 1 when any failed.
 #
 # Needs cargo and jq.
 set -eu
 export LC_ALL=C
 
-cpus=$(getconf _NPROCESSORS_ONLN)
-jobs=${CATALY_TEST_JOBS:-$((2 * cpus))}
+jobs=${CATALY_TEST_JOBS:-$(getconf _NPROCESSORS_ONLN)}
 work=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/ci-test.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 
 cargo test --locked --no-run --message-format=json-render-diagnostics "$@" > "$work/build.json"
-# One selector per line: `--lib` (every selected package's library) first, then `--bins` (their
-# binaries), `--test <name>` per integration test file, and `--doc` when there is a library.
+# One selector per line: `--lib` (every selected package's library) first, then `--test <name>`
+# per integration test file by source size, largest first, then `--bins` (their binaries) and
+# `--doc` when there is a library.
 jq -r 'select(.reason == "compiler-artifact" and .profile.test) | .target
-	| if .kind == ["bin"] then "--bins"
-	elif .kind == ["test"] then "--test \(.name)"
-	else "--lib\n--doc" end' "$work/build.json" | awk '!seen[$0]++' > "$work/all"
+	| if .kind == ["bin"] then "bins"
+	elif .kind == ["test"] then "test \(.src_path) \(.name)"
+	else "lib" end' "$work/build.json" | awk '!seen[$0]++' > "$work/all"
 {
-	grep -x -- --lib "$work/all" || :
-	grep -vx -- --lib "$work/all"
+	if grep -qx lib "$work/all"; then echo --lib; fi
+	grep '^test ' "$work/all" | while read -r _ src name; do
+		echo "$(wc -c < "$src") $name"
+	done | sort -rn | while read -r _ name; do echo "--test $name"; done | awk '!seen[$0]++'
+	if grep -qx bins "$work/all"; then echo --bins; fi
+	if grep -qx lib "$work/all"; then echo --doc; fi
 } > "$work/targets"
 echo "$(wc -l < "$work/targets" | tr -d ' ') test targets, $jobs at once after --lib: $(tr '\n' ' ' < "$work/targets")"
 

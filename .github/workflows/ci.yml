@@ -31,9 +31,16 @@ env:
   CARGO_INCREMENTAL: "0"
 
 # Forks: no job runs in a fork of the repository (where its owner would pay for the minutes, macOS
-# ten times over) unless the fork sets the repository variable FORK_CI to `on`. `targets` and `deny`
-# are the entry jobs; every other job needs `targets`. A pull request from a fork into
-# vntrevx/Cataly runs here, in this repository, and is not affected.
+# ten times over) unless the fork sets the repository variable FORK_CI to `on`. `targets` is the
+# entry job and every other job needs it. A pull request from a fork into vntrevx/Cataly runs here,
+# in this repository, and is not affected.
+#
+# The owner's self-hosted runners (labels self-hosted, linux, x64 and cue) take every linux-x64 job,
+# `targets` and `cargo deny` included, while the repository variable CUE_RUNNER is `on`, and then
+# only for this repository's own code in this workflow's own runs: a push, or a pull request from one
+# of its branches. A fork's pull request, and this CI when release.yml calls it, always run on
+# GitHub's runners. The condition is written once, in `targets`' runs-on; the other jobs follow where
+# `targets` ran.
 jobs:
   # The release targets this run covers: every target, or with a manual dispatch the Linux or the
   # macOS ones. `patience` stretches the tests' waits (CATALY_TEST_PATIENCE) on the slower macOS
@@ -41,39 +48,46 @@ jobs:
   # `max_idle_kb` are the release binary sizes (with and without voice) and the idle hub's resident
   # memory the release build job allows: about 2 % above the 0.2.10 figures CI printed (sizes) and 8 %
   # above the higher of two 0.2.9 runs (memory). A change that lowers a figure lowers its limit in the
-  # same pull request. `runs_on` is `os`, except that the owner's self-hosted runner (labels
-  # self-hosted, linux, x64 and cue) takes every linux-x64 job while the repository variable
-  # CUE_RUNNER is `on`, and then only for this repository's own code: a push, or a pull request from
-  # one of its branches. A fork's pull request always runs on GitHub's runners. The latest stock
+  # same pull request. `runs_on` is `os`, or the cue runners for linux-x64 when `targets` itself ran
+  # there; `linux_runner` is where the other Linux x64 jobs run. The latest stock
   # OMP is resolved here once, so every target's contract job runs the same release; the omp follow
   # workflow reads it from the `OMP latest release:` line.
   targets:
     name: targets
     if: github.repository == 'vntrevx/Cataly' || vars.FORK_CI == 'on'
-    runs-on: ubuntu-latest
+    runs-on: >-
+      ${{ vars.CUE_RUNNER == 'on' && github.workflow == 'ci' && (github.event_name == 'push' ||
+      (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))
+      && fromJSON('["self-hosted", "linux", "x64", "cue"]') || 'ubuntu-latest' }}
     timeout-minutes: 5
     outputs:
       matrix: ${{ steps.pick.outputs.matrix }}
+      build_matrix: ${{ steps.pick.outputs.build_matrix }}
       contract_matrix: ${{ steps.pick.outputs.contract_matrix }}
+      linux_runner: ${{ steps.pick.outputs.linux_runner }}
     steps:
       - id: pick
         shell: bash
         env:
           OS: ${{ inputs.os || 'all' }}
           GH_TOKEN: ${{ github.token }}
-          CUE: ${{ vars.CUE_RUNNER == 'on' && (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) }}
+          CUE: ${{ runner.environment == 'self-hosted' }}
         run: |
           set -euo pipefail
           all='[
-            {"target": "linux-x64", "family": "linux", "os": "ubuntu-latest", "patience": 1, "format": "ELF 64-bit LSB.*x86-64", "max_voice_bytes": 27000000, "max_bytes": 17740000, "max_idle_kb": 17720},
-            {"target": "linux-arm64", "family": "linux", "os": "ubuntu-24.04-arm", "patience": 1, "format": "ELF 64-bit LSB.*ARM aarch64", "max_voice_bytes": 22490000, "max_bytes": 15400000, "max_idle_kb": 15900},
-            {"target": "darwin-arm64", "family": "macos", "os": "macos-latest", "patience": 3, "format": "Mach-O 64-bit.*arm64", "max_voice_bytes": 21940000, "max_bytes": 14830000, "max_idle_kb": 11300},
-            {"target": "darwin-x64", "family": "macos", "os": "macos-15-intel", "patience": 3, "format": "Mach-O 64-bit.*x86_64", "max_voice_bytes": 25510000, "max_bytes": 16600000, "max_idle_kb": 7930}
+            {"target": "linux-x64", "family": "linux", "os": "ubuntu-latest", "patience": 1, "test_jobs": "", "format": "ELF 64-bit LSB.*x86-64", "max_voice_bytes": 27000000, "max_bytes": 17740000, "max_idle_kb": 17720},
+            {"target": "linux-arm64", "family": "linux", "os": "ubuntu-24.04-arm", "patience": 1, "test_jobs": "", "format": "ELF 64-bit LSB.*ARM aarch64", "max_voice_bytes": 22490000, "max_bytes": 15400000, "max_idle_kb": 15900},
+            {"target": "darwin-arm64", "family": "macos", "os": "macos-latest", "patience": 3, "test_jobs": "1", "format": "Mach-O 64-bit.*arm64", "max_voice_bytes": 21940000, "max_bytes": 14830000, "max_idle_kb": 11300},
+            {"target": "darwin-x64", "family": "macos", "os": "macos-15-intel", "patience": 3, "test_jobs": "1", "format": "Mach-O 64-bit.*x86_64", "max_voice_bytes": 25510000, "max_bytes": 16600000, "max_idle_kb": 7930}
           ]'
-          matrix=$(echo "$all" | jq -c --arg os "$OS" --argjson cue "$CUE" '{include: [.[] | select($os == "all" or .family == $os) |
-            . + {runs_on: (if $cue and .target == "linux-x64" then ["self-hosted", "linux", "x64", "cue"] else .os end)}]}')
+          linux_runner=$(jq -nc --argjson cue "$CUE" 'if $cue then ["self-hosted", "linux", "x64", "cue"] else "ubuntu-latest" end')
+          echo "linux_runner=$linux_runner" >> "$GITHUB_OUTPUT"
+          matrix=$(echo "$all" | jq -c --arg os "$OS" --argjson linux "$linux_runner" '{include: [.[] | select($os == "all" or .family == $os) |
+            . + {runs_on: (if .target == "linux-x64" then $linux else .os end)}]}')
           echo "$matrix"
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+          build_matrix=$(echo "$matrix" | jq -c '{include: [.include[] | . + {voice: false}, . + {voice: true}]}')
+          echo "build_matrix=$build_matrix" >> "$GITHUB_OUTPUT"
           latest=$(gh release view --repo can1357/oh-my-pi --json tagName --jq .tagName)
           echo "OMP latest release: $latest"
           contract_matrix=$(echo "$matrix" | jq -c --arg latest "$latest" '{include: [.include[] |
@@ -81,50 +95,52 @@ jobs:
             . + {omp: $latest, omp_name: "latest OMP"}]}')
           echo "contract_matrix=$contract_matrix" >> "$GITHUB_OUTPUT"
 
+  # The checks of one feature set, without and with voice, each its own job so the two run at once.
+  # The voice build adds the `cataly-voice` workspace crate; `--workspace` also lints and tests its
+  # own targets, which a build of the root package alone leaves out. The tests run through
+  # scripts/ci-test.sh: every test target of `cargo test`, the same tests and the same build, each
+  # binary started as cargo starts it, CATALY_TEST_JOBS (`test_jobs`, by default one per CPU) at
+  # once. The macOS runners run them one at a time, as `cargo test` does: with several at once,
+  # tests that time the hub failed there (3 and 4 CPUs, ci/speed pull request #447).
   build:
-    name: build (${{ matrix.target }})
+    name: ${{ matrix.voice && 'build with voice' || 'build' }} (${{ matrix.target }})
     if: github.event_name != 'schedule'
     needs: targets
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.targets.outputs.matrix) }}
+      matrix: ${{ fromJSON(needs.targets.outputs.build_matrix) }}
     runs-on: ${{ matrix.runs_on }}
-    # Two feature sets, each tested: about twice the single-set time. The Intel macOS runner is the
-    # slowest.
-    timeout-minutes: 120
+    # The Intel macOS runner is the slowest: about 40 minutes.
+    timeout-minutes: 90
     env:
       CATALY_TEST_PATIENCE: ${{ matrix.patience }}
+      CATALY_TEST_JOBS: ${{ matrix.test_jobs }}
+      FEATURES: ${{ matrix.voice && '--workspace --features voice' || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup
         with:
           target: ${{ matrix.target }}
+          variant: ${{ matrix.voice && 'voice' || '' }}
+          bun: ${{ !matrix.voice }}
       - name: Format
+        if: ${{ !matrix.voice }}
         run: cargo fmt --check
       - name: Clippy
-        run: cargo clippy --locked --all-targets -- -D warnings
-      # The voice build adds the `cataly-voice` workspace crate; `--workspace` also lints and tests its
-      # own targets, which a build of the root package alone leaves out.
-      - name: Clippy (voice)
-        run: cargo clippy --locked --workspace --all-targets --features voice -- -D warnings
-      # Every test target of `cargo test`, several at once (scripts/ci-test.sh): the same tests, the
-      # same build, each binary started as cargo starts it.
+        run: cargo clippy --locked $FEATURES --all-targets -- -D warnings
       - name: Test
-        run: sh scripts/ci-test.sh
-      # The later test steps run even when an earlier one failed, so one run shows every failure.
-      - name: Test (voice)
-        if: ${{ !cancelled() }}
-        run: sh scripts/ci-test.sh --workspace --features voice
+        run: sh scripts/ci-test.sh $FEATURES
+      # The later steps run even when an earlier one failed, so one run shows every failure.
       - name: Bridge dependencies (Bun, OMP's types for the type check)
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && !matrix.voice }}
         working-directory: extension
         run: bun install --frozen-lockfile
       - name: Bridge tests (Bun)
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && !matrix.voice }}
         working-directory: extension
         run: bun test
       - name: Bridge type check (Bun)
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && !matrix.voice }}
         working-directory: extension
         run: bun run typecheck
 
@@ -179,16 +195,31 @@ jobs:
           wait "$P"
           [ "$kb" -le ${{ matrix.max_idle_kb }} ] || { echo "::error::the idle hub's memory grew past its limit"; exit 1; }
 
+  # cargo-deny 0.22.1, the release cargo-deny-action v2.1.4 ran in its container, checked against
+  # its published SHA-256; a plain binary, so the cue runners need no Docker.
   deny:
     name: cargo deny
-    if: github.event_name != 'schedule' && (github.repository == 'vntrevx/Cataly' || vars.FORK_CI == 'on')
-    runs-on: ubuntu-latest
+    if: github.event_name != 'schedule'
+    needs: targets
+    runs-on: ${{ fromJSON(needs.targets.outputs.linux_runner) }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: EmbarkStudios/cargo-deny-action@81891abc19297b21343b15ef67dc61e4aea74fda # v2.1.4
+      - uses: ./.github/actions/setup
         with:
-          command: check
+          target: linux-x64
+          bun: "false"
+      - name: cargo deny check
+        shell: bash
+        run: |
+          set -euo pipefail
+          name=cargo-deny-0.22.1-x86_64-unknown-linux-musl
+          cd "$RUNNER_TEMP"
+          curl -fsSL -o "$name.tar.gz" "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.1/$name.tar.gz"
+          echo "13f7e825e9cb811c2f8de63f29b0f45851dfb53004029f0f2501af524728364d  $name.tar.gz" | sha256sum -c
+          tar -xzf "$name.tar.gz" "$name/cargo-deny"
+          cd "$GITHUB_WORKSPACE"
+          "$RUNNER_TEMP/$name/cargo-deny" --log-level warn check
 
   # Every contract binary against both minimum and latest stock OMP on every event, including
   # workflow_call: release.yml requires a green full CI on the tagged commit before building.
