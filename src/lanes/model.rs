@@ -24,6 +24,11 @@ impl<R: Runtime> Lanes<R> {
             .collect()
     }
 
+    /// The running process for this lane, if there is one.
+    pub(crate) fn live_model_session(&self, key: &str) -> Option<Arc<R::Session>> {
+        self.session(key)
+    }
+
     pub(super) async fn set_model(
         &self,
         key: &str,

@@ -532,14 +532,26 @@ function ternHub(sent: any[], hub: { push?: (cmd: any) => void }, first?: Record
 	};
 }
 
-/** A fake model catalog; `fake/glm:high` and `ollama/qwen:14b` are literal IDs with a colon. */
-const CATALOG = ["fake/primary", "fake/second", "fake/glm:high", "ollama/qwen:14b"];
-function catalogResolve(spec: string) {
+/** The fake catalog models literal IDs, routes, and the stock resolver's permissive fallback. */
+const CATALOG = ["fake/primary", "fake/second", "fake/glm:high", "ollama/qwen:14b", "openrouter/base", "openrouter/literal@upstream", "openrouter/vendor/model"];
+type CatalogModel = {
+	readonly provider: string;
+	readonly id: string;
+	readonly compat?: { readonly openRouterRouting: { readonly only: readonly string[] } };
+};
+function catalogModel(s: string) {
+	const slash = s.indexOf("/");
+	return { provider: s.slice(0, slash), id: s.slice(slash + 1) };
+}
+function catalogResolve(spec: string): CatalogModel | undefined {
 	if (spec === "fake/throw") throw new Error("registry offline");
-	const hit = (s: string) => CATALOG.includes(s) && { provider: s.slice(0, s.indexOf("/")), id: s.slice(s.indexOf("/") + 1) };
-	const colon = spec.lastIndexOf(":");
-	const level = ["off", "minimal", "low", "medium", "high", "xhigh", "max"].includes(spec.slice(colon + 1));
-	return hit(spec) || (colon > 0 && level && hit(spec.slice(0, colon))) || undefined;
+	const hit = (s: string) => CATALOG.includes(s) ? catalogModel(s) : undefined;
+	if (spec === "fake/alias") return hit("fake/second");
+	const base = spec.slice(0, spec.lastIndexOf(":"));
+	if (base === "vendor/model") return hit("openrouter/vendor/model");
+	if (spec === "openrouter/base@wrong") return { ...catalogModel("openrouter/base"), compat: { openRouterRouting: { only: ["first"] } } };
+	if (base === "openrouter/base@second") return { ...catalogModel("openrouter/base"), compat: { openRouterRouting: { only: ["second"] } } };
+	return hit(spec) ?? (spec.includes(":") ? hit(base) : undefined);
 }
 
 function ternCtx(pi: ReturnType<typeof fakePi>, state: { idle: boolean; aborts: number; shutdowns: number; goal: string; objective?: string }) {
@@ -549,8 +561,7 @@ function ternCtx(pi: ReturnType<typeof fakePi>, state: { idle: boolean; aborts: 
 		isIdle: () => state.idle,
 		abort: () => (state.aborts += 1),
 		shutdown: () => (state.shutdowns += 1),
-		// As stock OMP's `ctx.models.resolve`: an exact catalog ID wins, else a last-colon `:<level>` suffix is dropped.
-		models: { current: () => ({ provider: "fake", id: "primary" }), resolve: catalogResolve },
+		models: { current: () => catalogModel("fake/primary"), list: () => CATALOG.map(catalogModel), resolve: catalogResolve },
 		// As stock OMP 19.1.1: a mode change is refused while a turn runs.
 		sessionModes: {
 			getState: () => ({ goal: { status: state.goal, objective: state.objective } }),
@@ -572,13 +583,15 @@ test("a terminal session takes deliveries, steer, interrupt, model, goal and shu
 	const calls: any[] = [];
 	pi.sendMessage = async (m: any, o: any) => void calls.push(["message", m, o]);
 	pi.sendUserMessage = async (t: string, o: any) => void calls.push(["user", t, o]);
-	pi.setModel = async (m: any) => void calls.push(["model", m]);
+	let model = catalogModel("fake/primary");
+	pi.setModel = async (m: CatalogModel) => { model = m; calls.push(["model", m]); return true; };
 	pi.setThinkingLevel = (l: string) => void calls.push(["thinking", l]);
 	const sent: any[] = [];
 	const hub: { push?: (cmd: any) => void } = {};
 	const state = { idle: true, aborts: 0, shutdowns: 0, goal: "active" };
 	const b = bridge(pi, { env: { CATALY_LAUNCH: "t" }, connect: ternHub(sent, hub), uid: () => 1 });
-	await pi.emit("session_start", {}, ternCtx(pi, state));
+	const context = ternCtx(pi, state);
+	await pi.emit("session_start", {}, { ...context, models: { ...context.models, current: () => model } });
 	expect(b.tern).toBe(true);
 	expect(sent[0].params).toMatchObject({ idle: true, model: "fake/primary", goal: { status: "active" } });
 	const push = (cmd: any) => hub.push?.({ session: "s1", ...cmd });
@@ -610,7 +623,7 @@ test("a terminal session takes deliveries, steer, interrupt, model, goal and shu
 	expect(r[2].refused).toContain("other text");
 	expect(r[3].refused).toBe("no running turn to steer");
 	expect(r[4]).toMatchObject({ idle: true });
-	expect(r[5]).toMatchObject({ n: 6, model: "fake/primary" });
+	expect(r[5]).toMatchObject({ n: 6, model: "fake/second" });
 	expect(r[6]).toMatchObject({ goal: { status: "paused" } });
 	expect(r[7]).toEqual({ n: 8, refused: "not current" });
 	expect(r[8]).toEqual({ n: 9, sent: true });
@@ -729,17 +742,29 @@ test("a mirrored form takes the first answer and withdraws the other (check 4)",
 });
 
 /** A Tern session over the fake catalog whose thinking level the bridge reads and sets; `push` sends one hub command. */
-async function modelSession(connect = ternHub) {
+async function modelSession(connect = ternHub, hasThinkingEntry = true) {
 	const pi: any = fakePi();
 	const calls: any[] = [];
 	let level = "medium";
+	let current: CatalogModel = catalogModel("fake/primary");
+	const entries: { type: string; thinkingLevel: string; configured: string }[] = [];
+	if (hasThinkingEntry) entries.push({ type: "thinking_level_change", thinkingLevel: level, configured: level });
 	pi.getThinkingLevel = () => level;
-	pi.setThinkingLevel = (l: string) => void calls.push(["thinking", (level = l)]);
-	pi.setModel = async (m: any) => void calls.push(["model", m]);
+	pi.setThinkingLevel = (configured: string) => {
+		level = configured === "auto" ? "medium" : configured;
+		entries.push({ type: "thinking_level_change", thinkingLevel: level, configured });
+		calls.push(["thinking", configured]);
+	};
+	pi.setModel = async (model: CatalogModel) => { current = model; calls.push(["model", model]); return true; };
 	const sent: any[] = [];
 	const hub: { push?: (cmd: any) => void } = {};
 	bridge(pi, { env: { CATALY_LAUNCH: "t" }, connect: connect(sent, hub), uid: () => 1 });
-	await pi.emit("session_start", {}, ternCtx(pi, { idle: true, aborts: 0, shutdowns: 0, goal: "inactive" }));
+	const context = ternCtx(pi, { idle: true, aborts: 0, shutdowns: 0, goal: "inactive" });
+	await pi.emit("session_start", {}, {
+		...context,
+		models: { ...context.models, current: () => current },
+		sessionManager: { ...context.sessionManager, getBranch: () => entries },
+	});
 	const ask = async (cmd: any) => {
 		hub.push?.({ n: 1, session: "s1", ...cmd });
 		await settle();
@@ -751,7 +776,7 @@ async function modelSession(connect = ternHub) {
 }
 
 const resolution = (selector: string, provider: string, id: string, requested: string | null, observed = "medium") =>
-	({ n: 1, model_resolution: { version: 1, selector, provider, id, thinking: { requested, observed } } });
+	({ n: 1, model_resolution: { version: 1, selector, provider, id, upstream: null, observed_upstream: null, thinking: { requested, observed, configured: "medium" } } });
 
 test("the hello announces the model resolution version", async () => {
 	expect((await modelSession()).hello).toMatchObject({ model_resolution_version: 1 });
@@ -777,7 +802,7 @@ test("model.resolve answers unverified, never a model, when OMP cannot resolve t
 	const { ask } = await modelSession();
 	expect(await ask({ op: "model.resolve", selector: "fake/nothing:high" })).toEqual({ n: 1, model_unverified: "OMP does not know the model fake/nothing:high" });
 	expect(await ask({ op: "model.resolve", selector: "fake/throw" })).toEqual({ n: 1, model_unverified: "OMP could not resolve the model fake/throw: registry offline" });
-	expect((await ask({ op: "model.resolve", selector: "fake/second", thinking: "auto" })).model_unverified).toContain("auto");
+	expect((await ask({ op: "model.resolve", selector: "fake/second", thinking: "turbo" })).model_unverified).toContain("turbo");
 });
 
 test("the model command sets OMP's resolved model and the effort separately, never splitting at the first colon", async () => {
@@ -790,6 +815,40 @@ test("the model command sets OMP's resolved model and the effort separately, nev
 	calls.length = 0;
 	expect(await ask({ op: "model", model: "fake/nothing" })).toEqual({ n: 1, refused: "OMP does not know the model fake/nothing", model_unverified: "OMP does not know the model fake/nothing" });
 	expect(calls).toEqual([]);
+});
+
+test("a model change refuses lost selector components and preserves actual OMP route metadata", async () => {
+	const { ask, calls } = await modelSession();
+	for (const model of ["fake/second:14b", "openrouter/base@wrong"]) {
+		expect(await ask({ op: "model", model, exact: true })).toHaveProperty("refused");
+	}
+	expect(calls).toEqual([]);
+	expect(await ask({ op: "model", model: "openrouter/base@second:low", exact: true })).toMatchObject({
+		model: "openrouter/base", model_resolution: { id: "base", upstream: "second", observed_upstream: "second", thinking: { requested: "low", observed: "low" } },
+	});
+	expect(await ask({ op: "model", model: "openrouter/literal@upstream", exact: true })).toMatchObject({
+		model: "openrouter/literal@upstream", model_resolution: { id: "literal@upstream", thinking: { requested: null } },
+	});
+	expect(await ask({ op: "model", model: "fake/alias", exact: true })).toHaveProperty("refused");
+	expect(await ask({ op: "model", model: "fake/alias" })).toMatchObject({ model: "fake/second" });
+	expect(await ask({ op: "model", model: "vendor/model:high" })).toMatchObject({
+		model: "openrouter/vendor/model", model_resolution: { thinking: { requested: "high", configured: "high" } },
+	});
+});
+
+test("a model change confirms auto separately from its effort and can fix that same effort", async () => {
+	const { ask } = await modelSession();
+	expect(await ask({ op: "model.resolve", selector: "fake/second", thinking: "auto" })).toMatchObject({
+		model_resolution: { thinking: { requested: "auto", observed: "medium" } },
+	});
+	for (const requested of ["auto", "medium"]) {
+		expect(await ask({ op: "model", model: `fake/second:${requested}`, exact: true })).toMatchObject({
+			model_resolution: { thinking: { requested, observed: "medium", configured: requested } },
+		});
+	}
+	const unverified = await modelSession(ternHub, false);
+	expect(await unverified.ask({ op: "model", model: "fake/second:auto" })).toHaveProperty("refused");
+	expect(unverified.calls).toEqual([]);
 });
 
 test("a session without Tern answers model.resolve and still takes no other command", async () => {

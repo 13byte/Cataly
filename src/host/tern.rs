@@ -30,7 +30,7 @@ use super::dialogs::{
     self, Dialog, DialogKind, Entry, EntryKind, Facts, Goal, GoalStatus, ReadState, RecentOutput,
     Ring, Status,
 };
-use super::model::{ChangeTarget, Proof, Resolution};
+use super::model::{ChangeTarget, ModelState, Proof, Resolution, Selection, supports_change_proof};
 use super::{
     Control, DeliverOutcome, Delivery, EventPage, Role, Runtime, SessionEvent, Snapshot,
     StartError, StartSpec, Started, StopRecord, Timing,
@@ -321,6 +321,7 @@ struct State {
     asked_model: Option<String>,
     /// Why the attached bridge cannot answer `model.resolve`, when its hello lacks the capability.
     unresolvable: Option<String>,
+    change_proof: bool,
     /// What OMP resolved the expected selector to, as the bridge proved it.
     resolution: Option<super::model::Resolution>,
     stopping: bool,
@@ -503,6 +504,8 @@ impl Port {
                 queued: 0,
                 model: st.model.clone(),
                 thinking: st.thinking.clone(),
+                upstream: None,
+                configured_thinking: None,
                 extra_usage: false,
             });
         dialogs::status(&Facts {
@@ -682,6 +685,7 @@ impl Port {
             .and_then(Value::as_u64)
             != Some(super::model::VERSION))
         .then(|| super::model::old_bridge(text_of(hello, "version").unwrap_or_default()));
+        st.change_proof = supports_change_proof(hello);
         Self::read_facts(&mut st, hello);
         if std::mem::take(&mut st.lost) {
             Self::notice(&mut st, "the bridge reconnected".into());
@@ -1049,12 +1053,24 @@ impl Port {
             (id, file)
         };
         let proof = self
-            .resolve_model(&spec.model, spec.thinking.as_deref())
+            .resolve_model(Selection::Resolve {
+                selector: &spec.model,
+                thinking: spec.thinking.as_deref(),
+            })
             .await?;
         let mut st = self.lock();
-        let held = match &proof {
-            Proof::Resolved(r) => r.judge(st.model.as_deref(), r.observed.as_deref()),
-            Proof::Unverified(_) => proof.hold(None, None),
+        let held = match proof {
+            Proof::Resolved(r) => {
+                let mut live = r.bridge_state(st.model.as_deref());
+                if r.requested.as_deref() != Some("auto") {
+                    // A restored journal can predate an explicit launch-time effort override.
+                    live.configured = None;
+                }
+                let held = r.judge(live);
+                st.resolution = Some(r);
+                held
+            }
+            unverified @ Proof::Unverified(_) => unverified.hold(ModelState::default()),
         };
         st.held.clone_from(&held);
         self.publish(&mut st);
@@ -1076,21 +1092,22 @@ impl Port {
 
     /// What OMP in this session makes of `selector`, asked with the read-only `model.resolve`;
     /// a bridge whose hello lacks the capability is unverified without a query.
-    async fn resolve_model(&self, selector: &str, thinking: Option<&str>) -> Result<Proof, String> {
+    async fn resolve_model(&self, selection: Selection<'_>) -> Result<Proof, String> {
         if let Some(why) = self.lock().unresolvable.clone() {
             return Ok(Proof::Unverified(why));
         }
+        let (revision, generation) = {
+            let st = self.lock();
+            (st.current_revision, st.generation)
+        };
         let reply = self
-            .command(
-                "model.resolve",
-                json!({ "selector": selector, "thinking": thinking }),
-            )
+            .command("model.resolve", Value::Object(selection.resolve_fields()))
             .await?;
-        let proof = Proof::from_reply(&reply)?;
-        if let Proof::Resolved(r) = &proof {
-            self.lock().resolution = Some(r.clone());
+        let st = self.lock();
+        if (st.current_revision, st.generation) != (revision, generation) {
+            return Err("the session changed".into());
         }
-        Ok(proof)
+        Proof::from_reply(&reply)
     }
 
     /// Text for the bridge: at most 64 KiB, the rest written to a file the agent is pointed at.
@@ -1197,6 +1214,7 @@ impl Control for Session {
         }
         if let (Some(id), Some(file)) = (text_of(&reply, "session"), text_of(&reply, "file")) {
             st.set_current((id.to_string(), file.to_string()));
+            st.model = text_of(&reply, "model").map(str::to_owned);
         }
         Port::read_facts(&mut st, &reply);
         self.port.publish(&mut st);
@@ -1314,16 +1332,25 @@ impl Control for Session {
         )
     }
 
-    /// Moves the session to what OMP resolves `selector` to: the bridge's `model` command sets
-    /// the base model and the level its suffix requests, and answers with the resolution, which
-    /// must match what OMP then runs (a literal colon ID stays whole). A bridge too old to
-    /// resolve the selector is not asked to change anything.
+    async fn resolve_model(
+        &self,
+        selector: &str,
+        thinking: Option<&str>,
+    ) -> Result<Resolution, String> {
+        self.port
+            .resolve_model(Selection::Resolve { selector, thinking })
+            .await?
+            .require()
+    }
+
+    /// Sets the model and requested effort through the terminal extension and uses its readback.
     async fn set_model_for(
         &self,
         selector: &str,
         target: Option<ChangeTarget<'_>>,
     ) -> Result<Resolution, String> {
         let _busy = self.begin()?;
+        let exact = target.is_some();
         let target = {
             let st = self.port.lock();
             if let Some(target) = target {
@@ -1335,45 +1362,46 @@ impl Control for Session {
             if let Some(why) = &st.unresolvable {
                 return Err(format!("model unverified: {why}; nothing was changed"));
             }
+            Selection::Change { selector, exact }.check_bridge(st.change_proof)?;
             target.map(|target| (target, st.current_revision))
         };
         let reply = self
             .port
-            .command_for("model", json!({ "model": selector }), target)
+            .command_for(
+                "model",
+                json!({ "model": selector, "exact": exact }),
+                target,
+            )
             .await?;
         if let Some(r) = Self::refused(&reply) {
             return Err(r);
         }
-        let observed = text_of(&reply, "model").unwrap_or_default().to_string();
-        let r = match Proof::from_reply(&reply)? {
-            Proof::Resolved(r) => r,
-            Proof::Unverified(why) => return Err(format!("model unverified: {why}")),
-        };
+        let observed = text_of(&reply, "model");
+        let r = Proof::from_reply(&reply)?.require()?;
         let mut st = self.port.lock();
         // The terminal may have switched after the bridge applied and sent the model reply.
         if let Some((target, revision)) = target {
             st.check_model_session(target, revision)?;
         }
-        st.model = Some(observed.clone());
+        st.model = observed.map(str::to_owned);
         st.thinking.clone_from(&r.observed);
         st.asked_model = Some(selector.to_string());
-        self.port.emit(
-            &mut st,
-            SessionEvent::ModelChanged {
-                model: observed.clone(),
-            },
-        );
-        let mismatch = r.judge(Some(&observed), r.observed.as_deref());
-        st.resolution = Some(r.clone());
-        self.port.publish(&mut st);
-        match mismatch {
-            None => {
-                // Only a confirmed change moves the pin the lane barrier holds turns to.
-                self.links.resolved(&self.port.handle, r.clone());
-                Ok(r)
-            }
-            Some(reason) => Err(format!("after asking for {selector}: {reason}")),
+        if let Some(model) = observed {
+            self.port.emit(
+                &mut st,
+                SessionEvent::ModelChanged {
+                    model: model.to_owned(),
+                },
+            );
         }
+        self.port.publish(&mut st);
+        if let Some(reason) = r.judge(r.bridge_state(observed)) {
+            return Err(format!("after asking for {selector}: {reason}"));
+        }
+        // Only a confirmed change moves the pin the lane barrier holds turns to.
+        st.resolution = Some(r.clone());
+        self.links.resolved(&self.port.handle, r.clone());
+        Ok(r)
     }
 
     /// `create` enters OMP's goal mode with the objective, `pause` and `resume` move it (TUI session

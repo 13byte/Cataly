@@ -84,6 +84,10 @@ impl Control for Hosting {
         each!(self, s => s.alive())
     }
 
+    fn place(&self) -> crate::worker::Place {
+        each!(self, s => s.place())
+    }
+
     async fn refresh(&self) -> Result<(), String> {
         each!(self, s => s.refresh().await)
     }
@@ -94,6 +98,14 @@ impl Control for Hosting {
 
     async fn interrupt(&self) -> Result<String, String> {
         each!(self, s => s.interrupt().await)
+    }
+
+    async fn resolve_model(
+        &self,
+        selector: &str,
+        thinking: Option<&str>,
+    ) -> Result<super::model::Resolution, String> {
+        each!(self, s => s.resolve_model(selector, thinking).await)
     }
 
     async fn set_model_for(

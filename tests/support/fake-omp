@@ -73,8 +73,8 @@ dir=$(cd "$(dirname "$0")" && pwd)/omp-data
 # connection.
 BRIDGE='
 import json, os, select, socket, subprocess, sys, time
-path, token, session, file, pid, data, thinking = sys.argv[1:8]
-LEVELS = {"off", "minimal", "low", "medium", "high", "xhigh", "max"}
+path, token, session, file, pid, data, thinking, configured = sys.argv[1:9]
+LEVELS = {"off", "minimal", "low", "medium", "high", "xhigh", "max", "auto"}
 PROC = os.path.isdir("/proc/self")
 def alive():
     if PROC:
@@ -106,7 +106,8 @@ def resolve(cmd):
         level = str(cmd["thinking"])
     observed = thinking or None
     return {"model_resolution": {"version": 1, "selector": selector, "provider": provider, "id": ident,
-            "thinking": {"requested": level, "observed": observed}}}
+            "upstream": None, "observed_upstream": None,
+            "thinking": {"requested": level, "observed": observed, "configured": configured or None}}}
 sock = socket.socket(socket.AF_UNIX)
 sock.connect(path)
 def send(n, method, params):
@@ -115,6 +116,7 @@ hello = {"ext": 1, "token": token, "session": session, "file": file, "pid": int(
          "version": "fake", "idle": True}
 if not os.path.exists(os.path.join(data, "old-bridge")):
     hello["model_resolution_version"] = 1
+    hello["model_change_proof"] = True
 send(1, "bridge.hello", hello)
 buf, beat = b"", time.time()
 while alive():
@@ -339,10 +341,13 @@ rpc() {
     thinking=
     level=${model##*:}
     if [ "$level" != "$model" ] && ! grep -qxF "$model" "$dir/literal" 2>/dev/null; then
-        case "$level" in off | minimal | low | medium | high | xhigh | max) thinking=$level model=${model%:*} ;; esac
+        case "$level" in off | minimal | low | medium | high | xhigh | max | auto) thinking=$level model=${model%:*} ;; esac
     fi
     [ -n "$explicit" ] && thinking=$explicit
+    configured_thinking=$thinking
+    [ "$thinking" = auto ] && thinking=medium
     [ -f "$dir/clamp" ] && thinking=$(cat "$dir/clamp")
+    [ "$configured_thinking" != auto ] && configured_thinking=$thinking
     if [ -n "$resume" ]; then
         echo $$ >> "$dir/resume-pids"
         if mv "$dir/slow-resume" "$dir/slow-resume.used" 2>/dev/null; then
@@ -383,7 +388,7 @@ rpc() {
     [ -n "$CATALY_LAUNCH" ] && printf '%s %s %s\n' "$CATALY_LAUNCH" "$id" "$$" >> "$dir/launch"
     # The session's bridge, as the Cataly extension connects once OMP is up (no stdout of its own).
     if [ -n "$CATALY_LAUNCH" ] && [ -n "$CATALY_SOCKET" ] && [ -n "$file" ] && [ ! -f "$dir/no-bridge" ]; then
-        python3 -c "$BRIDGE" "$CATALY_SOCKET" "$CATALY_LAUNCH" "$id" "$file" "$$" "$dir" "$thinking" \
+        python3 -c "$BRIDGE" "$CATALY_SOCKET" "$CATALY_LAUNCH" "$id" "$file" "$$" "$dir" "$thinking" "$configured_thinking" \
             < /dev/null > /dev/null 2>> "$dir/bridge.err" &
     fi
     # omp-data/child: a shell script a hosted session (one with a launch token) runs once as its own
@@ -430,6 +435,7 @@ rpc() {
             [ -s "$gfile" ] && goal=$(printf '{"goal":{"status":"%s","objective":"o"}}' "$(cat "$gfile")")
             current=$state
             [ -n "$thinking" ] && current=$(printf '%s,"thinkingLevel":"%s"' "$current" "$thinking")
+            [ -n "$configured_thinking" ] && current=$(printf '%s,"configuredThinkingLevel":"%s"' "$current" "$configured_thinking")
             current=$(printf '%s,"model":{"provider":"%s","id":"%s"}' "$current" "${model%%/*}" "${model#*/}")
             settled=true
             [ -f "$dir/unsettled" ] && settled=false
@@ -448,7 +454,10 @@ rpc() {
             data='{}' ;;
         set_thinking_level)
             thinking=$(printf '%s' "$line" | sed -n 's/.*"level":"\([^"]*\)".*/\1/p')
+            configured_thinking=$thinking
+            [ "$thinking" = auto ] && thinking=medium
             [ -f "$dir/clamp" ] && thinking=$(cat "$dir/clamp")
+            [ "$configured_thinking" != auto ] && configured_thinking=$thinking
             data='{}' ;;
         get_session_lease) data='{"held":[],"unknown":[]}' ;;
         goal)

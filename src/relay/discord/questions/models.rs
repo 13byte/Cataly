@@ -4,12 +4,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Value, json};
+use tokio::time::Instant;
 
-use super::super::{intake::Intake, types::Press};
+use super::super::{CALLBACK_BUDGET, ChannelRef, Snowflake, intake::Intake, types::Press};
 use crate::config::{Config, Destination, Language};
 use crate::host::{Runtime, Snapshot, inbox::LEAD};
 use crate::jobs::ops::render::{self, models as ui};
 use crate::{log, sys::secrets};
+
+mod choices;
 
 pub(super) use ui::OPEN;
 
@@ -73,6 +76,30 @@ fn ops_destination(config: &Config) -> Option<Destination> {
         .and_then(|name| config.destination(name))
 }
 
+fn channel_refusal(room: &Result<bool, String>, lang: Language) -> Option<&'static str> {
+    match room {
+        Ok(true) => None,
+        Ok(false) => Some(match lang {
+            Language::Korean => "현재 설정된 상황판 채널에서 모델 버튼을 다시 열어 주세요.",
+            Language::English => "Open Models in the currently configured ops channel.",
+        }),
+        Err(error) => {
+            log::warn(
+                "could not verify the configured ops channel",
+                &[("error", error)],
+            );
+            Some(match lang {
+                Language::Korean => {
+                    "상황판 채널을 확인하지 못했어요. 잠시 후 모델 버튼을 다시 눌러 주세요."
+                }
+                Language::English => {
+                    "Could not verify the configured ops channel. Try Models again in a moment."
+                }
+            })
+        }
+    }
+}
+
 fn line(content: &str) -> Value {
     // At most two UTF-16 units per scalar, including the ellipsis added by cut.
     let text = render::cut(content, crate::relay::text::DISCORD_LIMIT / 2);
@@ -92,8 +119,46 @@ impl<T: Runtime> Intake<T> {
             .collect()
     }
 
+    async fn is_model_channel(
+        &self,
+        press: &Press,
+        destination: Option<&Destination>,
+        guild: Option<Snowflake>,
+    ) -> Result<bool, String> {
+        let Some(Destination::Discord { channel }) = destination else {
+            return Ok(false);
+        };
+        let channel = match channel {
+            ChannelRef::Id(id) => *id,
+            ChannelRef::Name(name) => {
+                let Some(guild) = guild.filter(|id| press.guild == Some(*id)) else {
+                    return Ok(false);
+                };
+                // Leave time for the callback, including when the action opens a modal.
+                tokio::time::timeout(Duration::from_secs(1), self.rest.resolve_name(guild, name))
+                    .await
+                    .map_err(|_| "ops channel lookup timed out".to_string())??
+            }
+        };
+        Ok(press.channel == channel)
+    }
+
     /// Called after the application and owner check, including for a modal submission.
     pub(super) async fn model_press(&self, press: &Press, lang: Language) {
+        let deadline = Instant::now() + CALLBACK_BUDGET;
+        let reply = async |body| {
+            if let Err(error) = self
+                .rest
+                .callback_until(&press.id, &press.token, body, deadline)
+                .await
+            {
+                log::info("model panel press not acknowledged", &[("error", &error)]);
+                false
+            } else {
+                true
+            }
+        };
+        let refuse = |text: &str| reply(render::private(text));
         let config = Arc::clone(&self.jobs.ctx().config.borrow());
         let destination = ops_destination(&config);
         let authorized = || {
@@ -103,26 +168,19 @@ impl<T: Runtime> Intake<T> {
                 .owner
                 .is_some_and(|owner| press.by_owner(self.application, owner))
                 && active.discord.guild == config.discord.guild
-                && active
-                    .discord
-                    .guild
-                    .is_none_or(|id| press.guild == Some(id))
                 && active.ops.destination == config.ops.destination
                 && ops_destination(&active) == destination
         };
-        let allowed = match &destination {
-            Some(Destination::Discord { channel }) if authorized() => {
-                matches!(tokio::time::timeout(Duration::from_secs(1), self.rest.resolve(channel)).await,
-                    Ok(Ok(id)) if id == press.channel)
-            }
-            _ => false,
+        let room = if authorized() {
+            self.is_model_channel(press, destination.as_ref(), config.discord.guild)
+                .await
+        } else {
+            Ok(false)
         };
-        if !allowed {
-            let text = match lang {
-                Language::Korean => "현재 설정된 상황판 채널에서 모델 버튼을 다시 열어 주세요.",
-                Language::English => "Open Models in the currently configured ops channel.",
-            };
-            return self.refuse(press, text).await;
+        let room = room.map(|allowed| allowed && authorized());
+        if let Some(text) = channel_refusal(&room, lang) {
+            refuse(text).await;
+            return;
         }
         let targets = self.model_targets();
         let Some(action) = Action::parse(press) else {
@@ -130,21 +188,18 @@ impl<T: Runtime> Intake<T> {
                 Language::Korean => "모델 또는 세션을 다시 선택해 주세요.",
                 Language::English => "Choose the session or model again.",
             };
-            return self.refuse(press, text).await;
+            refuse(text).await;
+            return;
         };
         let (handle, requested) = match action {
             Action::Open => {
                 let mut data = ui::targets(&targets, 0, lang);
                 data.insert("flags".into(), json!(64));
-                self.reply(press, json!({"type": 4, "data": data})).await;
+                reply(json!({"type": 4, "data": data})).await;
                 return;
             }
             Action::Page(page) => {
-                self.reply(
-                    press,
-                    json!({"type": 7, "data": ui::targets(&targets, page, lang)}),
-                )
-                .await;
+                reply(json!({"type": 7, "data": ui::targets(&targets, page, lang)})).await;
                 return;
             }
             Action::Session(handle, requested) => (handle, requested),
@@ -158,22 +213,29 @@ impl<T: Runtime> Intake<T> {
                     "This session has stopped or restarted. Choose it again from Models."
                 }
             };
-            return self.refuse(press, text).await;
+            refuse(text).await;
+            return;
         };
         let data = match requested {
             SessionAction::Choose => {
-                if !self.reply(press, json!({"type": 6})).await {
+                // A deferred channel message gives this selection its own private original.
+                if !reply(json!({"type": 5, "data": {"flags": 64}})).await {
                     return;
                 }
-                let suggestions = self.model_suggestions(&config, &targets).await;
-                ui::choices(chosen, &suggestions, lang)
+                match self
+                    .choices_for_target(&config, &targets, chosen, lang)
+                    .await
+                {
+                    Ok(data) => data,
+                    Err(why) => line(&secrets::mask(&why)),
+                }
             }
             SessionAction::Type => {
-                self.reply(press, ui::modal(chosen, lang)).await;
+                reply(ui::modal(chosen, lang)).await;
                 return;
             }
             SessionAction::Apply(selector) => {
-                if !self.acknowledge_model_change(press, lang).await {
+                if !self.acknowledge_model_change(press, lang, deadline).await {
                     return;
                 }
                 self.apply_panel_model(chosen, selector, lang, authorized)
@@ -184,14 +246,19 @@ impl<T: Runtime> Intake<T> {
     }
 
     /// Each submitted change has its own private result, even when two menus overlap.
-    async fn acknowledge_model_change(&self, press: &Press, lang: Language) -> bool {
+    async fn acknowledge_model_change(
+        &self,
+        press: &Press,
+        lang: Language,
+        deadline: Instant,
+    ) -> bool {
         let working = match lang {
             Language::Korean => "세션의 모델을 변경하고 확인하는 중입니다.",
             Language::English => "Changing the session model and checking the result…",
         };
         let Err(error) = self
             .rest
-            .callback(&press.id, &press.token, render::private(working))
+            .callback_until(&press.id, &press.token, render::private(working), deadline)
             .await
         else {
             return true;
@@ -225,25 +292,6 @@ impl<T: Runtime> Intake<T> {
                 &[("error", &why)],
             );
         }
-    }
-
-    async fn model_suggestions(&self, config: &Config, targets: &[ui::Target]) -> Vec<String> {
-        let mut models = Vec::new();
-        if let Some(lead) = &config.lead {
-            if let Some(level) = &lead.thinking {
-                models.push(format!("{}:{level}", lead.model));
-            }
-            models.push(lead.model.clone());
-        }
-        models.extend(config.lanes.model.iter().cloned());
-        if let Some(chain) = config.fallback.chains.get("default") {
-            models.extend(chain.iter().cloned());
-        }
-        if let Some(omp) = self.jobs.ctx().omp.path() {
-            models.extend(crate::omp::usage::model_suggestions(&omp).await);
-        }
-        models.extend(targets.iter().map(|t| t.model.clone()));
-        models
     }
 
     async fn apply_panel_model(

@@ -35,6 +35,7 @@ pub(crate) struct FakeState {
     pub(crate) file: PathBuf,
     pub(crate) streaming: bool,
     pub(crate) model: (String, String),
+    pub(crate) upstream: Option<String>,
     pub(crate) extra_usage: bool,
     /// Answer prompts at all (false: the line is read and nothing comes back).
     pub(crate) answer_prompts: bool,
@@ -44,6 +45,7 @@ pub(crate) struct FakeState {
     pub(crate) goal: Option<&'static str>,
     /// The thinking level `get_state` and the bridge report.
     pub(crate) thinking: Option<String>,
+    auto_thinking: bool,
     /// The `model_resolution_version` of the bridge's hello; `None` is a bridge older than it.
     pub(crate) resolution_version: Option<u64>,
     /// Refuse `set_model`, as OMP refuses a model it cannot run.
@@ -99,6 +101,7 @@ impl Fake {
             file: dir.join("2026-11-25T01-02-03-004Z_0b9e7c1a-1111-4222-8333-444455556666.jsonl"),
             streaming: false,
             model: ("fake".into(), "primary".into()),
+            upstream: None,
             extra_usage: false,
             answer_prompts: true,
             write_entries: true,
@@ -110,6 +113,7 @@ impl Fake {
             follow_ups: Vec::new(),
             answer_queued: true,
             thinking: None,
+            auto_thinking: false,
             resolution_version: Some(super::model::VERSION),
             refuse_model: false,
         });
@@ -289,7 +293,11 @@ fn answer(command: &Value, state: &Arc<Mutex<FakeState>>) -> Vec<Value> {
                 "goal": st.goal.map(|g| json!({"goal": {"status": g, "objective": "o"}})),
                 "model": {"provider": st.model.0, "id": st.model.1},
                 "thinkingLevel": st.thinking,
+                "configuredThinkingLevel": if st.auto_thinking { Some("auto") } else { st.thinking.as_deref() },
             });
+            if let Some(upstream) = &st.upstream {
+                data["model"]["compat"] = json!({ "openRouterRouting": { "only": [upstream] } });
+            }
             if st.extra_usage {
                 data["usageLimit"] = json!({"stage": "wrap_up", "extraUsage": true});
             }
@@ -352,10 +360,17 @@ fn answer(command: &Value, state: &Arc<Mutex<FakeState>>) -> Vec<Value> {
                 command["provider"].as_str().unwrap_or_default().into(),
                 command["modelId"].as_str().unwrap_or_default().into(),
             );
+            st.upstream = None;
             vec![response(id, kind, json!({}))]
         }
         "set_thinking_level" => {
-            st.thinking = command["level"].as_str().map(str::to_owned);
+            let level = command["level"].as_str();
+            st.auto_thinking = level == Some("auto");
+            st.thinking = if st.auto_thinking {
+                Some("medium".into())
+            } else {
+                level.map(str::to_owned)
+            };
             vec![response(id, kind, json!({}))]
         }
         "extension_ui_response" => Vec::new(),
@@ -383,15 +398,13 @@ fn user_end(text: &str) -> Value {
 /// The session's bridge: connected with the fake's capability, answering each `model.resolve`
 /// with the selector's base model and suffix level, and the level the fake runs.
 fn bridge(links: &Arc<Links>, handle: &str, state: Arc<Mutex<FakeState>>) {
-    const LEVELS: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
     let (session, version) = {
         let st = state.lock().unwrap();
         (st.session_id.clone(), st.resolution_version)
     };
     let (tx, mut rx) = mpsc::channel(16);
     links.connect(handle, Role::Lead, "fake-key", &session);
-    let hello =
-        json!({ "session": session, "version": "fake", "model_resolution_version": version });
+    let hello = json!({ "session": session, "version": "fake", "model_resolution_version": version, "model_change_proof": true });
     links.open_query(handle, "fake-key", &hello, tx);
     let links = Arc::clone(links);
     tokio::spawn(async move {
@@ -400,15 +413,23 @@ fn bridge(links: &Arc<Links>, handle: &str, state: Arc<Mutex<FakeState>>) {
             let cmd = item.item.unwrap_or_default()["cmd"].clone();
             let selector = cmd["selector"].as_str().unwrap_or_default().to_string();
             let (base, suffix) = match selector.rsplit_once(':') {
-                Some((base, level)) if LEVELS.contains(&level) => (base, Some(level)),
+                Some((base, level)) if crate::config::session::THINKING.contains(&level) => {
+                    (base, Some(level))
+                }
                 _ => (selector.as_str(), None),
             };
             let (provider, id) = base.split_once('/').unwrap_or(("", base));
+            let (id, upstream) = match id.rsplit_once('@') {
+                Some((id, upstream)) if provider == "openrouter" => (id, Some(upstream)),
+                _ => (id, None),
+            };
             let requested = cmd["thinking"].as_str().or(suffix);
-            let observed = state.lock().unwrap().thinking.clone();
+            let st = state.lock().unwrap();
             links.answer(&json!({ "n": cmd["n"], "model_resolution": { "version": 1,
                 "selector": selector, "provider": provider, "id": id,
-                "thinking": { "requested": requested, "observed": observed } } }));
+                "upstream": upstream, "observed_upstream": st.upstream,
+                "thinking": { "requested": requested, "observed": st.thinking,
+                    "configured": if st.auto_thinking { Some("auto") } else { st.thinking.as_deref() } } } }));
         }
     });
 }
@@ -422,11 +443,13 @@ pub(crate) fn bridged(handle: &str) -> Arc<Links> {
         file: PathBuf::new(),
         streaming: false,
         model: ("fake".into(), "primary".into()),
+        upstream: None,
         extra_usage: false,
         answer_prompts: true,
         write_entries: false,
         goal: None,
         thinking: None,
+        auto_thinking: false,
         resolution_version: Some(super::model::VERSION),
         refuse_model: false,
         hold_states: false,

@@ -115,37 +115,83 @@ interface Call { tool: string; cwd: string; starts: number; command?: string; fi
 
 /** The model OMP runs for this context, `provider/id`, or "" when unknown. */
 function modelOf(ctx: Ctx): string {
-	const m = safe(() => ctx?.models?.current?.() ?? ctx?.model);
-	return m ? `${m.provider}/${m.id}` : "";
+	return modelId(safe(() => ctx?.models?.current?.() ?? ctx?.model));
 }
 
-/** The concrete efforts of OMP's selector suffix grammar, `provider/id:<level>` (OMP v19.2.1 public docs/models.md:811;
- * src/config/model-selector.ts:36-54, `splitThinkingSuffix` takes the suffix after the last colon only). */
-const LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+const THINKING = ["off", "minimal", "low", "medium", "high", "xhigh", "max", "auto"] as const;
+type Thinking = typeof THINKING[number];
+type Model = NonNullable<Ctx["model"]>;
+type Selection = { readonly model: Model; readonly upstream?: string; readonly requested: Thinking | null };
 
-/** OMP's model type, named through its public `ctx.models` API: it lives in `@oh-my-pi/pi-ai`, not a dependency here. */
-type Model = NonNullable<ReturnType<Ctx["models"]["resolve"]>>;
+function isThinking(value: unknown): value is Thinking {
+	return THINKING.some(level => level === value);
+}
 
-/** The model OMP itself resolves `selector` to, and the effort it requests, or why it is unverified. The model comes
- * only from `ctx.models.resolve`, which "resolve[s] thinking/routing suffixes to the base model (pass effort
- * separately)" (OMP v19.2.1 src/extensibility/extensions/types.ts:606-612; public docs/extensions.md:548). An explicit
- * `thinking` wins over the suffix, as stock `--thinking` does (src/main.ts:1630-1631, 1803-1804). Otherwise the
- * suffix is the effort only when OMP's model ID is the selector's ID without it; a literal ID that ends in a colon
- * part (`glm:high`, `qwen:14b`) requests nothing. */
-function resolveSelector(ctx: Ctx, selector: string, thinking: unknown): { model: Model; requested: string | null } | string {
+function modelId(model: Model | undefined): string {
+	return model ? `${model.provider}/${model.id}` : "";
+}
+
+/** Match OMP's single-upstream routing on the live Model (including custom aggregator URLs). */
+function upstreamOf(model: Model | undefined): string | undefined {
+	const compat = model?.compat;
+	if (!compat) return;
+	const url = model.baseUrl?.toLowerCase();
+	const vercel = model.provider === "vercel-ai-gateway" || url?.includes("ai-gateway.vercel.sh");
+	const openrouter = model.provider === "openrouter" || url?.includes("openrouter.ai");
+	const routing = vercel && "vercelGatewayRouting" in compat ? compat.vercelGatewayRouting
+		: openrouter && "openRouterRouting" in compat ? compat.openRouterRouting : undefined;
+	if (routing?.only?.length === 1) return routing.only[0];
+}
+
+/** An entire ID takes precedence over an effort-shaped suffix. */
+function selectorEffort(selector: string, id: string): Thinking | null | undefined {
+	if (selector === id) return null;
+	const level = selector.slice(id.length + 1);
+	if (selector.startsWith(`${id}:`) && isThinking(level)) return level;
+}
+
+function resolveSelector(ctx: Ctx, selector: string, options: Json, changing: boolean): Selection | string {
 	let model: Model | undefined;
 	try {
 		model = ctx.models.resolve(selector);
 	} catch (e) {
-		return `OMP could not resolve the model ${selector}: ${(e as Error)?.message ?? e}`;
+		return `OMP could not resolve the model ${selector}: ${e instanceof Error ? e.message : e}`;
 	}
 	if (!model) return `OMP does not know the model ${selector}`;
-	if (thinking != null) return LEVELS.includes(String(thinking)) ? { model, requested: String(thinking) } : `${thinking} is not a thinking level`;
-	const id = selector.startsWith(`${model.provider}/`) ? selector.slice(model.provider.length + 1) : selector;
-	const colon = id.lastIndexOf(":");
-	const level = id.slice(colon + 1);
-	const suffix = model.id !== id && colon > 0 && LEVELS.includes(level) && model.id === id.slice(0, colon);
-	return { model, requested: suffix ? level : null };
+	const id = modelId(model);
+	const upstream = upstreamOf(model);
+	const qualified = !selector.startsWith("@") && selector.includes("/");
+	const name = options.exact === true || selector.startsWith(`${model.provider}/`) ? selector : `${model.provider}/${selector}`;
+	let level = selectorEffort(name, id);
+	if (upstream && level === undefined) {
+		const pin = `@${upstream}`;
+		level = selectorEffort(name, id + pin);
+		if (level === undefined && name.endsWith(pin)) level = selectorEffort(name.slice(0, -pin.length), id);
+	}
+	if (changing && upstream && ctx.models.list().some(entry => modelId(entry) === `${id}@${upstream}`)) {
+		return `OMP cannot save the upstream of ${selector}: the routed name also identifies a literal model`;
+	}
+	if (level === undefined) {
+		const at = selector.lastIndexOf("@");
+		const route = selector.slice(at + 1).split(":")[0];
+		if (at > 0 && route !== upstream && !model.id.endsWith(`@${route}`)) {
+			return `OMP could not verify the requested upstream or literal model ID in ${selector}`;
+		}
+		const colon = selector.lastIndexOf(":");
+		const suffix = selector.slice(colon + 1);
+		const lostIdSuffix = qualified && colon > selector.indexOf("/") && !isThinking(suffix) && !model.id.endsWith(`:${suffix}`);
+		if (options.exact === true || (changing && lostIdSuffix)) return `OMP does not have the exact model ${selector} (resolved ${id})`;
+	}
+	const thinking = options.thinking;
+	if (thinking != null && !isThinking(thinking)) return `${thinking} is not a thinking level`;
+	return { model, upstream, requested: thinking ?? level ?? null };
+}
+
+/** OMP's extension getter exposes effective effort. Its active journal records the configured selector. */
+function configuredThinking(ctx: Ctx): Thinking | null | undefined {
+	const entry = safe(() => ctx.sessionManager.getBranch().findLast(entry => entry.type === "thinking_level_change"));
+	const level = entry?.configured ?? entry?.thinkingLevel;
+	return isThinking(level) ? level : entry ? null : undefined;
 }
 
 /** Agent registry IDs of this realm's accepted sessions and subagents, with the session the hub knows. */
@@ -240,7 +286,7 @@ export class Bridge {
 		const [cwd, agent, mode] = [this.ctx.cwd ?? "", this.ctx.agent?.kind ?? "main", this.ctx.mode ?? ""].map(String);
 		const ids = { version: VERSION, token: this.token, key: this.key, session: this.session, file: this.file(), parent: this.parent,
 			continuation: continuing(this.switchTo?.reason) ? this.switchTo?.reason : undefined };
-		const caps = { model_resolution_version: MODEL_RESOLUTION, hello_id: this.helloId ??= crypto.randomUUID() };
+		const caps = { model_resolution_version: MODEL_RESOLUTION, model_change_proof: true, hello_id: this.helloId ??= crypto.randomUUID() };
 		const hello = { ext: PROTOCOL, ...ids, ...caps, pid: process.pid, cwd, agent, mode, marker: marked(this.ctx), ...this.facts(this.ctx) };
 		let answer = await this.request("bridge.hello", hello, TOOL_MS, true);
 		if (!answer) return void (this.wire?.close(), (this.connecting = false), this.retry());
@@ -500,16 +546,27 @@ export class Bridge {
 		if (c.op === "shutdown") return !idle && !c.force ? { refused: "busy: a turn is running" } : (ctx.shutdown(), {});
 		if (c.op === "model.resolve") {
 			const selector = String(c.selector ?? "");
-			const found = resolveSelector(ctx, selector, c.thinking);
-			return typeof found === "string" ? { model_unverified: found } : this.resolution(selector, found);
+			const found = resolveSelector(ctx, selector, c, c.change === true);
+			return typeof found === "string" ? { model_unverified: found } : this.resolution(selector, found, ctx);
 		}
 		if (c.op === "model") {
 			if (!idle) return { refused: "a turn is running" };
-			const found = resolveSelector(ctx, String(c.model), c.thinking);
+			const selector = String(c.model);
+			const found = resolveSelector(ctx, selector, c, true);
 			if (typeof found === "string") return { refused: found, model_unverified: found };
+			if (found.upstream && typeof ctx.models.current !== "function") {
+				return { refused: "OMP does not expose the active model's upstream" };
+			}
+			if (found.requested === "auto" && configuredThinking(ctx) === undefined) {
+				return { refused: "OMP has not recorded the configured thinking setting, so the change cannot be verified" };
+			}
 			if ((await this.pi.setModel(found.model)) === false) return { refused: "OMP did not set the model" };
-			if (found.requested) this.pi.setThinkingLevel(found.requested as Parameters<Pi["setThinkingLevel"]>[0]);
-			return { model: modelOf(ctx), ...this.resolution(String(c.model), found) };
+			const current = safe(() => ctx.models.current());
+			if (modelId(current) === modelId(found.model) && upstreamOf(current) === found.upstream && found.requested) {
+				// Both supported stock runtimes pass auto through this setter despite the narrower SDK type.
+				this.pi.setThinkingLevel(found.requested as Parameters<Pi["setThinkingLevel"]>[0]);
+			}
+			return { model: modelId(current), ...this.resolution(selector, found, ctx) };
 		}
 		if (c.op === "goal") {
 			if (!ctx?.sessionModes) return { refused: "goal control needs OMP's TUI session modes" };
@@ -520,9 +577,11 @@ export class Bridge {
 	}
 
 	/** The `model_resolution` answer, version `MODEL_RESOLUTION`, with the thinking level OMP reports now. */
-	resolution(selector: string, found: { model: Model; requested: string | null }): Json {
-		const thinking = { requested: found.requested, observed: safe(() => this.pi.getThinkingLevel?.()) ?? null };
-		return { model_resolution: { version: MODEL_RESOLUTION, selector, provider: found.model.provider, id: found.model.id, thinking } };
+	resolution(selector: string, found: Selection, ctx: Ctx): Json {
+		const thinking = { requested: found.requested, observed: safe(() => this.pi.getThinkingLevel?.()) ?? null, configured: configuredThinking(ctx) };
+		const observed_upstream = upstreamOf(safe(() => ctx.models.current()));
+		return { model_resolution: { version: MODEL_RESOLUTION, selector, provider: found.model.provider, id: found.model.id,
+			upstream: found.upstream ?? null, observed_upstream: observed_upstream ?? null, thinking } };
 	}
 
 	/** Deliver (EXT req. 25, 29): a custom message carrying the delivery ID (wake), or a steer of
@@ -584,7 +643,9 @@ export class Bridge {
 	async barrier(ctx: Ctx): Promise<void> {
 		if (!this.pin || ctx?.agent?.kind === "sub") return;
 		const thinking = safe(() => this.pi.getThinkingLevel?.());
-		const facts = { session: this.session, model: modelOf(ctx), thinking, fallback: this.fallbackTo };
+		const model = safe(() => ctx.models?.current?.() ?? ctx.model);
+		const facts = { session: this.session, model: modelId(model), upstream: upstreamOf(model), thinking,
+			configured_thinking: configuredThinking(ctx), fallback: this.fallbackTo };
 		const answer = await this.request("bridge.model", facts, SHELL_MS);
 		if (!answer?.allow) safe(() => ctx?.abort?.());
 	}

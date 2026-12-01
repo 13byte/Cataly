@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::time::Instant;
 
-use super::model::{Proof, Resolution};
+use super::model::{Proof, Resolution, Selection, supports_change_proof};
 use super::{Role, StartSpec};
 use crate::omp::launch::Target;
 use crate::proto::Response;
@@ -70,6 +70,7 @@ struct Query {
     session: String,
     /// `Err` with the reason when the hello lacks the model-resolution capability.
     capable: Result<(), String>,
+    change_proof: bool,
     tx: mpsc::Sender<Response>,
 }
 
@@ -319,6 +320,7 @@ impl Links {
             key: key.to_string(),
             session: text("session").to_string(),
             capable,
+            change_proof: supports_change_proof(hello),
             tx,
         };
         self.lock().queries.insert(handle.to_string(), query);
@@ -343,8 +345,7 @@ impl Links {
     pub(crate) async fn resolve_model(
         &self,
         handle: &str,
-        selector: &str,
-        thinking: Option<&str>,
+        selection: Selection<'_>,
         (connect_by, until): (Instant, Instant),
     ) -> Result<Proof, String> {
         let (session, tx) = loop {
@@ -354,6 +355,9 @@ impl Links {
             if let Some(q) = self.lock().queries.get(handle) {
                 if let Err(why) = &q.capable {
                     return Ok(Proof::Unverified(why.clone()));
+                }
+                if let Err(why) = selection.check_bridge(q.change_proof) {
+                    return Ok(Proof::Unverified(why));
                 }
                 break (q.session.clone(), q.tx.clone());
             }
@@ -375,17 +379,22 @@ impl Links {
             inner.asked.insert(n, (handle.to_string(), waiter));
             n
         };
-        let cmd = json!({ "cmd": { "op": "model.resolve", "n": n, "session": session,
-            "selector": selector, "thinking": thinking } });
+        let mut cmd = selection.resolve_fields();
+        cmd.insert("op".into(), json!("model.resolve"));
+        cmd.insert("n".into(), json!(n));
+        cmd.insert("session".into(), json!(session));
         let closed = "the session's Cataly bridge closed before answering";
-        let reply = match tokio::time::timeout_at(until, tx.send(Response::item(0, cmd))).await {
-            Ok(Ok(())) => match tokio::time::timeout_at(until, answered).await {
-                Ok(Ok(reply)) => Ok(reply),
-                Ok(Err(_)) => Err(closed),
-                Err(_) => Err("the session's Cataly bridge did not answer in time"),
-            },
-            _ => Err(closed),
-        };
+        let reply =
+            match tokio::time::timeout_at(until, tx.send(Response::item(0, json!({ "cmd": cmd }))))
+                .await
+            {
+                Ok(Ok(())) => match tokio::time::timeout_at(until, answered).await {
+                    Ok(Ok(reply)) => Ok(reply),
+                    Ok(Err(_)) => Err(closed),
+                    Err(_) => Err("the session's Cataly bridge did not answer in time"),
+                },
+                _ => Err(closed),
+            };
         self.lock().asked.remove(&n);
         Proof::from_reply(&reply?)
     }
@@ -667,7 +676,14 @@ mod tests {
             let links = Arc::clone(&links);
             tokio::spawn(async move {
                 links
-                    .resolve_model("h1", "p/m:high", None, (until, until))
+                    .resolve_model(
+                        "h1",
+                        Selection::Resolve {
+                            selector: "p/m:high",
+                            thinking: None,
+                        },
+                        (until, until),
+                    )
                     .await
             })
         };
@@ -700,7 +716,14 @@ mod tests {
             tx,
         );
         let old = links
-            .resolve_model("h2", "p/m", None, (until, until))
+            .resolve_model(
+                "h2",
+                Selection::Resolve {
+                    selector: "p/m",
+                    thinking: None,
+                },
+                (until, until),
+            )
             .await
             .unwrap();
         assert!(
@@ -712,9 +735,18 @@ mod tests {
         links.open_query("h3", "k3", &json!({ "model_resolution_version": 1 }), tx);
         let closing = {
             let links = Arc::clone(&links);
-            tokio::spawn(
-                async move { links.resolve_model("h3", "p/m", None, (until, until)).await },
-            )
+            tokio::spawn(async move {
+                links
+                    .resolve_model(
+                        "h3",
+                        Selection::Resolve {
+                            selector: "p/m",
+                            thinking: None,
+                        },
+                        (until, until),
+                    )
+                    .await
+            })
         };
         while links.lock().asked.is_empty() {
             tokio::task::yield_now().await;

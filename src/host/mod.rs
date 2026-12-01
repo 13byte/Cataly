@@ -400,10 +400,20 @@ pub(crate) trait Control: Send + Sync + 'static {
     fn events_after(&self, after: u64, limit: usize) -> EventPage;
     /// Whether the child is still running.
     fn alive(&self) -> bool;
+    /// Where this running OMP reads its own settings. Tern sessions are local.
+    fn place(&self) -> crate::worker::Place {
+        crate::worker::Place::Local
+    }
     /// Reads the state back (HOST req. 5); a caller may overlap it with its own work.
     fn refresh(&self) -> impl Future<Output = Result<(), String>> + Send;
     fn deliver(&self, delivery: Delivery) -> impl Future<Output = DeliverOutcome> + Send;
     fn interrupt(&self) -> impl Future<Output = Result<String, String>> + Send;
+    /// Resolves a selector against this session's OMP without changing its model or saved pin.
+    fn resolve_model(
+        &self,
+        selector: &str,
+        thinking: Option<&str>,
+    ) -> impl Future<Output = Result<model::Resolution, String>> + Send;
     /// Moves the session to what OMP resolves `selector` to; `Ok` is that resolution, confirmed.
     fn set_model(
         &self,

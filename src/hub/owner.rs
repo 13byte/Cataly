@@ -195,7 +195,8 @@ async fn call(hub: &Hub, name: &str, params: Value) -> Result<String, String> {
         params,
         launch: None,
     };
-    let reply = dispatch(hub, request, Authority::Owner).await;
+    // The nested CLI dispatcher would otherwise size every pending owner tool call for its largest command.
+    let reply = Box::pin(dispatch(hub, request, Authority::Owner)).await;
     match (reply.ok, reply.err) {
         (_, Some(e)) => Err(e.message),
         (Some(v), None) => Ok(format!("{name}: done {v}")),

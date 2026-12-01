@@ -25,6 +25,7 @@ use support::model::{FakeModel, models_yml};
 const WAIT: Duration = Duration::from_secs(120);
 const OWNER: &str = "400000000000000001";
 const CH: &str = "600000000000000001";
+const OPS: &str = "600000000000000002";
 const FLAGS: &str = "extra_flags = [\"--no-skills\", \"--no-rules\", \"--no-context-files\"]\n";
 
 fn enabled() -> bool {
@@ -229,6 +230,78 @@ fn screen(hub: &TestHub) -> String {
 
 fn kill(pid: u64) {
     let _ = Command::new("kill").arg(pid.to_string()).status();
+}
+
+/// The operator can change OMP's model at the terminal while the Discord target picker is open.
+/// Selecting the session afterwards must show the new model without a conversational turn.
+#[test]
+fn model_picker_reads_a_terminal_side_change_in_stock_omp() {
+    use support::panel_models::{ModelPanel, target_binding};
+
+    if !enabled() {
+        return;
+    }
+    let fake = FakeDiscord::start();
+    let model = FakeModel::start();
+    fake.channel(CH, 0, None);
+    fake.channel(OPS, 0, None);
+    let settings = "enabledModels: [fake/primary, fake/secondary]\nmodelRoles:\n  default: fake/primary\n  smol: fake/secondary\n";
+    let mut hub = sandbox(&model, "tern", settings, &|token| {
+        format!(
+            "{}guild = \"{}\"\n[hub]\nlanguage = \"en\"\n[destinations.cataly-ops]\nkind = \"discord\"\nchannel = \"{OPS}\"\n",
+            fake.config(token, OWNER, &[CH]),
+            support::discord::GUILD
+        )
+    });
+    std::fs::write(
+        hub.root.join("agent/models.yml"),
+        models_yml(model.port, &["primary", "secondary"]),
+    )
+    .unwrap();
+    let input = typing(&hub);
+    hub.start();
+    let first = settled(&hub);
+    assert_eq!(first["session"]["model"], "fake/primary");
+    let path = Path::new(first["session"]["session_file"].as_str().unwrap());
+    // OMP creates the durable journal on the first real turn.
+    assert!(
+        hub.cli(&["lead", "send", "initial panel check"])
+            .status
+            .success()
+    );
+    hub.until(WAIT, || {
+        model.seen().contains(&"primary".into()).then_some(())
+    });
+    settled(&hub);
+    let panel_id = fake.wait(WAIT, |f| {
+        f.bot_messages(OPS)
+            .into_iter()
+            .find(|m| m["flags"] == 1 << 15)
+            .and_then(|m| m["id"].as_str().map(str::to_owned))
+    });
+    let panel = ModelPanel::new(&fake, OPS, OWNER);
+    let menu = panel.targets(&panel_id);
+    let binding = target_binding(&menu, "Lead");
+    let mut input = input.join().unwrap();
+    input.write_all(b"\x10").unwrap(); // OMP's cycle-model key, Ctrl+P.
+    input.flush().unwrap();
+    hub.until(WAIT, || {
+        std::fs::read_to_string(path)
+            .ok()?
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .any(|entry| entry["type"] == "model_change" && entry["model"] == "fake/secondary")
+            .then_some(())
+    });
+    let choices = panel.choices(&menu, binding);
+    assert!(
+        choices["content"]
+            .as_str()
+            .unwrap()
+            .contains("fake/secondary"),
+        "{choices}"
+    );
+    assert!(hub.stop().success());
 }
 
 /// Checks 1 and 2 with stock OMP's TUI, the tern wake by stage, and the bridge's own cost: the same

@@ -26,7 +26,7 @@ use super::dialogs::{
     self, AnswerFrame, Dialog, Facts, ReadState, RecentOutput, Ring, Status, UiFrame, read_state,
     same_model, spend_offer,
 };
-use super::model::{ChangeTarget, Proof, Resolution};
+use super::model::{ChangeTarget, Proof, Resolution, Selection};
 use super::startup::{Cleanup, STARTUP_BUDGET, StartupOutcome, StartupStage};
 use super::{
     Control, DeliverOutcome, Delivery, EventPage, Role, Runtime, SessionEvent, Snapshot,
@@ -814,7 +814,7 @@ impl Session {
                 "two get_state answers named different sessions".into(),
             ));
         }
-        if first.model != second.model || first.thinking != second.thinking {
+        if first.model_state() != second.model_state() {
             return Err(BindFailure::Invalid(
                 "two get_state answers named different model/thinking settings".into(),
             ));
@@ -853,8 +853,10 @@ impl Session {
             .links
             .resolve_model(
                 &inner.handle,
-                &spec.model,
-                spec.thinking.as_deref(),
+                Selection::Resolve {
+                    selector: &spec.model,
+                    thinking: spec.thinking.as_deref(),
+                },
                 (connect_by, deadline),
             )
             .await
@@ -865,12 +867,13 @@ impl Session {
                     BindFailure::Invalid(format!("model resolution: {e}"))
                 }
             })?;
-        let held = proof.hold(first.model.as_deref(), first.thinking.as_deref());
+        let held = proof.hold(first.model_state());
         {
             let mut st = inner.lock();
             st.bound = Some((first.session_id.clone(), reported_file.clone()));
             st.held.clone_from(&held);
-            if let Proof::Resolved(r) = proof {
+            if let Proof::Resolved(mut r) = proof {
+                r.record_readback(first.model_state());
                 inner.settings.links.resolved(&inner.handle, r.clone());
                 st.resolution = Some(r);
             }
@@ -1222,7 +1225,10 @@ impl Inner {
     /// bridge proved it (HOST req. 27), else the selector read as `provider/id[:level]`.
     fn expects(&self, st: &State, model: &str) -> bool {
         match &st.resolution {
-            Some(r) => same_model(model, &r.model()),
+            Some(r) => st
+                .latest
+                .as_ref()
+                .is_some_and(|state| r.matches_model(state.model_state())),
             None => names_model(
                 st.asked_model.as_deref().unwrap_or(&self.requested_model),
                 model,
@@ -1748,6 +1754,28 @@ impl Control for Session {
         }
     }
 
+    fn place(&self) -> crate::worker::Place {
+        crate::worker::Place::of(self.inner.worker.as_deref())
+    }
+
+    async fn resolve_model(
+        &self,
+        selector: &str,
+        thinking: Option<&str>,
+    ) -> Result<Resolution, String> {
+        let until = tokio::time::Instant::now() + RESPONSE_TIMEOUT;
+        self.inner
+            .settings
+            .links
+            .resolve_model(
+                &self.inner.handle,
+                Selection::Resolve { selector, thinking },
+                (until, until),
+            )
+            .await?
+            .require()
+    }
+
     /// Moves the session to what OMP resolves `selector` to (HOST req. 27): the base model, then
     /// the level its suffix requests, each read back. A bridge that cannot resolve it changes
     /// nothing.
@@ -1767,7 +1795,14 @@ impl Control for Session {
         let mut r = match inner
             .settings
             .links
-            .resolve_model(&inner.handle, selector, None, (until, until))
+            .resolve_model(
+                &inner.handle,
+                Selection::Change {
+                    selector,
+                    exact: target.is_some(),
+                },
+                (until, until),
+            )
             .await?
         {
             Proof::Resolved(r) => r,
@@ -1780,19 +1815,26 @@ impl Control for Session {
             inner.readback().await?;
             current = inner.lock().idle_for_model(target)?.clone();
         }
-        let (model, thinking) = (current.model, current.thinking);
+        let live = current.model_state();
+        let switch_model = !r.matches_model(live);
+        if switch_model && r.upstream.is_some() {
+            return Err(format!(
+                "OMP's headless model command cannot select the upstream of {}; nothing was changed",
+                r.model()
+            ));
+        }
         let mut calls = Vec::new();
-        if !model.as_deref().is_some_and(|m| same_model(m, &r.model())) {
+        if switch_model {
             calls.push((
                 "set_model",
                 vec![("provider", json!(r.provider)), ("modelId", json!(r.id))],
             ));
         }
-        if let Some(level) = r
-            .requested
-            .as_deref()
-            .filter(|l| thinking.as_deref() != Some(*l))
-        {
+        if let Some(level) = r.requested.as_deref().filter(|level| {
+            switch_model
+                || live.configured != Some(*level)
+                || live.reported_effort(level) != Some(*level)
+        }) {
             calls.push(("set_thinking_level", vec![("level", json!(level))]));
         }
         if let Some(target) = target {
@@ -1831,13 +1873,11 @@ impl Control for Session {
         if let Some(target) = target {
             st.check_model_session(target)?;
         }
-        let (model, thinking) = st.latest.as_ref().map_or((None, None), |s| {
-            (s.model.as_deref(), s.thinking.as_deref())
-        });
-        if let Some(reason) = r.judge(model, thinking) {
+        let live = st.latest.as_ref().map_or_default(ReadState::model_state);
+        if let Some(reason) = r.judge(live) {
             return Err(format!("model readback: {reason}"));
         }
-        r.observed = thinking.map(str::to_owned);
+        r.record_readback(live);
         st.resolution = Some(r.clone());
         // Only a confirmed change moves the pin the lane barrier holds turns to.
         inner.settings.links.resolved(&inner.handle, r.clone());
@@ -2678,6 +2718,51 @@ mod tests {
         assert_eq!(fake.seen("set_model")[0]["modelId"], "other");
         assert_eq!(fake.seen("set_thinking_level")[0]["level"], "low");
         assert_eq!(session.snapshot().thinking.as_deref(), Some("low"));
+    }
+
+    #[tokio::test]
+    async fn headless_model_changes_preserve_only_an_already_active_upstream() {
+        let fake = Fake::start();
+        fake.set(|state| {
+            state.model = ("openrouter".into(), "base".into());
+            state.upstream = Some("first".into());
+        });
+        let mut start = spec("h1", None);
+        start.model = "openrouter/base@first".into();
+        let (session, started) = fake.bind(start).await.unwrap();
+        assert_eq!(started.held, None);
+        let target = ChangeTarget {
+            session_id: &started.session_id,
+            authorized: &|| true,
+        };
+        let refused = session
+            .set_model_for("openrouter/base@second:high", Some(target))
+            .await
+            .unwrap_err();
+        assert!(refused.contains("upstream"), "{refused}");
+        assert_eq!(fake.seen("set_model"), Vec::<Value>::new());
+        assert_eq!(fake.seen("set_thinking_level"), Vec::<Value>::new());
+        let confirmed = session
+            .set_model_for("openrouter/base@first:low", Some(target))
+            .await
+            .unwrap();
+        assert_eq!(confirmed.model(), "openrouter/base@first");
+        assert_eq!(confirmed.observed_upstream.as_deref(), Some("first"));
+        assert_eq!(confirmed.configured.as_deref(), Some("low"));
+    }
+
+    #[tokio::test]
+    async fn headless_model_change_to_fixed_effort_leaves_auto_at_the_same_effective_level() {
+        let fake = Fake::start();
+        let session = started(&fake).await;
+        let auto = session.set_model("fake/primary:auto").await.unwrap();
+        assert_eq!(auto.requested.as_deref(), Some("auto"));
+        assert_eq!(auto.configured.as_deref(), Some("auto"));
+        assert_eq!(auto.observed.as_deref(), Some("medium"));
+        let fixed = session.set_model("fake/primary:medium").await.unwrap();
+        assert_eq!(fixed.requested.as_deref(), Some("medium"));
+        assert_eq!(fixed.configured.as_deref(), Some("medium"));
+        assert_eq!(fixed.observed.as_deref(), Some("medium"));
     }
 
     /// The lane model barrier pins what the registry holds: only a change read back as asked

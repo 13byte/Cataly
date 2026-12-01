@@ -11,7 +11,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt as _, StreamExt as _};
 use http_body_util::{BodyExt, Full};
@@ -38,6 +38,7 @@ pub fn dm_channel(user: &str) -> String {
 /// One request as the server saw it.
 #[derive(Debug, Clone)]
 pub struct Seen {
+    pub received_at: Instant,
     pub method: String,
     pub path: String,
     pub query: String,
@@ -63,7 +64,7 @@ struct Interaction {
     channel: String,
     /// The message the component or modal was opened from.
     source: String,
-    /// The new reply for type 4, or the source message for type 6 or 7.
+    /// The new reply for type 4 or 5, or the source message for type 6 or 7.
     original: Option<String>,
 }
 
@@ -74,6 +75,8 @@ struct State {
     /// Channel -> statuses for its next message creates, used before `scripted`.
     scripted_in: HashMap<String, VecDeque<u16>>,
     callbacks: VecDeque<u16>,
+    /// Interaction token -> the retry delay for its next original-message edit.
+    limited_edits: HashMap<String, Duration>,
     /// Interaction token -> acknowledgement and the message it may edit.
     interactions: HashMap<String, Interaction>,
     /// Interaction responses have their own messages, outside normal channel history.
@@ -209,6 +212,15 @@ impl FakeDiscord {
         self.state.lock().unwrap().callbacks.extend(statuses);
     }
 
+    /// The next edit of this private reply gets a 429 and leaves the message untouched.
+    pub fn limit_original_edit(&self, token: &str, delay: Duration) {
+        self.state
+            .lock()
+            .unwrap()
+            .limited_edits
+            .insert(token.into(), delay);
+    }
+
     /// Drops the statuses still scripted for one channel.
     pub fn unscript_in(&self, channel: &str) {
         self.state.lock().unwrap().scripted_in.remove(channel);
@@ -290,9 +302,12 @@ impl FakeDiscord {
         }
     }
 
-    /// Declares a channel (type 0 in the guild unless given).
+    /// Declares a channel in the fake guild or a direct message.
     pub fn channel(&self, id: &str, kind: u64, parent: Option<&str>) {
-        let mut v = json!({"id": id, "type": kind, "guild_id": GUILD});
+        let mut v = json!({"id": id, "type": kind});
+        if !matches!(kind, 1 | 3) {
+            v["guild_id"] = json!(GUILD);
+        }
         if let Some(p) = parent {
             v["parent_id"] = json!(p);
         }
@@ -904,6 +919,7 @@ fn respond(
         .as_ref()
         .is_some_and(|t| authorization.as_deref() != Some(format!("Bot {t}").as_str()));
     s.seen.push(Seen {
+        received_at: Instant::now(),
         method: method.to_string(),
         path: path.to_string(),
         query: query.to_string(),
@@ -915,6 +931,10 @@ fn respond(
     if let ("PATCH", ["webhooks", application, token, "messages", "@original"]) =
         (method, parts.as_slice())
     {
+        if let Some(delay) = s.limited_edits.remove(*token) {
+            let body = json!({"message": "Rate limited", "retry_after": delay.as_secs_f64()});
+            return (reply(429, &body), false);
+        }
         return (edit_original(&mut s, application, token, body), false);
     }
     if refused {
@@ -1169,7 +1189,7 @@ fn callback(s: &mut State, id: &str, token: &str, body: &Value) -> Response<Full
     {
         let data = &body["data"];
         match body["type"].as_u64() {
-            Some(4) => {
+            Some(4 | 5) => {
                 s.next_id += 1;
                 let id = s.next_id.to_string();
                 let message = json!({"id": id, "channel_id": interaction.channel,
@@ -1380,11 +1400,34 @@ impl FakeDiscord {
         kind: u64,
         data: &Value,
     ) {
+        self.interact_at(Some(guild), user, channel, message, kind, data);
+    }
+
+    /// An interaction in a DM has the user directly and no guild or member.
+    pub fn interact_dm(&self, user: &str, channel: &str, message: &str, kind: u64, data: &Value) {
+        self.interact_at(None, user, channel, message, kind, data);
+    }
+
+    fn interact_at(
+        &self,
+        guild: Option<&str>,
+        user: &str,
+        channel: &str,
+        message: &str,
+        kind: u64,
+        data: &Value,
+    ) {
         static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let raw = json!({"id": (710_000_000_000_000_000u64 + n).to_string(), "token": format!("tik{n}"),
-            "application_id": APP, "channel_id": channel, "guild_id": guild, "type": kind, "data": data,
-            "message": {"id": message}, "member": {"user": {"id": user}}});
+        let mut raw = json!({"id": (710_000_000_000_000_000u64 + n).to_string(), "token": format!("tik{n}"),
+            "application_id": APP, "channel_id": channel, "type": kind, "data": data,
+            "message": {"id": message}});
+        if let Some(guild) = guild {
+            raw["guild_id"] = json!(guild);
+            raw["member"] = json!({"user": {"id": user}});
+        } else {
+            raw["user"] = json!({"id": user});
+        }
         self.gw(Gw::Dispatch("INTERACTION_CREATE", raw));
     }
 }

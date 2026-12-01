@@ -2132,7 +2132,8 @@ impl<R: Runtime> Lead<R> {
         Ok(())
     }
 
-    fn live(&self) -> Result<Arc<R::Session>, String> {
+    /// The running lead process, if there is one.
+    pub(crate) fn live(&self) -> Result<Arc<R::Session>, String> {
         self.current()
             .filter(|s| s.alive())
             .ok_or_else(|| "no lead session is running".to_string())

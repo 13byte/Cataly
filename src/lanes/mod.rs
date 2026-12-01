@@ -995,31 +995,48 @@ impl<R: Runtime> Lanes<R> {
         let Some((rec, _)) = found else {
             return (false, "this session belongs to no open lane".into());
         };
-        let fact = |k: &str| s(facts, k).unwrap_or_default();
-        let (now, fallback) = (fact("model"), fact("fallback"));
-        let same = |m: &str| !m.is_empty() && crate::host::dialogs::same_model(now, m);
-        // OMP names a fallback with its thinking suffix (`provider/model:level`).
-        let fell_back = same(fallback) || fallback.rsplit_once(':').is_some_and(|(m, _)| same(m));
-        let (model, thinking) = resolved.map_or_else(
-            || (rec.model.clone(), rec.thinking.clone()),
-            |r| (r.model(), r.requested),
+        let fact = |key: &str| s(facts, key).filter(|value| !value.is_empty());
+        let live = crate::host::model::ModelState {
+            model: fact("model"),
+            upstream: fact("upstream"),
+            effective: fact("thinking"),
+            configured: if facts.get("configured_thinking").is_some() {
+                fact("configured_thinking")
+            } else {
+                // RPC readback proves a fresh auto session before OMP writes a thinking entry.
+                resolved
+                    .as_ref()
+                    .and_then(|r| r.configured.as_deref())
+                    .filter(|level| *level == "auto")
+            },
+        };
+        let now = live.routed_model();
+        let same = |model: &str| {
+            now.as_deref()
+                .is_some_and(|now| crate::host::dialogs::same_model(now, model))
+        };
+        let fallback = fact("fallback").unwrap_or_default();
+        let fell_back = same(fallback)
+            || fallback.rsplit_once(':').is_some_and(|(model, effort)| {
+                crate::config::session::THINKING.contains(&effort) && same(model)
+            });
+        let (matches, thinking) = resolved.as_ref().map_or_else(
+            || (same(&rec.model), rec.thinking.as_deref()),
+            |r| (r.matches_model(live), r.requested.as_deref()),
         );
-        let thinking_ok = thinking.as_deref().is_none_or(|t| fact("thinking") == t);
-        if (same(&model) || fell_back) && thinking_ok {
+        if (matches || fell_back)
+            && thinking.is_none_or(|level| live.reported_effort(level) == Some(level))
+        {
             return (true, String::new());
         }
         let pin = rec
             .thinking
             .as_ref()
             .map_or_else(|| rec.model.clone(), |t| format!("{}:{t}", rec.model));
-        let on = if now.is_empty() {
-            "an unknown model"
-        } else {
-            now
-        };
+        let on = now.as_deref().unwrap_or("an unknown model");
         let detail = format!(
             "pinned {pin}; OMP is on {on} at thinking {}",
-            fact("thinking")
+            live.configured.or(live.effective).unwrap_or_default()
         );
         self.alert(&rec.key, "model hold", &detail, true).await;
         (

@@ -9,6 +9,8 @@ use std::sync::Arc;
 use serde::{Serialize, Serializer};
 use serde_json::{Map, Value};
 
+use super::model::ModelState;
+
 fn object(value: Option<&Value>) -> Option<&Map<String, Value>> {
     value.and_then(Value::as_object)
 }
@@ -65,6 +67,26 @@ pub(crate) fn model_of(value: Option<&Value>) -> Option<String> {
         .then(|| format!("{provider}/{id}"))
 }
 
+fn upstream_of(value: Option<&Value>) -> Option<&str> {
+    let model = object(value)?;
+    let provider = string(model.get("provider"))?;
+    let url = string(model.get("baseUrl"))
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let compat = object(model.get("compat"))?;
+    let routing = if provider == "vercel-ai-gateway" || url.contains("ai-gateway.vercel.sh") {
+        compat.get("vercelGatewayRouting")
+    } else if provider == "openrouter" || url.contains("openrouter.ai") {
+        compat.get("openRouterRouting")
+    } else {
+        None
+    }?;
+    let [only] = routing.get("only")?.as_array()?.as_slice() else {
+        return None;
+    };
+    only.as_str().filter(|pin| !pin.is_empty())
+}
+
 /// Provider exact, model ID case-insensitive (HOST req. 27).
 pub(crate) fn same_model(a: &str, b: &str) -> bool {
     match (a.split_once('/'), b.split_once('/')) {
@@ -90,6 +112,8 @@ pub(crate) struct ReadState {
     pub(crate) queued: u64,
     pub(crate) model: Option<String>,
     pub(crate) thinking: Option<String>,
+    pub(crate) upstream: Option<String>,
+    pub(crate) configured_thinking: Option<String>,
     /// `usageLimit` says the next request would bill extra usage (DESIGN 9.2).
     pub(crate) extra_usage: bool,
 }
@@ -98,6 +122,15 @@ impl ReadState {
     /// Idle means no streaming, no compaction, nothing queued and settled (HOST req. 37).
     pub(crate) fn idle(&self) -> bool {
         self.settled && !self.foreground && self.queued == 0
+    }
+
+    pub(crate) fn model_state(&self) -> ModelState<'_> {
+        ModelState {
+            model: self.model.as_deref(),
+            upstream: self.upstream.as_deref(),
+            effective: self.thinking.as_deref(),
+            configured: self.configured_thinking.as_deref(),
+        }
     }
 }
 
@@ -124,6 +157,8 @@ pub(crate) fn read_state(data: Option<&Value>) -> Option<ReadState> {
             .unwrap_or(0),
         model: model_of(data.get("model")),
         thinking: string(data.get("thinkingLevel")).map(str::to_owned),
+        upstream: upstream_of(data.get("model")).map(str::to_owned),
+        configured_thinking: string(data.get("configuredThinkingLevel")).map(str::to_owned),
         extra_usage,
     })
 }

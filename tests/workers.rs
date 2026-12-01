@@ -37,6 +37,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use support::discord::FakeDiscord;
+use support::panel_models::{ModelPanel, component, target_binding};
 use support::{BIN, TestHub, path_without_omp};
 
 const WAIT: Duration = Duration::from_secs(60);
@@ -1201,6 +1202,83 @@ fn a_worker_bridge_reaches_only_its_own_lanes() {
     BufReader::new(raw).read_line(&mut reply).unwrap();
     assert!(reply.contains("carries only the bridge"), "{reply}");
     hub.stop();
+}
+
+#[test]
+fn model_picker_uses_omp_settings_from_the_chosen_host() {
+    let fake = FakeDiscord::start();
+    let (mut hub, repo) = lane_hub("");
+    fake.channel(CH, 0, None);
+    let token = hub.private_file("token", "fake-token");
+    let config = std::fs::read_to_string(hub.config_path()).unwrap();
+    hub.write_config(&format!(
+        "{config}[hub]\nlanguage = \"en\"\n[lead]\nmodel = \"fake/primary:low\"\nthinking = \"high\"\ncwd = \"{}\"\n\
+         [fallback.chains]\nslow = [\"fake/backup:low\"]\n{}guild = \"{}\"\n\
+         [destinations.cataly-ops]\nkind = \"discord\"\nchannel = \"{CH}\"\n",
+        repo.display(),
+        fake.config(&token, OWNER, &[CH]),
+        support::discord::GUILD,
+    ));
+    hub.fixture(
+        "omp",
+        "model-roles.json",
+        Some(r#"{"value":{"default":"fake/hub-only"}}"#),
+    );
+    let worker = WorkerBox::new(&hub, "box", 22);
+    enrol(&hub, &worker, "dev@box", &[]);
+    let worker_roles = worker.root.join("bin/omp-data/model-roles.json");
+    std::fs::write(&worker_roles, r#"{"value":{"default":"fake/worker-only"}}"#).unwrap();
+    // The worker registers the same spelling as a literal ID. Its own resolver must win.
+    std::fs::write(
+        worker.root.join("bin/omp-data/literal"),
+        "fake/primary:low\n",
+    )
+    .unwrap();
+    start(&mut hub);
+    let open = json!({
+        "key": "box-model", "title": "Model on box", "brief": "Work.",
+        "checks": [{ "kind": "command", "argv": ["true"] }],
+        "cwd": repo, "worker": "box",
+    });
+    assert_eq!(lane(&hub, "open", &open).unwrap()["outcome"], "started");
+    hub.until(WAIT, || {
+        (hub.json(&["lead", "status", "--json"])["phase"] == "live"
+            && hub.json(&["discord", "status", "--json"])["healthy"] == true)
+            .then_some(())
+    });
+    let panel_id = fake.wait(WAIT, |f| {
+        f.bot_messages(CH).into_iter().find_map(|message| {
+            (message["flags"] == 1 << 15).then(|| message["id"].as_str().unwrap().to_string())
+        })
+    });
+    let panel = ModelPanel::new(&fake, CH, OWNER);
+    let targets = panel.targets(&panel_id);
+    for (label, configured, discovered) in [
+        ("Lead", "fake/primary:high", Some("fake/hub-only")),
+        (
+            "Lane box-model",
+            "fake/primary:low:high",
+            Some("fake/worker-only"),
+        ),
+        ("Lane box-model", "fake/primary:low:high", None),
+    ] {
+        if discovered.is_none() {
+            std::fs::remove_file(&worker_roles).unwrap();
+        }
+        let binding = target_binding(&targets, label);
+        let menu = panel.choices(&targets, binding);
+        let picker = component(&menu, &format!("ops:model:pick:{binding}"));
+        let options: Vec<_> = picker["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|option| option["value"].as_str().unwrap())
+            .collect();
+        let mut expected = vec![configured, "fake/primary", "fake/backup:low"];
+        expected.extend(discovered);
+        assert_eq!(options, expected, "{label}: {menu}");
+    }
+    assert!(hub.stop().success());
 }
 
 /// A worker that failed is asked again only after a minute, by itself: still down at the first

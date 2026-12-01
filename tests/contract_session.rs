@@ -710,6 +710,7 @@ fn model_selectors_are_verified_against_stock_omp() {
     };
     for (selector, model) in [
         ("fake/primary:high", "fake/primary"),
+        ("fake/primary:auto", "fake/primary"),
         ("fake/glm:high", "fake/glm:high"),
         ("ollama/qwen:14b", "ollama/qwen:14b"),
     ] {
