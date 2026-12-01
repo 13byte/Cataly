@@ -55,10 +55,9 @@ impl<'a> Action<'a> {
 
 fn target(key: String, snapshot: &Snapshot) -> Option<ui::Target> {
     let session_id = snapshot.session_id.as_ref()?;
-    let model = match (&snapshot.model, &snapshot.thinking) {
+    let model = match (snapshot.routed_model(), snapshot.thinking.as_deref()) {
         (Some(model), Some(level)) => format!("{model}:{level}"),
-        (Some(model), None) => model.clone(),
-        (None, _) => String::new(),
+        (model, _) => model.unwrap_or_default(),
     };
     Some(ui::Target {
         key,
@@ -109,7 +108,7 @@ fn line(content: &str) -> Value {
 impl<T: Runtime> Intake<T> {
     fn model_targets(&self) -> Vec<ui::Target> {
         let mut lanes = self.lanes.live_model_sessions();
-        lanes.sort_by(|left, right| left.0.cmp(&right.0));
+        lanes.sort_unstable_by(|left, right| left.0.cmp(&right.0));
         self.lead
             .snapshot()
             .filter(|s| s.stop.is_none())

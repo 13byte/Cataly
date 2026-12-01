@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::time::Instant;
 
-use super::model::{Proof, Resolution, Selection, supports_change_proof};
+use super::model::{Proof, Resolution, Selection, model_version, supports_change_proof};
 use super::{Role, StartSpec};
 use crate::omp::launch::Target;
 use crate::proto::Response;
@@ -74,6 +74,12 @@ struct Query {
     tx: mpsc::Sender<Response>,
 }
 
+struct PendingQuery {
+    handle: String,
+    key: String,
+    reply: oneshot::Sender<Value>,
+}
+
 #[derive(Default)]
 struct Inner {
     tokens: HashMap<String, Issued>,
@@ -85,8 +91,8 @@ struct Inner {
     pids: VecDeque<(u32, String, Option<Role>)>,
     /// The queryable connection of each session.
     queries: HashMap<String, Query>,
-    /// Queries sent, by number: the session's handle and the waiter.
-    asked: HashMap<u64, (String, oneshot::Sender<Value>)>,
+    /// Each numbered query belongs to the exact connection that received it.
+    asked: HashMap<u64, PendingQuery>,
     next: u64,
     /// A lead hello has been accepted in this hub run.
     lead_greeted: bool,
@@ -257,7 +263,7 @@ impl Links {
         }
         if inner.queries.get(handle).is_some_and(|q| q.key == key) {
             inner.queries.remove(handle);
-            inner.asked.retain(|_, (h, _)| h != handle);
+            inner.asked.retain(|_, query| query.handle != handle);
         }
     }
 
@@ -279,7 +285,7 @@ impl Links {
             .is_some_and(|query| query.key == key)
         {
             inner.queries.remove(handle);
-            inner.asked.retain(|_, (h, _)| h != handle);
+            inner.asked.retain(|_, query| query.handle != handle);
         }
     }
 
@@ -309,13 +315,9 @@ impl Links {
         tx: mpsc::Sender<Response>,
     ) {
         let text = |k: &str| hello.get(k).and_then(Value::as_str).unwrap_or_default();
-        let capable = match hello
-            .get("model_resolution_version")
-            .and_then(Value::as_u64)
-        {
-            Some(super::model::VERSION) => Ok(()),
-            _ => Err(super::model::old_bridge(text("version"))),
-        };
+        let capable = model_version(hello)
+            .map(|_| ())
+            .ok_or_else(|| super::model::old_bridge(text("version")));
         let query = Query {
             key: key.to_string(),
             session: text("session").to_string(),
@@ -327,11 +329,17 @@ impl Links {
         self.arrived.notify_waiters();
     }
 
-    /// A `bridge.reply` to a query.
-    pub(crate) fn answer(&self, params: &Value) {
+    /// A `bridge.reply` to a query from the connection that received it.
+    pub(crate) fn answer(&self, handle: &str, key: &str, params: &Value) {
         let n = params.get("n").and_then(Value::as_u64).unwrap_or(0);
-        if let Some((_, waiter)) = self.lock().asked.remove(&n) {
-            let _ = waiter.send(params.clone());
+        let mut inner = self.lock();
+        if inner
+            .asked
+            .get(&n)
+            .is_some_and(|query| query.handle == handle && query.key == key)
+            && let Some(query) = inner.asked.remove(&n)
+        {
+            let _ = query.reply.send(params.clone());
         }
     }
 
@@ -348,7 +356,7 @@ impl Links {
         selection: Selection<'_>,
         (connect_by, until): (Instant, Instant),
     ) -> Result<Proof, String> {
-        let (session, tx) = loop {
+        let (session, key, tx) = loop {
             let arrived = self.arrived.notified();
             tokio::pin!(arrived);
             arrived.as_mut().enable();
@@ -359,7 +367,7 @@ impl Links {
                 if let Err(why) = selection.check_bridge(q.change_proof) {
                     return Ok(Proof::Unverified(why));
                 }
-                break (q.session.clone(), q.tx.clone());
+                break (q.session.clone(), q.key.clone(), q.tx.clone());
             }
             if tokio::time::timeout_at(connect_by.min(until), arrived)
                 .await
@@ -376,7 +384,14 @@ impl Links {
             }
             inner.next += 1;
             let n = inner.next;
-            inner.asked.insert(n, (handle.to_string(), waiter));
+            inner.asked.insert(
+                n,
+                PendingQuery {
+                    handle: handle.to_owned(),
+                    key,
+                    reply: waiter,
+                },
+            );
             n
         };
         let mut cmd = selection.resolve_fields();
@@ -396,7 +411,7 @@ impl Links {
                 _ => Err(closed),
             };
         self.lock().asked.remove(&n);
-        Proof::from_reply(&reply?)
+        selection.proof(&reply?)
     }
 
     /// Records what a bridge proved about a session's model (also over a terminal port).
@@ -696,9 +711,18 @@ mod tests {
             (&cmd["op"], &cmd["session"], &cmd["selector"]),
             (&json!("model.resolve"), &json!("s1"), &json!("p/m:high"))
         );
-        links.answer(&json!({ "n": cmd["n"], "model_resolution": { "version": 1,
+        links.answer(
+            "h1",
+            "another-key",
+            &json!({ "n": cmd["n"], "refused": "from another connection" }),
+        );
+        links.answer(
+            "h1",
+            "k1",
+            &json!({ "n": cmd["n"], "model_resolution": { "version": 1,
             "selector": "p/m:high", "provider": "p", "id": "m",
-            "thinking": { "requested": "high", "observed": "high" } } }));
+            "thinking": { "requested": "high", "observed": "high" } } }),
+        );
         let Ok(Ok(Proof::Resolved(r))) = asked.await else {
             panic!("no resolution");
         };

@@ -996,32 +996,24 @@ impl<R: Runtime> Lanes<R> {
             return (false, "this session belongs to no open lane".into());
         };
         let fact = |key: &str| s(facts, key).filter(|value| !value.is_empty());
-        let live = crate::host::model::ModelState {
-            model: fact("model"),
-            upstream: fact("upstream"),
-            effective: fact("thinking"),
-            configured: if facts.get("configured_thinking").is_some() {
-                fact("configured_thinking")
-            } else {
-                // RPC readback proves a fresh auto session before OMP writes a thinking entry.
-                resolved
-                    .as_ref()
-                    .and_then(|r| r.configured.as_deref())
-                    .filter(|level| *level == "auto")
-            },
-        };
+        let launch = resolved.as_ref().and_then(|r| r.launch_mode);
+        let mut live = crate::host::model::ModelState::from_bridge(facts, launch);
+        if facts.get("thinking_journal").is_none() && facts.get("configured_thinking").is_none() {
+            // Older bridges can rely on RPC readback to prove a fresh headless auto launch.
+            live.configured = resolved
+                .as_ref()
+                .and_then(|r| r.configured.as_deref())
+                .filter(|level| *level == "auto");
+        }
         let now = live.routed_model();
-        let same = |model: &str| {
-            now.as_deref()
-                .is_some_and(|now| crate::host::dialogs::same_model(now, model))
-        };
-        let fallback = fact("fallback").unwrap_or_default();
-        let fell_back = same(fallback)
-            || fallback.rsplit_once(':').is_some_and(|(model, effort)| {
-                crate::config::session::THINKING.contains(&effort) && same(model)
-            });
+        let fell_back = fact("fallback").is_some_and(|selector| live.matches_fallback(selector));
         let (matches, thinking) = resolved.as_ref().map_or_else(
-            || (same(&rec.model), rec.thinking.as_deref()),
+            || {
+                (
+                    live.matches_legacy_selector(&rec.model),
+                    rec.thinking.as_deref(),
+                )
+            },
             |r| (r.matches_model(live), r.requested.as_deref()),
         );
         if (matches || fell_back)

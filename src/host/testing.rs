@@ -14,6 +14,7 @@
     clippy::needless_pass_by_value
 )]
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -36,6 +37,10 @@ pub(crate) struct FakeState {
     pub(crate) streaming: bool,
     pub(crate) model: (String, String),
     pub(crate) upstream: Option<String>,
+    /// Exact IDs, including literal separators, and the routes the registry sets by default.
+    pub(crate) catalog: BTreeMap<String, Option<String>>,
+    /// Whether a resolution reports the unmodified catalog route.
+    pub(crate) catalog_proof: bool,
     pub(crate) extra_usage: bool,
     /// Answer prompts at all (false: the line is read and nothing comes back).
     pub(crate) answer_prompts: bool,
@@ -48,6 +53,7 @@ pub(crate) struct FakeState {
     auto_thinking: bool,
     /// The `model_resolution_version` of the bridge's hello; `None` is a bridge older than it.
     pub(crate) resolution_version: Option<u64>,
+    pub(crate) change_proof: bool,
     /// Refuse `set_model`, as OMP refuses a model it cannot run.
     pub(crate) refuse_model: bool,
     /// Keep `get_state` replies back until `Fake::release_states`.
@@ -102,6 +108,8 @@ impl Fake {
             streaming: false,
             model: ("fake".into(), "primary".into()),
             upstream: None,
+            catalog: BTreeMap::new(),
+            catalog_proof: true,
             extra_usage: false,
             answer_prompts: true,
             write_entries: true,
@@ -115,6 +123,7 @@ impl Fake {
             thinking: None,
             auto_thinking: false,
             resolution_version: Some(super::model::VERSION),
+            change_proof: true,
             refuse_model: false,
         });
         fake.dir = Some(dir);
@@ -360,7 +369,8 @@ fn answer(command: &Value, state: &Arc<Mutex<FakeState>>) -> Vec<Value> {
                 command["provider"].as_str().unwrap_or_default().into(),
                 command["modelId"].as_str().unwrap_or_default().into(),
             );
-            st.upstream = None;
+            let model = format!("{}/{}", st.model.0, st.model.1);
+            st.upstream = st.catalog.get(&model).cloned().flatten();
             vec![response(id, kind, json!({}))]
         }
         "set_thinking_level" => {
@@ -398,38 +408,59 @@ fn user_end(text: &str) -> Value {
 /// The session's bridge: connected with the fake's capability, answering each `model.resolve`
 /// with the selector's base model and suffix level, and the level the fake runs.
 fn bridge(links: &Arc<Links>, handle: &str, state: Arc<Mutex<FakeState>>) {
-    let (session, version) = {
+    let (session, version, change_proof) = {
         let st = state.lock().unwrap();
-        (st.session_id.clone(), st.resolution_version)
+        (
+            st.session_id.clone(),
+            st.resolution_version,
+            st.change_proof,
+        )
     };
     let (tx, mut rx) = mpsc::channel(16);
     links.connect(handle, Role::Lead, "fake-key", &session);
-    let hello = json!({ "session": session, "version": "fake", "model_resolution_version": version, "model_change_proof": true });
+    let hello = json!({ "session": session, "version": "fake", "model_resolution_version": version, "model_change_proof": change_proof });
     links.open_query(handle, "fake-key", &hello, tx);
     let links = Arc::clone(links);
+    let handle = handle.to_owned();
     tokio::spawn(async move {
         while let Some(item) = rx.recv().await {
             let item: crate::proto::Response = item;
             let cmd = item.item.unwrap_or_default()["cmd"].clone();
             let selector = cmd["selector"].as_str().unwrap_or_default().to_string();
+            let st = state.lock().unwrap();
             let (base, suffix) = match selector.rsplit_once(':') {
-                Some((base, level)) if crate::config::session::THINKING.contains(&level) => {
+                Some((base, level))
+                    if crate::config::session::THINKING.contains(&level)
+                        && !st.catalog.contains_key(&selector) =>
+                {
                     (base, Some(level))
                 }
                 _ => (selector.as_str(), None),
             };
             let (provider, id) = base.split_once('/').unwrap_or(("", base));
             let (id, upstream) = match id.rsplit_once('@') {
-                Some((id, upstream)) if provider == "openrouter" => (id, Some(upstream)),
+                Some((id, upstream))
+                    if provider == "openrouter" && !st.catalog.contains_key(base) =>
+                {
+                    (id, Some(upstream))
+                }
                 _ => (id, None),
             };
             let requested = cmd["thinking"].as_str().or(suffix);
-            let st = state.lock().unwrap();
-            links.answer(&json!({ "n": cmd["n"], "model_resolution": { "version": 1,
+            let catalog = st
+                .catalog
+                .get(&format!("{provider}/{id}"))
+                .and_then(Option::as_deref);
+            let upstream = upstream.or(catalog);
+            let mut reply = json!({ "n": cmd["n"], "model_resolution": { "version": 1,
                 "selector": selector, "provider": provider, "id": id,
                 "upstream": upstream, "observed_upstream": st.upstream,
                 "thinking": { "requested": requested, "observed": st.thinking,
-                    "configured": if st.auto_thinking { Some("auto") } else { st.thinking.as_deref() } } } }));
+                    "configured": if st.auto_thinking { Some("auto") } else { st.thinking.as_deref() } } } });
+            if st.catalog_proof {
+                reply["model_resolution"]["catalog_upstream"] = json!(catalog);
+            }
+            links.answer(&handle, "fake-key", &reply);
         }
     });
 }
@@ -444,6 +475,8 @@ pub(crate) fn bridged(handle: &str) -> Arc<Links> {
         streaming: false,
         model: ("fake".into(), "primary".into()),
         upstream: None,
+        catalog: BTreeMap::new(),
+        catalog_proof: true,
         extra_usage: false,
         answer_prompts: true,
         write_entries: false,
@@ -451,6 +484,7 @@ pub(crate) fn bridged(handle: &str) -> Arc<Links> {
         thinking: None,
         auto_thinking: false,
         resolution_version: Some(super::model::VERSION),
+        change_proof: true,
         refuse_model: false,
         hold_states: false,
         held: Vec::new(),

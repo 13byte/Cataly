@@ -3,23 +3,11 @@
 use std::cmp::Reverse;
 use std::ops::Range;
 
-use serde::Deserialize;
-use toml::Spanned;
+use toml::de::DeTable;
 use toml_parser::Source;
-use toml_parser::parser::{Event, EventKind, parse_document};
+use toml_parser::lexer::TokenKind;
 
 use super::toml_string;
-
-#[derive(Deserialize)]
-struct Document {
-    lead: ModelSettings,
-}
-
-#[derive(Deserialize)]
-struct ModelSettings {
-    model: Spanned<String>,
-    thinking: Option<Spanned<String>>,
-}
 
 /// Updates the existing lead model and explicit thinking, leaving unedited source bytes intact.
 pub(crate) fn set_lead_model(
@@ -27,28 +15,56 @@ pub(crate) fn set_lead_model(
     model: &str,
     thinking: Option<&str>,
 ) -> Result<String, String> {
-    let lead = toml::from_str::<Document>(text)
-        .map_err(|e| format!("cannot read [lead] model settings ({})", e.message()))?
-        .lead;
+    let document = DeTable::parse(text)
+        .map_err(|e| format!("cannot read [lead] model settings ({})", e.message()))?;
+    let lead = document
+        .get_ref()
+        .get("lead")
+        .ok_or("cannot read [lead] model settings (missing field `lead`)")?;
+    let settings = lead
+        .get_ref()
+        .as_table()
+        .ok_or("cannot read [lead] model settings ([lead] must be a table)")?;
+    let (model_key, model_value) = settings
+        .get_key_value("model")
+        .ok_or("cannot read [lead] model settings (missing field `model`)")?;
+    let old_model = model_value
+        .get_ref()
+        .as_str()
+        .ok_or("cannot read [lead] model settings (model must be a string)")?;
     let mut edits = Vec::with_capacity(3);
-    if lead.model.get_ref() != model {
-        edits.push((lead.model.span(), toml_string(model)));
+    if old_model != model {
+        edits.push((model_value.span(), toml_string(model)));
     }
-    match (lead.thinking, thinking) {
-        (Some(field), Some(level)) if field.get_ref() != level => {
-            edits.push((field.span(), toml_string(level)));
-        }
-        (Some(field), None) => {
-            let value = field.span();
-            let site = assignment(text, &value)?;
-            edits.push((site.prefix.start..value.end, String::new()));
-            // Remove the separator separately so any intervening comment stays in the file.
-            if let Layout::Inline(Some(comma)) = site.layout {
-                edits.push((comma, String::new()));
+    match (settings.get_key_value("thinking"), thinking) {
+        (Some((key, field)), thinking) => {
+            let old_level = field
+                .get_ref()
+                .as_str()
+                .ok_or("cannot read [lead] model settings (thinking must be a string)")?;
+            match thinking {
+                Some(level) if old_level != level => {
+                    edits.push((field.span(), toml_string(level)));
+                }
+                Some(_) => {}
+                None => {
+                    let value = field.span();
+                    let site = assignment(text, lead.span(), key.span().start, value.end)?;
+                    edits.push((site.prefix.start..value.end, String::new()));
+                    // Remove the separator separately to preserve intervening comments.
+                    if let Layout::Inline(Some(comma)) = site.layout {
+                        edits.push((comma, String::new()));
+                    }
+                }
             }
         }
         (None, Some(level)) => {
-            let site = assignment(text, &lead.model.span())?;
+            let site = assignment(
+                text,
+                lead.span(),
+                model_key.span().start,
+                model_value.span().end,
+            )?;
             let start = site.prefix.start;
             let prefix = text.get(site.prefix).ok_or("invalid [lead] key span")?;
             let rendered = toml_string(level);
@@ -64,7 +80,7 @@ pub(crate) fn set_lead_model(
             };
             edits.push((start..start, insertion));
         }
-        (Some(_), Some(_)) | (None, None) => {}
+        (None, None) => {}
     }
     // Order by descending source position so edits never shift the remaining spans.
     edits.sort_unstable_by_key(|(range, _)| Reverse(range.start));
@@ -86,76 +102,51 @@ enum Layout {
     Inline(Option<Range<usize>>),
 }
 
-/// Finds the assignment around a known value. Writing to the original spans preserves
-/// interleaved dotted keys, comments and line endings that a serializer can move or rewrite.
-fn assignment(text: &str, value: &Range<usize>) -> Result<Assignment, String> {
-    use EventKind::{
-        Comment, InlineTableOpen, KeySep, KeyValSep, Newline, Scalar, SimpleKey, ValueSep,
-        Whitespace,
-    };
+/// Finds the source around a setting whose key and value spans are already known.
+fn assignment(
+    text: &str,
+    table: Range<usize>,
+    key_start: usize,
+    value_end: usize,
+) -> Result<Assignment, String> {
+    use TokenKind::{Comma, Comment, Newline, Whitespace};
 
-    let tokens = Source::new(text).lex().into_vec();
-    let mut events = Vec::new();
-    let mut error = None;
-    parse_document(
-        &tokens,
-        &mut |event: Event| {
-            if !matches!(event.kind(), Whitespace | Comment | Newline) {
-                events.push(event);
-            }
-        },
-        &mut error,
-    );
-    if let Some(error) = error {
-        return Err(format!(
-            "cannot locate [lead] model settings ({})",
-            error.description()
-        ));
+    let invalid_span = "invalid [lead] key span";
+    // An inline table span covers its entries. Standard and dotted table spans
+    // cover the header or the parent key, respectively.
+    if !table.contains(&key_start) {
+        let before = text.get(..key_start).ok_or(invalid_span)?;
+        let line = before.rsplit('\n').next().unwrap_or_default();
+        let prefix = line.trim_start_matches(['\u{feff}', ' ', '\t']);
+        return Ok(Assignment {
+            prefix: key_start - prefix.len()..key_start,
+            layout: Layout::Line,
+        });
     }
 
-    let missing = "cannot locate the [lead] setting assignment";
-    let offset = events
-        .iter()
-        .position(|event| {
-            let span = event.span();
-            event.kind() == Scalar && span.start() == value.start && span.end() == value.end
-        })
-        .ok_or(missing)?;
-    let (before_value, from_value) = events.split_at(offset);
-    let [before @ .., key, equals] = before_value else {
-        return Err(missing.into());
-    };
-    if key.kind() != SimpleKey || equals.kind() != KeyValSep {
-        return Err(missing.into());
-    }
-
-    let leaf = key.span().start();
-    let mut start = leaf;
-    let mut preceding = before;
-    while let [previous @ .., parent, dot] = preceding {
-        if dot.kind() != KeySep || parent.kind() != SimpleKey {
-            break;
-        }
-        start = parent.span().start();
-        preceding = previous;
-    }
-    let layout = match preceding.last() {
-        Some(event) if event.kind() == ValueSep => {
-            let comma = event.span();
-            Layout::Inline(Some(comma.start()..comma.end()))
-        }
-        Some(event) if event.kind() == InlineTableOpen => {
-            let comma = from_value
-                .get(1)
-                .filter(|event| event.kind() == ValueSep)
-                .map(|event| event.span().start()..event.span().end());
-            Layout::Inline(comma)
-        }
-        _ => Layout::Line,
+    let table_start = table.start;
+    let inline = text.get(table).ok_or(invalid_span)?;
+    let key_offset = key_start - table_start;
+    let value_end = value_end - table_start;
+    let mut tokens = Source::new(inline)
+        .lex()
+        .filter(|token| !matches!(token.kind(), Whitespace | Comment | Newline));
+    let preceding = tokens
+        .by_ref()
+        .take_while(|token| token.span().start() < key_offset)
+        .last();
+    let comma = match preceding {
+        Some(token) if token.kind() == Comma => Some(token),
+        _ => tokens
+            .find(|token| token.span().start() >= value_end)
+            .filter(|token| token.kind() == Comma),
     };
     Ok(Assignment {
-        prefix: start..leaf,
-        layout,
+        prefix: key_start..key_start,
+        layout: Layout::Inline(comma.map(|token| {
+            let span = token.span() + table_start;
+            span.start()..span.end()
+        })),
     })
 }
 
@@ -175,6 +166,11 @@ mod tests {
             (
                 "'lead'   = {\n    'thinking' = 'high', # keep\n    \"model\"='fake/old',\n    autostart=false,\n} # standing\n",
                 "'lead'   = {\n     # keep\n    \"model\"=\"ollama/qwen:high\",\n    autostart=false,\n} # standing\n",
+                None,
+            ),
+            (
+                "lead = {\n    \"think\\u0069ng\" = '''low''' # keep comma ,\n    ,\n    model='fake/old',\n}\n",
+                "lead = {\n     # keep comma ,\n    \n    model=\"ollama/qwen:high\",\n}\n",
                 None,
             ),
             (
@@ -204,5 +200,12 @@ mod tests {
             assert_eq!(lead.model, "ollama/qwen:high");
             assert_eq!(lead.thinking.as_deref(), thinking);
         }
+    }
+
+    #[test]
+    fn unchanged_lead_settings_keep_their_original_string_spelling() {
+        let text = "\u{feff}[lead]\r\n\"m\\u006fdel\" = \"\"\"\r\nollama/qwen@stable:high\"\"\" # selected\r\n 'thinking' = '''high'''\r\n";
+        let saved = set_lead_model(text, "ollama/qwen@stable:high", Some("high")).unwrap();
+        assert_eq!(saved, text);
     }
 }

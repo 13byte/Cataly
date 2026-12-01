@@ -119,7 +119,7 @@ impl<T: Runtime> Intake<T> {
             let other = self.picker_session(&target.key)?;
             let snapshot = other.snapshot();
             if other.place() == place && selected(target, &snapshot) {
-                snapshot.model.clone()
+                snapshot.routed_model()
             } else {
                 None
             }

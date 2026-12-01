@@ -299,6 +299,9 @@ pub(crate) struct Snapshot {
     pub(crate) session_file: Option<String>,
     pub(crate) goal: Option<Goal>,
     pub(crate) model: Option<String>,
+    /// The single upstream OMP reports for a routed model.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) upstream: Option<String>,
     /// The latest thinking level reported by OMP for this conversation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) thinking: Option<String>,
@@ -350,6 +353,15 @@ pub(crate) fn fallback_cause(reason: &str) -> &str {
 }
 
 impl Snapshot {
+    pub(crate) fn routed_model(&self) -> Option<String> {
+        model::ModelState {
+            model: self.model.as_deref(),
+            upstream: self.upstream.as_deref(),
+            ..Default::default()
+        }
+        .routed_model()
+    }
+
     /// Why this session may not be stopped now: a running turn or an open dialog (IR req. 33).
     pub(crate) fn busy(&self) -> Option<Busy> {
         if !self.dialogs.is_empty() {

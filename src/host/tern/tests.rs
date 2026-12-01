@@ -15,20 +15,36 @@ type Seen = Arc<StdMutex<Vec<Value>>>;
 /// What OMP's resolver answers for `selector` with no literal colon IDs in its catalogue: the
 /// base model, the suffix level, and `observed` as the level it runs.
 fn resolution(selector: &str, observed: Option<&str>) -> Value {
-    const LEVELS: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+    let levels = crate::config::session::THINKING;
     let (base, level) = match selector.rsplit_once(':') {
-        Some((base, level)) if LEVELS.contains(&level) => (base, Some(level)),
+        Some((base, level)) if levels.contains(&level) => (base, Some(level)),
         _ => (selector, None),
     };
+    let (base, upstream) = base
+        .rsplit_once('@')
+        .map_or((base, None), |(base, upstream)| (base, Some(upstream)));
     let (provider, id) = base.split_once('/').unwrap();
     json!({ "model_resolution": { "version": 1, "selector": selector, "provider": provider,
-        "id": id, "thinking": { "requested": level, "observed": observed.or(level) } } })
+        "id": id, "upstream": upstream, "observed_upstream": upstream,
+        "thinking": { "requested": level, "observed": observed.or(level) } } })
 }
 
 /// A bridge stand-in: records each command and answers it with `answer`; the read-only
 /// `model.resolve` is answered as OMP resolves the selector and not recorded.
 fn fake_bridge(
     port: &Arc<Port>,
+    answer: impl Fn(&Value) -> Value + Send + 'static,
+) -> (Seen, mpsc::Sender<Response>) {
+    fake_bridge_with_resolver(
+        port,
+        |cmd| resolution(cmd["selector"].as_str().unwrap(), None),
+        answer,
+    )
+}
+
+fn fake_bridge_with_resolver(
+    port: &Arc<Port>,
+    resolve: impl Fn(&Value) -> Value + Send + 'static,
     answer: impl Fn(&Value) -> Value + Send + 'static,
 ) -> (Seen, mpsc::Sender<Response>) {
     let (tx, mut rx) = mpsc::channel::<Response>(64);
@@ -42,7 +58,7 @@ fn fake_bridge(
                 continue;
             }
             let mut reply = if cmd["op"] == "model.resolve" {
-                resolution(cmd["selector"].as_str().unwrap(), None)
+                resolve(&cmd)
             } else {
                 log.lock().unwrap().push(cmd.clone());
                 answer(&cmd)
@@ -492,8 +508,16 @@ async fn a_current_state_without_a_model_clears_the_previous_model() {
     let (session, _) =
         bound(|_| json!({ "session": "s1", "file": "/tmp/s1.jsonl", "idle": true })).await;
     assert_eq!(session.snapshot().model.as_deref(), Some("fake/primary"));
+    session.port.event(&json!({
+        "kind": "snapshot", "session": "s1", "model": "openrouter/base", "upstream": "vendor"
+    }));
+    assert_eq!(
+        session.snapshot().routed_model().as_deref(),
+        Some("openrouter/base@vendor")
+    );
     session.refresh().await.unwrap();
     assert_eq!(session.snapshot().model, None);
+    assert_eq!(session.snapshot().upstream, None);
 }
 
 #[tokio::test]
@@ -504,6 +528,7 @@ async fn a_user_switch_moves_the_current_session_and_deliveries_follow_it() {
         .event(&json!({ "kind": "session_switch", "session": "s2", "file": "/tmp/s2.jsonl" }));
     let snap = session.snapshot();
     assert_eq!(snap.session_id.as_deref(), Some("s2"));
+    assert_eq!(snap.model, None);
     // A delivery recorded for s1 is not written into s2 (PATCH-01 rule 2).
     assert!(matches!(
         session.deliver(delivery("[cataly:aa] x", false)).await,
@@ -752,16 +777,66 @@ async fn a_model_change_uses_the_observed_upstream_and_configured_auto() {
         .unwrap();
     assert_eq!(confirmed.model(), "openrouter/base@other");
     assert_eq!(confirmed.configured.as_deref(), Some("auto"));
+    assert_eq!(session.snapshot().upstream.as_deref(), Some("other"));
     assert_eq!(session.snapshot().thinking.as_deref(), Some("medium"));
     let refused = session
         .set_model_for("openrouter/base@wrong:auto", Some(target))
         .await
         .unwrap_err();
     assert!(refused.contains("openrouter/base@first"), "{refused}");
+    assert_eq!(session.snapshot().upstream.as_deref(), Some("first"));
     assert_eq!(
         session.links.resolution("t1").unwrap().model(),
         "openrouter/base@other"
     );
+}
+
+#[tokio::test]
+async fn current_terminal_preflight_refuses_lost_tags_and_unknown_auto_before_writing() {
+    let (port, attached) = port();
+    let (seen, tx) = fake_bridge_with_resolver(
+        &port,
+        |cmd| {
+            let id = match cmd["selector"].as_str().unwrap() {
+                "fake/primary" => "primary",
+                "fake/second:missing:high" | "fake/second:auto" => "second",
+                "fake/second:14b:tag:high" => "second:14b:tag",
+                other => panic!("unexpected selector {other}"),
+            };
+            json!({ "model": "fake/primary", "thinking": "medium", "thinking_journal": { "launch": true },
+            "model_resolution": { "version": 2, "provider": "fake", "id": id, "upstream": null } })
+        },
+        |_| json!({ "model": "fake/second:14b:tag", "thinking": "high", "thinking_journal": { "changed_auto": false } }),
+    );
+    let mut startup = hello("s1", 42);
+    startup["model_resolution_version"] = json!(2);
+    port.attach(&startup, "k1", tx, false).unwrap();
+    attached.await.unwrap();
+    assert!(port.bind(&spec("t1", None)).await.unwrap().held.is_none());
+    let session = Session {
+        port,
+        links: Arc::default(),
+    };
+
+    let lost = session
+        .set_model("fake/second:missing:high")
+        .await
+        .unwrap_err();
+    assert!(lost.contains("exact model or upstream"), "{lost}");
+    let auto = session.set_model("fake/second:auto").await.unwrap_err();
+    assert!(auto.contains("configured thinking setting"), "{auto}");
+    assert!(seen.lock().unwrap().is_empty());
+
+    let selected = session.set_model("fake/second:14b:tag:high").await.unwrap();
+    assert_eq!(selected.model(), "fake/second:14b:tag");
+    assert_eq!(selected.configured.as_deref(), Some("high"));
+    let writes = seen.lock().unwrap();
+    let [command] = writes.as_slice() else {
+        panic!("{writes:?}")
+    };
+    assert_eq!(command["id"], "second:14b:tag");
+    assert_eq!(command["thinking"], "high");
+    assert_eq!(command["file"], "/tmp/s1.jsonl");
 }
 
 #[tokio::test]

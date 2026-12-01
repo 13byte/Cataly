@@ -803,11 +803,12 @@ model and suggestions from the hub configuration and that session's OMP host. Yo
 an exact `provider/id` with an optional thinking level such as `:high` or `:auto`. Cataly verifies
 the idle session before saving and sends the result privately. A Tern session can switch to an
 upstream such as `openrouter/provider/model@vendor` when OMP confirms the route. Headless OMP
-cannot switch to a different upstream through its model command. The lead's next start reads
-`[lead]`, and a lane's next start reads its saved model. An explicit thinking level pins that level
-on the next start. A bare model clears Cataly's saved thinking override. OMP uses its default for
-a new conversation and restores the recorded level when it resumes an existing one. Reopen Models
-if the process restarts or the selected conversation changes.
+can keep the active upstream or switch to the upstream configured on a catalog model.
+
+The lead reads `[lead]` on its next start. A lane reads its saved model. An explicit thinking level
+also applies on restart. A bare model clears Cataly's saved thinking override. OMP uses its default
+for a new conversation and restores the recorded level when it resumes an existing one. Reopen
+Models if the process restarts or the selected conversation changes.
 
 **📡 Watched channels** opens a private channel picker (text and forum channels, up to 25) with
 the watched channels already chosen. On submit the hub first asks Discord, once per newly picked

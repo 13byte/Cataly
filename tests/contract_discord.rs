@@ -199,7 +199,10 @@ fn model_picker_requires_an_exact_catalog_id_in_stock_omp() {
     let mut hub = hub(&fake, &model, &extra);
     std::fs::write(
         hub.root.join("agent/models.yml"),
-        models_yml(model.port, &["primary", "secondary", "secondary:7b"]),
+        models_yml(
+            model.port,
+            &["primary", "secondary", "secondary:7b", "Secondary:7b"],
+        ),
     )
     .unwrap();
     let path = hub.config_path();
@@ -216,7 +219,7 @@ fn model_picker_requires_an_exact_catalog_id_in_stock_omp() {
             .find(|m| m["flags"] == 1 << 15)
             .and_then(|m| m["id"].as_str().map(str::to_owned))
     });
-    let submit = |selector| {
+    let submit = |selector: &str| {
         support::panel_models::apply_manual(&fake, OPS, OWNER, &panel_id, "Lead", selector)
     };
     let next_request_model = |source: u64, text: &str| {
@@ -231,6 +234,13 @@ fn model_picker_requires_an_exact_catalog_id_in_stock_omp() {
         model.seen().pop().expect("the provider answered this turn")
     };
 
+    let invalid = hub.cli(&["lead", "model", "fake/secondary:missing:high", "--json"]);
+    assert!(!invalid.status.success(), "{invalid:?}");
+    assert_eq!(
+        next_request_model(800_000_000_000_000_250, "after invalid CLI selection"),
+        "primary"
+    );
+
     let original = std::fs::read_to_string(&path).unwrap();
     let refusal = submit("fake/secondary:14b");
     assert_eq!(
@@ -244,18 +254,24 @@ fn model_picker_requires_an_exact_catalog_id_in_stock_omp() {
         "{refusal}"
     );
 
-    let accepted = submit("fake/secondary:7b");
-    let saved: toml::Value = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-    assert_eq!(
-        saved["lead"]["model"].as_str(),
-        Some("fake/secondary:7b"),
-        "{accepted}"
-    );
-    assert_eq!(
-        next_request_model(800_000_000_000_000_252, "after exact tag"),
-        "secondary:7b",
-        "{accepted}"
-    );
+    for (source, model_id) in [
+        (800_000_000_000_000_252, "secondary:7b"),
+        (800_000_000_000_000_253, "Secondary:7b"),
+    ] {
+        let selector = format!("fake/{model_id}");
+        let accepted = submit(&selector);
+        let saved: toml::Value = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            saved["lead"]["model"].as_str(),
+            Some(selector.as_str()),
+            "{accepted}"
+        );
+        assert_eq!(
+            next_request_model(source, &selector),
+            model_id,
+            "{accepted}"
+        );
+    }
     assert!(hub.stop().success());
 }
 

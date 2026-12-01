@@ -54,6 +54,7 @@
 #                               fake/backup until a set_model (stock OMP keeps a refusal's fallback
 #                               for good, a limit's until its cooldown ends). Each final answer is
 #                               written with the model that gave it.
+#                               omp-data/fallback-thinking sets the fallback's effort.
 #                               Every prompt, follow-up and steer line is appended to omp-data/prompts.
 #                               Every dialog response is appended to omp-data/responses.
 #                               omp-data/steer-result: refuse rejects steering; unknown emits a broken
@@ -180,6 +181,10 @@ fallen() {
     reason=$(cat "$dir/fallback")
     from=$model${thinking:+:$thinking}
     model=fake/backup
+    if [ -f "$dir/fallback-thinking" ]; then
+        thinking=$(cat "$dir/fallback-thinking")
+        configured_thinking=$thinking
+    fi
     printf '{"type":"model_change","model":"%s","role":"fallback","resolvedModelIsFallback":true,"fallback":{"from":"%s","trigger":"request-error","reason":"%s"}}\n' \
         "$model" "$from" "$reason" >> "$file"
     echo '{"type":"model_changed"}'
@@ -480,6 +485,10 @@ rpc() {
             [ "$thinking" = auto ] && thinking=medium
             [ -f "$dir/clamp" ] && thinking=$(cat "$dir/clamp")
             [ "$configured_thinking" != auto ] && configured_thinking=$thinking
+            if [ -n "$file" ]; then
+                printf '{"type":"thinking_level_change","thinkingLevel":"%s","configured":"%s"}\n' \
+                    "$thinking" "$configured_thinking" >> "$file"
+            fi
             data='{}' ;;
         get_session_lease) data='{"held":[],"unknown":[]}' ;;
         goal)

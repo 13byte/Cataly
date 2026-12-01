@@ -744,6 +744,56 @@ fn model_selectors_are_verified_against_stock_omp() {
     );
 }
 
+#[test]
+fn headless_model_switch_selects_the_stock_catalog_upstream() {
+    const ROUTED: &str = "openrouter/cataly-route:q4";
+    if !enabled() {
+        return;
+    }
+    let sandbox = Sandbox::new("catalog-upstream");
+    let models = format!(
+        r#"{}  openrouter:
+    baseUrl: http://127.0.0.1:{}/v1
+    api: openai-completions
+    auth: none
+    models:
+      - id: "cataly-route:q4"
+        name: Routed
+        reasoning: true
+        contextWindow: 32768
+        maxTokens: 1024
+        compat:
+          openRouterRouting:
+            only: [openai]
+"#,
+        models_yml(sandbox.model.port, &["primary"]),
+        sandbox.model.port,
+    );
+    std::fs::write(sandbox.root.join("agent/models.yml"), models).unwrap();
+    let mut hub = lead_hub(&sandbox, "fake/primary", "");
+    hub.start();
+    let before = wait_lead(&hub, |v| {
+        v["phase"] == "live" && v["session"]["status"] == "idle"
+    });
+
+    let wrong_route = format!("{ROUTED}@anthropic:low");
+    let refused = hub.cli(&["lead", "model", &wrong_route]);
+    assert!(!refused.status.success(), "{refused:?}");
+    let unchanged = hub.json(&["lead", "status", "--json"]);
+    for field in ["model", "upstream", "thinking"] {
+        assert_eq!(unchanged["session"][field], before["session"][field]);
+    }
+
+    let matching_route = format!("{ROUTED}@openai:low");
+    let changed = hub.cli(&["lead", "model", &matching_route]);
+    assert!(changed.status.success(), "{changed:?}");
+    let live = hub.json(&["lead", "status", "--json"]);
+    assert_eq!(live["session"]["model"], ROUTED, "{live}");
+    assert_eq!(live["session"]["upstream"], "openai", "{live}");
+    assert_eq!(live["session"]["thinking"], "low", "{live}");
+    assert!(hub.stop().success());
+}
+
 /// Acceptance check 9 with stock OMP: a usage-limited model falls back along the owner's chain.
 #[test]
 fn lead_falls_back_along_the_owner_chain() {
