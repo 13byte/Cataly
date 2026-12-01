@@ -642,15 +642,18 @@ impl Flow<'_> {
         })
     }
 
-    /// The `Cataly` category among `all`, a type 4 channel matched by its exact name (a category
-    /// keeps its case). It is reported when it exists or when `to_make` says a channel needs it;
-    /// two of that name stop the run only then.
+    /// The `Cataly` category among `all`: a type 4 channel of that name in any letter case (Discord
+    /// keeps a category's case but shows it in capitals, so an owner may have typed `CATALY`). It is
+    /// reported when it exists or when `to_make` says a channel needs it; two of that name stop the
+    /// run only then.
     fn category_of(&mut self, all: &[Value], to_make: bool) -> Result<Option<Snowflake>, String> {
         let same: Vec<Snowflake> = all
             .iter()
             .filter(|c| {
                 c.get("type").and_then(Value::as_u64) == Some(4)
-                    && c.get("name").and_then(Value::as_str) == Some(CATEGORY)
+                    && c.get("name")
+                        .and_then(Value::as_str)
+                        .is_some_and(|n| n.eq_ignore_ascii_case(CATEGORY))
             })
             .filter_map(|c| {
                 c.get("id")

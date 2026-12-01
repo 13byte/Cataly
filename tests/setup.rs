@@ -873,10 +873,11 @@ fn a_second_run_makes_no_second_category_and_no_second_channel() {
     assert!(fake.calls("PATCH", "/channels/").is_empty());
 }
 
+/// A category the owner made himself is reused whatever its letter case.
 #[test]
 fn an_existing_category_is_reused() {
     let (hub, fake, flags) = scripted();
-    fake.named(CATEGORY_ID, "Cataly", 4, GUILD);
+    fake.named(CATEGORY_ID, "CATALY", 4, GUILD);
     let (ok, done, stderr) = run_with(&hub, &flags, &[]);
     assert!(ok, "{stderr}");
     assert!(categories(&fake).is_empty(), "no second category");
@@ -892,7 +893,7 @@ fn an_existing_category_is_reused() {
 fn two_categories_with_the_name_stop_before_anything_is_made() {
     let (hub, fake, flags) = scripted();
     fake.named(CATEGORY_ID, "Cataly", 4, GUILD);
-    fake.named("500000000000000021", "Cataly", 4, GUILD);
+    fake.named("500000000000000021", "cataly", 4, GUILD);
     let (ok, _, stderr) = run_with(&hub, &flags, &[]);
     assert!(!ok);
     assert!(stderr.contains("2 categories are named Cataly"), "{stderr}");
