@@ -580,7 +580,8 @@ inviting the bot.
   Timeouts, silence and recommendations never authorise (OPC-05, OPC-09, OPC-51).
 - Owner-bound ops on the `cataly` tool: `update.install`, `hub.restart`, `chat.restart`, `config.reload`,
   `job.enable`/`job.disable`, `pr.follow`/`pr.unfollow`, `work.stop`, `voice.restart`, `voice.reply`,
-  `model.set` (model), `worker.add` (with optional `work` capacity), `omp.reset` (spends a reset only
+  `model.set` (model), `persona.set` (Cataly's name and personality, into the
+  `[cataly] instructions` file; both must be words of his message, the text verbatim), `worker.add` (with optional `work` capacity), `omp.reset` (spends a reset only
   when the owner names it, once), and `secret.show` (text unmasked, to the owner alone by Discord
   direct message).
 - Work session overrides with `message` use the same `word` and `once`: `work.open` past the session or

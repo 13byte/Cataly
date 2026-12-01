@@ -307,6 +307,17 @@
 - The npm packages name [cataly.dev](https://cataly.dev/) as their homepage, and every README links
   to it.
 
+### The owner's word now does it
+
+- The new `persona.set` op of Cataly's tool sets Cataly's name and a few lines of personality
+  from chat (#278). It runs only on the owner's own message, once per message, and both the name
+  and the personality text must be words of that message, the text copied word for word, so
+  Cataly adds nothing of its own. Both go into one marked block of the `[cataly] instructions`
+  file, so no new setting exists: the rest of the file stays as you wrote it, and without
+  `instructions` the first `persona.set` makes `lead-instructions.md` in the state directory and
+  points the key at it through the same config writer `cataly setup` uses. They reach Cataly
+  when its session next starts.
+
 ### Gemini through the Antigravity CLI (optional)
 
 - `docs/gemini/` holds an OMP reviewer agent (`reviewer-gemini`), an OMP skill (`gemini-task`) and

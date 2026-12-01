@@ -328,7 +328,7 @@ params! {
     /// Why.
     REASON: "reason", Type::Text, "why", [Lead], false;
     /// A job, integration or worker name.
-    NAME: "name", Type::Text, "a name: the job's, the integration's or the worker's", [Lead], false;
+    NAME: "name", Type::Text, "a name: the job's, the integration's, the worker's or (persona.set) Cataly's own", [Lead], false;
     /// A job's command.
     ARGV: "argv", Type::Texts, "the command and its arguments, run without a shell", [Lead], false;
     /// A line filter.
@@ -464,6 +464,7 @@ mod tests {
     const OP_FILES: &[&str] = &[
         "src/hub/tool.rs",
         "src/hub/owner.rs",
+        "src/hub/persona.rs",
         "src/hub/streams.rs",
         "src/hub/updater.rs",
         "src/lanes/board.rs",

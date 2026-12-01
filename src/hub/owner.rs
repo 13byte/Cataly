@@ -45,7 +45,7 @@ const CHILD_WAIT: Duration = Duration::from_mins(3);
 const CHILD_OUTPUT: u64 = 8 * 1024;
 
 /// The owner-bound ops besides `update.install` (`hub::updater`), each the owner's CLI verb.
-pub(crate) const OPS: [&str; 12] = [
+pub(crate) const OPS: [&str; 13] = [
     "hub.restart",
     "chat.restart",
     "config.reload",
@@ -56,6 +56,7 @@ pub(crate) const OPS: [&str; 12] = [
     "voice.restart",
     "voice.reply",
     "model.set",
+    "persona.set",
     "worker.add",
     "omp.reset",
 ];
@@ -228,6 +229,7 @@ pub(crate) async fn act(hub: &Arc<Hub>, op: &str, input: &Value) -> Result<Strin
         }
         "voice.restart" => call(hub, method::VOICE_RESTART, json!({})).await?,
         "model.set" => model(hub, input).await?,
+        "persona.set" => Box::pin(super::persona::set(hub, &word, input)).await?,
         "worker.add" => worker_add(input).await?,
         "omp.reset" => reset(hub, &word, input).await?,
         other => return Err(format!("unknown op {other}; see the tool description")),
@@ -237,7 +239,7 @@ pub(crate) async fn act(hub: &Arc<Hub>, op: &str, input: &Value) -> Result<Strin
 }
 
 /// One dispatcher method with the owner's authority, as `cataly <verb>` calls it.
-async fn call(hub: &Hub, name: &str, params: Value) -> Result<String, String> {
+pub(super) async fn call(hub: &Hub, name: &str, params: Value) -> Result<String, String> {
     let request = Incoming {
         id: 0,
         method: name.to_string(),
