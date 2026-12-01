@@ -46,7 +46,14 @@
 #                               stock OMP 19.4 asks before an eval cell under `tools.approval.eval:
 #                               prompt`, ended the same way;
 #                               with omp-data/limit (a text) a message containing that text ends its
-#                               turn with no answer and a usage-limit error in prompt_result.
+#                               turn with no answer and a usage-limit error in prompt_result;
+#                               with omp-data/fallback (a reason) a message containing FALLBACK fails
+#                               on the session's model with that reason and runs on fake/backup, as
+#                               stock OMP 19.4's retry fallback does: the model_change entry, then
+#                               model_changed and retry_fallback_applied; the session keeps
+#                               fake/backup until a set_model (stock OMP keeps a refusal's fallback
+#                               for good, a limit's until its cooldown ends). Each final answer is
+#                               written with the model that gave it.
 #                               Every prompt, follow-up and steer line is appended to omp-data/prompts.
 #                               Every dialog response is appended to omp-data/responses.
 #                               omp-data/steer-result: refuse rejects steering; unknown emits a broken
@@ -167,6 +174,19 @@ steered() {
     while take; do :; done
 }
 
+# The running turn's request failed with the reason in omp-data/fallback: as stock OMP 19.4 does,
+# the session moves to the fallback chain's next model, writes the move, reports it and goes on.
+fallen() {
+    reason=$(cat "$dir/fallback")
+    from=$model${thinking:+:$thinking}
+    model=fake/backup
+    printf '{"type":"model_change","model":"%s","role":"fallback","resolvedModelIsFallback":true,"fallback":{"from":"%s","trigger":"request-error","reason":"%s"}}\n' \
+        "$model" "$from" "$reason" >> "$file"
+    echo '{"type":"model_changed"}'
+    printf '{"type":"retry_fallback_applied","from":"%s","to":"%s","role":"default","reason":"Request failed: %s"}\n' \
+        "$from" "$model" "$reason"
+}
+
 # One turn of the `turns` fixture for the command line $1 with ID $2.
 turn() {
     [ -f "$dir/noentry" ] && return
@@ -183,6 +203,7 @@ turn() {
     fi
     printf '{"type":"message","message":{"role":"user","content":[{"type":"text","text":%s}]}}\n' "$msg" >> "$file"
     echo '{"type":"agent_start"}'
+    [ -f "$dir/fallback" ] && printf '%s' "$msg" | grep -q FALLBACK && fallen
     if [ -f "$dir/ask" ] && printf '%s' "$msg" | grep -q ASK; then
         asked=$2
         if [ -f "$dir/ask.json" ]; then
@@ -314,7 +335,8 @@ finish() {
 
 # The answer $1 (a JSON string) written to the session file, then the turn's end events.
 finish_quiet() {
-    printf '{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":%s}],"stopReason":"stop"}}\n' "$1" >> "$file"
+    printf '{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":%s}],"provider":"%s","model":"%s","stopReason":"stop"}}\n' \
+        "$1" "${model%%/*}" "${model#*/}" >> "$file"
     printf '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":%s}],"stopReason":"stop"}}\n' "$1"
     echo '{"type":"agent_end"}'
 }

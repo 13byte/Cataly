@@ -29,8 +29,8 @@ use super::dialogs::{
 use super::model::{ChangeTarget, Proof, Resolution, Selection};
 use super::startup::{Cleanup, STARTUP_BUDGET, StartupOutcome, StartupStage};
 use super::{
-    Control, DeliverOutcome, Delivery, EventPage, Role, Runtime, SessionEvent, Snapshot,
-    StartError, StartSpec, Started, StopRecord, Timing,
+    Control, DeliverOutcome, Delivery, EventPage, OnFallback, Role, Runtime, SessionEvent,
+    Snapshot, StartError, StartSpec, Started, StopRecord, Timing,
 };
 use crate::log;
 use crate::omp::launch::{Launch, Target, session_env};
@@ -487,8 +487,8 @@ struct State {
     quota_blocked: Option<String>,
     spend_offers: VecDeque<i64>,
     cancelled_offers: VecDeque<String>,
-    /// The fallback model OMP moved to and the hub reported, until the requested model is back.
-    fallback_to: Option<String>,
+    /// The fallback OMP moved to and the hub reported, until the requested model is back.
+    fallback: Option<OnFallback>,
     /// OMP's latest fallback report, until a readback shows its model in use.
     fallback_report: Option<FallbackReport>,
     /// The model the hub asked for with `set_model`, which replaces the start model as expected.
@@ -646,6 +646,9 @@ fn cut(text: &str) -> (String, bool) {
     (kept.to_string(), kept.len() < clean.len())
 }
 
+/// How OMP and providers word a usage limit.
+const USAGE_LIMIT: [&str; 4] = ["usage limit", "quota", "limit reached", "limit exceeded"];
+
 fn is_usage_limit(error: &Value) -> bool {
     let code = error
         .get("code")
@@ -662,9 +665,23 @@ fn is_usage_limit(error: &Value) -> bool {
     matches!(
         code,
         "usage_limit" | "usage_limit_exceeded" | "quota_exceeded" | "insufficient_quota"
-    ) || ["usage limit", "quota", "limit reached", "limit exceeded"]
+    ) || USAGE_LIMIT.iter().any(|p| message.contains(p))
+}
+
+/// Whether a fallback reason names a usage or rate limit of the model OMP left (`429
+/// rate_limit_error`, `usage_limit_reached` read with spaces): the cooldown OMP then holds ends the
+/// fallback (see [`OnFallback::limit`]).
+fn limit_reached(reason: &str) -> bool {
+    let reason = reason.to_lowercase().replace('_', " ");
+    USAGE_LIMIT
         .iter()
-        .any(|p| message.contains(p))
+        .chain(&["rate limit", "too many requests"])
+        .any(|p| reason.contains(p))
+}
+
+/// Whether the session runs on the fallback OMP reported.
+fn on_fallback(st: &State, model: &str) -> bool {
+    st.fallback.as_ref().is_some_and(|f| f.model == model)
 }
 
 /// Whether an OMP model selector (`provider/id`, optionally `:<thinking>`) names `model`.
@@ -936,6 +953,9 @@ impl Session {
             d.text
         };
         let idle = status == Status::Idle;
+        if idle && !d.steer {
+            self.leave_fallback().await;
+        }
         let command = if d.steer {
             if idle {
                 return DeliverOutcome::Refused("no running turn to steer".into());
@@ -979,6 +999,134 @@ impl Session {
             }
         }
     }
+
+    /// Moves the session to what OMP resolves `selector` to (HOST req. 27): the base model, then
+    /// the level its suffix requests, each read back. A bridge that cannot resolve it changes
+    /// nothing.
+    async fn change_model(
+        &self,
+        selector: &str,
+        target: Option<ChangeTarget<'_>>,
+    ) -> Result<Resolution, String> {
+        let inner = &self.inner;
+        if selector.len() > 256 || !crate::omp::transcript::model_selector(selector) {
+            return Err("expected provider/id without spaces, at most 256 characters".into());
+        }
+        inner.readback().await?;
+        let mut current = inner.lock().idle_for_model(target)?.clone();
+        let until = tokio::time::Instant::now() + RESPONSE_TIMEOUT;
+        let mut r = match inner
+            .settings
+            .links
+            .resolve_model(
+                &inner.handle,
+                Selection::Change {
+                    selector,
+                    exact: target.is_some(),
+                },
+                (until, until),
+            )
+            .await?
+        {
+            Proof::Resolved(r) => r,
+            Proof::Unverified(why) => {
+                return Err(format!("model unverified: {why}; nothing was changed"));
+            }
+        };
+        if target.is_some() {
+            // Resolution waits on the bridge. Check the live RPC binding again before writing.
+            inner.readback().await?;
+            current = inner.lock().idle_for_model(target)?.clone();
+        }
+        let live = current.model_state();
+        let switch_model = !r.matches_model(live);
+        if switch_model && r.upstream.is_some() {
+            return Err(format!(
+                "OMP's headless model command cannot select the upstream of {}; nothing was changed",
+                r.model()
+            ));
+        }
+        let mut calls = Vec::new();
+        if switch_model {
+            calls.push((
+                "set_model",
+                vec![("provider", json!(r.provider)), ("modelId", json!(r.id))],
+            ));
+        }
+        if let Some(level) = r.requested.as_deref().filter(|level| {
+            switch_model
+                || live.configured != Some(*level)
+                || live.reported_effort(level) != Some(*level)
+        }) {
+            calls.push(("set_thinking_level", vec![("level", json!(level))]));
+        }
+        if let Some(target) = target {
+            target.authorize()?;
+        }
+        for (kind, fields) in calls {
+            if let Some(target) = target {
+                inner.lock().check_model_session(target)?;
+            }
+            match inner.call(kind, &fields).await {
+                Ok(reply) if reply.success => {}
+                Ok(reply) => {
+                    return Err(reply.error.unwrap_or_else(|| format!("OMP refused {kind}")));
+                }
+                Err(e) => {
+                    inner.fault(&format!("model change unconfirmed: {e}"));
+                    return Err("model change unconfirmed; check the current model".into());
+                }
+            }
+        }
+        {
+            // A change asked for here is no fallback and becomes the expected model; the
+            // readback after it must be new.
+            let mut st = inner.lock();
+            if let Some(target) = target {
+                st.check_model_session(target)?;
+            }
+            st.fallback_report = None;
+            st.asked_model = Some(selector.to_string());
+            st.resolution = Some(r.clone());
+            st.fresh = false;
+            inner.publish(&mut st);
+        }
+        inner.readback().await?;
+        let mut st = inner.lock();
+        if let Some(target) = target {
+            st.check_model_session(target)?;
+        }
+        let live = st.latest.as_ref().map_or_default(ReadState::model_state);
+        if let Some(reason) = r.judge(live) {
+            return Err(format!("model readback: {reason}"));
+        }
+        r.record_readback(live);
+        st.resolution = Some(r.clone());
+        // Only a confirmed change moves the pin the lane barrier holds turns to.
+        inner.settings.links.resolved(&inner.handle, r.clone());
+        Ok(r)
+    }
+
+    /// Before a turn the hub starts, back from a fallback that is the hub's to end (see
+    /// [`OnFallback::limit`]) to the requested model, by OMP's public `set_model`. A failed return
+    /// leaves this turn on the fallback, still shown as one; the next turn tries again.
+    async fn leave_fallback(&self) {
+        let selector = {
+            let st = self.inner.lock();
+            if st.fallback.as_ref().is_none_or(|f| f.limit) {
+                return;
+            }
+            st.asked_model
+                .clone()
+                .unwrap_or_else(|| self.inner.requested_model.clone())
+        };
+        if let Err(e) = self.change_model(&selector, None).await {
+            log::warn(
+                "the requested model is not back from a fallback",
+                &[("handle", &self.inner.handle), ("error", &e)],
+            );
+        }
+    }
 }
 
 fn placeholder(spec: &StartSpec, now: i64) -> Snapshot {
@@ -1004,6 +1152,7 @@ fn placeholder(spec: &StartSpec, now: i64) -> Snapshot {
         streaming: false,
         reason: None,
         quota_blocked: spec.quota_blocked.clone(),
+        fallback: None,
         dialogs: Vec::new(),
         recent: RecentOutput::default(),
         view: 0,
@@ -1063,6 +1212,7 @@ impl Inner {
             streaming: st.fresh && latest.is_some_and(|s| s.streaming),
             reason: st.fault.clone().or_else(|| st.held.clone()),
             quota_blocked: st.quota_blocked.clone(),
+            fallback: st.fallback.clone(),
             dialogs: st.dialogs.clone(),
             recent: st.ring.recent(),
             view: self.view,
@@ -1211,8 +1361,7 @@ impl Inner {
             .asked_model
             .clone()
             .unwrap_or_else(|| self.requested_model.clone());
-        let expected =
-            self.expects(st, &model) || st.fallback_to.as_deref() == Some(model.as_str());
+        let expected = self.expects(st, &model) || on_fallback(st, &model);
         if expected {
             st.unexpected = None;
         } else if st.unexpected.as_deref() != Some(model.as_str()) {
@@ -1241,8 +1390,8 @@ impl Inner {
         let Some(model) = st.latest.as_ref().and_then(|s| s.model.clone()) else {
             return;
         };
-        if st.fallback_to.is_some() && self.expects(st, &model) {
-            st.fallback_to = None;
+        if st.fallback.is_some() && self.expects(st, &model) {
+            st.fallback = None;
             self.emit(
                 st,
                 SessionEvent::FallbackRecovered {
@@ -1260,16 +1409,22 @@ impl Inner {
         let Some(report) = st.fallback_report.take() else {
             return;
         };
-        if st.fallback_to.as_deref() == Some(model.as_str()) {
+        if on_fallback(st, &model) {
             return;
         }
-        st.fallback_to = Some(model);
+        let limit = limit_reached(&report.reason);
+        st.fallback = Some(OnFallback {
+            model,
+            reason: report.reason.clone(),
+            limit,
+        });
         self.emit(
             st,
             SessionEvent::Fallback {
                 from: report.from,
                 to: report.to,
                 reason: report.reason,
+                limit,
             },
         );
     }
@@ -1776,112 +1931,13 @@ impl Control for Session {
             .require()
     }
 
-    /// Moves the session to what OMP resolves `selector` to (HOST req. 27): the base model, then
-    /// the level its suffix requests, each read back. A bridge that cannot resolve it changes
-    /// nothing.
     async fn set_model_for(
         &self,
         selector: &str,
         target: Option<ChangeTarget<'_>>,
     ) -> Result<Resolution, String> {
         let _busy = self.begin()?;
-        let inner = &self.inner;
-        if selector.len() > 256 || !crate::omp::transcript::model_selector(selector) {
-            return Err("expected provider/id without spaces, at most 256 characters".into());
-        }
-        inner.readback().await?;
-        let mut current = inner.lock().idle_for_model(target)?.clone();
-        let until = tokio::time::Instant::now() + RESPONSE_TIMEOUT;
-        let mut r = match inner
-            .settings
-            .links
-            .resolve_model(
-                &inner.handle,
-                Selection::Change {
-                    selector,
-                    exact: target.is_some(),
-                },
-                (until, until),
-            )
-            .await?
-        {
-            Proof::Resolved(r) => r,
-            Proof::Unverified(why) => {
-                return Err(format!("model unverified: {why}; nothing was changed"));
-            }
-        };
-        if target.is_some() {
-            // Resolution waits on the bridge. Check the live RPC binding again before writing.
-            inner.readback().await?;
-            current = inner.lock().idle_for_model(target)?.clone();
-        }
-        let live = current.model_state();
-        let switch_model = !r.matches_model(live);
-        if switch_model && r.upstream.is_some() {
-            return Err(format!(
-                "OMP's headless model command cannot select the upstream of {}; nothing was changed",
-                r.model()
-            ));
-        }
-        let mut calls = Vec::new();
-        if switch_model {
-            calls.push((
-                "set_model",
-                vec![("provider", json!(r.provider)), ("modelId", json!(r.id))],
-            ));
-        }
-        if let Some(level) = r.requested.as_deref().filter(|level| {
-            switch_model
-                || live.configured != Some(*level)
-                || live.reported_effort(level) != Some(*level)
-        }) {
-            calls.push(("set_thinking_level", vec![("level", json!(level))]));
-        }
-        if let Some(target) = target {
-            target.authorize()?;
-        }
-        for (kind, fields) in calls {
-            if let Some(target) = target {
-                inner.lock().check_model_session(target)?;
-            }
-            match inner.call(kind, &fields).await {
-                Ok(reply) if reply.success => {}
-                Ok(reply) => {
-                    return Err(reply.error.unwrap_or_else(|| format!("OMP refused {kind}")));
-                }
-                Err(e) => {
-                    inner.fault(&format!("model change unconfirmed: {e}"));
-                    return Err("model change unconfirmed; check the current model".into());
-                }
-            }
-        }
-        {
-            // A change asked for here is no fallback and becomes the expected model; the
-            // readback after it must be new.
-            let mut st = inner.lock();
-            if let Some(target) = target {
-                st.check_model_session(target)?;
-            }
-            st.fallback_report = None;
-            st.asked_model = Some(selector.to_string());
-            st.resolution = Some(r.clone());
-            st.fresh = false;
-            inner.publish(&mut st);
-        }
-        inner.readback().await?;
-        let mut st = inner.lock();
-        if let Some(target) = target {
-            st.check_model_session(target)?;
-        }
-        let live = st.latest.as_ref().map_or_default(ReadState::model_state);
-        if let Some(reason) = r.judge(live) {
-            return Err(format!("model readback: {reason}"));
-        }
-        r.record_readback(live);
-        st.resolution = Some(r.clone());
-        // Only a confirmed change moves the pin the lane barrier holds turns to.
-        inner.settings.links.resolved(&inner.handle, r.clone());
-        Ok(r)
+        self.change_model(selector, target).await
     }
 
     async fn goal(&self, op: &str, objective: Option<&str>) -> Result<dialogs::Goal, String> {
@@ -2521,6 +2577,102 @@ mod tests {
                 .unwrap()
                 .contains("extra usage")
         );
+    }
+
+    /// OMP moves a turn to the fallback over `reason`, as stock OMP 19.4 reports it (`Request
+    /// failed: <error>`), then the hub delivers the owner's next message. Returns the session, the
+    /// fake, the session's events and the model and input commands the hub sent, in order.
+    async fn next_turn_after_fallback(
+        reason: &str,
+    ) -> (
+        Arc<Session>,
+        Fake,
+        broadcast::Receiver<(u64, SessionEvent)>,
+        Vec<Value>,
+    ) {
+        let fake = Fake::start();
+        let session = started(&fake).await;
+        let mut events = session.subscribe();
+        fake.set(|s| s.model = ("fake".into(), "backup".into()));
+        fake.push(json!({"type": "model_changed"}));
+        fake.push(
+            json!({"type": "retry_fallback_applied", "from": "fake/primary",
+            "to": "fake/backup", "role": "default", "reason": format!("Request failed: {reason}")}),
+        );
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !matches!(events.recv().await, Ok((_, SessionEvent::Fallback { .. }))) {}
+        })
+        .await
+        .unwrap();
+        let outcome = session
+            .deliver(Delivery {
+                expected_session: fake.session_id(),
+                text: "next".into(),
+                timing: Timing::Any,
+                steer: false,
+                fresh: false,
+            })
+            .await;
+        assert!(
+            matches!(
+                outcome,
+                DeliverOutcome::Delivered {
+                    turn_started: true,
+                    ..
+                }
+            ),
+            "{outcome:?}"
+        );
+        let mut sent: Vec<Value> = ["set_model", "set_thinking_level", "prompt"]
+            .iter()
+            .flat_map(|k| fake.seen(k))
+            .collect();
+        // Ids are `cataly-<n>`, numbered in sending order.
+        sent.sort_by_key(|f| {
+            f["id"].as_str().unwrap()["cataly-".len()..]
+                .parse::<u64>()
+                .unwrap()
+        });
+        (session, fake, events, sent)
+    }
+
+    /// A refusal is about one message: OMP keeps its fallback for good, so the hub returns to the
+    /// requested model before the next turn it starts, and says so once.
+    #[tokio::test]
+    async fn a_refusal_fallback_ends_before_the_next_turn() {
+        let (session, fake, mut events, sent) =
+            next_turn_after_fallback("Refusal (cyber): Cyber safeguards flagged this message.")
+                .await;
+        let kinds: Vec<&str> = sent.iter().map(|f| f["type"].as_str().unwrap()).collect();
+        assert_eq!(kinds, ["set_model", "prompt"], "{sent:?}");
+        assert_eq!(
+            (&sent[0]["provider"], &sent[0]["modelId"]),
+            (&json!("fake"), &json!("primary"))
+        );
+        fake.wait_for(&session, |s| s.model.as_deref() == Some("fake/primary"))
+            .await;
+        let mut recovered = 0;
+        while let Ok((_, event)) = events.try_recv() {
+            if matches!(event, SessionEvent::FallbackRecovered { ref model } if model == "fake/primary")
+            {
+                recovered += 1;
+            }
+        }
+        assert_eq!(recovered, 1);
+    }
+
+    /// A usage or rate limit makes the requested model unavailable: the fallback stays until OMP
+    /// ends it with the limit's cooldown, and the hub sends no model change.
+    #[tokio::test]
+    async fn a_rate_limit_fallback_keeps_its_cooldown() {
+        let (session, fake, _events, sent) = next_turn_after_fallback(
+            r#"429 {"type":"error","error":{"type":"rate_limit_error","message":"This request would exceed your account's rate limit. Please try again later."}} retry-after-ms=42604000"#,
+        )
+        .await;
+        let kinds: Vec<&str> = sent.iter().map(|f| f["type"].as_str().unwrap()).collect();
+        assert_eq!(kinds, ["prompt"], "{sent:?}");
+        fake.wait_for(&session, |s| s.status == Status::Idle).await;
+        assert_eq!(session.snapshot().model.as_deref(), Some("fake/backup"));
     }
 
     #[tokio::test]

@@ -631,7 +631,7 @@ fn models_accept_numeric_ops_channels_outside_the_configured_guild() {
     let models_button = json!({"component_type": 2, "custom_id": "ops:model"});
     let in_dm = || {
         callback(&fake, || {
-            fake.interact_dm(OWNER, &dm, &dm_panel, 3, &models_button)
+            fake.interact_dm(OWNER, &dm, &dm_panel, 3, &models_button);
         })
     };
     assert_private_text(&in_dm().body, "No sessions are running.");
@@ -948,6 +948,48 @@ fn worker_details_answer_the_owner_only() {
             .unwrap_or_default()
             .contains("dev@w1:22")
             .then_some(())
+    });
+    assert!(hub.stop().success());
+}
+
+/// While the lead runs on a fallback, the panel's lead line names the configured model, then the
+/// fallback and why.
+#[test]
+fn the_panel_names_the_lead_fallback_and_why() {
+    let fake = FakeDiscord::start();
+    let mut hub = hub(&fake, "ko");
+    for f in ["rpc", "turns"] {
+        hub.fixture("omp", f, Some(""));
+    }
+    hub.fixture(
+        "omp",
+        "fallback",
+        Some("Refusal (cyber): Cyber safeguards flagged this message."),
+    );
+    let work = hub.root.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let config = std::fs::read_to_string(hub.config_path()).unwrap();
+    hub.write_config(&format!(
+        "{config}\n[lead]\nmodel = \"fake/primary\"\ncwd = \"{}\"\n",
+        work.display()
+    ));
+    hub.start();
+    hub.until(WAIT, || {
+        let v = hub.json(&["lead", "status", "--json"]);
+        (v["phase"] == "live" && v["session"]["status"] == "idle").then_some(())
+    });
+    assert!(
+        hub.cli(&["lead", "send", "FALLBACK please"])
+            .status
+            .success()
+    );
+    // The panel is checked every 30 s and edited at most once a minute.
+    let want = "리드: 대기 · primary (대체 중: backup, Refusal (cyber))\\n";
+    fake.wait(Duration::from_secs(120), |f| {
+        f.seen().into_iter().find(|s| {
+            s.path.starts_with(&format!("/channels/{OPS}/messages"))
+                && s.body.to_string().contains(want)
+        })
     });
     assert!(hub.stop().success());
 }

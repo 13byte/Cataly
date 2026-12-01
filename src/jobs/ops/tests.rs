@@ -736,6 +736,7 @@ fn the_live_omp_usage_renders_named_providers_and_green() {
     p.people = People {
         lead: render::LeadState::Idle,
         model: Some("anthropic/claude-opus-5-5".into()),
+        fallback: None,
         running: 0,
         waiting: 0,
         models: vec!["anthropic/claude-opus-5-5".into()],
