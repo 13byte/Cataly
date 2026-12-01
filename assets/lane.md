@@ -33,3 +33,6 @@ and the owner decide everything outside it.
   model yourself. When OMP's fallback is exhausted, stop, save progress and report.
 - A blocked command did not run; the block says what and why. Do not retry it; report it (kind
   waiting) if the work needs it.
+- Browser and computer use run in OMP's `eval` tool, and each run waits for the owner's approval;
+  do not retry a denied run. When `eval` is not among your tools it is off (`[lanes] eval = "deny"`
+  in config.toml, or a look-only lane): report that (kind waiting) instead of working around it.

@@ -157,7 +157,8 @@ impl Headless {
             role: spec.tool_role(),
         }
         .argv();
-        let env = session_env(&self.credentials, &self.socket, token, spec.tool_role());
+        let pins = crate::omp::launch::policy_env(&overlay).map_err(StartError::Refused)?;
+        let env = session_env(&self.credentials, &self.socket, token, pins);
         let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
         crate::sys::fs::ensure_private_dir(&self.logs)
             .map_err(|e| StartError::Refused(e.to_string()))?;
@@ -368,12 +369,22 @@ impl Headless {
         let overlay = crate::omp::launch::overlay_path(&self.state, spec.tool_role());
         let (overlay_there, instructions_there) =
             (there(&overlay), spec.instructions.as_deref().map(there));
-        let copies = std::iter::once((&overlay, &overlay_there))
-            .chain(spec.instructions.iter().zip(instructions_there.iter()));
-        for (local, remote) in copies {
-            let bytes =
-                std::fs::read(local).map_err(|e| refused(format!("{}: {e}", local.display())))?;
-            link.write(&remote.display().to_string(), &bytes)
+        let read = |local: &Path| {
+            std::fs::read(local).map_err(|e| refused(format!("{}: {e}", local.display())))
+        };
+        // The pins come from the very overlay bytes the worker gets.
+        let overlay_bytes = read(&overlay)?;
+        let pins = crate::omp::launch::pins(&overlay_bytes).ok_or_else(|| {
+            refused(format!(
+                "{}: not a complete hosted overlay",
+                overlay.display()
+            ))
+        })?;
+        link.write(&overlay_there.display().to_string(), &overlay_bytes)
+            .await
+            .map_err(refused)?;
+        for (local, remote) in spec.instructions.iter().zip(instructions_there.iter()) {
+            link.write(&remote.display().to_string(), &read(local)?)
                 .await
                 .map_err(refused)?;
         }
@@ -410,8 +421,8 @@ impl Headless {
         }
         .argv();
         // The worker's own OMP profile and logins: nothing of this machine's environment goes along,
-        // and the role's policy pins outrank the worker's own `.env` files (DESIGN 12.2 A13).
-        let env = worker_env(token, spec.tool_role());
+        // and the overlay's policy pins outrank the worker's own `.env` files (DESIGN 12.2 A13).
+        let env = worker_env(token, pins);
         Ok(PreparedRemote { link, argv, env })
     }
 }
@@ -1938,18 +1949,14 @@ fn note_cancelled(cancelled: &mut VecDeque<String>, id: &str) -> bool {
     false
 }
 
-/// A remote worker's launch environment: nothing of this machine's, then the role's policy pins
+/// A remote worker's launch environment: nothing of this machine's, then the overlay's policy pins
 /// last so they outrank the worker's own `.env` files (DESIGN 12.2 A13).
-fn worker_env(token: &str, role: crate::omp::tools::Role) -> Vec<(String, String)> {
+fn worker_env(token: &str, pins: Vec<(&'static str, String)>) -> Vec<(String, String)> {
     let mut env = vec![
         ("PI_NOTIFICATIONS".to_string(), "off".to_string()),
         ("CATALY_LAUNCH".to_string(), token.to_string()),
     ];
-    env.extend(
-        crate::omp::launch::policy_env(role)
-            .into_iter()
-            .map(|(k, v)| (k.to_string(), v)),
-    );
+    env.extend(pins.into_iter().map(|(k, v)| (k.to_string(), v)));
     env
 }
 
@@ -1960,14 +1967,19 @@ mod tests {
 
     #[test]
     fn worker_env_ends_with_the_policy_pins() {
-        use crate::omp::tools::Role as ToolRole;
-        for role in [ToolRole::Lead, ToolRole::Lane, ToolRole::LookOnly] {
-            let env = worker_env("PI_PY=1", role);
-            let tail: Vec<(&str, &str)> = env[env.len() - 2..]
-                .iter()
-                .map(|(k, v)| (k.as_str(), v.as_str()))
-                .collect();
-            assert_eq!(tail, [("PI_PY", "0"), ("PI_JS", "0")], "{role:?}");
+        use crate::config::session::FallbackSettings;
+        use crate::omp::tools::{Eval, Role as ToolRole};
+        for (eval, value) in [(Eval::Deny, "0"), (Eval::Ask, "1")] {
+            for role in [ToolRole::Lead, ToolRole::Lane] {
+                let overlay = crate::omp::launch::overlay(&FallbackSettings::default(), role, eval);
+                let pins = crate::omp::launch::pins(overlay.to_string().as_bytes()).unwrap();
+                let env = worker_env("PI_PY=1", pins);
+                let tail: Vec<(&str, &str)> = env[env.len() - 2..]
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_str()))
+                    .collect();
+                assert_eq!(tail, [("PI_PY", value), ("PI_JS", value)], "{role:?}");
+            }
         }
     }
 

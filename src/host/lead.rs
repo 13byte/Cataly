@@ -1567,7 +1567,8 @@ impl<R: Runtime> Lead<R> {
         }
     }
 
-    /// Writes the lead's overlay once per hub run (DESIGN 4.2): goal mode off (OPC-36).
+    /// Writes the lead's overlay once per hub run (DESIGN 4.2): goal mode off (OPC-36), and eval as
+    /// `[lead] eval` stood then.
     fn overlay(&self, config: &Config) -> Result<PathBuf, String> {
         if let Some(path) = self.overlay.get() {
             return Ok(path.clone());
@@ -1576,6 +1577,7 @@ impl<R: Runtime> Lead<R> {
             &self.env.state_dir,
             &config.fallback,
             crate::omp::tools::Role::Lead,
+            config.lead.as_ref().map_or_default(|l| l.eval),
         )
         .map_err(|e| e.to_string())?;
         Ok(self.overlay.get_or_init(|| path).clone())

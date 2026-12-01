@@ -24,6 +24,31 @@ pub(crate) enum Class {
     Hidden,
 }
 
+/// The owner's eval setting for a role (`[lead] eval`, `[lanes] eval`). `Ask`, the default, offers
+/// eval with every call held for the owner's approval (`tools.approval.eval: prompt`); `Deny` hides
+/// and denies it. No value runs eval unasked. Look-only lanes always deny, and generic subagents
+/// inherit their lane's overlay, where OMP refuses a prompt that a headless subagent cannot answer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub(crate) enum Eval {
+    Deny,
+    #[default]
+    Ask,
+}
+
+impl Eval {
+    fn asks(self, role: Role) -> bool {
+        self == Self::Ask && role != Role::LookOnly
+    }
+}
+
+/// What eval's `ask` sets instead of its hiding: both kernels on (the browser and computer-use
+/// preludes run in either), the archive prelude still off, and every call asked.
+const EVAL_ASKED: &[(&str, SettingValue)] = &[
+    ("eval.py", SettingValue::Bool(true)),
+    ("eval.js", SettingValue::Bool(true)),
+    ("archive.enabled", SettingValue::Bool(false)),
+];
+
 /// The settings schema's scalar values used by stock feature gates.
 #[derive(Clone, Copy, Debug, Serialize)]
 pub(crate) enum SettingValue {
@@ -120,33 +145,41 @@ pub(crate) const ENV: &[EnvBinding] = &[
     },
 ];
 
-/// Adds only H settings and H denials. Never enables or approves an offered stock tool. Returns
-/// the environment that pins every bound setting of the completed overlay ([`env`]).
-pub(crate) fn apply(root: &mut Map<String, Value>, role: Role) -> Vec<(&'static str, String)> {
-    let mut denied = Map::new();
+/// Adds only H settings and H denials, except that `Eval::Ask` offers eval with every call asked
+/// ([`EVAL_ASKED`]). Never enables or approves an offered stock tool, and never allows any call
+/// unasked. A launch pins the completed overlay's bound settings ([`env`]).
+pub(crate) fn apply(root: &mut Map<String, Value>, role: Role, eval: Eval) {
+    let mut approval = Map::new();
     for tool in STOCK.iter().filter(|t| t.class(role) == Class::Hidden) {
+        if tool.name == "eval" && eval.asks(role) {
+            set(root, EVAL_ASKED);
+            approval.insert(tool.name.into(), json!("prompt"));
+            continue;
+        }
         match tool.hiding {
-            Hiding::Features(settings) => {
-                for &(key, value) in settings {
-                    let (section, key) = key.split_once('.').unwrap_or((key, ""));
-                    if key.is_empty() {
-                        root.insert(section.into(), value.into());
-                    } else {
-                        let entry = root.entry(section).or_insert_with(|| json!({}));
-                        if let Value::Object(section) = entry {
-                            section.insert(key.into(), value.into());
-                        }
-                    }
-                }
-            }
+            Hiding::Features(settings) => set(root, settings),
             // Selection is generated independently for launches. NoSwitch rows remain offered:
             // classifying one H requires an upstream control, not a pretend overlay setting.
             Hiding::LaunchSelection | Hiding::NoSwitch => {}
         }
-        denied.insert(tool.name.into(), json!("deny"));
+        approval.insert(tool.name.into(), json!("deny"));
     }
-    root.insert("tools".into(), json!({ "approval": denied }));
-    env(root)
+    root.insert("tools".into(), json!({ "approval": approval }));
+}
+
+/// Writes each `section.key` (or top-level `key`) setting into `root`.
+fn set(root: &mut Map<String, Value>, settings: &[(&str, SettingValue)]) {
+    for &(key, value) in settings {
+        let (section, key) = key.split_once('.').unwrap_or((key, ""));
+        if key.is_empty() {
+            root.insert(section.into(), value.into());
+        } else {
+            let entry = root.entry(section).or_insert_with(|| json!({}));
+            if let Value::Object(section) = entry {
+                section.insert(key.into(), value.into());
+            }
+        }
+    }
 }
 
 /// Each [`ENV`] binding whose setting `root` pins, as the text OMP parses to the pinned value:

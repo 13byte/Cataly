@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use super::{ConfigError, Section};
+use crate::omp::tools::Eval;
 use crate::omp::transcript::model_selector;
 
 const SECOND: Duration = Duration::from_secs(1);
@@ -69,6 +70,8 @@ pub(crate) struct LaneSettings {
     pub(crate) owner_alerts: bool,
     /// Repository (`owner/name`) to the commit identity the policy check expects (EVR req. 58).
     pub(crate) identities: Vec<(String, String)>,
+    /// The lanes' eval setting (`ask` by default); generic subagents inherit it, look-only lanes deny.
+    pub(crate) eval: Eval,
 }
 
 pub(crate) const KINDS: [&str; 5] = ["progress", "stuck", "waiting", "stopped", "finished"];
@@ -88,6 +91,7 @@ impl Default for LaneSettings {
             thread_member: true,
             owner_alerts: true,
             identities: Vec::new(),
+            eval: Eval::Ask,
         }
     }
 }
@@ -165,6 +169,7 @@ pub(super) fn parse(
     if let Some(owner) = s.bool(errors, "owner_alerts") {
         lanes.owner_alerts = owner;
     }
+    lanes.eval = super::session::eval(errors, &mut s);
     if let Some(mut o) = s.table(errors, "oversight") {
         parse_oversight(errors, &mut o, &mut lanes.oversight);
         o.finish(errors);
@@ -225,12 +230,20 @@ mod tests {
         assert_eq!(config.lanes.model.as_deref(), Some("p/m"));
         assert_eq!(config.lanes.ceilings.cost, Some(1.5));
         assert_eq!(config.retired, ["lanes.shell"]);
+        assert_eq!(config.lanes.eval, crate::omp::tools::Eval::Ask);
+        let deny = crate::config::parse("[lanes]\neval = \"deny\"\n").unwrap();
+        assert_eq!(deny.lanes.eval, crate::omp::tools::Eval::Deny);
         let errors = crate::config::parse(
-            "[lanes]\nmodel = \"bad\"\nceiling_cost = -1\nbogus = 1\n[lanes.shell]\ndeny = [\"(\"]\n",
+            "[lanes]\nmodel = \"bad\"\nceiling_cost = -1\nbogus = 1\neval = \"allow\"\n[lanes.shell]\ndeny = [\"(\"]\n",
         )
         .unwrap_err();
         let paths: Vec<&str> = errors.iter().map(|e| e.path.as_str()).collect();
-        for p in ["lanes.model", "lanes.ceiling_cost", "lanes.bogus"] {
+        for p in [
+            "lanes.model",
+            "lanes.ceiling_cost",
+            "lanes.bogus",
+            "lanes.eval",
+        ] {
             assert!(paths.contains(&p), "{p}: {paths:?}");
         }
     }

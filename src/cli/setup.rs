@@ -630,6 +630,7 @@ fn decide(
     let (mut text, voice) =
         super::setup_voice::decide(p, paths, planned, text, discord.as_ref(), &mut items)?;
     text = lead(planned, text, &mut items);
+    items.push(eval_item(planned));
     let (text, home) = backup(p, paths, planned, text, &mut items)?;
     let text = jobs(planned, text, discord.is_some(), &mut items);
     let (text, service) = service(p, planned, text, &mut items)?;
@@ -668,6 +669,19 @@ fn lead(planned: &Config, mut text: String, items: &mut Vec<Item>) -> String {
         )),
     }
     text
+}
+
+/// Browser and computer use (OMP's `eval`, `[lead] eval` and `[lanes] eval`): what setup shows.
+fn eval_item(planned: &Config) -> Item {
+    use crate::omp::tools::Eval;
+    let lead = planned.lead.as_ref().map_or_default(|l| l.eval);
+    let state = match (lead, planned.lanes.eval) {
+        (Eval::Ask, Eval::Ask) => "on, each run needs your approval",
+        (Eval::Ask, Eval::Deny) => "on for the lead, off for lanes; each run needs your approval",
+        (Eval::Deny, Eval::Ask) => "on for lanes, off for the lead; each run needs your approval",
+        (Eval::Deny, Eval::Deny) => "off; `eval = \"ask\"` under [lead] or [lanes] turns it on",
+    };
+    Item::new("eval", format!("browser/computer use: {state}"), false)
 }
 
 /// The home backup: kept as configured, switched off or on by `--backup`, or planned with `gh`.

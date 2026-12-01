@@ -1174,25 +1174,44 @@ fn lead_calls(hub: &TestHub, model: &FakeModel, tool: &str, args: &Value) -> Str
     result
 }
 
-/// Like [`lead_calls`] for a `bash` line that must ask: returns the approval dialog OMP opened
-/// and the call's result after the dialog is answered Deny.
-fn lead_asks(hub: &TestHub, model: &FakeModel, command: &str) -> (Value, String) {
+/// Like [`lead_calls`] for a call that must ask: returns the approval dialog OMP opened and the
+/// call's result after the dialog is answered with the first option starting with `answer`.
+fn lead_asks(
+    hub: &TestHub,
+    model: &FakeModel,
+    tool: &str,
+    args: &Value,
+    answer: &str,
+) -> (Value, String) {
     let before = tool_results(model).len();
-    let text = format!("Run this.\nCALL bash {}", json!({ "command": command }));
+    let text = format!("Run this.\nCALL {tool} {args}");
     assert!(hub.cli(&["lead", "send", &text]).status.success());
     let dialog = hub.until(Duration::from_secs(60), || dialogs(hub).first().cloned());
     let id = dialog["id"].as_str().unwrap();
-    let deny = hub.cli(&["lead", "answer", id, r#"{"value":"Deny"}"#]);
-    assert!(deny.status.success(), "{deny:?}");
+    let option = dialog["options"]
+        .as_array()
+        .and_then(|o| {
+            o.iter()
+                .filter_map(Value::as_str)
+                .find(|o| o.starts_with(answer))
+        })
+        .unwrap_or_else(|| panic!("no {answer} option: {dialog}"));
+    let answered = hub.cli(&[
+        "lead",
+        "answer",
+        id,
+        &json!({ "value": option }).to_string(),
+    ]);
+    assert!(answered.status.success(), "{answered:?}");
     let result = hub.until(Duration::from_secs(60), || {
         let all = tool_results(model);
         all.get(before..)?
             .iter()
-            .find(|(_, name, _)| name == "bash")
+            .find(|(_, name, _)| name == tool)
             .map(|(.., content)| content.clone())
     });
     wait_lead(hub, |v| v["sent"] == 0 && v["waiting"] == 0);
-    eprintln!("lead bash {command}: asked {dialog}, then {result}");
+    eprintln!("lead {tool} {args}: asked {dialog}, answered {option}, then {result}");
     (dialog, result)
 }
 
@@ -1202,7 +1221,9 @@ fn lead_asks(hub: &TestHub, model: &FakeModel, command: &str) -> (Value, String)
 /// names it, before OMP's approval, with a pointer to the direct call. Approvals follow the owner's
 /// own OMP settings (decision 19, DESIGN 12.2 A13): under OMP's default a command runs without a
 /// dialog; with the owner's `tools.approvalMode: always-ask` a write asks and the dialog reaches
-/// the hub. Rule 0 still refuses the CLI's `lead send` in the lead's shell, and `eval` is unavailable.
+/// the hub. Rule 0 still refuses the CLI's `lead send` in the lead's shell. `eval` is offered by
+/// default and every cell asks even under OMP's default, so it never runs before the owner's
+/// answer; with `[lead] eval = "deny"` it is unavailable and never asks.
 #[test]
 fn lead_follows_the_owners_omp_approval_settings_in_stock_omp() {
     if !enabled() {
@@ -1269,24 +1290,36 @@ fn lead_follows_the_owners_omp_approval_settings_in_stock_omp() {
         "{refused}"
     );
     let cell = json!({ "language": "js", "code": "console.log('EVAL' + '-RAN')" });
-    let eval = lead_calls(&hub, model, "eval", &cell);
+    let (dialog, denied) = lead_asks(&hub, model, "eval", &cell, "Deny");
     assert!(
-        (eval.contains("blocked by user policy") || eval.contains("not found"))
-            && !eval.contains("EVAL-RAN"),
-        "{eval}"
+        dialog.to_string().contains("eval") && dialog.to_string().contains("EVAL"),
+        "the dialog names the tool and shows the code: {dialog}"
     );
+    assert!(!denied.contains("EVAL-RAN"), "{denied}");
+    let (_, ran) = lead_asks(&hub, model, "eval", &cell, "Approve");
+    assert!(ran.contains("EVAL-RAN"), "{ran}");
+    // A second cell asks again: an approval never covers the next run.
+    let (_, again) = lead_asks(&hub, model, "eval", &cell, "Deny");
+    assert!(!again.contains("EVAL-RAN"), "{again}");
     // The owner's own OMP setting applies: a write asks, the dialog reaches the hub, Deny holds.
+    // With `[lead] eval = "deny"` eval is gone: a call is refused without a dialog.
     assert!(hub.stop().success());
     std::fs::write(
         lead_box.root.join("agent/config.yml"),
         "tools:\n  approvalMode: always-ask\n",
     )
     .unwrap();
+    hub.write_config(&lead_config(
+        "fake/primary",
+        Some(&work),
+        "eval = \"deny\"\n",
+    ));
     hub.start();
     wait_lead(&hub, |v| {
         v["phase"] == "live" && v["bridge"]["connected"] == true
     });
-    let (dialog, denied) = lead_asks(&hub, model, "echo again > again.txt");
+    let echo = json!({ "command": "echo again > again.txt" });
+    let (dialog, denied) = lead_asks(&hub, model, "bash", &echo, "Deny");
     assert!(
         dialog["title"]
             .as_str()
@@ -1294,5 +1327,11 @@ fn lead_follows_the_owners_omp_approval_settings_in_stock_omp() {
         "{dialog}"
     );
     assert!(!work.join("again.txt").exists(), "{denied}");
+    let eval = lead_calls(&hub, model, "eval", &cell);
+    assert!(
+        (eval.contains("blocked by user policy") || eval.contains("not found"))
+            && !eval.contains("EVAL-RAN"),
+        "{eval}"
+    );
     assert!(hub.stop().success());
 }

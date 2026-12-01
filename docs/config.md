@@ -88,7 +88,8 @@ Then the defaults, each applied only where the config says nothing yet:
 | Service | the user service, enabled and started (see [`cataly service enable`](#cataly-service-enable)); only for an installed release, and not once you turned it off (`[setup] service = false`) | `--service on\|off` |
 | Voice | off. `--voice on` turns on the [Discord voice assistant](#voice-and-transcribe) and fills in every `[voice]` key the file does not set (see below); `--voice off` sets `enabled = false` and keeps the rest | `--voice on\|off`, `--voice-channel <id\|name>`, `--voice-daily-minutes <n>`, `--voice-cap-usd <usd>`, `--voice-key-file <path>` |
 
-Setup then shows one short summary (a `+` marks what this run changes) and asks once; nothing
+Setup then shows one short summary (a `+` marks what this run changes; it also shows whether
+browser and computer use are on, from `[lead] eval` and `[lanes] eval`) and asks once; nothing
 changes before you say yes. `--yes` says yes in a script; without it and without a terminal setup
 only reports. A run on a configured machine shows what is set and changes nothing. Setup records
 which avatar and banner it set in `discord-profile.json` in the state folder, so it can tell them
@@ -212,13 +213,35 @@ path = "/home/me/.bun/bin/omp"
 
 Settings for every OMP session the hub starts (lead, lanes and helper roles).
 
-Every OMP session the hub launches (lead, lanes, look-only lanes and worker lanes, in both
-runtimes) hides and denies `eval`: its overlay sets `eval.py: false`, `eval.js: false`
-and `archive.enabled: false` (the archive prelude in eval's instructions), and `tools.approval.eval: deny`,
-so neither eval nor its helper instructions are advertised. OMP lets `PI_PY` and `PI_JS` outrank that
-overlay and reads them from `.env` files (the working tree's included) when they are unset, so every
-launch sets `PI_PY=0` and `PI_JS=0` last; a Tern tab's inherited values, a `.env` file or a
-`credentials` entry of the same name cannot turn eval back on. Debug and LSP remain offered when enabled in your OMP
+OMP's `eval` tool runs Python and JavaScript cells, and OMP's browser and computer-use helpers
+run inside it. In every OMP session the hub launches (lead, lanes and worker lanes, in both
+runtimes) it follows `[lead] eval` and `[lanes] eval`:
+
+- `ask` (the default): the overlay turns both kernels on (`eval.py: true`, `eval.js: true`) and
+  sets `tools.approval.eval: prompt`, so every cell waits for your approval, whatever your OMP
+  approval mode, and no approval covers the next cell. The approval shows the cell's code. The
+  lead's goes where its other approvals go (a Discord card with `[discord] remote_approvals`,
+  else `cataly lead answer`). A lane's is posted as a card in the lane's thread that only you can
+  press (with `remote_approvals`; otherwise `cataly lane answer <key> --params
+  '{"dialog":"<id>","answer":{"value":"Approve"}}'`). The lead may deny a lane's eval approval but
+  never approve it. A lane's subagents cannot be asked, so OMP refuses their eval calls.
+- `deny`: the overlay sets `eval.py: false`, `eval.js: false` and `tools.approval.eval: deny`, so
+  neither eval nor its helper instructions are advertised. The lead and lanes are told to name
+  `eval = "ask"` to you when a task needs a browser or the desktop.
+
+Look-only lanes always deny. Either way `archive.enabled: false` keeps eval's archive prelude
+(past sessions) off. OMP lets `PI_PY` and `PI_JS` outrank the overlay and reads them from `.env`
+files (the working tree's included) when they are unset, so every launch sets both last to the
+overlay's own value (`1` with `ask`, `0` with `deny`); a Tern tab's inherited values, a `.env`
+file or a `credentials` entry of the same name cannot change it. The overlays are written once per
+hub run, so a change of `eval` takes effect when the hub restarts (`cataly config reload` alone
+does not change it).
+
+Risk of `ask`: an approved cell runs with your user's rights, outside the shell rules. It can
+drive the browser you are logged in to and, when you turned on OMP's computer use
+(`computer.enabled`), your desktop. Read the code on each approval before you press it.
+
+Debug and LSP remain offered when enabled in your OMP
 configuration; your approvals still apply. Owner-installed MCP servers and extensions are trusted, and
 their live non-stock tools are reported at startup.
 These controls are not a sandbox: provider credentials and same-user stored OMP authentication remain
@@ -227,7 +250,7 @@ usable by hosted code. See [the safety limits](../DESIGN.md#92-accidental-spend-
 | Key | Type | Default | Allowed | What it does |
 |---|---|---|---|---|
 | `cap` | integer | `8` | 1–32 | Live OMP sessions at most, all roles together. |
-| `credentials` | list of strings | `[]` | environment variable names: upper-case letters, digits, `_`, not starting with a digit, not starting with `CATALY_` | Variables passed from the hub's environment to OMP (provider keys). Nothing else is passed. A name the hosted policy pins (`PI_PY`, `PI_JS`) gets the policy's value instead. |
+| `credentials` | list of strings | `[]` | environment variable names: upper-case letters, digits, `_`, not starting with a digit, not starting with `CATALY_` | Variables passed from the hub's environment to OMP (provider keys). Nothing else is passed. A name the hosted policy pins (`PI_PY`, `PI_JS`) gets the overlay's value instead. |
 | `extra_flags` | list of strings | `[]` | `--name` or `--name=value` only | Extra OMP command-line flags. Refused: flags the hub sets itself (`--mode`, `--session-dir`, `--resume`/`-r`, `--continue`/`-c`, `--restore`, `--fork`, `--print`/`-p`, `--goal`, `--plan`, `--approval-mode`, `--auto-approve`, `--yolo`, `--cwd`, `--config`, `--model`, `--thinking`, `--append-system-prompt`, `--system-prompt`, `--tools`, `--max-cost`, `--no-session`), `--extension`, and anything starting with `approval` or containing `approve`. |
 | `spend_phrases` | list of strings | `[]` | any; matched case-insensitively, blanks dropped | Extra phrases that mark an OMP dialog as an offer to spend money, beside the built-in ones. Such dialogs are never accepted for you. |
 | `runtime` | string | `"headless"` | `headless`, `tern` | Where new sessions run. A stored session keeps the runtime it started with. |
@@ -256,6 +279,7 @@ Present means the hub keeps one standing lead session. Absent means no lead.
 | `lane_threads` | string | `"lane"` | `lane`, `lead` | Who takes your messages in a lane's Discord thread. `lane`: the lane that owns the thread; two lanes claiming it hold the message. `lead`: the lead, like any other message, with a line naming the lane; it answers you there (the reply is owed like any other) and passes the lane its part with `lane.send`, so a lane busy with long work never leaves you without an answer. Replies and presses answering the lead's questions go to the lead either way. |
 | `idle_sleep` | duration | `"2h"` | `"0s"` (off), or `"5m"` to `"720h"` | Put the lead to sleep after it has been fully idle this long: no turn running, no message waiting for it or in doubt, no open question or approval card, no open owner question, no open lane and no message of yours still unanswered with a reminder to come (reminders reach only an awake lead). Quiet notes that wait for its next turn do not keep it awake; they go with its first turn after it wakes. The hub then stops the lead's OMP the orderly way (never during a turn) and keeps its session. A message that would start a turn (yours, an urgent event, a lane report, `cataly lead send`) resumes the same session and is delivered once it is accepted. `cataly lead stop` and `cataly lead start` work as usual on a sleeping lead, and an update keeps it asleep. |
 | `answers` | string | `"final"` | `final`, `tool` | How the lead answers your messages. `final`: Cataly posts the lead's final message of the turn your message started, and the text of later turns after it. `tool`: Cataly posts no turn text by itself; each message handed to the lead says to answer it with its tool (`cataly_lead` op `answer`), which posts it the same way (split, into the thread started from your message), settles the owed reply and can add follow-ups. Unanswered messages still bring reminders. A change applies from your next message: a message already handed keeps the way it was handed with, so the turn text of one handed with `tool` is never posted, also after a change back to `final`. |
+| `eval` | string | `"ask"` | `ask`, `deny` | The lead's OMP `eval` tool (browser and computer use). `ask`: offered, and every cell waits for your approval. `deny`: hidden and refused. Applies after a hub restart. See [`[sessions]`](#sessions) for what each sets and the risk. |
 
 ```toml
 [lead]
@@ -326,7 +350,7 @@ when both `owner` and `channels` are set; setting one without the other is an er
 | `channels` | list of strings | `[]` | Discord IDs, at most 256, duplicates dropped | Watched channels, threads, DMs and forums. Can also be set from the [ops panel](#ops)'s 📡 button; a change applies on the running connection. | `#cataly`, found or created |
 | `follow_threads` | boolean | `true` | | Also take threads under watched channels. Answers go into owner-started threads and lead work threads outside lanes. A lane-owned thread keeps its kickoff first and the lead's pointer in the channel. A definite refusal may move the remaining answer to the channel; an uncertain part stays at its saved destination, even after a restart or closure. Off: answers stay in the channel. | |
 | `home` | string | the one watched channel, if there is exactly one | one of `channels` | Where the lead's questions go when they name no room or thread. | `#cataly` when there are several |
-| `remote_approvals` | boolean | `false` | | Let you approve OMP permission requests by button, on a card in `[hub] language` with the command in a code block. Cataly's own tools never ask; other approvals follow your OMP settings. Cataly adds no fixed read-only command list. | `--approvals on\|off` (setup's default: on) |
+| `remote_approvals` | boolean | `false` | | Let you approve OMP permission requests by button, on a card in `[hub] language` with the command (or an eval cell's code) in a code block. A lane's eval approvals get such a card in the lane's thread. Cataly's own tools never ask; other approvals follow your OMP settings. Cataly adds no fixed read-only command list. | `--approvals on\|off` (setup's default: on) |
 | `form_default_after` | duration | `"3m"` | 1s–1h | A question from OMP with one recommended choice takes it after this long. A question the lead records (`question.ask`) never takes its recommended option by itself. | |
 | `profile` | boolean | `true` | | `cataly setup` puts Cataly's avatar and banner on the bot where the bot has none (or still has Cataly's older ones); an image you set yourself is kept. Off: setup leaves the profile alone. | `--profile` re-applies them |
 | `away` | duration | `"3h"` | 1s–720h | You count as back when your message comes this long after your previous one. | |
@@ -504,6 +528,7 @@ Defaults for lanes (worker sessions the lead opens) and the rules they run under
 | `thread_member` | boolean | `true` | | Add you to lane threads the hub creates. |
 | `owner_alerts` | boolean | `true` | | Post every lane alert to your home room as well as to the lead. With `false` only urgent ones still post there (a held start or turn, a reached ceiling, a dialog waiting, a delivery in doubt, a stall or stuck lane), so you learn of a held lane even while no lead runs; the rest (a goal OMP refused, a report or kickoff not posted, a lane restored and the like) reach only the lead, which decides what to pass on. To silence stall and stuck alerts too, use `[lanes.oversight] enabled = false`. Lane recaps still come to you. |
 | `identities.<owner/name>` | string | none | an email address | The commit identity the policy check expects in that repository. |
+| `eval` | string | `"ask"` | `ask`, `deny` | The lanes' OMP `eval` tool (browser and computer use). `ask`: offered, and every cell waits for your approval on a card in the lane's thread; the lead cannot approve it. `deny`: hidden and refused. Look-only lanes always deny. Applies after a hub restart. See [`[sessions]`](#sessions). |
 
 A lane that was running comes back on its own conversation after a hub restart, an update or
 its worker reconnecting, with the lead's fixed limits: 60 seconds per start attempt, a notice at

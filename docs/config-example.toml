@@ -25,6 +25,7 @@ model = "anthropic/claude-sonnet-4-5"   # provider/id
 thinking = "medium"
 cwd = "/home/owner/work"
 autostart = true
+eval = "ask"                            # browser/computer use; every run waits for your approval ("deny": off)
 
 # When the lead's model fails, OMP moves to the next model of the chain. Never a reset, credits
 # or overage.
@@ -45,6 +46,7 @@ remote_approvals = false
 [lanes]
 model = "anthropic/claude-sonnet-4-5"
 max = 4
+eval = "ask"                            # as [lead] eval; the lead can never approve a lane's eval run
 
 # Refuse outgoing text that still holds placeholders.
 [outgoing]
