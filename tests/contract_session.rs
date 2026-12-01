@@ -802,6 +802,68 @@ fn lead_falls_back_along_the_owner_chain() {
     assert!(hub.stop().success());
 }
 
+/// Stock OMP keeps a refusal's fallback for good (it pins it and sets no cooldown): the hub returns
+/// the lead to its configured model before the next turn through OMP's public `set_model`.
+#[test]
+fn a_refusal_fallback_ends_at_the_next_turn() {
+    if !enabled() {
+        return;
+    }
+    let sandbox = Sandbox::new("refusal");
+    // Claude on the Anthropic messages API beside the chain's backup.
+    let models = format!(
+        "{}  claudish:\n    baseUrl: http://127.0.0.1:{}/v1\n    api: anthropic-messages\n    auth: none\n    \
+         models:\n      - id: claude\n        name: Fake Claude\n        contextWindow: 32768\n        maxTokens: 1024\n",
+        models_yml(sandbox.model.port, &["backup"]),
+        sandbox.model.port
+    );
+    std::fs::write(sandbox.root.join("agent/models.yml"), models).unwrap();
+    let mut hub = lead_hub(
+        &sandbox,
+        "claudish/claude",
+        "[fallback.chains]\ndefault = [\"fake/backup\"]\n",
+    );
+    hub.start();
+    let settled =
+        |v: &Value| v["sent"] == 0 && v["waiting"] == 0 && v["session"]["status"] == "idle";
+    wait_lead(&hub, |v| v["phase"] == "live" && settled(v));
+    assert!(hub.cli(&["lead", "send", "REFUSE this"]).status.success());
+    let fallen = wait_lead(&hub, |v| settled(v) && v["session"]["fallback"].is_object());
+    assert_eq!(fallen["session"]["model"], "fake/backup", "{fallen}");
+    assert_eq!(fallen["session"]["fallback"]["limit"], false, "{fallen}");
+    assert!(
+        fallen["session"]["fallback"]["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("Request failed: Refusal (cyber)"),
+        "{fallen}"
+    );
+    assert!(hub.cli(&["lead", "send", "hello again"]).status.success());
+    let back = wait_lead(&hub, |v| {
+        settled(v)
+            && v["session"]["fallback"].is_null()
+            && v["session"]["model"] == "claudish/claude"
+    });
+    eprintln!("models asked: {:?}; {back}", sandbox.model.seen());
+    // Refused on Claude, answered on the backup, then Claude again for the next turn.
+    let seen = sandbox.model.seen();
+    assert_eq!(seen.last().map(String::as_str), Some("claude"), "{seen:?}");
+    assert!(seen.iter().any(|m| m == "backup"), "{seen:?}");
+    let kinds = hub.event_kinds();
+    for kind in ["session.fallback", "session.fallback_recovered"] {
+        assert_eq!(
+            kinds.iter().filter(|k| *k == kind).count(),
+            1,
+            "{kind}: {kinds:?}"
+        );
+    }
+    assert!(
+        !kinds.iter().any(|k| k == "session.model_unexpected"),
+        "{kinds:?}"
+    );
+    assert!(hub.stop().success());
+}
+
 /// Loads the installed bridge through a counting proxy of OMP's extension API and records what it
 /// registered, the entries it wrote and its own load cost (import plus factory) inside OMP.
 const PROBE: &str = r#"import { writeFileSync } from "node:fs";

@@ -117,7 +117,10 @@ pub(crate) enum LeadState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct People {
     pub(crate) lead: LeadState,
+    /// The lead's configured model while it runs on a fallback, else the model it runs.
     pub(crate) model: Option<String>,
+    /// The fallback the lead runs on instead of its configured model.
+    pub(crate) fallback: Option<crate::host::OnFallback>,
     pub(crate) running: usize,
     pub(crate) waiting: usize,
     /// The model (`provider/id`, or the requested selector until OMP names one) of every live
@@ -137,6 +140,9 @@ pub(crate) struct WorkerLine {
     pub(crate) lost: usize,
 }
 
+/// Characters of a fallback's cause on the panel.
+const FALLBACK_CAUSE: usize = 40;
+
 /// Workers with their own line and details button on the panel; the rest share one.
 pub(crate) const WORKERS_SHOWN: usize = 4;
 
@@ -145,6 +151,7 @@ impl Default for People {
         Self {
             lead: LeadState::Off,
             model: None,
+            fallback: None,
             running: 0,
             waiting: 0,
             models: Vec::new(),
@@ -685,17 +692,28 @@ fn people_value(p: &People, lang: Language) -> String {
         LeadState::Asleep => t(lang, "쉬는 중", "asleep"),
         LeadState::Off => t(lang, "꺼짐", "off"),
     };
+    let name = |m: &str| plain(m.rsplit('/').next().unwrap_or(m));
     let model = p
         .model
         .as_deref()
-        .map_or_default(|m| format!(" · {}", plain(m.rsplit('/').next().unwrap_or(m))));
+        .map_or_default(|m| format!(" · {}", name(m)));
+    // The configured model leads; the fallback and its cause follow.
+    let fallback = p.fallback.as_ref().map_or_default(|f| {
+        let cause = if f.limit {
+            t(lang, "한도", "limit").to_string()
+        } else {
+            plain(&cut(crate::host::fallback_cause(&f.reason), FALLBACK_CAUSE))
+        };
+        let on = t(lang, "대체 중", "on fallback");
+        format!(" ({on}: {}, {cause})", name(&f.model))
+    });
     match lang {
         Language::Korean => format!(
-            "리드: {lead}{model}\n레인: 실행 {} · 대기 {}",
+            "리드: {lead}{model}{fallback}\n레인: 실행 {} · 대기 {}",
             p.running, p.waiting
         ),
         Language::English => format!(
-            "Lead: {lead}{model}\nLanes: {} running · {} waiting",
+            "Lead: {lead}{model}{fallback}\nLanes: {} running · {} waiting",
             p.running, p.waiting
         ),
     }
@@ -1526,6 +1544,7 @@ pub(crate) mod tests {
             people: People {
                 lead: LeadState::Working,
                 model: Some("anthropic/claude-opus-5-5".into()),
+                fallback: None,
                 running: 2,
                 waiting: 1,
                 models: vec![
@@ -2004,6 +2023,43 @@ pub(crate) mod tests {
         let muted = panel(&calm, Language::Korean, "x");
         assert!(header(&calm, Language::Korean).ends_with("\n🔕 알림 꺼짐 · <t:1700000360:t>까지"));
         assert_eq!(buttons(&muted)[2], ("알림 다시 켜기", MUTE, 3));
+    }
+
+    /// On a fallback the lead's line names the configured model, then the fallback and its cause
+    /// in a few words; a usage or rate limit is named as one.
+    #[test]
+    fn the_lead_line_names_a_fallback_and_why() {
+        let mut p = sample();
+        p.people.lead = LeadState::Idle;
+        p.people.fallback = Some(crate::host::OnFallback {
+            model: "inferhub/cb/deepseek-v4.1-flash".into(),
+            reason: "Request failed: Refusal (cyber): Cyber safeguards flagged this message."
+                .into(),
+            limit: false,
+        });
+        for (lang, want) in [
+            (
+                Language::Korean,
+                "리드: 대기 · claude-opus-5-5 (대체 중: deepseek-v4.1-flash, Refusal (cyber))\n",
+            ),
+            (
+                Language::English,
+                "Lead: idle · claude-opus-5-5 (on fallback: deepseek-v4.1-flash, Refusal (cyber))\n",
+            ),
+        ] {
+            let text = texts(&panel(&p, lang, "x"));
+            assert!(text.contains(want), "{want} in {text}");
+        }
+        p.people.fallback = Some(crate::host::OnFallback {
+            model: "openai-codex/gpt-6-astra".into(),
+            reason: "Request failed: 429 {\"type\":\"rate_limit_error\"}".into(),
+            limit: true,
+        });
+        let text = texts(&panel(&p, Language::Korean, "x"));
+        assert!(
+            text.contains("리드: 대기 · claude-opus-5-5 (대체 중: gpt-6-astra, 한도)\n"),
+            "{text}"
+        );
     }
 
     /// The reasons go on the line under the headline, the most serious first.

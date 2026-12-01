@@ -392,8 +392,8 @@ const KINDS: [KindRow; 71] = [
     (
         EventKind::ModelFallback,
         "session.fallback",
-        &["role", "from", "to", "reason"],
-        "{role} session fell back from {from} to {to} ({reason})",
+        &["role", "from", "to", "until", "reason"],
+        "{role} session fell back from {from} to {to} {until}: {reason}",
     ),
     (
         EventKind::ModelRestored,

@@ -437,6 +437,7 @@ impl Port {
                 streaming: false,
                 reason: None,
                 quota_blocked: None,
+                fallback: None,
                 dialogs: Vec::new(),
                 recent: RecentOutput::default(),
                 view: 0,
@@ -515,6 +516,7 @@ impl Port {
                     .then(|| "lost: the bridge was silent for 45 s".to_string())
             }),
             quota_blocked: None,
+            fallback: None,
             dialogs: st.dialogs.clone(),
             recent: st.ring.recent(),
             view: self.view,

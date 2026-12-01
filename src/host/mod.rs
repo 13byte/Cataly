@@ -224,13 +224,14 @@ pub(crate) enum SessionEvent {
     ModelChanged {
         model: String,
     },
-    /// OMP moved to the next model of the owner's fallback chain.
+    /// OMP moved to the next model of the owner's fallback chain. `limit`: see [`OnFallback`].
     Fallback {
         from: String,
         to: String,
         reason: String,
+        limit: bool,
     },
-    /// OMP restored the requested model.
+    /// The requested model is back: OMP returned to it, or the hub did before a turn.
     FallbackRecovered {
         model: String,
     },
@@ -311,12 +312,38 @@ pub(crate) struct Snapshot {
     /// Fault or hold reason.
     pub(crate) reason: Option<String>,
     pub(crate) quota_blocked: Option<String>,
+    /// The fallback the session runs on instead of the requested model.
+    pub(crate) fallback: Option<OnFallback>,
     pub(crate) dialogs: Vec<Dialog>,
     pub(crate) recent: RecentOutput,
     /// Changes with every child start (HOST req. 78).
     pub(crate) view: u64,
     pub(crate) stop: Option<StopRecord>,
     pub(crate) last_event: u64,
+}
+
+/// The fallback a session runs on instead of its requested model, as OMP reported it (DESIGN 6.1).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct OnFallback {
+    /// The model OMP moved to (`provider/id`).
+    pub(crate) model: String,
+    /// Why, in OMP's words.
+    pub(crate) reason: String,
+    /// The requested model hit a usage or rate limit: OMP returns to it once the limit's cooldown
+    /// ends (`retry.fallbackRevertPolicy: cooldown-expiry`). Any other cause concerns the request,
+    /// not the model: above all a refusal of one message, a fallback OMP 19.x keeps for good. The
+    /// hub then returns to the requested model before the next turn it starts.
+    pub(crate) limit: bool,
+}
+
+/// A fallback reason in a few words: OMP's wording without its lead-in, up to the first colon
+/// (`Request failed: Refusal (cyber): Cyber safeguards…` is `Refusal (cyber)`).
+pub(crate) fn fallback_cause(reason: &str) -> &str {
+    let reason = ["Request failed: ", "Turn stopped: "]
+        .iter()
+        .find_map(|lead| reason.strip_prefix(lead))
+        .unwrap_or(reason);
+    reason.split(':').next().unwrap_or(reason).trim()
 }
 
 impl Snapshot {
