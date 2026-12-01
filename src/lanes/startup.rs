@@ -160,7 +160,8 @@ impl<R: Runtime> Lanes<R> {
         }
         tokio::spawn(Arc::clone(self).watch(rec.key.clone(), Arc::clone(&session)));
         if let Some(reason) = started.held {
-            self.alert(&rec.key, "start held: model", &reason, true);
+            self.alert(&rec.key, "start held: model", &reason, true)
+                .await;
             return "start held: model".into();
         }
         if ownership.identity().is_some() {

@@ -367,11 +367,11 @@ params! {
     /// One line.
     TITLE: "title", Type::Text, "one line", [Lead], false;
     /// Where the item came from.
-    SOURCE: "source", Type::Text, "where it came from, such as discord:<room>:<message>", [Lead], false;
+    SOURCE: "source", Type::Text, "where it came from, such as discord:<room>:<message>; question.ask: lane:<key> for a lane's question", [Lead], false;
     /// The thread or room.
     THREAD: "thread", Type::Text, "the thread or room it belongs to; question.ask posts in a discord:<id> thread when room is not given", [Lead], false;
     /// The channel to ask in.
-    ROOM: "room", Type::Text, "question.ask: the Discord channel ID to post in (default the discord:<id> thread, else the home channel); relay.release: the held room, <relay>:<id> or its ID; answer: another room to post in", [Lead], false;
+    ROOM: "room", Type::Text, "question.ask: the Discord channel ID to post in (default the discord:<id> thread, else the request's room, else the room of a lane:<key> source or of the lane events you are handling, else the home channel); relay.release: the held room, <relay>:<id> or its ID; answer: another room to post in", [Lead], false;
     /// Files posted as Discord attachments.
     ATTACH: "attach", Type::Texts, "files to show as Discord attachments (images inline): at most 10, 24 MiB together; relative to your working directory", [Lead, Lane], false;
     /// A message ID.

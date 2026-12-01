@@ -66,7 +66,8 @@ pub(crate) struct LaneSettings {
     pub(crate) post_raw: bool,
     /// Add the owner to a lane thread the hub creates (OJ-28).
     pub(crate) thread_member: bool,
-    /// A lane alert also goes to the owner's home room; off, it reaches him only through the lead.
+    /// Every lane alert also reaches the owner, in the lane's room (else his home room); off, only
+    /// urgent ones do and the rest reach him through the lead.
     pub(crate) owner_alerts: bool,
     /// Repository (`owner/name`) to the commit identity the policy check expects (EVR req. 58).
     pub(crate) identities: Vec<(String, String)>,

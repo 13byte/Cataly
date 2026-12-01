@@ -758,6 +758,17 @@ impl Reads {
         stmt.query_map([delivery], inbox_from_row)?.collect()
     }
 
+    /// The inbox rows of a target's newest delivery that reached or may have reached it: the input
+    /// its current or last turn works on.
+    pub(crate) fn newest_delivery_rows(&self, target: &str) -> rusqlite::Result<Vec<InboxRow>> {
+        let mut stmt = self.0.prepare(&format!(
+            "SELECT {INBOX_COLUMNS} FROM inbox WHERE delivery_id = (SELECT id FROM deliveries \
+             WHERE target = ?1 AND state IN ('sent', 'delivered', 'in_doubt') \
+             ORDER BY sent_ms DESC, rowid DESC LIMIT 1) ORDER BY id"
+        ))?;
+        stmt.query_map([target], inbox_from_row)?.collect()
+    }
+
     /// Whether a once-only identity is known for a target: remembered, or on a row of its inbox.
     pub(crate) fn identity_known(&self, target: &str, identity: &str) -> rusqlite::Result<bool> {
         self.0.query_row(

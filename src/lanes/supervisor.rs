@@ -222,16 +222,24 @@ impl<R: Runtime> Lanes<R> {
     ) -> Result<(Arc<R::Session>, Started), StartError> {
         // One allocation per process attempt keeps its large I/O future out of every lane RPC frame.
         let started = Box::pin(runtime.start_supervised(launch.spec.clone(), cancel));
-        startup::with_notice(started, || {
+        // The notice posts while the start goes on: it never ends, so the start's result wins. Boxed
+        // for the same reason as the start.
+        let notice = Box::pin(async {
+            tokio::time::sleep(startup::STARTUP_NOTICE).await;
             let detail = match &launch.spec.expected_id {
                 Some(id) => {
                     format!("still starting existing session {id}; conversation and work retained")
                 }
                 None => "still starting the new lane session".into(),
             };
-            self.alert(&launch.record.key, "session starting", &detail, true);
-        })
-        .await
+            self.alert(&launch.record.key, "session starting", &detail, true)
+                .await;
+            std::future::pending().await
+        });
+        tokio::select! {
+            result = started => result,
+            never = notice => never,
+        }
     }
 }
 

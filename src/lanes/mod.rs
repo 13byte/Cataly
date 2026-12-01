@@ -7,6 +7,7 @@
 //! lead run lifecycle operations; a lane, through its bridge connection, only reports, records steps,
 //! claims completion and registers worktrees for itself (LANE req. 1, 53; OPC-57).
 
+mod alerts;
 pub(crate) mod attach;
 pub(crate) mod board;
 pub(crate) mod checks;
@@ -305,22 +306,6 @@ impl<R: Runtime> Lanes<R> {
         (self.env.events)(emit);
     }
 
-    /// A lane alert reaches the lead and the owner's home room. With `[lanes] owner_alerts` off,
-    /// only an urgent one (a hold, a ceiling, a dialog waiting, a delivery in doubt, a stall) still
-    /// posts there, so the owner learns of a held lane even while no lead runs; the rest reach him
-    /// through the lead. The setting changes only where an alert goes, not its wording.
-    fn alert(&self, key: &str, what: &str, detail: &str, urgent: bool) {
-        let emit = Emit::new(EventKind::LaneAlert, Severity::Warning, urgent, key)
-            .with("lane", key)
-            .with("what", what)
-            .with("detail", detail);
-        self.emit(if urgent || self.cfg().lanes.owner_alerts {
-            emit.for_owner()
-        } else {
-            emit.for_owner_via_lead()
-        });
-    }
-
     /// The lane's turn: actions on one lane run one at a time (LANE req. 31).
     async fn turn(&self, key: &str) -> Result<OwnedMutexGuard<()>, String> {
         let lock = turn_lock(&self.turns, key);
@@ -504,7 +489,7 @@ impl<R: Runtime> Lanes<R> {
                 }
                 continue;
             }
-            self.alert_doubt(key, rows.len(), &reason);
+            self.alert_doubt(key, rows.len(), &reason).await;
         }
     }
 
@@ -519,7 +504,7 @@ impl<R: Runtime> Lanes<R> {
     }
 
     /// Reports a newly uncertain delivery after its fence has been stored, and raises a lane alert.
-    fn alert_doubt(&self, key: &str, count: usize, reason: &str) {
+    async fn alert_doubt(&self, key: &str, count: usize, reason: &str) {
         self.doubt_event(key, count, reason);
         self.alert(
             key,
@@ -529,7 +514,8 @@ impl<R: Runtime> Lanes<R> {
                  resent. Read the lane, then lane.release it; lane.send waits until then"
             ),
             true,
-        );
+        )
+        .await;
     }
 
     /// Both lane profiles, written once per hub run with `[lanes] eval` as it stood then; workers
@@ -1034,7 +1020,7 @@ impl<R: Runtime> Lanes<R> {
             "pinned {pin}; OMP is on {on} at thinking {}",
             fact("thinking")
         );
-        self.alert(&rec.key, "model hold", &detail, true);
+        self.alert(&rec.key, "model hold", &detail, true).await;
         (
             false,
             format!(
@@ -1402,7 +1388,8 @@ impl<R: Runtime> Lanes<R> {
                 self.keep(key, |r| r.watch.thread_post_ms = Some(now)).await;
             }
             Posted::Rejected(why) | Posted::Uncertain(why) => {
-                self.alert(key, "kickoff not posted", &why, false);
+                self.alert_home(key, "kickoff not posted", &why, false)
+                    .await;
             }
         }
     }
@@ -1487,7 +1474,7 @@ impl<R: Runtime> Lanes<R> {
         let _ = self
             .save(rec, Some(rev), Some(format!("start unconfirmed: {why}")))
             .await;
-        self.alert(&rec.key, "start unconfirmed", why, true);
+        self.alert(&rec.key, "start unconfirmed", why, true).await;
         format!("unconfirmed: {why}")
     }
 
@@ -1519,7 +1506,8 @@ impl<R: Runtime> Lanes<R> {
             "goal not set",
             &format!("{refused}; the lane runs without a goal"),
             false,
-        );
+        )
+        .await;
         Ok(())
     }
 
@@ -1710,7 +1698,7 @@ impl<R: Runtime> Lanes<R> {
         #[cfg(debug_assertions)]
         crate::sys::fault::point("steer_written");
         match &out {
-            DeliverOutcome::InDoubt(reason) => self.alert_doubt(key, 1, reason),
+            DeliverOutcome::InDoubt(reason) => self.alert_doubt(key, 1, reason).await,
             definite => {
                 self.env
                     .store

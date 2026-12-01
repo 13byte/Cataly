@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use super::form::{Field, FieldKind, Form};
 use super::intake::{Intake, NAME};
 use super::types::Press;
-use super::{Rest, Snowflake, nonce};
+use super::{Rest, Snowflake, nonce, rooms};
 use crate::config::Language;
 use crate::host::dialogs::DialogKind;
 use crate::host::dialogs::Question;
@@ -852,19 +852,23 @@ impl<T: Runtime> Intake<T> {
     }
 
     /// An approval answers the request that started the run; a question goes to the home channel.
+    /// A run no owner request started takes both to the room of the lane events that woke it
+    /// ([`rooms::of_run`]); with none known, a question still goes home and an approval nowhere.
     async fn route(&self, approval: bool) -> Option<(Snowflake, Option<Snowflake>)> {
-        if !approval {
-            return self.settings().home().map(|c| (c, None));
-        }
         let open = self
             .store
             .read(|r| r.answers_open(NAME))
             .await
             .unwrap_or_default();
-        open.into_iter()
-            .rev()
-            .find(|h| h.answer == "waiting")
-            .and_then(|h| Some((Snowflake::parse(&h.room)?, Snowflake::parse(&h.message))))
+        let home = || self.settings().home().map(|c| (c, None));
+        if let Some(h) = open.into_iter().rev().find(|h| h.answer == "waiting") {
+            if !approval {
+                return home();
+            }
+            return Some((Snowflake::parse(&h.room)?, Snowflake::parse(&h.message)));
+        }
+        let run = rooms::of_run(&self.store).await.map(|c| (c, None));
+        if approval { run } else { run.or_else(home) }
     }
 
     /// The question text with its choices and, for a recommended choice, when it is used.
@@ -996,8 +1000,9 @@ impl<T: Runtime> Intake<T> {
         false
     }
 
-    /// Marks a dialog local only and says so once, in the room of the request that started the run
-    /// (else the home channel): what waits and how to answer it on the machine (review 6). A dialog
+    /// Marks a dialog local only and says so once, in the room an approval would go to
+    /// ([`Intake::route`]), else the home channel: what waits and how to answer it on the machine
+    /// (review 6). A dialog
     /// left local without a notice would block the run with nothing said in the chat.
     async fn stay_local(&self, dialog: &Dialog) {
         if !self.cards.lock().skipped.insert(dialog.id.clone()) {

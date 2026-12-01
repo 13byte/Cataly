@@ -430,7 +430,8 @@ impl<R: Runtime> Lanes<R> {
         if let super::Posted::Rejected(why) | super::Posted::Uncertain(why) =
             self.env.threads.post(thread, &text, &seed, &[]).await
         {
-            self.alert(&rec.key, "worker note not posted", &why, false);
+            self.alert_home(&rec.key, "worker note not posted", &why, false)
+                .await;
         }
     }
 }

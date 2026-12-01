@@ -142,9 +142,10 @@ impl<R: Runtime> Lanes<R> {
                 "failed start record not saved",
                 &format!("{detail}; {error}"),
                 true,
-            );
+            )
+            .await;
         } else {
-            self.alert(&rec.key, "start held", detail, true);
+            self.alert(&rec.key, "start held", detail, true).await;
         }
     }
 }

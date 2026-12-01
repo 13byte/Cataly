@@ -24,6 +24,8 @@ const TURN_END_WAIT: Duration = Duration::from_secs(15);
 const PAUSE_RETRY: Duration = Duration::from_millis(200);
 /// How often a lane's unconfirmed batch is checked against its session file.
 const CONFIRM_BEAT: Duration = Duration::from_secs(5);
+/// The alert when a held lane starts a turn by itself.
+const HELD_ACTIVE: &str = "a held lane started a turn; it stays held until you continue it";
 
 /// Goal states that count as stopped for a hold (LANE req. 44).
 const STOPPED: [GoalStatus; 4] = [
@@ -283,7 +285,8 @@ impl<R: Runtime> Lanes<R> {
                     "the lane had paused its own goal to wait; a message from the owner or the \
                      lead resumed it and is delivered",
                     false,
-                );
+                )
+                .await;
             }
             Err(e) => {
                 log::warn(
@@ -553,7 +556,8 @@ impl<R: Runtime> Lanes<R> {
                     "claim turned into an objection",
                     &reasons.join("; "),
                     true,
-                );
+                )
+                .await;
             }
             Err(None) => {}
         }
@@ -853,12 +857,8 @@ impl<R: Runtime> Lanes<R> {
                     })
                     .await;
                     if tell {
-                        self.alert(
-                            &key,
-                            "held lane active",
-                            "a held lane started a turn; it stays held until you continue it",
-                            true,
-                        );
+                        self.alert(&key, "held lane active", HELD_ACTIVE, true)
+                            .await;
                     }
                 }
                 SessionEvent::TurnEnded { .. }
@@ -895,7 +895,8 @@ impl<R: Runtime> Lanes<R> {
                         "lane restored",
                         "the terminal session's bridge reconnected with the same session",
                         false,
-                    );
+                    )
+                    .await;
                     self.flush_inbox(&key, &session, false).await;
                 }
                 SessionEvent::Stopped { record } => {

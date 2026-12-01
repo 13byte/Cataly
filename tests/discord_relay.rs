@@ -1334,7 +1334,7 @@ fn a_lane_thread_goes_on_after_a_hand_off_in_doubt() {
     let alerts = hub
         .events()
         .into_iter()
-        .filter(|e| e["kind"] == "lane.alert" && e.to_string().contains("delivery in doubt"))
+        .filter(|e| e["kind"] == "lane.alert" && e.to_string().contains("닿았는지 확실하지 않아"))
         .count();
     assert_eq!(alerts, 0, "{kinds:?}");
     assert!(hub.stop().success());
@@ -5519,4 +5519,120 @@ fn an_answer_moved_from_its_named_room_resumes_in_the_channel_after_a_restart() 
         "nothing in the named room"
     );
     assert!(hub.stop().success());
+}
+
+/// A hub with lanes on `model`, which work in its `work` folder; that folder.
+fn lane_hub(fake: &FakeDiscord, fixtures: &[&str], model: &str) -> (TestHub, PathBuf) {
+    let mut hub = relay_hub(fake, fixtures, "");
+    let cwd = hub.root.join("work");
+    let config = std::fs::read_to_string(hub.config_path()).unwrap();
+    hub.write_config(&format!(
+        "{config}[lanes]\nmodel = \"{model}\"\ncwd = \"{}\"\n",
+        cwd.display()
+    ));
+    hub.start();
+    ready(&hub);
+    (hub, cwd)
+}
+
+/// Opens lane `w-1` in the thread started from the owner message `id` in `CH`; the thread's ID.
+fn lane_in_thread(hub: &TestHub, fake: &FakeDiscord, id: u64, cwd: &std::path::Path) -> String {
+    let thread = id.to_string();
+    fake.put(FakeDiscord::message(CH, id, OWNER, "lane work"));
+    fake.start_thread(CH, &thread, BOT);
+    let params = json!({
+        "key": "w-1",
+        "title": "Work w-1",
+        "brief": "Do the work.",
+        "checks": [{ "kind": "command", "argv": ["true"] }],
+        "thread": format!("discord:{thread}"),
+        "cwd": cwd,
+    });
+    let out = hub.cli(&["lane", "open", "--json", "--params", &params.to_string()]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    thread
+}
+
+/// A question the lead records naming no room or thread goes where its subject is: the thread of
+/// the lane its `source` names, the room of its request-log item; with neither, the home channel.
+#[test]
+fn a_recorded_question_goes_to_the_room_of_its_subject() {
+    let fake = FakeDiscord::start();
+    let (mut hub, work) = lane_hub(&fake, &[], "fake/primary");
+    let lane = lane_in_thread(&hub, &fake, 800_000_000_000_000_501, &work);
+    let item = "800000000000000502";
+    fake.put(FakeDiscord::message(
+        CH,
+        800_000_000_000_000_502,
+        OWNER,
+        "the item",
+    ));
+    fake.start_thread(CH, item, BOT);
+    let (mut lead, _) = LeadBridge::connect(&hub);
+    let (added, error) = lead.tool(&json!({ "op": "request.add", "title": "The item",
+        "source": format!("discord:{item}/1") }));
+    assert!(!error, "{added}");
+    let id: i64 = added.split_whitespace().nth(2).unwrap().parse().unwrap();
+    for (input, room) in [
+        (json!({ "source": "lane:w-1" }), lane.as_str()),
+        (json!({ "source": "discord:1:2", "request": id }), item),
+        (json!({ "source": "lane:gone" }), CH),
+    ] {
+        let mut input = input;
+        input["op"] = json!("question.ask");
+        input["text"] = json!("Which?");
+        let (said, error) = lead.tool(&input);
+        assert!(
+            !error && said.contains(&format!("posted in {room}")),
+            "{input}: {said}"
+        );
+    }
+    let asked = |room: &str| {
+        fake.bot_messages(room)
+            .iter()
+            .filter(|m| m["content"].as_str().is_some_and(|t| t.contains("Which?")))
+            .count()
+    };
+    assert_eq!((asked(&lane), asked(item), asked(CH)), (1, 1, 1));
+    drop(lead);
+    assert!(hub.stop().success());
+}
+
+/// OMP's question or approval in a run that lane events woke, with no owner message, goes to the
+/// lane's thread instead of the home channel. The lane runs on a model named ASK or APPROVE, so
+/// its start event in the lead's batch opens the fake lead's dialog; the lane never sees the word.
+#[test]
+fn a_dialog_of_a_run_lane_events_woke_goes_to_the_lanes_thread() {
+    for (fixture, word, said) in [
+        ("ask", "ASK", "Pick a color"),
+        ("approve", "APPROVE", "Waiting on the machine"),
+    ] {
+        let fake = FakeDiscord::start();
+        let (mut hub, work) = lane_hub(&fake, &[fixture], &format!("fake/{word}"));
+        recap_delivered(&hub);
+        let lane = lane_in_thread(&hub, &fake, 800_000_000_000_000_511, &work);
+        // The lane's close wakes the lead with its start note.
+        let out = hub.cli(&[
+            "lane",
+            "abandon",
+            "--params",
+            r#"{"key":"w-1","reason":"not needed"}"#,
+        ]);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let shows = |m: &Value| m["content"].as_str().is_some_and(|t| t.contains(said));
+        fake.wait(WAIT, |f| f.bot_messages(&lane).into_iter().find(shows));
+        assert!(
+            !fake.bot_messages(CH).iter().any(shows),
+            "nothing in the home channel: {word}"
+        );
+        assert!(hub.stop().success());
+    }
 }
