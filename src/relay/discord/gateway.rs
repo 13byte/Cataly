@@ -198,14 +198,6 @@ struct Frame {
     d: Value,
 }
 
-/// A random fraction in [0, 1) from the system generator.
-fn random_fraction() -> f64 {
-    use ring::rand::SecureRandom as _;
-    let mut b = [0u8; 4];
-    let _ = ring::rand::SystemRandom::new().fill(&mut b);
-    f64::from(u32::from_le_bytes(b)) / (f64::from(u32::MAX) + 1.0)
-}
-
 /// The Gateway client of one bot.
 pub(crate) struct Gateway {
     pub(crate) url: WsUrl,
@@ -261,7 +253,7 @@ impl Gateway {
                     if !resumable {
                         session = None;
                     }
-                    wait = Duration::from_secs_f64(1.0 + 4.0 * random_fraction());
+                    wait = Duration::from_secs_f64(1.0 + 4.0 * crate::sys::random_fraction());
                 }
                 End::RateLimited => wait = wait.max(RATE_LIMITED),
             }
@@ -349,7 +341,7 @@ impl Gateway {
             Err(end) => return end,
         };
         let resuming = session.is_some();
-        let mut next_beat = Instant::now() + interval.mul_f64(random_fraction());
+        let mut next_beat = Instant::now() + interval.mul_f64(crate::sys::random_fraction());
         let mut awaiting_ack = false;
         let handshake = Instant::now() + HANDSHAKE;
         let mut ready = false;

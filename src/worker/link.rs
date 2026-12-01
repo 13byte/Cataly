@@ -32,8 +32,17 @@ const CONNECT: Duration = Duration::from_secs(10);
 const HELLO: Duration = Duration::from_secs(10);
 /// A connection with no remote lane and no pending operation closes after this time (design 2.1).
 pub(crate) const IDLE: Duration = Duration::from_mins(5);
-/// How often idle connections are looked for.
+/// How often idle connections and due checks are looked for.
 const SWEEP: Duration = Duration::from_secs(30);
+/// A worker not checked within its `check` interval gets its first check in a hub run within this
+/// time, so that a restart does not check every worker at once.
+const CHECK_FIRST: Duration = Duration::from_secs(30);
+/// A check the owner asks for is not repeated within this time of the last one.
+const CHECK_FRESH_MS: i64 = 30_000;
+/// `status` answers within this time.
+const STATUS: Duration = Duration::from_secs(5);
+/// A connection that ends with no lane or operation on it for this long ended while idle.
+const QUIET: Duration = Duration::from_secs(10);
 /// `ssh` stderr kept per connection, for the refusal reason.
 const STDERR_CAP: u64 = 64 * 1024;
 /// The store kind of worker records.
@@ -665,16 +674,34 @@ impl Link {
         *self.used.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now();
     }
 
+    /// When the connection was last used: made, handed out, or a lane or an operation ended.
+    fn used(&self) -> Instant {
+        *self.used.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Whether the connection has had no lane and no operation for `idle`.
     fn idle_for(&self, idle: Duration) -> bool {
         self.pending.load(Ordering::Acquire) == 0
             && self.lanes.load(Ordering::Acquire) == 0
-            && self
-                .used
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .elapsed()
-                >= idle
+            && self.used().elapsed() >= idle
+    }
+
+    /// Whether nothing used the connection since `mark`, nor uses it now.
+    fn unused_since(&self, mark: Instant) -> bool {
+        self.pending.load(Ordering::Acquire) == 0
+            && self.lanes.load(Ordering::Acquire) == 0
+            && self.used() == mark
+    }
+
+    /// The worker's load, free memory and disk from its `status`. A check's question, not use: it
+    /// neither keeps an idle connection open nor holds it.
+    async fn resources(&self) -> Option<Resources> {
+        let status = self
+            .client
+            .call(method::STATUS, json!({}), STATUS)
+            .await
+            .ok()?;
+        Some(Resources::of(&status, now_ms()))
     }
 
     /// One bounded command on the worker, as [`command::run`] runs one here.
@@ -919,10 +946,12 @@ impl Link {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum State {
-    /// Not connected, nothing wrong known: it connects when needed.
+    /// Not connected, nothing wrong known: its last check answered, if it had one, or its
+    /// connection ended while idle. It connects when needed.
     Idle,
     Online,
-    /// The latest connection failed or dropped.
+    /// The latest connection or check failed, or the connection dropped under a lane or an
+    /// operation.
     Offline,
     /// Host key, forced command or key refused: needs the owner.
     Refused,
@@ -943,6 +972,12 @@ pub(crate) struct Record {
     /// The last `worker update`; records before it have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) update: Option<Update>,
+    /// When its last light check ended, answered or not; records before it have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) checked_ms: Option<i64>,
+    /// Its load, free memory and disk from its last `status`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) resources: Option<Resources>,
 }
 
 impl Default for Record {
@@ -954,6 +989,44 @@ impl Default for Record {
             seen_ms: None,
             changed_ms: now_ms(),
             update: None,
+            checked_ms: None,
+            resources: None,
+        }
+    }
+}
+
+/// A worker's load, free memory and disk from a `status` answer, rounded to whole units, with the
+/// same rules as this host's figures on the panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Resources {
+    /// One-minute load per core, in per cent.
+    #[serde(default)]
+    pub(crate) load: Option<u32>,
+    /// Free memory share, in per cent.
+    #[serde(default)]
+    pub(crate) memory_free: Option<u32>,
+    /// Free disk under the worker's root, in GB.
+    #[serde(default)]
+    pub(crate) disk_free_gb: Option<u32>,
+    pub(crate) at_ms: i64,
+}
+
+impl Resources {
+    /// The figures of a `status` answer; one the worker could not read is unknown.
+    pub(crate) fn of(status: &Value, at_ms: i64) -> Self {
+        use crate::proto::{HostDisk, HostLoad, HostMemory};
+        fn part<T: serde::de::DeserializeOwned>(status: &Value, key: &str) -> Option<T> {
+            T::deserialize(status.get(key)?).ok()
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let whole = |n: f64| n.round().clamp(0.0, f64::from(u32::MAX)) as u32;
+        Self {
+            load: part::<HostLoad>(status, "load").map(|l| whole(l.percent())),
+            memory_free: part::<HostMemory>(status, "memory")
+                .and_then(|m| m.free_percent())
+                .map(whole),
+            disk_free_gb: part::<HostDisk>(status, "disk").map(|d| whole(d.free_gb())),
+            at_ms,
         }
     }
 }
@@ -992,6 +1065,12 @@ pub(crate) struct View {
     /// The last `worker update` and its result.
     #[serde(default)]
     pub(crate) update: Option<Update>,
+    /// When its last light check ended, answered or not.
+    #[serde(default)]
+    pub(crate) checked_ms: Option<i64>,
+    /// Its load, free memory and disk from its last `status`.
+    #[serde(default)]
+    pub(crate) resources: Option<Resources>,
 }
 
 /// A worker PC's Cataly against this hub's, as far as the hub knows it: the last `hello` it got,
@@ -1098,8 +1177,19 @@ pub(crate) fn registry() -> Option<&'static Arc<Workers>> {
     REGISTRY.get()
 }
 
-/// How long a failed connection is not tried again for a reachability question.
+/// How long a failed connection is not tried again for a reachability question or a check.
 const RETRY: Duration = Duration::from_mins(1);
+
+/// How long until a worker's first check in this hub run, `last` its last check or connection: its
+/// interval `every` after that, at least a moment within [`CHECK_FIRST`] by `fraction` (0 to 1).
+fn first_wait(last: Option<i64>, every: Duration, now_ms: i64, fraction: f64) -> Duration {
+    let soon = CHECK_FIRST.mul_f64(fraction);
+    let Some(last) = last else {
+        return soon;
+    };
+    let since = Duration::from_millis(u64::try_from(now_ms - last).unwrap_or(0));
+    every.saturating_sub(since).max(soon)
+}
 
 /// Every configured worker: its connection, if any, and its state.
 pub(crate) struct Workers {
@@ -1125,6 +1215,11 @@ pub(crate) struct Workers {
     updating: Mutex<HashMap<String, watch::Receiver<Option<Update>>>>,
     /// Workers whose installed update waits for them to be idle.
     awaiting: Mutex<std::collections::HashSet<String>>,
+    /// When each configured worker's next light check is due, once the sweep has seen it.
+    due: Mutex<HashMap<String, Instant>>,
+    /// Workers whose check is queued or running; checks run one at a time, in [`Workers::turn`].
+    checking: Mutex<std::collections::HashSet<String>>,
+    turn: tokio::sync::Mutex<()>,
 }
 
 impl Workers {
@@ -1153,6 +1248,9 @@ impl Workers {
             state_dir,
             updating: Mutex::new(HashMap::new()),
             awaiting: Mutex::new(std::collections::HashSet::new()),
+            due: Mutex::new(HashMap::new()),
+            checking: Mutex::new(std::collections::HashSet::new()),
+            turn: tokio::sync::Mutex::new(()),
         });
         let _ = REGISTRY.set(Arc::clone(&workers));
         workers
@@ -1164,23 +1262,31 @@ impl Workers {
         if self.live(name).is_some() {
             return true;
         }
-        let recent = self
-            .failed
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(name)
-            .is_some_and(|at| at.elapsed() < RETRY);
-        if recent {
+        if self.backing_off(name) {
             return false;
         }
         let ok = self.connect(name).await.is_ok();
+        self.reached(name, ok);
+        ok
+    }
+
+    /// Whether a connection to `name` failed within [`RETRY`].
+    fn backing_off(&self, name: &str) -> bool {
+        self.failed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(name)
+            .is_some_and(|at| at.elapsed() < RETRY)
+    }
+
+    /// Notes whether a connection to `name` came up, for [`Workers::backing_off`].
+    fn reached(&self, name: &str, ok: bool) {
         let mut failed = self.failed.lock().unwrap_or_else(PoisonError::into_inner);
         if ok {
             failed.remove(name);
         } else {
             failed.insert(name.to_string(), Instant::now());
         }
-        ok
     }
 
     /// Changes whenever a connection is made or lost.
@@ -1218,7 +1324,8 @@ impl Workers {
         self.records.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Reads the stored records, then closes idle connections until the hub stops.
+    /// Reads the stored records, then closes idle connections and starts due checks until the hub
+    /// stops.
     pub(crate) async fn run(
         self: Arc<Self>,
         mut stop: watch::Receiver<bool>,
@@ -1255,8 +1362,160 @@ impl Workers {
                 link.close().await;
                 self.set(&link.name, State::Idle, None, None).await;
             }
+            self.check_due();
         }
         Ok(())
+    }
+
+    fn due(&self) -> std::sync::MutexGuard<'_, HashMap<String, Instant>> {
+        self.due.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn checking(&self) -> std::sync::MutexGuard<'_, std::collections::HashSet<String>> {
+        self.checking.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Starts the check of the worker due the longest, when no check runs or waits: one at a time,
+    /// none for a worker whose connection failed within [`RETRY`]. A worker the sweep has not seen
+    /// before is due its `check` after its last check or connection, or soon when that is past.
+    fn check_due(self: &Arc<Self>) {
+        if !self.checking().is_empty() || self.stopped.load(Ordering::Acquire) {
+            return;
+        }
+        let config = Arc::clone(&self.config.borrow());
+        let now = Instant::now();
+        let next = {
+            let records = self.records();
+            let mut due = self.due();
+            due.retain(|name, _| config.workers.contains_key(name));
+            for (name, settings) in &config.workers {
+                due.entry(name.clone()).or_insert_with(|| {
+                    let last = records.get(name).and_then(|r| r.checked_ms.max(r.seen_ms));
+                    now + first_wait(
+                        last,
+                        settings.check,
+                        now_ms(),
+                        crate::sys::random_fraction(),
+                    )
+                });
+            }
+            due.iter()
+                .filter(|(name, at)| **at <= now && !self.backing_off(name))
+                .min_by_key(|(_, at)| **at)
+                .map(|(name, _)| name.clone())
+        };
+        if let Some(name) = next {
+            self.spawn_check(name);
+        }
+    }
+
+    /// The owner asked about `name`: its check now, unless one is queued or running, it ended within
+    /// [`CHECK_FRESH_MS`], a connection to it failed within [`RETRY`], or the hub stops. The handle
+    /// ends with the check.
+    pub(crate) fn check_now(self: &Arc<Self>, name: &str) -> Option<tokio::task::JoinHandle<()>> {
+        if self.stopped.load(Ordering::Acquire)
+            || !self.config.borrow().workers.contains_key(name)
+            || self.backing_off(name)
+        {
+            return None;
+        }
+        let fresh = self
+            .records()
+            .get(name)
+            .and_then(|r| r.checked_ms)
+            .is_some_and(|at| now_ms() - at < CHECK_FRESH_MS);
+        if fresh {
+            return None;
+        }
+        self.spawn_check(name.to_string())
+    }
+
+    /// Runs `name`'s check on its own task after the check before it; `None` when one is already
+    /// queued or running for it.
+    fn spawn_check(self: &Arc<Self>, name: String) -> Option<tokio::task::JoinHandle<()>> {
+        /// Takes the worker off the checking set however its check ends.
+        struct Queued(Arc<Workers>, String);
+        impl Drop for Queued {
+            fn drop(&mut self) {
+                self.0.checking().remove(&self.1);
+            }
+        }
+        if !self.checking().insert(name.clone()) {
+            return None;
+        }
+        let queued = Queued(Arc::clone(self), name);
+        Some(tokio::spawn(async move {
+            let workers = &queued.0;
+            let _turn = workers.turn.lock().await;
+            workers.check(&queued.1).await;
+        }))
+    }
+
+    /// The light check of `name`: `status` over its live connection, which it neither holds nor
+    /// counts as use, or a connection made for its `hello` and `status` and closed again unless a
+    /// lane or an operation took it meanwhile. It never keeps a connection open and never starts an
+    /// OMP session; its next check is due its `check` interval later, jittered.
+    async fn check(self: &Arc<Self>, name: &str) {
+        let Some(every) = self.config.borrow().workers.get(name).map(|s| s.check) else {
+            return;
+        };
+        if self.stopped.load(Ordering::Acquire) {
+            return;
+        }
+        let live = self
+            .links()
+            .get(name)
+            .filter(|l| !l.mux.is_closed())
+            .cloned();
+        let resources = match live {
+            Some(link) => link.resources().await,
+            None => {
+                if let Ok((link, made)) = self.open(name).await {
+                    let mark = link.used();
+                    let resources = link.resources().await;
+                    if made {
+                        self.release(name, &link, mark).await;
+                    }
+                    resources
+                } else {
+                    self.reached(name, false);
+                    None
+                }
+            }
+        };
+        // A worker removed meanwhile keeps no record.
+        let record = {
+            let mut records = self.records();
+            let Some(record) = records.get_mut(name) else {
+                return;
+            };
+            record.checked_ms = Some(now_ms());
+            if resources.is_some() {
+                record.resources = resources;
+            }
+            record.clone()
+        };
+        self.store_record(name, &record).await;
+        self.due().insert(
+            name.to_string(),
+            Instant::now() + every.mul_f64(0.9 + 0.2 * crate::sys::random_fraction()),
+        );
+    }
+
+    /// Closes the connection a check made, unless anything used it since `mark`: a check never
+    /// takes a connection from a lane or an operation.
+    async fn release(&self, name: &str, link: &Arc<Link>, mark: Instant) {
+        let ours = {
+            let mut links = self.links();
+            let unused = links
+                .get(name)
+                .is_some_and(|l| Arc::ptr_eq(l, link) && link.unused_since(mark));
+            if unused { links.remove(name) } else { None }
+        };
+        if let Some(link) = ours {
+            link.close().await;
+            self.set(name, State::Idle, None, None).await;
+        }
     }
 
     /// Hub stop, after the lanes ended their input: no new connection, and every one closed.
@@ -1328,6 +1587,11 @@ impl Workers {
 
     /// The live connection to `name`, connecting when there is none.
     pub(crate) async fn connect(self: &Arc<Self>, name: &str) -> Result<Arc<Link>, String> {
+        self.open(name).await.map(|(link, _)| link)
+    }
+
+    /// [`Workers::connect`], and whether it made the connection.
+    async fn open(self: &Arc<Self>, name: &str) -> Result<(Arc<Link>, bool), String> {
         let config = Arc::clone(&self.config.borrow());
         let settings = config
             .workers
@@ -1346,7 +1610,7 @@ impl Workers {
         }
         if let Some(link) = self.links().get(name).filter(|l| !l.mux.is_closed()) {
             link.touch();
-            return Ok(Arc::clone(link));
+            return Ok((Arc::clone(link), false));
         }
         let target = Target::of(name, settings, &self.config_dir, &self.logs)?;
         match Link::connect(&target).await {
@@ -1356,13 +1620,10 @@ impl Workers {
                     .await;
                 log::info("worker connected", &[("worker", &name)]);
                 self.settle(name, &link.hello.version).await;
-                self.failed
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .remove(name);
+                self.reached(name, true);
                 self.changed.send_modify(|n| *n += 1);
                 tokio::spawn(Arc::clone(self).watch(Arc::clone(&link), accepted));
-                Ok(link)
+                Ok((link, true))
             }
             Err(e) => {
                 let (state, hello) = match &e {
@@ -1384,7 +1645,7 @@ impl Workers {
     }
 
     /// Hands channels the worker opens to the hook, and marks the worker offline when its stream
-    /// drops.
+    /// drops under a lane or an operation; one that ends while idle leaves it idle, its check due.
     async fn watch(self: Arc<Self>, link: Arc<Link>, mut accepted: mpsc::Receiver<Accepted>) {
         loop {
             tokio::select! {
@@ -1405,18 +1666,28 @@ impl Workers {
             .is_some_and(|l| Arc::ptr_eq(l, &link));
         if current {
             self.links().remove(&link.name);
+            let idle = link.idle_for(QUIET);
             link.close().await;
-            self.set(
-                &link.name,
-                State::Offline,
-                Some(format!(
-                    "connection lost at {}",
-                    crate::jobs::instant_text(now_ms())
-                )),
-                None,
-            )
-            .await;
-            log::warn("worker connection lost", &[("worker", &link.name)]);
+            if idle {
+                self.set(&link.name, State::Idle, None, None).await;
+                self.due().insert(link.name.clone(), Instant::now());
+                log::info(
+                    "worker connection ended while idle",
+                    &[("worker", &link.name)],
+                );
+            } else {
+                self.set(
+                    &link.name,
+                    State::Offline,
+                    Some(format!(
+                        "connection lost at {}",
+                        crate::jobs::instant_text(now_ms())
+                    )),
+                    None,
+                )
+                .await;
+                log::warn("worker connection lost", &[("worker", &link.name)]);
+            }
             self.changed.send_modify(|n| *n += 1);
         }
     }
@@ -1429,12 +1700,13 @@ impl Workers {
         }
     }
 
-    /// The live connection to `name`, without connecting.
+    /// The live connection to `name`, without connecting; handing it out counts as use, under the
+    /// lock a check's [`Workers::release`] takes.
     pub(crate) fn live(&self, name: &str) -> Option<Arc<Link>> {
-        self.links()
-            .get(name)
-            .filter(|l| !l.mux.is_closed())
-            .cloned()
+        let links = self.links();
+        let link = links.get(name).filter(|l| !l.mux.is_closed())?;
+        link.touch();
+        Some(Arc::clone(link))
     }
 
     /// Every configured worker.
@@ -1476,6 +1748,8 @@ impl Workers {
                     repos: s.repos.clone(),
                     tailscale: s.tailscale,
                     update: record.update,
+                    checked_ms: record.checked_ms,
+                    resources: record.resources,
                 }
             })
             .collect()
@@ -1536,10 +1810,7 @@ impl Workers {
             Some(v) => Check::ok("git", v),
             None => Check::fail("git", &h.git.text()),
         });
-        match link
-            .call(method::STATUS, json!({}), Duration::from_secs(5))
-            .await
-        {
+        match link.call(method::STATUS, json!({}), STATUS).await {
             Ok(status) => {
                 let free = status
                     .pointer("/disk/available")
@@ -1913,6 +2184,8 @@ pub(crate) mod tests {
             repos: Vec::new(),
             tailscale: false,
             update: None,
+            checked_ms: None,
+            resources: None,
         };
         let ko = Language::Korean;
         let old = view(State::Incompatible, Some("0.2.6"), Some(1));
@@ -2206,5 +2479,68 @@ pub(crate) mod tests {
             AttemptState::Unknown { reason } if reason.contains("no record")
         ));
         again.mux.close();
+    }
+
+    /// A check reads the worker's figures over the real `serve`, rounded as the host's own, without
+    /// counting as use of the connection: it neither holds it nor keeps it from closing when idle.
+    #[tokio::test]
+    async fn a_check_reads_status_without_using_the_link() {
+        let root = crate::sys::fs::tests::scratch("worker-check");
+        let (link, _serving) = served(&root);
+        let mark = link.used();
+        let figures = link.resources().await.unwrap();
+        assert!(figures.disk_free_gb.is_some(), "{figures:?}");
+        assert!(
+            figures.load.is_some() && figures.memory_free.is_some(),
+            "{figures:?}"
+        );
+        assert!(link.unused_since(mark));
+        // An operation is use.
+        link.call(method::STATUS, json!({}), STATUS).await.unwrap();
+        assert!(!link.unused_since(mark));
+        link.mux.close();
+    }
+
+    /// The figures of a `status` answer: the load per core and free memory in whole per cent, free
+    /// disk in whole GB; one the worker could not read is unknown.
+    #[test]
+    fn status_figures_are_rounded_and_unknown_when_missing() {
+        let status = json!({
+            "load": {"one": 0.5, "five": 0.4, "fifteen": 0.3, "cores": 4},
+            "memory": null,
+            "disk": {"total": 500_000_000_000_u64, "available": 120_400_000_000_u64},
+        });
+        let r = Resources::of(&status, 7);
+        assert_eq!(
+            (r.load, r.memory_free, r.disk_free_gb, r.at_ms),
+            (Some(13), None, Some(120), 7)
+        );
+        let mac = json!({"memory": {"total": 8, "available": 1, "cgroup_limit": null,
+            "cgroup_used": null, "level_percent": 42}});
+        assert_eq!(Resources::of(&mac, 0).memory_free, Some(42));
+        let linux = json!({"memory": {"total": 8, "available": 2, "cgroup_limit": null,
+            "cgroup_used": null, "level_percent": null}});
+        assert_eq!(Resources::of(&linux, 0).memory_free, Some(25));
+    }
+
+    /// A worker's first check in a hub run follows its last check or connection by its interval;
+    /// one never checked, or checked too long ago, gets it within [`CHECK_FIRST`], spread by the
+    /// jitter so that a restart does not check every worker at once.
+    #[test]
+    fn first_checks_follow_the_last_one_or_come_soon() {
+        let every = Duration::from_mins(10);
+        let now = 1_000_000_000;
+        assert_eq!(first_wait(None, every, now, 0.0), Duration::ZERO);
+        assert_eq!(first_wait(None, every, now, 0.5), CHECK_FIRST / 2);
+        assert_eq!(
+            first_wait(Some(now - 120_000), every, now, 0.5),
+            Duration::from_mins(8)
+        );
+        assert_eq!(
+            first_wait(Some(now - 3_600_000), every, now, 0.25),
+            CHECK_FIRST / 4
+        );
+        // A last time ahead of this clock waits the whole interval.
+        assert_eq!(first_wait(Some(now + 5_000), every, now, 0.5), every);
     }
 }

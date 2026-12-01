@@ -444,6 +444,35 @@ pub(crate) struct HostDisk {
     pub(crate) available: u64,
 }
 
+/// The pressure rules' figures, the same for this host and for a worker's `status`.
+impl HostLoad {
+    /// One-minute load per core, in per cent.
+    #[allow(clippy::cast_precision_loss)]
+    pub(crate) fn percent(&self) -> f64 {
+        self.one / self.cores.max(1) as f64 * 100.0
+    }
+}
+
+impl HostMemory {
+    /// Free memory share in per cent: Linux available/total, macOS the kernel's memory level.
+    #[allow(clippy::cast_precision_loss)]
+    pub(crate) fn free_percent(&self) -> Option<f64> {
+        match self.level_percent {
+            Some(level) => Some(f64::from(level)),
+            None if self.total > 0 => Some(self.available as f64 / self.total as f64 * 100.0),
+            None => None,
+        }
+    }
+}
+
+impl HostDisk {
+    /// Free space in GB.
+    #[allow(clippy::cast_precision_loss)]
+    pub(crate) fn free_gb(&self) -> f64 {
+        self.available as f64 / 1e9
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct LatencySummary {
     pub(crate) count: usize,

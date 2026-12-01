@@ -844,6 +844,7 @@ security boundary are described in `docs/design/workers.md`.
 | `tailscale` | bool | `false` | `worker doctor` checks the address again with `tailscale ip` |
 | `repos` | list of strings | `[]` | Git origins (normalised to `host/owner/name`): placement evidence and doctor checks |
 | `lanes` | integer 1-8 | `1` | Remote lanes at once |
+| `check` | duration 1m-24h | `"10m"` | How often the hub checks the worker while no lane keeps it connected: it connects, reads its versions, OS, load, free memory and disk, and closes the connection again. The panel shows the result; the worker's details button checks at once |
 
 Files: the hub's key `<config>/secrets/worker-<name>` (0600), the pins `<config>/known_hosts`,
 the hub ID `<config>/hub-id`. On the worker: `<config>/worker.toml` (`omp` path and `PATH`, written
