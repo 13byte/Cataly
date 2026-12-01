@@ -57,6 +57,17 @@
   is still denied. A lead turn started only by Cataly's own notices posts no text by itself, by
   design: the lead answers with its tool.
 
+### Workers on the ops panel
+
+- A worker no lane keeps connected is checked every 10 minutes (`[workers.<name>] check`, jittered,
+  one at a time): the hub connects, reads its Cataly, protocol, OS and OMP versions and its load,
+  free memory and disk, and closes the connection again. A lane's connection is never checked over
+  a second one. The panel shows such a worker as "쉬는 중 (연결 가능)" with its figures, its details
+  show when it was last checked, and pressing its details button checks it at once.
+- A worker whose connection ends while nothing runs on it stays idle instead of turning offline; a
+  worker is offline only when its connection or check failed, or its connection dropped under a lane.
+
+
 ## 0.2.10 (2026-11-30)
 
 ### Upgrade notes

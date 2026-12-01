@@ -16,6 +16,9 @@
 
 mod support;
 
+#[path = "workers/checks.rs"]
+mod checks;
+
 #[path = "workers/recovery.rs"]
 mod recovery;
 
