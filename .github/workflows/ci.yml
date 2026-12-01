@@ -30,18 +30,26 @@ env:
   CARGO_TERM_COLOR: never
   CARGO_INCREMENTAL: "0"
 
+# Forks: no job runs in a fork of the repository (where its owner would pay for the minutes, macOS
+# ten times over) unless the fork sets the repository variable FORK_CI to `on`. `targets` and `deny`
+# are the entry jobs; every other job needs `targets`. A pull request from a fork into
+# vntrevx/Cataly runs here, in this repository, and is not affected.
 jobs:
   # The release targets this run covers: every target, or with a manual dispatch the Linux or the
   # macOS ones. `patience` stretches the tests' waits (CATALY_TEST_PATIENCE) on the slower macOS
   # runners; what a test checks is the same everywhere. `max_voice_bytes`, `max_bytes` and
   # `max_idle_kb` are the release binary sizes (with and without voice) and the idle hub's resident
-  # memory the build job allows: about 2 % above the 0.2.10 figures CI printed (sizes) and 8 % above
-  # the higher of two 0.2.9 runs (memory). A change that lowers a figure lowers its limit in the same
-  # pull request. The latest stock
+  # memory the release build job allows: about 2 % above the 0.2.10 figures CI printed (sizes) and 8 %
+  # above the higher of two 0.2.9 runs (memory). A change that lowers a figure lowers its limit in the
+  # same pull request. `runs_on` is `os`, except that the owner's self-hosted runner (labels
+  # self-hosted, linux, x64 and cue) takes every linux-x64 job while the repository variable
+  # CUE_RUNNER is `on`, and then only for this repository's own code: a push, or a pull request from
+  # one of its branches. A fork's pull request always runs on GitHub's runners. The latest stock
   # OMP is resolved here once, so every target's contract job runs the same release; the omp follow
   # workflow reads it from the `OMP latest release:` line.
   targets:
     name: targets
+    if: github.repository == 'vntrevx/Cataly' || vars.FORK_CI == 'on'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -53,6 +61,7 @@ jobs:
         env:
           OS: ${{ inputs.os || 'all' }}
           GH_TOKEN: ${{ github.token }}
+          CUE: ${{ vars.CUE_RUNNER == 'on' && (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) }}
         run: |
           set -euo pipefail
           all='[
@@ -61,7 +70,8 @@ jobs:
             {"target": "darwin-arm64", "family": "macos", "os": "macos-latest", "patience": 3, "format": "Mach-O 64-bit.*arm64", "max_voice_bytes": 21940000, "max_bytes": 14830000, "max_idle_kb": 11300},
             {"target": "darwin-x64", "family": "macos", "os": "macos-15-intel", "patience": 3, "format": "Mach-O 64-bit.*x86_64", "max_voice_bytes": 25510000, "max_bytes": 16600000, "max_idle_kb": 7930}
           ]'
-          matrix=$(echo "$all" | jq -c --arg os "$OS" '{include: map(select($os == "all" or .family == $os))}')
+          matrix=$(echo "$all" | jq -c --arg os "$OS" --argjson cue "$CUE" '{include: [.[] | select($os == "all" or .family == $os) |
+            . + {runs_on: (if $cue and .target == "linux-x64" then ["self-hosted", "linux", "x64", "cue"] else .os end)}]}')
           echo "$matrix"
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
           latest=$(gh release view --repo can1357/oh-my-pi --json tagName --jq .tagName)
@@ -78,9 +88,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.targets.outputs.matrix) }}
-    runs-on: ${{ matrix.os }}
-    # Two feature sets, each tested and built in release: about twice the single-set time. The Intel
-    # macOS runner is the slowest.
+    runs-on: ${{ matrix.runs_on }}
+    # Two feature sets, each tested: about twice the single-set time. The Intel macOS runner is the
+    # slowest.
     timeout-minutes: 120
     env:
       CATALY_TEST_PATIENCE: ${{ matrix.patience }}
@@ -97,12 +107,14 @@ jobs:
       # own targets, which a build of the root package alone leaves out.
       - name: Clippy (voice)
         run: cargo clippy --locked --workspace --all-targets --features voice -- -D warnings
+      # Every test target of `cargo test`, several at once (scripts/ci-test.sh): the same tests, the
+      # same build, each binary started as cargo starts it.
       - name: Test
-        run: cargo test --locked --no-fail-fast
+        run: sh scripts/ci-test.sh
       # The later test steps run even when an earlier one failed, so one run shows every failure.
       - name: Test (voice)
         if: ${{ !cancelled() }}
-        run: cargo test --locked --no-fail-fast --workspace --features voice
+        run: sh scripts/ci-test.sh --workspace --features voice
       - name: Bridge dependencies (Bun, OMP's types for the type check)
         if: ${{ !cancelled() }}
         working-directory: extension
@@ -115,6 +127,25 @@ jobs:
         if: ${{ !cancelled() }}
         working-directory: extension
         run: bun run typecheck
+
+  # The release binaries, with and without voice, each against its size limit, and the idle hub's
+  # memory: a job of its own, so it runs beside the tests rather than after them.
+  release:
+    name: release build (${{ matrix.target }})
+    if: github.event_name != 'schedule'
+    needs: targets
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.targets.outputs.matrix) }}
+    runs-on: ${{ matrix.runs_on }}
+    # Two fat-LTO builds; the Intel macOS runner is the slowest (about 30 minutes with a warm cache).
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup
+        with:
+          target: ${{ matrix.target }}
+          bun: "false"
       - name: Release build (voice)
         run: cargo build --locked --release --features voice
       - name: Binary size (voice)
@@ -150,7 +181,7 @@ jobs:
 
   deny:
     name: cargo deny
-    if: github.event_name != 'schedule'
+    if: github.event_name != 'schedule' && (github.repository == 'vntrevx/Cataly' || vars.FORK_CI == 'on')
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -167,7 +198,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.targets.outputs.contract_matrix) }}
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.runs_on }}
     timeout-minutes: 90
     env:
       CATALY_TEST_PATIENCE: ${{ matrix.patience }}
@@ -223,7 +254,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.targets.outputs.matrix) }}
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.runs_on }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

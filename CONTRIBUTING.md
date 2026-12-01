@@ -57,7 +57,9 @@ Every job sets up through `.github/actions/setup`: the toolchain from `rust-tool
 Cargo cache per OS, CPU, target and `Cargo.lock`, and Bun with its cache per `extension/bun.lock`.
 
 - `build (<target>)`: the format check, clippy and the tests with and without voice, the Bun
-  tests and type check of the extension, both release builds, binary size and idle memory.
+  tests and type check of the extension. The tests run through `scripts/ci-test.sh`: one build,
+  then each test target as its own `cargo test`, several at once.
+- `release build (<target>)`: both release builds, binary size and idle memory, beside `build`.
 - `cargo deny`: advisories, bans, licences and sources.
 - `contract against OMP (<target>)`: every `contract*` test against stock OMP 19.1.1, the
   minimum supported release.
@@ -73,6 +75,18 @@ Cargo cache per OS, CPU, target and `Cargo.lock`, and Bun with its cache per `ex
 A newer push to a pull request cancels its running checks. On macOS the tests' waits for
 something to happen are three times as long (`CATALY_TEST_PATIENCE`, read by `tests/support`);
 what they check is the same on every target. Windows is not a target.
+
+With the repository variable `CUE_RUNNER` set to `on`, every `linux-x64` job runs on the owner's
+self-hosted runner (labels `self-hosted`, `linux`, `x64`, `cue`) instead of `ubuntu-latest`, for
+pushes and for pull requests from branches of this repository; a fork's pull request always runs
+on GitHub's runners. That runner keeps its Cargo target folder on its own disk, per job, target,
+`Cargo.lock` and branch. It needs, besides the Actions runner: `rustup`, a C toolchain with
+`cmake`, `git`, `curl`, `unzip`, `jq`, `gh` and `openssl`. Unset the variable (or set it to
+anything else) and the jobs go back to `ubuntu-latest`.
+
+In a fork, no workflow runs (each would spend the fork owner's Actions minutes, macOS at ten
+times the rate) unless the fork sets the repository variable `FORK_CI` to `on`. A pull request
+from a fork into `vntrevx/Cataly` still runs the full CI here, in this repository.
 
 ### Following OMP releases
 

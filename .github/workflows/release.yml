@@ -25,9 +25,12 @@ env:
   CARGO_TERM_COLOR: never
   CARGO_INCREMENTAL: "0"
 
+# Forks: nothing runs in a fork unless it sets the repository variable FORK_CI to `on` (see ci.yml);
+# every job here waits on `gate`.
 jobs:
   gate:
     name: tag and ancestry
+    if: github.repository == 'vntrevx/Cataly' || vars.FORK_CI == 'on'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
@@ -52,9 +55,9 @@ jobs:
 
   # A successful ci run on the tagged commit from a push to main, the nightly or a dispatch is
   # reused when it ran every job this workflow's own ci call runs, on all four targets: targets,
-  # cargo deny, build and both contract jobs. A nightly skips build and cargo deny, and a dispatch
-  # for linux or macos alone lacks two targets, so neither counts. Without such a run the full CI
-  # runs here.
+  # cargo deny, build, release build and both contract jobs. A nightly skips build, release build
+  # and cargo deny, and a dispatch for linux or macos alone lacks two targets, so neither counts.
+  # Without such a run the full CI runs here.
   reuse:
     name: green ci on the tagged commit
     needs: gate
@@ -73,7 +76,7 @@ jobs:
           set -euo pipefail
           api="repos/$GITHUB_REPOSITORY/actions"
           required=$(jq -nc '["targets", "cargo deny"] + (["linux-x64", "linux-arm64", "darwin-arm64", "darwin-x64"]
-            | map("build (\(.))", "contract against OMP (\(.))", "contract against latest OMP (\(.))"))')
+            | map("build (\(.))", "release build (\(.))", "contract against OMP (\(.))", "contract against latest OMP (\(.))"))')
           gh api "$api/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&status=success&per_page=100" --jq '.workflow_runs[]
             | select(.conclusion == "success" and .head_sha == "'"$GITHUB_SHA"'"
               and ((.event == "push" and .head_branch == "main") or .event == "schedule" or .event == "workflow_dispatch"))
