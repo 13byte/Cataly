@@ -92,3 +92,10 @@ panic = "unwind"
 codegen-units = 1
 lto = "fat"
 strip = "symbols"
+
+# These crates parse the owner's configuration, including the spans used to edit a lead model.
+[profile.release.package.toml]
+opt-level = "s"
+
+[profile.release.package.toml_parser]
+opt-level = "s"

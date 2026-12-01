@@ -6,7 +6,6 @@
 
 import { lstatSync } from "node:fs";
 import { dirname } from "node:path";
-import { buildSessionContext } from "@oh-my-pi/pi-coding-agent";
 import type {
 	AgentToolResult, BeforeAgentStartEvent, BeforeAgentStartEventResult, ExtensionAPI, ExtensionAskDialogQuestion, ExtensionContext,
 	MessageEndEvent, SessionStopEventResult, ToolCallEvent, ToolCallEventResult, ToolDefinition, ToolExecutionEndEvent,
@@ -181,7 +180,7 @@ export class Bridge {
 		const file = String(ctx.sessionManager?.getSessionFile?.() ?? "");
 		if (this.wired && this.role !== "none") {
 			const switched = id !== this.session || file !== this.sessionFile;
-			if (switched || transition?.reason === "resume") this.anchorThinking(ctx, transition?.reason);
+			if (switched || transition?.reason === "resume") await this.anchorThinking(ctx, transition?.reason);
 			this.ctx = ctx;
 			this.changing = 0;
 			if (switched) {
@@ -207,7 +206,7 @@ export class Bridge {
 		} else if (!this.token && !marked(ctx)) return;
 		this.ctx = ctx;
 		this.session = id; this.sessionFile = file;
-		this.anchorThinking(ctx, transition?.reason);
+		await this.anchorThinking(ctx, transition?.reason);
 		await this.connect();
 	}
 
@@ -216,9 +215,11 @@ export class Bridge {
 	}
 
 	/** Stock restores the branch's mode. The hub supplies any launch override from its start specification. */
-	private anchorThinking(ctx: Ctx, reason: unknown): void {
+	private async anchorThinking(ctx: Ctx, reason: unknown): Promise<void> {
 		this.thinkingStart = lastThinking(ctx)?.id;
 		if (reason === "fork" || reason === "session_branch") return;
+		// The standalone bridge can be imported outside OMP's extension loader, where this SDK is unavailable.
+		const { buildSessionContext } = await import("@oh-my-pi/pi-coding-agent");
 		const branch = safe(() => ctx.sessionManager.getBranch()) ?? [];
 		const saved = safe(() => buildSessionContext(branch, branch.at(-1)?.id).configuredThinkingLevel);
 		this.thinkingJournal = { launch: reason === undefined && Boolean(this.token), saved_auto: saved === undefined ? undefined : saved === "auto" };
