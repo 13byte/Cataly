@@ -84,8 +84,8 @@ esac
 diff=$(git diff --no-color --no-ext-diff -U0 "$from" "$head" -- . ':(exclude)scripts/provenance-check.sh')
 added=$(printf '%s\n' "$diff" | grep '^+' | grep -v '^+++ ' || true)
 if [ -n "$added" ]; then
-	words=$(printf '%s\n' "$added" | tr 'A-Z' 'a-z' | tr -cs 'a-z0-9_.-' '\n' | sort -u)
-	parts=$(printf '%s\n' "$words" | tr '._-' '\n\n\n' | sort -u)
+	words=$(printf '%s\n' "$added" | tr '[:upper:]' '[:lower:]' | tr -cs 'a-z0-9_.-' '\n' | sort -u)
+	parts=$(printf '%s\n' "$words" | tr -cs 'a-z0-9' '\n' | sort -u)
 	for word in $(printf '%s\n%s\n' "$words" "$parts" | sort -u); do
 		hash=$(printf '%s' "$word" | sha256sum | cut -c1-16)
 		if printf '%s\n' "$MARKS" | grep -qx "$hash"; then
@@ -103,9 +103,9 @@ if [ -n "$author" ]; then
 	case $author in
 	*'[bot]') ;;
 	"$OWNER")
-		for email in $(git log --format='%aE' "$base..$head" | tr 'A-Z' 'a-z' | sort -u); do
+		for email in $(git log --format='%aE' "$base..$head" | tr '[:upper:]' '[:lower:]' | sort -u); do
 			case " $OWNER_EMAILS " in *" $email "*) continue ;; esac
-			printf '%s\n' "$body" | tr 'A-Z' 'a-z' | grep -q -F "cla accepted: $email" ||
+			printf '%s\n' "$body" | tr '[:upper:]' '[:lower:]' | grep -q -F "cla accepted: $email" ||
 				fail "commits by $email need that person's acceptance of CLA.md; once you have it, add the line \"CLA accepted: $email\" to the pull request text."
 		done
 		;;
