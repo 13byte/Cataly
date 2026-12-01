@@ -102,6 +102,8 @@ cleanup() {
 		kill -TERM "$hub" 2>/dev/null || true
 		wait "$hub" 2>/dev/null || true
 	fi
+	# Installed versions are read-only folders.
+	chmod -R u+w "$work" 2>/dev/null || true
 	rm -rf "$work"
 }
 trap cleanup EXIT
@@ -152,24 +154,30 @@ digest() {
 	echo " $digests" | sed "s/.* $1=\([0-9a-f]*\).*/\1/"
 }
 
+# raw <text>: <text> as is. dash's echo expands backslash escapes, which breaks JSON from the API
+# (a "\n" in a commit message becomes a raw newline that jq refuses).
+raw() {
+	printf '%s\n' "$1"
+}
+
 say "1/6 the release workflow run of $tag"
 runs=$(gh api "repos/$repo_slug/actions/workflows/release.yml/runs?event=push&branch=$tag&per_page=100") ||
 	fail "the release workflow runs could not be read"
-run=$(echo "$runs" | jq -c --arg tag "$tag" '[.workflow_runs[] | select(.head_branch == $tag)] | sort_by(.created_at) | last // empty')
+run=$(raw "$runs" | jq -c --arg tag "$tag" '[.workflow_runs[] | select(.head_branch == $tag)] | sort_by(.created_at) | last // empty')
 [ -n "$run" ] || fail "no release workflow run for $tag; push the tag first"
-run_id=$(echo "$run" | jq -r .id)
-run_url=$(echo "$run" | jq -r .html_url)
-[ "$(echo "$run" | jq -r .status)" = completed ] || fail "the release run $run_url is still running; publish after it ends"
-conclusion=$(echo "$run" | jq -r .conclusion)
+run_id=$(raw "$run" | jq -r .id)
+run_url=$(raw "$run" | jq -r .html_url)
+[ "$(raw "$run" | jq -r .status)" = completed ] || fail "the release run $run_url is still running; publish after it ends"
+conclusion=$(raw "$run" | jq -r .conclusion)
 [ "$conclusion" = success ] || fail "the release run $run_url ended '$conclusion'; nothing of it is published"
-[ "$(echo "$run" | jq -r .head_sha)" = "$commit" ] || fail "the release run $run_url built another commit than $tag ($commit)"
+[ "$(raw "$run" | jq -r .head_sha)" = "$commit" ] || fail "the release run $run_url built another commit than $tag ($commit)"
 jobs=$(gh api "repos/$repo_slug/actions/runs/$run_id/jobs?per_page=100") || fail "the jobs of $run_url could not be read"
 digests=""
 for target in $targets; do
-	job=$(echo "$jobs" | jq -r --arg n "build twice ($target)" '[.jobs[] | select(.name == $n and .conclusion == "success") | .id] | first // empty')
+	job=$(raw "$jobs" | jq -r --arg n "build twice ($target)" '[.jobs[] | select(.name == $n and .conclusion == "success") | .id] | first // empty')
 	[ -n "$job" ] || fail "the release run $run_url has no successful job 'build twice ($target)'"
 	annotations=$(gh api "repos/$repo_slug/check-runs/$job/annotations") || fail "the annotations of the $target build job could not be read"
-	hash=$(echo "$annotations" | jq -r --arg t "sha256 cataly-$version-$target" '[.[] | select(.title == $t) | .message] | if length == 1 then .[0] else empty end')
+	hash=$(raw "$annotations" | jq -r --arg t "sha256 cataly-$version-$target" '[.[] | select(.title == $t) | .message] | if length == 1 then .[0] else empty end')
 	echo "$hash" | grep -Eq '^[0-9a-f]{64}$' || fail "the $target build job of $run_url reported no single SHA-256 of cataly-$version-$target"
 	digests="$digests $target=$hash"
 	say "  $target: $hash"
@@ -256,7 +264,7 @@ new_sandbox fresh
 (isolated sh "$out/install.sh" "$out") || fail "install.sh from $out failed in an empty home"
 (isolated "$sandbox/home/.local/bin/cataly" status --install) || fail "cataly status --install failed after a fresh install"
 releases=$(gh api "repos/$repo_slug/releases?per_page=100") || fail "the release list could not be read"
-previous=$(echo "$releases" | jq -r --arg v "${version%%-*}" '
+previous=$(raw "$releases" | jq -r --arg v "${version%%-*}" '
 	($v | split(".") | map(tonumber)) as $this
 	| [.[] | select((.draft | not) and (.prerelease | not) and (.tag_name | test("^v[0-9]+\\.[0-9]+\\.[0-9]+$")))
 	  | {tag: .tag_name, n: (.tag_name | ltrimstr("v") | split(".") | map(tonumber))}
@@ -285,10 +293,10 @@ fi
 
 say "4/6 the GitHub release $tag"
 if view=$(gh release view "$tag" -R "$repo_slug" --json isDraft,isPrerelease,assets 2>"$work/view.err"); then
-	draft=$(echo "$view" | jq -r .isDraft)
-	[ "$(echo "$view" | jq -r .isPrerelease)" = "$pre" ] ||
-		fail "the release $tag has prerelease $(echo "$view" | jq -r .isPrerelease), not $pre; change it or the --prerelease flag"
-	present=$(echo "$view" | jq -r '.assets[].name')
+	draft=$(raw "$view" | jq -r .isDraft)
+	[ "$(raw "$view" | jq -r .isPrerelease)" = "$pre" ] ||
+		fail "the release $tag has prerelease $(raw "$view" | jq -r .isPrerelease), not $pre; change it or the --prerelease flag"
+	present=$(raw "$view" | jq -r '.assets[].name')
 	if [ "$draft" = true ]; then
 		say "  continuing the draft"
 	else
