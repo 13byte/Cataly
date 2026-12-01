@@ -1069,7 +1069,9 @@ fn a_delivery_in_flight_at_a_drop_ends_in_doubt() {
     let told = || {
         hub.events()
             .into_iter()
-            .filter(|e| e["kind"] == "lane.alert" && e.to_string().contains("delivery in doubt"))
+            .filter(|e| {
+                e["kind"] == "lane.alert" && e.to_string().contains("닿았는지 확실하지 않아")
+            })
             .count()
     };
     hub.until(WAIT, || (told() > 0).then_some(()));

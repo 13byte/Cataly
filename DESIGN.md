@@ -347,7 +347,12 @@ event). Tern deliveries are confirmed by the delivery ID in a `custom_message` e
 turn the request started, read from the session file once that turn ends (`prompt_result`, or an
 `agent_end` that only awaits background work), table-rendered, split, stored in the outbox part by part, and
 posted as a linked reply, or into the thread started from the request (DISC-OUT req. 25). The stop gate
-(EXT-24) remains as the rare fallback.
+(EXT-24) remains as the rare fallback. A turn woken only by Cataly's own messages (`[event]` lines, recaps)
+answers no request, so its final message is posted nowhere: that is by design, not a lost answer. The lead
+tells the owner with its tool's `answer` (a follow-up to a request) or `question.ask`. A question that names
+no room or thread goes to its request's room, else the room of the lane it names (`source` `lane:<key>`) or
+of the lane events that woke the run. OMP dialogs of such a run take that room too. Only when no room is
+known does a question go to the home channel; an approval is then denied.
 
 ### 5.2 Voice is a separate module
 

@@ -172,12 +172,13 @@ impl<R: Runtime> Lanes<R> {
         let rec = match self.load(key).await {
             Ok((rec, _)) => rec,
             Err(why) => {
-                self.alert(
+                self.alert_home(
                     key,
                     "recovery result thread unavailable",
                     &format!("{text}; {why}"),
                     true,
-                );
+                )
+                .await;
                 return;
             }
         };
@@ -196,7 +197,8 @@ impl<R: Runtime> Lanes<R> {
         match self.env.threads.post(thread, text, &seed, &[]).await {
             Posted::Confirmed => {}
             Posted::Rejected(why) | Posted::Uncertain(why) => {
-                self.alert(key, "recovery result not posted", &why, true);
+                self.alert_home(key, "recovery result not posted", &why, true)
+                    .await;
             }
         }
     }

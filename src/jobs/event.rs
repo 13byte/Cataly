@@ -500,8 +500,8 @@ const KINDS: [KindRow; 71] = [
     (
         EventKind::LaneAlert,
         "lane.alert",
-        &["lane", "what", "detail"],
-        "lane {lane} {what}: {detail}",
+        &["lane", "what", "detail", "notice"],
+        "{notice}",
     ),
     (
         EventKind::LaneRecap,
@@ -904,6 +904,7 @@ mod tests {
                 .with("lane", "l")
                 .with("what", "stall")
                 .with("detail", "first\nsecond")
+                .with("notice", "lane l stall: first\nsecond")
         };
         let home = hub_post(alert().for_owner(), &config, 5);
         assert_eq!(home.destinations, [crate::config::HOME_DESTINATION]);

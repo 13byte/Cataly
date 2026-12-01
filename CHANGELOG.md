@@ -22,6 +22,32 @@
 - Each launch now reads its `PI_PY`/`PI_JS` pins from the overlay file it names, so the pins always
   match that overlay, also on Tern and workers.
 
+### Fixes
+
+- Lane alerts now reach you where you follow the lane: in its own thread, or in the room it
+  started from when it has no thread. Your home room gets one only when the lane has neither, or
+  when that post fails. `[lanes] owner_alerts` keeps its meaning: off, only urgent alerts reach
+  you. A report, kickoff or recovery result that could not be posted in the thread is still told
+  in your home room.
+- Lane alerts read as one or two plain sentences in your `[hub] language`, like the hub's other
+  notices: for example `lane-alerts: 41분째 보고도 작업 변화도 없습니다. 마지막 보고(3분 전): …`
+  instead of `lane lane-alerts stall: no new evidence for 41 min (since 2026-12-01T08:51:59Z);
+  reminders sent 0; …`. A quoted report is cut at a sentence or a word, with "…". Times,
+  counters, the session and the reasons stay out of your copy; the lead still gets them.
+- A lane busy working is no longer called stalled or stuck. Besides a report with new evidence, a
+  new commit or a changed file in the lane's worktrees now starts a new progress round, for the
+  stall alert and for the stuck alert alike: a lane editing files in one long turn is not stuck;
+  one whose turn runs past `[lanes.oversight] busy` while nothing changes for `quiet` still is.
+  The lane's own turns also hold off the stall alert: a running turn up to `busy`, else its last
+  turn. Turns that only answer the hub's reminders do not count, so a lane that stays idle is
+  still reported stalled after `stall` (40 minutes by default).
+- A question the lead records with no room or thread now goes to its request's room, or to the
+  lane it names (`source: "lane:<key>"`): that lane's thread, else the room it started from. In a
+  lead turn that lane events woke, OMP's questions and approval requests go to that lane's thread
+  instead of the home channel. Home is used only when no room is known; an approval with no room
+  is still denied. A lead turn started only by Cataly's own notices posts no text by itself, by
+  design: the lead answers with its tool.
+
 ## 0.2.10 (2026-11-30)
 
 ### Upgrade notes

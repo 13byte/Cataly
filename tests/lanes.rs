@@ -35,6 +35,10 @@ const WAIT: Duration = Duration::from_secs(30);
 const OWNER: &str = "400000000000000001";
 const CH: &str = "600000000000000001";
 const THREAD: &str = "600000000000000009";
+/// The Korean stall alert's words (the owner's default language).
+const STALL: &str = "보고도 작업 변화도 없습니다";
+/// The Korean stuck alert's words.
+const STUCK: &str = "분째 이어지는데";
 
 /// Lane settings with short oversight timings; `extra` adds config lines.
 fn lane_hub(extra: &str) -> (TestHub, PathBuf) {
@@ -116,6 +120,18 @@ fn events_of(hub: &TestHub, kind: &str) -> Vec<Value> {
         .into_iter()
         .filter(|e| e["kind"] == kind)
         .collect()
+}
+
+/// The lead's facts (the `detail` field) of the lane alert whose owner words hold `words`.
+fn alert_detail(hub: &TestHub, words: &str) -> Option<String> {
+    recovery::db(hub)
+        .query_row(
+            "SELECT json_extract(fields, '$.detail') FROM events \
+             WHERE kind = 'lane.alert' AND text LIKE ?1 ORDER BY id DESC LIMIT 1",
+            [format!("%{words}%")],
+            |row| row.get(0),
+        )
+        .ok()
 }
 
 /// Discord hand-offs to `target` in the hub's store.
@@ -532,14 +548,14 @@ fn model_mismatch_holds_the_start() {
         alerts[0]["text"]
             .as_str()
             .unwrap()
-            .contains("start held: model")
+            .contains("시작을 보류했습니다")
     );
     owner.wait(WAIT, |fake| {
         fake.bot_messages(CH)
             .iter()
             .any(|message| {
                 let text = message["content"].as_str().unwrap();
-                text.contains("m-1") && text.contains("start held: model")
+                text.contains("m-1") && text.contains("시작을 보류했습니다")
             })
             .then_some(())
     });
@@ -566,7 +582,7 @@ fn a_refused_goal_warns_and_the_lane_runs() {
     });
     let text = alerts[0]["text"].as_str().unwrap();
     assert!(
-        text.contains("goal not set") && text.contains("runs without a goal"),
+        text.contains("목표 없이 진행합니다") && !text.contains("goal"),
         "{text}"
     );
     hub.stop();
@@ -619,9 +635,9 @@ fn owner_alerts_off_keeps_only_urgent_lane_alerts_in_the_home_room() {
             )
             .unwrap()
     };
-    assert_eq!(routed("goal not set"), 0, "a non-urgent alert was routed");
+    assert_eq!(routed("목표 없이"), 0, "a non-urgent alert was routed");
     assert_eq!(
-        routed("start held: model"),
+        routed("시작을 보류"),
         1,
         "a held start missed the home room"
     );
@@ -967,7 +983,7 @@ fn pause_resume_and_a_held_lane_that_turns() {
     let held_alerts = || {
         events_of(&hub, "lane.alert")
             .into_iter()
-            .filter(|e| e["text"].as_str().unwrap().contains("held lane active"))
+            .filter(|e| e["text"].as_str().unwrap().contains("보류 중에 턴을"))
             .count()
     };
     std::fs::write(data(&hub).join(format!("background-{id}")), "").unwrap();
@@ -1048,7 +1064,7 @@ fn a_lane_waiting_with_its_own_paused_goal_gets_the_answer() {
     let resumed = || {
         events_of(&hub, "lane.alert")
             .into_iter()
-            .filter(|e| e["text"].as_str().unwrap().contains("goal resumed"))
+            .filter(|e| e["text"].as_str().unwrap().contains("다시 이어 갑니다"))
             .count()
     };
     assert_eq!(resumed(), 1);
@@ -1074,17 +1090,15 @@ fn a_lane_waiting_with_its_own_paused_goal_gets_the_answer() {
         OWNER,
         "any news?",
     ));
-    let alert = hub.until(WAIT, || {
+    hub.until(WAIT, || {
         events_of(&hub, "lane.alert")
             .into_iter()
-            .find(|e| e["text"].as_str().unwrap().contains("messages undelivered"))
+            .find(|e| e["text"].as_str().unwrap().contains("아직 받지 못하고"))
     });
+    let detail = alert_detail(&hub, "아직 받지 못하고").unwrap();
     assert!(
-        alert["text"]
-            .as_str()
-            .unwrap()
-            .contains("the goal is blocked by its budget"),
-        "{alert}"
+        detail.contains("the goal is blocked by its budget"),
+        "the lead hears why: {detail}"
     );
     assert!(!session_file().contains("any news?"));
     assert_eq!(resumed(), 2);
@@ -1227,17 +1241,12 @@ fn shell_keeps_rule_zero_without_lane_grants() {
         ),
         true
     );
-    hub.until(WAIT, || {
-        events_of(&hub, "lane.alert")
-            .iter()
-            .any(|e| {
-                e["text"]
-                    .as_str()
-                    .unwrap()
-                    .contains("pinned fake/primary; OMP is on fake/other")
-            })
-            .then_some(())
-    });
+    // The owner reads plain words; the lead gets the facts.
+    let detail = hub.until(WAIT, || alert_detail(&hub, "이번 턴을 멈췄습니다"));
+    assert!(
+        detail.contains("pinned fake/primary; OMP is on fake/other"),
+        "{detail}"
+    );
     // A session that belongs to no open lane is blocked.
     lane(
         &hub,
@@ -1271,7 +1280,7 @@ fn oversight_reminds_alerts_once_and_holds_at_the_ceiling() {
     let stall = hub.until(WAIT, || {
         let s: Vec<Value> = events_of(&hub, "lane.alert")
             .into_iter()
-            .filter(|e| e["text"].as_str().unwrap().contains(" stall: "))
+            .filter(|e| e["text"].as_str().unwrap().contains(STALL))
             .collect();
         (!s.is_empty()).then_some(s)
     });
@@ -1281,7 +1290,7 @@ fn oversight_reminds_alerts_once_and_holds_at_the_ceiling() {
     assert!(sent <= 2, "at most two reminders: {sent}");
     let stalls = events_of(&hub, "lane.alert")
         .into_iter()
-        .filter(|e| e["text"].as_str().unwrap().contains(" stall: "))
+        .filter(|e| e["text"].as_str().unwrap().contains(STALL))
         .count();
     assert_eq!((stalls, stall.len()), (1, 1), "one stall alert per round");
     // Cost ceiling: on the command line, and reaching it holds the lane.
@@ -1354,7 +1363,7 @@ fn oversight_off_still_closes_claims_and_holds_at_the_ceiling() {
     assert!(!text.contains("[reminder "), "{text}");
     let stalls = events_of(&hub, "lane.alert")
         .into_iter()
-        .filter(|e| e["text"].as_str().unwrap().contains(" stall: "))
+        .filter(|e| e["text"].as_str().unwrap().contains(STALL))
         .count();
     assert_eq!(stalls, 0, "no stall alert while switched off");
     hub.stop();
@@ -1373,7 +1382,7 @@ fn a_step_with_new_evidence_starts_a_new_round() {
     let stalls = |hub: &TestHub| {
         events_of(hub, "lane.alert")
             .into_iter()
-            .filter(|e| e["text"].as_str().unwrap().contains(" stall: "))
+            .filter(|e| e["text"].as_str().unwrap().contains(STALL))
             .count()
     };
     hub.until(WAIT, || (stalls(&hub) == 1).then_some(()));
@@ -1387,6 +1396,110 @@ fn a_step_with_new_evidence_starts_a_new_round() {
     );
     assert_eq!(step["text"], "step 'build' recorded", "{step}");
     hub.until(WAIT, || (stalls(&hub) == 2).then_some(()));
+    hub.stop();
+}
+
+/// Work is progress (WS req. 20): a lane that keeps changing files in its git worktree is not
+/// called stalled. Once the work stops, the stall alert comes as before, in the lane's own thread
+/// and the owner's language, not in his home room.
+#[test]
+fn work_in_the_worktree_holds_off_the_stall_and_the_alert_goes_to_the_thread() {
+    let fake = FakeDiscord::start();
+    let (mut hub, work) = lane_hub(
+        "[lanes.oversight]\nfirst_reminder = \"1s\"\nsecond_reminder = \"2s\"\nstall = \"4s\"\nsweep = \"1s\"\n",
+    );
+    git(&work, &["init", "-q"]);
+    let token = hub.private_file("token", "fake-token");
+    fake.channel(CH, 0, None);
+    fake.thread(THREAD, CH);
+    let config = std::fs::read_to_string(hub.config_path()).unwrap();
+    hub.write_config(&format!("{config}{}", fake.config(&token, OWNER, &[CH])));
+    start(&mut hub);
+    open(
+        &hub,
+        "w-1",
+        &json!({ "thread": format!("discord:{THREAD}"), "cwd": work }),
+    );
+    let stalls = |hub: &TestHub| {
+        events_of(hub, "lane.alert")
+            .into_iter()
+            .filter(|e| e["text"].as_str().unwrap().contains(STALL))
+            .count()
+    };
+    // Twelve seconds of edits, three stall times: no stall while the files keep changing.
+    for n in 0..12 {
+        std::fs::write(work.join("notes.txt"), "x".repeat(n + 1)).unwrap();
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    assert_eq!(stalls(&hub), 0, "a lane busy editing was called stalled");
+    // Idle now: the stall alert comes, in the lane's thread and in Korean.
+    hub.until(WAIT, || (stalls(&hub) == 1).then_some(()));
+    let posted = fake.wait(WAIT, |f| {
+        f.bot_messages(THREAD)
+            .into_iter()
+            .find(|m| m["content"].as_str().unwrap().contains(STALL))
+    });
+    let text = posted["content"].as_str().unwrap();
+    assert!(text.starts_with("w-1: "), "{text}");
+    assert!(
+        !fake
+            .bot_messages(CH)
+            .iter()
+            .any(|m| m["content"].as_str().unwrap().contains(STALL)),
+        "the stall alert also reached the home room"
+    );
+    hub.stop();
+}
+
+/// The stuck verdict counts work too (WS req. 20-22): a lane in one long turn that keeps changing
+/// files is never called stuck; once its files stop changing for `quiet`, the turn still running,
+/// it is, in the lane's thread and the owner's language.
+#[test]
+fn a_long_turn_with_changing_files_is_not_stuck_until_the_files_stop() {
+    let fake = FakeDiscord::start();
+    let (mut hub, work) = lane_hub(
+        "[lanes.oversight]\nfirst_reminder = \"1m\"\nsecond_reminder = \"2m\"\nstall = \"10m\"\n\
+         busy = \"3s\"\nquiet = \"3s\"\nsweep = \"1s\"\n",
+    );
+    git(&work, &["init", "-q"]);
+    let token = hub.private_file("token", "fake-token");
+    fake.channel(CH, 0, None);
+    fake.thread(THREAD, CH);
+    let config = std::fs::read_to_string(hub.config_path()).unwrap();
+    hub.write_config(&format!("{config}{}", fake.config(&token, OWNER, &[CH])));
+    start(&mut hub);
+    // The brief's turn runs until released: one long turn.
+    std::fs::write(data(&hub).join("hold"), "Lane instructions").unwrap();
+    open(
+        &hub,
+        "k-1",
+        &json!({ "thread": format!("discord:{THREAD}"), "cwd": work }),
+    );
+    let stuck = |hub: &TestHub| {
+        events_of(hub, "lane.alert")
+            .into_iter()
+            .filter(|e| e["text"].as_str().unwrap().contains(STUCK))
+            .count()
+    };
+    // Ten seconds of edits in the long turn, past `busy` and `quiet` three times over.
+    for n in 0..10 {
+        std::fs::write(work.join("notes.txt"), "x".repeat(n + 1)).unwrap();
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    assert_eq!(
+        stuck(&hub),
+        0,
+        "a long turn changing files was called stuck"
+    );
+    // The files stop changing; the turn goes on: stuck.
+    hub.until(WAIT, || (stuck(&hub) == 1).then_some(()));
+    let posted = fake.wait(WAIT, |f| {
+        f.bot_messages(THREAD)
+            .into_iter()
+            .find(|m| m["content"].as_str().unwrap().contains(STUCK))
+    });
+    assert!(posted["content"].as_str().unwrap().starts_with("k-1: "));
+    std::fs::write(data(&hub).join("release"), "").unwrap();
     hub.stop();
 }
 

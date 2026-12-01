@@ -65,7 +65,8 @@ fn shutdown_during_recovery_leaves_the_episode_resumable() {
     assert!(
         events_of(&hub, "lane.alert")
             .iter()
-            .all(|event| !event.to_string().contains("start held"))
+            .all(|event| !event.to_string().contains("시작이 보류")
+                && !event.to_string().contains("시작을 보류"))
     );
     hub.stop();
 }
