@@ -1077,6 +1077,34 @@ impl Rest {
         }
     }
 
+    /// Updates the message acknowledged by this interaction, including an ephemeral picker.
+    pub(crate) async fn edit_original(
+        &self,
+        application: Snowflake,
+        token: &str,
+        body: Value,
+    ) -> Result<(), RestError> {
+        let path = format!("/webhooks/{application}/{token}/messages/@original");
+        let request = self.request_as(
+            "PATCH webhooks/messages/@original",
+            Method::PATCH,
+            &path,
+            Some(Body::Json(body)),
+            Kind::Idempotent,
+            false,
+        );
+        match tokio::time::timeout(Duration::from_secs(5), request).await {
+            Ok(Outcome::Done(_)) => Ok(()),
+            Ok(other) => Err(RestError::from_outcome(other)),
+            Err(_) => Err(RestError {
+                status: None,
+                code: None,
+                why: "no answer within 5 s".into(),
+                uncertain: true,
+            }),
+        }
+    }
+
     /// Sets the bot's avatar and banner (`fields`: `avatar` and/or `banner` as image data URIs);
     /// returns the bot account as Discord answers it, with the new image hashes.
     pub(crate) async fn set_profile(&self, fields: Value) -> Result<Value, RestError> {

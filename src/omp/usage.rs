@@ -279,6 +279,54 @@ pub(crate) async fn default_model(omp: &Path) -> Option<String> {
     parse_default_model(&bytes)
 }
 
+/// Configured chat selectors for the ops picker. A missing OMP setting still permits direct input.
+pub(crate) async fn model_suggestions(omp: &Path) -> Vec<String> {
+    async fn setting(omp: &Path, key: &str) -> Result<Vec<String>, String> {
+        let args = ["config", "get", key, "--json"];
+        let bytes = read_command(omp, &args, Duration::from_secs(2)).await?;
+        let parsed: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        let roles = parsed
+            .get("value")
+            .and_then(Value::as_object)
+            .ok_or_else(|| format!("{key} is not a role map"))?;
+        let mut models = Vec::new();
+        for value in roles.get("default").into_iter().chain(
+            roles
+                .iter()
+                .filter(|(role, _)| !matches!(role.as_str(), "default" | "judge"))
+                .map(|(_, value)| value),
+        ) {
+            for list in value.as_str().into_iter().chain(
+                value
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str),
+            ) {
+                models.extend(
+                    list.split(',')
+                        .map(str::trim)
+                        .filter(|s| super::transcript::model_selector(s))
+                        .map(str::to_owned),
+                );
+            }
+        }
+        Ok(models)
+    }
+    let (roles, chains) = tokio::join!(
+        setting(omp, "modelRoles"),
+        setting(omp, "retry.fallbackChains")
+    );
+    let mut suggestions = Vec::new();
+    for result in [roles, chains] {
+        match result {
+            Ok(names) => suggestions.extend(names),
+            Err(why) => crate::log::debug("model suggestions unavailable", &[("reason", &why)]),
+        }
+    }
+    suggestions
+}
+
 /// A usage answer with its age.
 #[derive(Debug, Clone)]
 pub(crate) struct Snapshot {

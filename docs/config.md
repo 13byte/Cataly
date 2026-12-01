@@ -771,7 +771,12 @@ top it shows:
 
 Buttons, for the owner only (anyone else gets a private refusal): 📊 details (a private reply
 with every limit), 🔄 refresh (once a minute at most), 🔕 mute (silences new alerts for `mute`;
-while muted it turns green and unmutes; the panel keeps updating), 📡 watched channels.
+while muted it turns green and unmutes; the panel keeps updating), 📡 watched channels, and Models.
+
+**Models** opens a private list of the running lead and lanes. Select a session, then a configured
+model, or enter an exact `provider/id` with an optional thinking level such as `:high`. Cataly verifies
+the idle session's model with OMP. It saves a lead change in `[lead]` and a lane change in that
+lane's record for the next start. If the session restarts while the menu is open, select it again.
 
 **📡 Watched channels** opens a private channel picker (text and forum channels, up to 25) with
 the watched channels already chosen. On submit the hub first asks Discord, once per newly picked

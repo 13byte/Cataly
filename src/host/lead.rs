@@ -2144,6 +2144,19 @@ impl<R: Runtime> Lead<R> {
         self.live()?.set_model(selector).await.map(|r| r.model())
     }
 
+    /// Changes the model of the live process selected on the ops panel and returns OMP's proof.
+    pub(crate) async fn set_panel_model(
+        &self,
+        handle: &str,
+        selector: &str,
+    ) -> Result<super::model::Resolution, String> {
+        let session = self.live()?;
+        if session.snapshot().handle != handle {
+            return Err("the lead session changed".into());
+        }
+        session.set_model(selector).await
+    }
+
     pub(crate) async fn accept_model(&self) -> Result<(), String> {
         let session = self.live()?;
         let snapshot = session.snapshot();
