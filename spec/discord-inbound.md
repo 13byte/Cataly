@@ -234,15 +234,18 @@ operator who configures the daemon (in practice the same person).
 ### Exactly-once hand-off to the lead (DISC-IN-15)
 
 46. The lead is the long-lived OMP session the daemon runs (headless by default). The daemon
-    hands a message to it through OMP's RPC interface: as a new prompt when the lead is idle, as
-    a queued follow-up when it is busy. It never interrupts a running turn.
+    hands a message to it through OMP's RPC interface: as a new prompt when the lead is idle, as a
+    steer of its running turn when a turn streams (OMP takes it in at the turn's next tool
+    boundary), and as a follow-up when the turn only waits for background work. It never aborts a
+    running turn, and sends nothing while a dialog is open.
 47. Before sending, the daemon durably records an attempt: (bot, owner, channel, message), a hash
     of the normalised envelope that ignores the expiring parts of CDN URLs, the target session
     file and the target OMP process. One attempt per message, ever.
 48. The hand-off is confirmed only when the target session file contains a user entry carrying
     that channel and message ID. A returned RPC call alone is not confirmation. The daemon waits
-    up to 30 s for the entry to appear, counted as PATCH-01 rule 10 says (a busy session holds the
-    count until it is idle, at most 6 h); after that the attempt is in doubt and req. 50 applies
+    up to 30 s for the entry to appear, counted as PATCH-01 rule 10 says (a busy session, or one
+    whose OMP queue still holds the message, holds the count until it is idle, however long); after
+    that the attempt is in doubt and req. 50 applies
     without waiting for a restart.
 49. On confirmation, in one transaction: the attempt is marked delivered, the read position moves
     to the message, and the queue item is removed. A hand-off to a thread session's inbox uses
@@ -375,5 +378,6 @@ operator who configures the daemon (in practice the same person).
 2. Keep the earlier-conversation lookup (opt-in) or drop it and rely on OMP's own memory?
 3. When a lead hand-off is in doubt and the lead process is gone, may the daemon resend
    automatically (req. 50), or must the owner always confirm?
-4. When the lead is busy, should owner messages queue as follow-ups (req. 46) or steer the turn?
+4. ~~When the lead is busy, should owner messages queue as follow-ups (req. 46) or steer the turn?~~
+   Decided: steer (req. 46); the turn's final answer covers every request in it (DISC-OUT req. 22).
 5. If the Gateway rejects the intents, should intake fall back to slow REST reads or stay down?
