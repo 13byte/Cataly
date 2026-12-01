@@ -44,9 +44,11 @@ runs:
     # CARGO_BIN_EXE_cataly; a folder is never copied or moved, since its binaries hold that path.
     # `target` in the checkout is a link to it for the workflow's own `target/release/cataly`
     # (checkout's clean removes the link, not the folder). Cargo's fingerprints decide what
-    # rebuilds, as on a developer's machine; ~/.cargo keeps the downloaded crates. Folders unused for
-    # 7 days are removed, and while the disk has less than 40 GB free the least recently used ones
-    # go first, never one used in the last 3 hours (another runner's job may be in it).
+    # rebuilds, as on a developer's machine; ~/.cargo keeps the downloaded crates. A runner keeps
+    # its 5 most recently used folders (one branch's build, build with voice, release build, contract
+    # and cargo deny); folders unused for 7 days go; and while less than a quarter of the disk is
+    # free, the least recently used folders go first, never another runner's folder used in the last
+    # 3 hours (its job may be in it).
     - if: runner.environment == 'self-hosted'
       name: Target folder kept on the self-hosted runner
       shell: bash
@@ -60,12 +62,18 @@ runs:
         lock=$(cat Cargo.lock rust-toolchain.toml | sha256sum | cut -c1-12)
         dir="$root/$(slug "$RUNNER_NAME")/$GITHUB_JOB-$TARGET-$lock-$(slug "$BRANCH")"
         mkdir -p "$dir"
-        touch "$dir" "$(dirname "$dir")"
+        mine=$(dirname "$dir")
+        touch "$dir" "$mine"
+        find "$mine" -mindepth 1 -maxdepth 1 -type d -printf '%T@ %p\n' | sort -rn | tail -n +6 | cut -d ' ' -f 2- |
+          while read -r old; do echo "keeping 5 folders per runner: removing $old"; rm -rf "$old"; done
         find "$root" -mindepth 2 -maxdepth 2 -type d -mtime +7 -exec rm -rf {} +
-        while [ "$(df -Pk "$root" | awk 'NR == 2 { print $4 }')" -lt $((40 * 1024 * 1024)) ]; do
-          oldest=$(find "$root" -mindepth 2 -maxdepth 2 -type d -mmin +180 -printf '%T@ %p\n' | sort -n | head -n 1 | cut -d ' ' -f 2-)
+        low() { df -Pk "$root" | awk 'NR == 2 { exit !($4 < $2 / 4) }'; }
+        while low; do
+          oldest=$( { find "$mine" -mindepth 1 -maxdepth 1 -type d ! -path "$dir" -printf '%T@ %p\n'
+            find "$root" -mindepth 2 -maxdepth 2 -type d ! -path "$mine/*" -mmin +180 -printf '%T@ %p\n'; } |
+            sort -n | head -n 1 | cut -d ' ' -f 2-)
           [ -n "$oldest" ] || break
-          echo "low on disk: removing $oldest"
+          echo "less than a quarter of the disk free: removing $oldest"
           rm -rf "$oldest"
         done
         dir=$(cd "$dir" && pwd -P)
