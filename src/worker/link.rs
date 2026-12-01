@@ -1471,9 +1471,8 @@ impl Workers {
             Some(link) => link.resources().await,
             None => {
                 if let Ok((link, made)) = self.open(name).await {
-                    let mark = link.used();
                     let resources = link.resources().await;
-                    if made {
+                    if let Some(mark) = made {
                         self.release(name, &link, mark).await;
                     }
                     resources
@@ -1590,8 +1589,9 @@ impl Workers {
         self.open(name).await.map(|(link, _)| link)
     }
 
-    /// [`Workers::connect`], and whether it made the connection.
-    async fn open(self: &Arc<Self>, name: &str) -> Result<(Arc<Link>, bool), String> {
+    /// [`Workers::connect`], and when it made the connection: its last use before anyone else could
+    /// take it, or `None` when it was already there.
+    async fn open(self: &Arc<Self>, name: &str) -> Result<(Arc<Link>, Option<Instant>), String> {
         let config = Arc::clone(&self.config.borrow());
         let settings = config
             .workers
@@ -1610,11 +1610,12 @@ impl Workers {
         }
         if let Some(link) = self.links().get(name).filter(|l| !l.mux.is_closed()) {
             link.touch();
-            return Ok((Arc::clone(link), false));
+            return Ok((Arc::clone(link), None));
         }
         let target = Target::of(name, settings, &self.config_dir, &self.logs)?;
         match Link::connect(&target).await {
             Ok((link, accepted)) => {
+                let made = link.used();
                 self.links().insert(name.to_string(), Arc::clone(&link));
                 self.set(name, State::Online, None, Some(link.hello.clone()))
                     .await;
@@ -1623,7 +1624,7 @@ impl Workers {
                 self.reached(name, true);
                 self.changed.send_modify(|n| *n += 1);
                 tokio::spawn(Arc::clone(self).watch(Arc::clone(&link), accepted));
-                Ok((link, true))
+                Ok((link, Some(made)))
             }
             Err(e) => {
                 let (state, hello) = match &e {

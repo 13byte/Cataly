@@ -75,7 +75,6 @@
 - A worker whose connection ends while nothing runs on it stays idle instead of turning offline; a
   worker is offline only when its connection or check failed, or its connection dropped under a lane.
 
-
 ## 0.2.10 (2026-11-30)
 
 ### Upgrade notes
