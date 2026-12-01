@@ -2756,6 +2756,177 @@ fn persona_set_keeps_the_owners_own_instructions_file() {
     hub.stop();
 }
 
+/// The tiniest thing `avatar.set` accepts as a PNG: the signature and some bytes.
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\nCATALY";
+/// `PNG` as base64, the body of the data URI Discord is sent.
+const PNG_BASE64: &str = "iVBORw0KGgpDQVRBTFk=";
+
+fn image_attachment(name: &str, url: &str) -> Value {
+    json!({ "filename": name, "url": url, "size": PNG.len(), "content_type": "image/png" })
+}
+
+/// The owner's own message with `attachments`, said in his room, once Cataly has been handed it;
+/// returns how Cataly cites it.
+fn owner_attaches(fake: &FakeDiscord, hub: &TestHub, id: u64, attachments: Value) -> String {
+    let mut message = FakeDiscord::message(CH, id, OWNER, "Use this as your avatar");
+    message["attachments"] = attachments;
+    fake.say(message);
+    hub.until(WAIT, || handed(hub, id).then_some(()));
+    format!("discord:{CH}/{id}")
+}
+
+fn avatar_input(message: &str) -> Value {
+    json!({ "op": "avatar.set", "message": message })
+}
+
+/// Cataly names no address: `avatar.set` reads the owner's own message from Discord and takes its
+/// one image from the CDN address in that answer. A stranger's message, an uncited one and an
+/// address in the input give it nothing; the image is recorded as the owner's choice, once.
+#[test]
+fn avatar_set_takes_the_owners_own_attachment_and_records_it() {
+    let (fake, mut hub, _work) = discord_lane_hub();
+    let (mut b, meta) = lead_bridge(&hub);
+    let s = meta["session"].clone();
+    let url = fake.serve_file("a.png", PNG);
+    let stranger = "800000000000000700";
+    let mut theirs =
+        FakeDiscord::message(CH, 800_000_000_000_000_700, "400000000000000077", "mine");
+    theirs["attachments"] = json!([image_attachment("a.png", &url)]);
+    fake.say(theirs);
+    let own = owner_attaches(
+        &fake,
+        &hub,
+        800_000_000_000_000_701,
+        json!([image_attachment("a.png", &url)]),
+    );
+    for (n, input) in [
+        json!({ "op": "avatar.set" }),
+        json!({ "op": "avatar.set", "message": "discord:1/2" }),
+        avatar_input(&format!("discord:{CH}/{stranger}")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (why, err) = lead_tool(&mut b, &s, &format!("refused{n}"), input);
+        assert!(err, "ran: {why}");
+    }
+    assert!(
+        fake.calls("GET", "/files/").is_empty(),
+        "nothing was fetched"
+    );
+    assert!(fake.image("avatar").is_none());
+
+    // An address in the input is not read: the image comes from the message.
+    let mut input = avatar_input(&own);
+    input["url"] = json!("http://127.0.0.1:1/other.png");
+    let (done, err) = lead_tool(&mut b, &s, "ok", input);
+    assert!(!err && done.contains("recorded"), "{done}");
+    let fetched = fake.calls("GET", "/files/");
+    assert_eq!(fetched.len(), 1, "{fetched:?}");
+    assert_eq!(fetched[0].path, "/files/a.png");
+    let data = format!("data:image/png;base64,{PNG_BASE64}");
+    assert_eq!(fake.image("avatar").unwrap().1, data);
+    assert_eq!(fake.image("icon").unwrap().1, data);
+    let record: Value =
+        serde_json::from_slice(&std::fs::read(hub.state().join("discord-profile.json")).unwrap())
+            .unwrap();
+    for field in ["avatar", "icon"] {
+        assert_eq!(record[field]["chosen"], true, "{record}");
+        assert!(record[field]["hash"].is_string(), "{record}");
+    }
+    let (why, err) = lead_tool(&mut b, &s, "again", avatar_input(&own));
+    assert!(err && why.contains("once per owner message"), "{why}");
+    drop(b);
+    hub.stop();
+}
+
+/// Nothing but one image on Discord's own address reaches the profile: no image, two images, an
+/// address off Discord and a redirect off Discord are each refused before any change, and the
+/// redirect target never sees a request.
+#[test]
+fn avatar_set_refuses_what_is_not_one_image_from_discord() {
+    let (fake, mut hub, _work) = discord_lane_hub();
+    let (mut b, meta) = lead_bridge(&hub);
+    let s = meta["session"].clone();
+    let url = fake.serve_file("a.png", PNG);
+    let elsewhere = FakeDiscord::start();
+    let secret = elsewhere.serve_file("secret.png", PNG);
+    let redirect = fake.redirect_file("go.png", &secret);
+    let base = 800_000_000_000_000_710;
+    let cases = [
+        (json!([]), "0 image"),
+        (
+            json!([
+                image_attachment("a.png", &url),
+                image_attachment("b.png", &url)
+            ]),
+            "2 image",
+        ),
+        (
+            json!([image_attachment(
+                "x.png",
+                &format!("{}/x.png", elsewhere.base())
+            )]),
+            "download may reach",
+        ),
+        (
+            json!([image_attachment("go.png", &redirect)]),
+            "download may reach",
+        ),
+    ];
+    for (n, (attachments, expected)) in cases.into_iter().enumerate() {
+        let message = owner_attaches(&fake, &hub, base + n as u64, attachments);
+        let (why, err) = lead_tool(&mut b, &s, &format!("case{n}"), avatar_input(&message));
+        assert!(err && why.contains(expected), "{n}: {why}");
+    }
+    assert!(
+        elsewhere.calls("GET", "/files/").is_empty(),
+        "the address off Discord was never asked"
+    );
+    assert_eq!(
+        fake.calls("GET", "/files/go.png").len(),
+        1,
+        "the redirect was seen once"
+    );
+    assert!(fake.calls("PATCH", "/users/@me").is_empty());
+    assert!(fake.image("avatar").is_none());
+    assert!(!hub.state().join("discord-profile.json").exists());
+    drop(b);
+    hub.stop();
+}
+
+/// A refusal is told as nothing changed; a change Discord may have made is told as uncertain, with
+/// no "nothing changed" and no retry, and nothing is recorded for it.
+#[test]
+fn avatar_set_reports_an_uncertain_change_as_uncertain() {
+    let (fake, mut hub, _work) = discord_lane_hub();
+    let (mut b, meta) = lead_bridge(&hub);
+    let s = meta["session"].clone();
+    let url = fake.serve_file("a.png", PNG);
+    let attachments = json!([image_attachment("a.png", &url)]);
+    let base = 800_000_000_000_000_720;
+    fake.script_profile(&[400]);
+    let refused = owner_attaches(&fake, &hub, base, attachments.clone());
+    let (why, err) = lead_tool(&mut b, &s, "refused", avatar_input(&refused));
+    assert!(err && why.contains("nothing changed"), "{why}");
+    assert!(fake.image("avatar").is_none());
+
+    // Every attempt is answered 503 after the change was applied.
+    fake.script_profile(&[503, 503, 503, 503]);
+    let uncertain = owner_attaches(&fake, &hub, base + 1, attachments);
+    let (why, err) = lead_tool(&mut b, &s, "uncertain", avatar_input(&uncertain));
+    assert!(err, "{why}");
+    assert!(why.contains("may or may not"), "{why}");
+    assert!(why.contains("Do not repeat"), "{why}");
+    assert!(!why.contains("nothing changed"), "{why}");
+    assert!(
+        !hub.state().join("discord-profile.json").exists(),
+        "an image whose change is unconfirmed is not recorded"
+    );
+    drop(b);
+    hub.stop();
+}
+
 fn discord_lane_hub() -> (FakeDiscord, TestHub, PathBuf) {
     discord_lane_hub_with(|_| String::new())
 }

@@ -71,6 +71,12 @@ struct Interaction {
     original: Option<String>,
 }
 
+/// What `GET /files/<name>` answers.
+enum Served {
+    Bytes(Vec<u8>),
+    Redirect(String),
+}
+
 #[derive(Default)]
 struct State {
     seen: Vec<Seen>,
@@ -127,6 +133,10 @@ struct State {
     hold_thread_starts: bool,
     /// Setup: forums cannot be made (a server without them).
     no_forums: bool,
+    /// Attachments served at `GET /files/<name>`, as the CDN would.
+    files: HashMap<String, Served>,
+    /// Statuses for the next profile changes, answered after they were applied.
+    profile_script: Vec<u16>,
 }
 
 pub struct FakeDiscord {
@@ -522,6 +532,27 @@ impl FakeDiscord {
         self.state.lock().unwrap().app_flags
     }
 
+    /// Serves `bytes` at `<base>/files/<name>`, without authorization, as an attachment's CDN link;
+    /// returns the address.
+    pub fn serve_file(&self, name: &str, bytes: &[u8]) -> String {
+        let mut s = self.state.lock().unwrap();
+        s.files.insert(name.into(), Served::Bytes(bytes.to_vec()));
+        format!("{}/files/{name}", self.base())
+    }
+
+    /// Makes `<base>/files/<name>` a redirect to `to`; returns its address.
+    pub fn redirect_file(&self, name: &str, to: &str) -> String {
+        let mut s = self.state.lock().unwrap();
+        s.files.insert(name.into(), Served::Redirect(to.into()));
+        format!("{}/files/{name}", self.base())
+    }
+
+    /// Statuses for the next profile changes (`PATCH /users/@me`): each is answered after the change
+    /// was applied, as a server that did the work but whose answer was lost or failed.
+    pub fn script_profile(&self, statuses: &[u16]) {
+        self.state.lock().unwrap().profile_script.extend(statuses);
+    }
+
     /// The bot's avatar or banner as its owner set it by hand: `hash`, from unknown data.
     pub fn set_image(&self, field: &str, hash: &str) {
         self.state
@@ -806,6 +837,34 @@ fn access(s: &State, method: &str, parts: &[&str]) -> Option<Response<Full<Bytes
     }
 }
 
+/// The bot account, read or changed (`avatar`, `banner`). A scripted status: a 4xx refuses the
+/// change; any other answers it after it was applied, as a server that did the work but whose
+/// answer failed (it may have happened).
+fn bot_profile(s: &mut State, method: &str, body: &Value) -> Response<Full<Bytes>> {
+    let scripted =
+        (method == "PATCH" && !s.profile_script.is_empty()).then(|| s.profile_script.remove(0));
+    let refusal = |status| reply(status, &json!({ "message": "scripted", "code": 50035 }));
+    if let Some(status @ 400..500) = scripted {
+        return refusal(status);
+    }
+    for field in ["avatar", "banner"] {
+        if let Some(data) = body[field].as_str() {
+            s.next_id += 1;
+            let hash = format!("{field}-{}", s.next_id);
+            s.profile.insert(field.into(), (hash, data.into()));
+        }
+    }
+    if let Some(status) = scripted {
+        return refusal(status);
+    }
+    let hash = |f: &str| s.profile.get(f).map(|(h, _)| h.clone());
+    reply(
+        200,
+        &json!({"id": BOT, "username": "fake-bot", "bot": true,
+            "avatar": hash("avatar"), "banner": hash("banner")}),
+    )
+}
+
 /// The calls `cataly setup` makes: the bot account (its avatar and banner kept and changed), the
 /// application's intent flags, the bot's servers, a server's channels and a new channel.
 fn setup_route(
@@ -828,21 +887,7 @@ fn setup_route(
             }
             reply(200, &application(s))
         }
-        ("GET" | "PATCH", ["users", "@me"]) => {
-            for field in ["avatar", "banner"] {
-                if let Some(data) = body[field].as_str() {
-                    s.next_id += 1;
-                    let hash = format!("{field}-{}", s.next_id);
-                    s.profile.insert(field.into(), (hash, data.into()));
-                }
-            }
-            let hash = |f: &str| s.profile.get(f).map(|(h, _)| h.clone());
-            reply(
-                200,
-                &json!({"id": BOT, "username": "fake-bot", "bot": true,
-                    "avatar": hash("avatar"), "banner": hash("banner")}),
-            )
-        }
+        ("GET" | "PATCH", ["users", "@me"]) => bot_profile(s, method, body),
         ("GET", ["users", "@me", "guilds"]) => reply(200, &Value::Array(s.guilds.clone())),
         // One direct-message channel per recipient, as Discord answers it every time.
         ("POST", ["users", "@me", "channels"]) => {
@@ -1021,6 +1066,7 @@ fn respond(
     let mut held = false;
     let response = match (method, parts.as_slice()) {
         ("GET", ["applications", "@me"]) => reply(200, &application(&s)),
+        ("GET", ["files", name]) => served(&s, name),
         ("GET", ["gateway"]) => {
             let url = s
                 .channels
@@ -1071,6 +1117,23 @@ fn respond(
         _ => reply(404, &json!({ "message": "Unknown", "code": 0 })),
     };
     (response, held)
+}
+
+/// What `GET /files/<name>` answers: the bytes, a redirect, or Discord's unknown.
+fn served(s: &State, name: &str) -> Response<Full<Bytes>> {
+    match s.files.get(name) {
+        Some(Served::Bytes(bytes)) => Response::builder()
+            .status(200)
+            .header("content-type", "application/octet-stream")
+            .body(Full::new(Bytes::from(bytes.clone())))
+            .unwrap(),
+        Some(Served::Redirect(to)) => Response::builder()
+            .status(302)
+            .header("location", to.as_str())
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
+        None => reply(404, &json!({ "message": "Unknown", "code": 0 })),
+    }
 }
 
 /// One page of a channel's history, newest first, as `limit` and `before` ask.

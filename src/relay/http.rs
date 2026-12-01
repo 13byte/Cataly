@@ -241,6 +241,23 @@ static TLS: LazyLock<Option<Arc<ClientConfig>>> = LazyLock::new(|| {
         .map(|b| Arc::new(b.with_root_certificates(roots).with_no_client_auth()))
 });
 
+impl Base {
+    pub(crate) fn host(&self) -> &str {
+        &self.host
+    }
+
+    pub(crate) fn is_tls(&self) -> bool {
+        self.tls
+    }
+
+    /// Whether `other` has the same scheme, host and port.
+    pub(crate) fn same_origin(&self, other: &Self) -> bool {
+        self.tls == other.tls
+            && self.host.eq_ignore_ascii_case(&other.host)
+            && self.port == other.port
+    }
+}
+
 /// A connected byte stream, plain (loopback only) or TLS.
 pub(crate) trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
@@ -403,9 +420,22 @@ const REDIRECTS_MAX: usize = 5;
 /// loopback host, as for every request here), and reading at most `cap` bytes (IR req. 9). The
 /// caller bounds the whole transfer. Errors never carry the URL.
 pub(crate) async fn download(url: &str, cap: usize) -> Result<Vec<u8>, String> {
+    download_from(url, cap, |_| true).await
+}
+
+/// [`download`] that asks `allowed` about every address before connecting to it: the first one and
+/// each redirect's. An address it refuses ends the download without a request to it.
+pub(crate) async fn download_from(
+    url: &str,
+    cap: usize,
+    allowed: impl Fn(&Base) -> bool,
+) -> Result<Vec<u8>, String> {
     let mut url = url.to_string();
     for _ in 0..=REDIRECTS_MAX {
         let (base, path) = split_url(&url)?;
+        if !allowed(&base) {
+            return Err("the address is not one this download may reach".into());
+        }
         let req = Request {
             method: Method::GET,
             path: &path,
