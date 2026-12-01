@@ -23,7 +23,9 @@ concurrency:
 jobs:
   decide:
     name: read the contract run
+    # Not in a fork unless it sets FORK_CI to `on` (see ci.yml); `bump` and `report` wait on this job.
     if: >-
+      (github.repository == 'vntrevx/Cataly' || vars.FORK_CI == 'on') &&
       contains(fromJSON('["schedule", "workflow_dispatch"]'), github.event.workflow_run.event) &&
       github.event.workflow_run.head_repository.full_name == github.repository
     runs-on: ubuntu-latest
