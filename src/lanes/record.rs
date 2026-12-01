@@ -105,7 +105,8 @@ pub(crate) struct Watch {
     /// The lane's last turn before the round's first reminder: turns after it may only answer it.
     #[serde(default)]
     pub(crate) own_ms: i64,
-    /// The lane's work as last sampled (commits and working trees), and when (WS req. 20-21).
+    /// The SHA-256 of the lane's work as last sampled (commits and working trees), and when (WS
+    /// req. 20-21).
     #[serde(default)]
     pub(crate) work: Option<String>,
     #[serde(default)]

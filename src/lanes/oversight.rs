@@ -585,7 +585,9 @@ impl<R: Runtime> Lanes<R> {
                 dirs.push(dir);
             }
         }
-        let print = super::git::work(&rec.place(), &dirs).await;
+        // Only its digest is kept: the record stays small however many paths changed.
+        let print =
+            crate::config::sha256_hex(super::git::work(&rec.place(), &dirs).await.as_bytes());
         let moved = watch.work.as_ref().is_some_and(|before| *before != print);
         let apply = |w: &mut Watch| {
             w.sampled_ms = now;
