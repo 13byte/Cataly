@@ -13,6 +13,11 @@
   (where OMP's `browser` and `computer` helpers run), and every eval run waits for your
   approval; nothing runs eval without it. Set `eval = "deny"` under `[lead]` or `[lanes]` to turn
   it off again. The setting takes effect when the hub restarts.
+- The lead now does most work itself, with OMP's subagents for parallel parts. It opens a lane
+  in its own thread only when you want the work in a thread, when it needs another PC, or for long
+  repository work that should outlast a restart. Ask for a thread and you get one as before.
+- The README is now in English and Korean only; the German, Italian, Japanese and Chinese pages
+  are gone.
 
 ### Models
 
@@ -113,6 +118,16 @@
   where they are: setup moves nothing, and makes no category when there is no channel to create.
 - The npm packages name [cataly.dev](https://cataly.dev/) as their homepage, and every README links
   to it.
+
+### Prompts and front page
+
+- The lead's and lanes' guidance is shorter. Rules the hub already enforces (who may speak to
+  you, pausing, look-only lanes, saved resets) and rules OMP already follows are gone from it; the
+  spending and quota rule is one line. A lane's guidance is now only how to use its tool, eval
+  approvals, and the owner's-word and quota rules. Messenger setup is explained by `cataly setup`
+  and `docs/config.md` only.
+- The README and its diagrams are written anew: what Cataly gives you, how it fits together, and
+  what it does not do.
 
 ## 0.2.10 (2026-11-30)
 

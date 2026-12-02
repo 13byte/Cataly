@@ -24,8 +24,8 @@ supervision timers, delivery locks) are referenced, not repeated.
 | --- | --- | --- | --- | --- |
 | OPC-01 | Assistant has a default name; owner may give an instance a display label that also works as its alias | owner | KEEP | [prompt] Cheap; lets several installs be told apart. |
 | OPC-02 | Long character persona (temperament, relationship stance, sample lines) | lead | SIMPLIFY | [prompt] Keep three voice traits (calm, candid, brief); drop the character sheet and samples, which cost tokens every turn. |
-| OPC-03 | Written output carries no emoji; the one reaction that marks a message as seen is the exception | lead | KEEP | [both] Prompt rule; daemon strips emoji from thread titles and status lines it writes itself. |
-| OPC-04 | Each thread is answered in the owner's own language, tone and length | lead | KEEP | [prompt] Pure judgement. |
+| OPC-03 | Written output carries no emoji; the one reaction that marks a message as seen is the exception | lead | KEEP | [both] Prompt rule; daemon strips emoji from thread titles and status lines it writes itself. Prompt sentence removed in 0.2.11. |
+| OPC-04 | Each thread is answered in the owner's own language, tone and length | lead | KEEP | [prompt] Pure judgement. Removed in 0.2.11: `[hub] language` sets the language. |
 | OPC-05 | Parts of an answer are posted one by one as each is ready, not held back for a single long post | lead | SIMPLIFY | [code] One send call is one message; the daemon never batches or delays; splitting only at the platform's size limit. |
 | OPC-06 | A status that keeps changing lives in one message that is updated, not in a series of new ones | lead | DROP | Its per-thread status message was the lane board, removed in 0.2.9; the thread title keeps the status word (OPC-25). |
 | OPC-07 | Typing indicator shown only right before a send | lead | DROP | Outbound-messaging detail, not policy. |
@@ -44,45 +44,45 @@ supervision timers, delivery locks) are referenced, not repeated.
 | OPC-20 | No duplicated work; moving work between a worker and the lead needs the worker stopped and its state handed over first | lead | KEEP | [code] One owner per thread recorded by the daemon. |
 | OPC-21 | Take-over and hand-back must be requested in the lead's conversation, not in the work thread | owner | SIMPLIFY | [code] Explicit ownership switch command; thread messages route to the current owner automatically. |
 | OPC-22 | Later work goes to a backlog started by an hourly planner | lead | DROP | Covered by the coordination area; not part of the contract text. |
-| OPC-23 | Substantive work gets its own thread before execution; quick questions answered in place | lead | KEEP | [both] Model decides "substantive"; daemon creates the thread at launch. |
+| OPC-23 | Substantive work gets its own thread before execution; quick questions answered in place | lead | KEEP | [both] Model decides "substantive"; daemon creates the thread at launch. Removed in 0.2.11: the lead does the work itself with OMP subagents and opens a thread only for a lane. |
 | OPC-24 | Follow-ups continue in the original thread; an archived thread the owner writes in comes back to life | lead | KEEP | [code] Daemon routes and unarchives. |
 | OPC-25 | Thread title carries a status word and a single edited status line with elapsed time; archive when done | lead | SIMPLIFY | [code] Daemon sets title and archive from lane state; drop removing the seen mark at the end. |
 | OPC-26 | Finished files posted at once, in the main channel; before/after for visual changes | lead | SIMPLIFY | [prompt] Keep "deliver artefacts immediately"; channel choice becomes config. |
-| OPC-27 | Report only state changes (new evidence, new failure, completion, real blocker), once per transition, no narration, no invented percentages or ETAs | lead, lanes | KEEP | [both] Prompt rule; daemon suppresses an identical repeat. |
+| OPC-27 | Report only state changes (new evidence, new failure, completion, real blocker), once per transition, no narration, no invented percentages or ETAs | lead, lanes | KEEP | [both] Prompt rule; daemon suppresses an identical repeat. Lane prompt sentence removed in 0.2.11. |
 | OPC-28 | Never start a goal, timer or polling turn just to produce a status update | lead, lanes | KEEP | [code] Cadence is a daemon timer; the extension refuses goal creation without executable work. |
 | OPC-29 | Owner-requested cadence or "tell me when" becomes a daemon watch, confirmed to the owner at once | lead | KEEP | [code] Watches are daemon jobs (watch area). |
 | OPC-30 | Otherwise say nothing: no courtesy notes, no acknowledgements; a quiet period never means things went well | lead | KEEP | [prompt] |
 | OPC-31 | A report never pauses, relaunches or closes work | lead, lanes | KEEP | [code] Reports are append-only events with no side effects. |
 | OPC-32 | An objective belongs to the piece of work; check for an existing owner before creating one; never replace another | lead, lanes | KEEP | [code] Extension refuses a second or replacing goal. |
 | OPC-33 | Create an objective only for executable work with an observable stop condition | lead, lanes | KEEP | [both] Model judges; code requires a stop condition. |
-| OPC-34 | A paused job remains paused; none of reminders, wake-ups, crash recovery or reading saved notes counts as resuming it | all | KEEP | [code] Only an owner resume event clears a pause. |
+| OPC-34 | A paused job remains paused; none of reminders, wake-ups, crash recovery or reading saved notes counts as resuming it | all | KEEP | [code] Only an owner resume event clears a pause. Lane prompt sentence removed in 0.2.11. |
 | OPC-35 | Two kinds of objective holder (the native goal and a separately persisted plan ledger), with rules against both holding one job | lead, lanes | SIMPLIFY | [code] One holder type: OMP's native goal. |
-| OPC-36 | After finishing, the lead idles with no standing goal until a new request or a watch wakes it | lead | KEEP | [both] |
+| OPC-36 | After finishing, the lead idles with no standing goal until a new request or a watch wakes it | lead | KEEP | [both] Prompt sentence removed in 0.2.11; the lead's idle sleep does it. |
 | OPC-37 | A pause or halt from the owner takes effect before the turn ends; when he names no session, every session on that subject is paused and listed | lead | KEEP | [both] Model reads intent; daemon performs and verifies the pause. |
 | OPC-38 | Completion is accepted only after the result is read back live (merge commit, closed issue, published version) | lead | KEEP | [code] Lane-lifecycle area's checker. |
 | OPC-39 | Every worker gets machine-checkable completion signals at launch that are able to fail | lead | KEEP | [code] Defined in lane lifecycle. |
 | OPC-40 | Objection window after a completion claim; silence closes; failing signal or unsaved work turns it back to not-done | lead, lanes | KEEP | [code] Lane lifecycle. Contract only explains it to workers. |
 | OPC-41 | A worker that may not have its workspace cleaned up reports without claiming completion | lanes | SIMPLIFY | [code] Separate "close" from "remove workspaces"; cleanup becomes its own authorisation flag. |
-| OPC-42 | After a claim the worker idles; a rejection means keep working and claim again with fresh evidence | lanes | KEEP | [both] |
-| OPC-43 | Final report separates outcome, changes, verified checks, unverified checks and handoff; no invented test names | lanes | KEEP | [both] Code validates the fields exist. |
-| OPC-44 | A bug reported by a worker counts only after it is reproduced | lead | KEEP | [prompt] |
-| OPC-45 | Reversible local work inside the request continues without asking again | lead, lanes | KEEP | [prompt] |
-| OPC-46 | When the owner only wants something looked at or reviewed, the work is limited to reading and writing up findings | lead, lanes | KEEP | [both] Daemon launches such sessions with write tools blocked. |
+| OPC-42 | After a claim the worker idles; a rejection means keep working and claim again with fresh evidence | lanes | KEEP | [both] Prompt sentence on idling removed in 0.2.11. |
+| OPC-43 | Final report separates outcome, changes, verified checks, unverified checks and handoff; no invented test names | lanes | KEEP | [both] Code validates the fields exist. Prompt sentence removed in 0.2.11. |
+| OPC-44 | A bug reported by a worker counts only after it is reproduced | lead | KEEP | [prompt] Removed in 0.2.11. |
+| OPC-45 | Reversible local work inside the request continues without asking again | lead, lanes | KEEP | [prompt] Removed in 0.2.11. |
+| OPC-46 | When the owner only wants something looked at or reviewed, the work is limited to reading and writing up findings | lead, lanes | KEEP | [both] Daemon launches such sessions with write tools blocked. Lane prompt sentence removed in 0.2.11. |
 | OPC-47 | Merge, deploy, post, spend and destructive acts need explicit authorisation; completion or a passing review is not it | all | KEEP | [code] Daemon-performed external acts check a recorded grant. |
 | OPC-48 | A lasting grant covers just the acts and targets it names, and is not asked for again | lead | KEEP | [code] Grants are records with scope. |
-| OPC-49 | Hold an unauthorised act and keep doing independent authorised work | all | KEEP | [prompt] |
+| OPC-49 | Hold an unauthorised act and keep doing independent authorised work | all | KEEP | [prompt] Lane prompt sentence removed in 0.2.11. |
 | OPC-50 | Bring to the owner only hand-needed steps, missing authority, material requirement changes and product choices, with numbered options and a recommendation | lead | KEEP | [prompt] |
 | OPC-51 | Every question put to the owner is recorded; a reply binds to it only by reply reference; silence never answers; recommendations are not choices | lead | KEEP | [code] Daemon question ledger. |
 | OPC-52 | Lead may settle a routine choice among already-named reversible options, posting its pick and reason in the thread; reserved categories stay with the owner | lead | SIMPLIFY | [both] Code enforces options, thread and posting; category is model judgement. On the owner's "you decide", naming his message, the lead settles an owner-only question too (0.2.9). |
 | OPC-53 | Native tool approvals are answered only at their own prompt, never by a recorded decision | all | KEEP | [code] |
-| OPC-54 | Destructive actions bound to an exact target, done once, never retried; re-read state on error | all | KEEP | [both] |
+| OPC-54 | Destructive actions bound to an exact target, done once, never retried; re-read state on error | all | KEEP | [both] Lane prompt sentence removed in 0.2.11. |
 | OPC-55 | Messages never pass through a shell string | lead | SIMPLIFY | [code] Daemon API takes structured text; no prompt rule needed. |
 | OPC-56 | Workspace removal needs cleanup authorisation and no unsaved work | lead | KEEP | [code] |
 | OPC-57 | Workers never speak to the owner, never merge, never close themselves | lanes | KEEP | [code] Workers simply lack those tools. |
 | OPC-58 | A merge requires an approving review of the current head commit and passing checks | lead | DROP | Removed in 0.2.9 (owner, 2026-11-28): the lead merges on the owner's word and names red CI or a missing review in its answer. |
 | OPC-59 | Reviewer session: findings by severity and one final pass/block verdict; edits nothing, posts nothing; a pass is evidence, not permission | reviewer | DROP | Removed with COORD-38 in 0.2.9; a look-only lane (OPC-46) covers a review. |
 | OPC-60 | Worker brief content: source references, relevant facts only, allowed repo and branch, acceptance, things to preserve, unfinished external effects with receipts, resume point, real deadline only | lead | KEEP | [both] Daemon brief has typed fields; model fills them. |
-| OPC-61 | Follow-ups keep the original scope; paths in a brief grant nothing; conflicts go back to the lead | lanes | KEEP | [prompt] |
+| OPC-61 | Follow-ups keep the original scope; paths in a brief grant nothing; conflicts go back to the lead | lanes | KEEP | [prompt] Removed in 0.2.11. |
 | OPC-62 | Check an uncertain external effect by its receipt before repeating it | all | KEEP | [prompt] |
 | OPC-63 | No usage-reset coupon, credit, top-up or paid overage without the owner's explicit permission for that use and amount | all | KEEP | [code] The only path is `omp.reset` on the owner's word naming that reset, once per owner message (0.2.9); the shell refuses `omp usage reset` from every session. |
 | OPC-64 | Quota exhausted: stop model work, keep progress, report, wait; no switching account, provider or model, no retry | all | KEEP | [code] Daemon detects it and suppresses all nudges and reminders. |
@@ -105,11 +105,11 @@ supervision timers, delivery locks) are referenced, not repeated.
 | OPC-81 | After restart or compaction, read the startup summary before acting on recollection; vanished sessions are investigated, not relaunched blindly | lead | KEEP | [code] Daemon injects the summary. |
 | OPC-82 | Recovery restarts a stopped session only for still-open owner work; a restored paused goal stays paused | lead | KEEP | [code] |
 | OPC-83 | Wakes from watches may route evidence and recover, never authorise a new objective | lead | KEEP | [code] |
-| OPC-84 | Work continues to the end and pauses only for a step that needs the owner | lead, lanes | KEEP | [prompt] |
+| OPC-84 | Work continues to the end and pauses only for a step that needs the owner | lead, lanes | KEEP | [prompt] Removed in 0.2.11. |
 | OPC-85 | Before messaging a session, check it is a live idle agent; send once; never resend an unconfirmed send | lead | SIMPLIFY | [code] Delivery is the daemon's job (coordination area); remove from prompt. |
-| OPC-86 | Nothing published may contain a credential, a private host name or details about a person | all | KEEP | [both] Daemon masks credential-shaped strings on outbound posts. |
+| OPC-86 | Nothing published may contain a credential, a private host name or details about a person | all | KEEP | [both] Daemon masks credential-shaped strings on outbound posts. Prompt sentence removed in 0.2.11. |
 | OPC-87 | Messenger tokens stay in protected files, out of chat and arguments, and are not given to workers | daemon | KEEP | [code] |
-| OPC-88 | Before Slack setup, explain user-token versus bot-token scope and cost | lead | KEEP | [prompt] |
+| OPC-88 | Before Slack setup, explain user-token versus bot-token scope and cost | lead | KEEP | [prompt] Removed in 0.2.11: `cataly setup` and `docs/config.md` explain it. |
 | OPC-89 | Bot gets the default name and bundled avatar only when none is set; never touch a human account's profile | daemon | KEEP | [code] |
 | OPC-90 | Enable only the watchers the owner asked for; installing starts nothing | daemon | SIMPLIFY | [code] Features are daemon config switches, not separate monitor processes. |
 | OPC-91 | Contract text about release commands, maintainer porting tool, bound OMP fork and wrapper scripts | operator | DROP | Owner dropped porting; no OMP patch; install docs live elsewhere. |
