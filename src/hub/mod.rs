@@ -6,8 +6,8 @@
 
 pub(crate) mod bridge;
 pub(crate) mod dispatch;
-mod onboarding;
 pub(crate) mod owner;
+pub(crate) mod setup_completion;
 pub(crate) mod shell_rule;
 pub(crate) mod socket;
 mod streams;
@@ -81,9 +81,20 @@ pub(crate) struct Hub {
     pub(crate) voice: Arc<voice::Voice<Hosted>>,
     /// The one owner-bound op waiting to end the hub (an update, a hub restart).
     ending: owner::Ending,
+    setup_completion: setup_completion::Completion,
 }
 
 impl Hub {
+    async fn setup_completion(&self) {
+        if let Err(error) = self
+            .setup_completion
+            .apply(&self.jobs, &self.paths.state_dir)
+            .await
+        {
+            log::warn("setup completion pending", &[("error", &error)]);
+        }
+    }
+
     async fn status(&self) -> Result<Status, crate::store::StoreError> {
         let last_event_id = self.store.read(crate::store::Reads::last_event_id).await?;
         let now = now_ms();
@@ -344,15 +355,14 @@ pub(crate) fn run(paths: &Paths) -> ExitCode {
             return ExitCode::from(exit::FAILED);
         }
     };
-    let config = match config::load(&paths.config_file) {
-        Ok(config) => config,
-        Err(errors) => {
-            for e in &errors {
-                refuse(&format!("cataly hub: config {e}"));
+    let config =
+        match config::session::profile_migration::load(&paths.state_dir, &paths.config_file) {
+            Ok(config) => config,
+            Err(error) => {
+                refuse(&format!("cataly hub: config {error}"));
+                return ExitCode::from(exit::FAILED);
             }
-            return ExitCode::from(exit::FAILED);
-        }
-    };
+        };
     log::set_level(config.hub.log_level);
     // A voice build's voice task reports this itself, with the missing key named too.
     #[cfg(not(feature = "voice"))]
@@ -471,6 +481,10 @@ async fn serve(paths: &Paths, config: Config, store: Store) -> u8 {
             return exit::FAILED;
         }
     };
+    if let Err(error) = to_lead::prepare(&store).await {
+        refuse(&format!("cataly hub: event cursor: {error}"));
+        return exit::FAILED;
+    }
     // An npm or Bun install has no installer of its own to link the bridge into OMP: the hub
     // links its package's extension before any session starts.
     if let Some(package) = crate::sys::package::Package::of_running()
@@ -537,7 +551,9 @@ async fn serve(paths: &Paths, config: Config, store: Store) -> u8 {
         #[cfg(feature = "voice")]
         voice: relays.voice,
         ending: owner::Ending::default(),
+        setup_completion: setup_completion::Completion::default(),
     });
+    hub.setup_completion().await;
     {
         // A worker's bridge channels reach the bridge, scoped to that worker's lanes (design 2.5).
         let weak = Arc::downgrade(&hub);
@@ -675,7 +691,6 @@ fn sessions(
         let (lanes, stop) = (Arc::clone(&lanes), shutdown.clone());
         supervisor.spawn("lanes", move || Arc::clone(&lanes).run(stop.clone()));
     }
-    notes_task(paths, config, &events, &lead, supervisor, shutdown);
     #[cfg(feature = "voice")]
     let (voice, tap) = voice_task(
         paths,
@@ -817,35 +832,6 @@ fn runtime(
             links: Arc::clone(&links),
         })
     })
-}
-
-/// The daily owner-notes refresh under its supervised task (COORD req. 49).
-fn notes_task(
-    paths: &Paths,
-    config: &watch::Receiver<Arc<Config>>,
-    events: &Events,
-    lead: &Arc<Lead<Hosted>>,
-    supervisor: &Supervisor,
-    shutdown: &watch::Receiver<bool>,
-) {
-    let (state, config, events, stop) = (
-        paths.state_dir.clone(),
-        config.clone(),
-        Arc::clone(events),
-        shutdown.clone(),
-    );
-    let lead = Arc::clone(lead);
-    let lead_live: Arc<dyn Fn() -> bool + Send + Sync> =
-        Arc::new(move || lead.snapshot().is_some());
-    supervisor.spawn("notes", move || {
-        crate::jobs::notes::refresh(
-            crate::jobs::notes::Notes::new(&state),
-            config.clone(),
-            Arc::clone(&lead_live),
-            Arc::clone(&events),
-            stop.clone(),
-        )
-    });
 }
 
 /// The lanes (milestone 3a) with their oversight task.
@@ -1194,7 +1180,10 @@ async fn wait_for_stop(
             _ = term.recv() => return exit::OK,
             _ = int.recv() => return exit::OK,
             _ = hup.recv() => {
-                let _ = hub.jobs.reload().await;
+                match hub.jobs.reload().await {
+                    Ok(_) => hub.setup_completion().await,
+                    Err(error) => log::warn("config reload failed", &[("error", &error)]),
+                }
             }
             changed = exit_rx.changed() => {
                 if changed.is_err() {

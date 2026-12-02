@@ -5,7 +5,6 @@
 pub(crate) mod cron;
 pub(crate) mod event;
 pub(crate) mod memory;
-pub(crate) mod notes;
 pub(crate) mod ops;
 pub(crate) mod owner;
 mod route;
@@ -113,6 +112,7 @@ pub(crate) struct Ctx {
     pub(crate) omp: Arc<Omp>,
     pub(crate) shutdown: watch::Receiver<bool>,
     config_error: Mutex<Option<String>>,
+    config_reload: AsyncMutex<()>,
     /// The Discord client, rebuilt when the token or settings change.
     discord: Mutex<Option<(String, Arc<Rest>)>>,
     command_slots: Semaphore,
@@ -155,6 +155,7 @@ impl Ctx {
             omp,
             shutdown,
             config_error: Mutex::new(None),
+            config_reload: AsyncMutex::new(()),
             discord: Mutex::new(None),
             command_slots: Semaphore::new(COMMAND_SLOTS),
             destination_slots: Arc::new(Semaphore::new(DESTINATION_SLOTS)),
@@ -487,9 +488,15 @@ impl Jobs {
     /// returns the number of jobs applied.
     pub(crate) async fn reload(&self) -> Result<usize, String> {
         let ctx = &self.ctx;
-        let digest = crate::config::file_digest(&ctx.config_file);
-        match crate::config::load(&ctx.config_file) {
+        let _reload = ctx.config_reload.lock().await;
+        let state = ctx
+            .files_dir
+            .parent()
+            .ok_or("the job files have no state directory")?;
+        let loaded = crate::config::session::profile_migration::load(state, &ctx.config_file);
+        match loaded {
             Ok(config) => {
+                let digest = crate::config::file_digest(&ctx.config_file);
                 let jobs = config.jobs.len();
                 log::set_level(config.hub.log_level);
                 ctx.config_applied_ms
@@ -507,8 +514,7 @@ impl Jobs {
                 log::info("config reloaded", &[("jobs", &jobs)]);
                 Ok(jobs)
             }
-            Err(errors) => {
-                let text = crate::config::describe(&errors);
+            Err(text) => {
                 *ctx.config_error
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner) = Some(text.clone());

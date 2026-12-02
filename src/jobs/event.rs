@@ -32,6 +32,8 @@ impl Severity {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EventKind {
     HubStarted,
+    HubResumed,
+    SetupCompleted,
     HubStalled,
     ConfigInvalid,
     ConfigValid,
@@ -85,8 +87,6 @@ pub(crate) enum EventKind {
     /// A session's model is neither the requested one nor a fallback OMP reported (DESIGN 6.1).
     ModelUnexpected,
     BridgeRefused,
-    /// The owner returned after a long silence (OJ-20, OJ-21).
-    Digest,
     /// A stream job's output line matched (WS-02).
     StreamLine,
     StreamEnded,
@@ -96,17 +96,12 @@ pub(crate) enum EventKind {
     /// Lane lifecycle and owner notices, not sent to the lead.
     LaneStarted,
     LaneAlert,
-    LaneRecap,
     /// A queued launch became ready, held or expired (LANE req. 25).
     LaneQueued,
     /// A worker's connection dropped or failed (docs/design/workers.md 2.9); once per change.
     WorkerOffline,
     /// A worker answers again after it was offline; once per change.
     WorkerOnline,
-    /// The owner answered a question the lead recorded by pressing one of its buttons (EVR req. 37).
-    QuestionAnswered,
-    /// The daily owner-notes refresh request (COORD req. 49).
-    NotesRefresh,
     /// A newer stable release is out (IR req. 37).
     UpdateAvailable,
     /// The hub runs a newer version than its previous run.
@@ -127,12 +122,24 @@ type KindRow = (
     &'static str,
 );
 
-const KINDS: [KindRow; 67] = [
+const KINDS: [KindRow; 65] = [
     (
         EventKind::HubStarted,
         "hub.started",
         &["version", "jobs"],
         "hub {version} started with {jobs} jobs",
+    ),
+    (
+        EventKind::HubResumed,
+        "hub.resumed",
+        &["resumed", "owed", "notice"],
+        "{notice}",
+    ),
+    (
+        EventKind::SetupCompleted,
+        "setup.completed",
+        &["notice"],
+        "{notice}",
     ),
     (
         EventKind::HubStalled,
@@ -428,12 +435,6 @@ const KINDS: [KindRow; 67] = [
         "an OMP bridge was refused: {reason}",
     ),
     (
-        EventKind::Digest,
-        "owner.digest",
-        &["since", "rooms", "events"],
-        "the owner is back after a while: digest since {since} ({rooms} room(s), {events} event(s))",
-    ),
-    (
         EventKind::StreamLine,
         "stream.line",
         &["job", "line"],
@@ -476,12 +477,6 @@ const KINDS: [KindRow; 67] = [
         "{notice}",
     ),
     (
-        EventKind::LaneRecap,
-        "lane.recap",
-        &["detail"],
-        "lanes after the hub start: {detail}",
-    ),
-    (
         EventKind::LaneQueued,
         "lane.queued",
         &["lane", "detail"],
@@ -498,18 +493,6 @@ const KINDS: [KindRow; 67] = [
         "worker.online",
         &["worker"],
         "worker {worker} is back online",
-    ),
-    (
-        EventKind::QuestionAnswered,
-        "question.answered",
-        &["question", "text", "outcome"],
-        "the owner's button answers question {question}: {outcome} — {text}",
-    ),
-    (
-        EventKind::NotesRefresh,
-        "notes.refresh",
-        &["date", "procedure"],
-        "owner-notes refresh for {date}: follow {procedure}",
     ),
     (
         EventKind::UpdateAvailable,

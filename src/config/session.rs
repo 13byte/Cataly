@@ -10,6 +10,8 @@ use super::{ConfigError, Section};
 use crate::omp::tools::Eval;
 use crate::omp::transcript::model_selector;
 
+pub(crate) mod profile_migration;
+
 /// Live OMP children allowed by default (HOST req. 89).
 const DEFAULT_CAP: u32 = 8;
 /// `[lead] idle_sleep`: the default, and the range of a sleep that is on (`0s` turns it off).
@@ -470,6 +472,15 @@ mod tests {
         ] {
             assert!(paths.contains(&p), "{p}: {paths:?}");
         }
+    }
+
+    #[test]
+    fn lead_instructions_still_require_an_absolute_path() {
+        let errors = crate::config::parse(
+            "[lead]\nmodel = \"p/m\"\ninstructions = \"relative/prompt.md\"\n",
+        )
+        .unwrap_err();
+        assert!(errors.iter().any(|e| e.path == "lead.instructions"));
     }
 
     #[test]

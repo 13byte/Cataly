@@ -12,7 +12,7 @@ use crate::sys::fs::{create_atomic, read_private, write_atomic};
 
 mod lead_model;
 
-pub(crate) use lead_model::{Thinking, set_lead_model};
+pub(crate) use lead_model::{Thinking, add_lead_instructions, set_lead_model};
 
 /// Device, inode, mode, owner, group, size and the modification and change times.
 type Identity = (u64, u64, u32, u32, u32, u64, i64, i64, i64, i64);
@@ -177,8 +177,9 @@ pub(crate) fn publish(path: &Path, before: &Snapshot, bytes: &[u8]) -> Result<()
     publish_in_place(path, before, bytes)
 }
 
-/// [`publish`] leaving the folder as it is, for the hub's start-up clean-up.
-fn publish_in_place(path: &Path, before: &Snapshot, bytes: &[u8]) -> Result<(), String> {
+/// [`publish`] without requiring or creating an owner-only parent directory.
+pub(crate) fn publish_in_place(path: &Path, before: &Snapshot, bytes: &[u8]) -> Result<(), String> {
+    check_size(path, bytes)?;
     let now = snapshot(path)?;
     if now != *before {
         return Err(format!(
@@ -186,10 +187,10 @@ fn publish_in_place(path: &Path, before: &Snapshot, bytes: &[u8]) -> Result<(), 
             path.display()
         ));
     }
-    let written = if before.bytes.is_none() {
-        create_atomic(path, bytes)
-    } else {
+    let written = if before.bytes.is_some() {
         write_atomic(path, bytes)
+    } else {
+        create_atomic(path, bytes)
     };
     written.map_err(|e| e.to_string())?;
     match read_private(path, FILE_MAX) {

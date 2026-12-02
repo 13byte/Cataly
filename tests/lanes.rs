@@ -1548,7 +1548,7 @@ fn a_report_post_cut_short_by_a_crash_shows_once() {
 /// refuses the whole report, nothing stored; a lane without a Discord thread cannot attach.
 #[test]
 fn report_attachments_reach_the_thread() {
-    let (fake, mut hub, work) = question_hub();
+    let (fake, mut hub, work) = discord_lane_hub();
     lane_says(&hub);
     std::fs::create_dir_all(work.join("mock")).unwrap();
     std::fs::create_dir_all(work.join(".hidden")).unwrap();
@@ -1642,8 +1642,12 @@ fn report_attachments_reach_the_thread() {
 #[test]
 fn hub_restart_brings_lanes_back_on_their_files() {
     let (mut hub, _) = lane_hub("");
-    let owner = owner_room(&hub);
     start(&mut hub);
+    let first = hub.until(WAIT, || {
+        events_of(&hub, "hub.resumed")
+            .last()
+            .map(|e| e["id"].clone())
+    });
     for key in ["a-1", "a-2", "a-3"] {
         open(&hub, key, &json!({}));
     }
@@ -1676,22 +1680,20 @@ fn hub_restart_brings_lanes_back_on_their_files() {
     assert_eq!(goal(&hub, &after[0]["session_id"]), "active");
     assert_eq!(after[2]["state"], "closed");
     assert_eq!(after[2]["live"], false);
-    let recap = hub.until(WAIT, || {
-        let r = events_of(&hub, "lane.recap");
-        (!r.is_empty()).then_some(r)
+    let resumed = hub.until(WAIT, || {
+        let events: Vec<_> = events_of(&hub, "hub.resumed")
+            .into_iter()
+            .filter(|e| e["id"] != first)
+            .collect();
+        (!events.is_empty()).then_some(events)
     });
-    let text = recap[0]["text"].as_str().unwrap();
-    assert!(!text.contains("a-3:"), "{text}");
-    assert!(text.contains("a-1: restarted; goal active"), "{text}");
-    owner.wait(WAIT, |fake| {
-        fake.bot_messages(CH)
-            .iter()
-            .any(|message| {
-                let text = message["content"].as_str().unwrap();
-                text.contains("a-1: restarted") && !text.contains("a-3:")
-            })
-            .then_some(())
-    });
+    assert_eq!(resumed.len(), 1, "{resumed:?}");
+    assert_eq!(
+        resumed[0]["text"],
+        "재시작: 작업 세션 2개 재개, 답할 메시지 0개"
+    );
+    assert_eq!(resumed[0]["urgent"], false);
+    assert!(resumed[0]["body"].is_null(), "{resumed:?}");
     hub.stop();
 }
 
@@ -1841,7 +1843,7 @@ fn owner_says(fake: &FakeDiscord, hub: &TestHub, base: u64, text: &str) -> Cited
 
 #[test]
 fn owner_word_closes_unsent_work_and_failed_checks_without_reasking() {
-    let (fake, mut hub, work) = question_hub();
+    let (fake, mut hub, work) = discord_lane_hub();
     let repo = pushed_repo(&work);
     open(
         &hub,
@@ -1900,7 +1902,7 @@ fn clean_repository_without_a_remote_has_nothing_to_send() {
 
 #[test]
 fn owner_word_opens_past_session_cap() {
-    let (fake, mut hub, _) = question_hub();
+    let (fake, mut hub, _) = discord_lane_hub();
     open(&hub, "limit-one", &json!({}));
     let config = std::fs::read_to_string(hub.config_path()).unwrap();
     hub.write_config(&format!("{config}\n[sessions]\ncap = 2\n"));
@@ -1961,7 +1963,7 @@ fn host_pressure_and_old_lane_cap_do_not_hold_session_starts() {
 
 #[test]
 fn owner_word_restarts_a_busy_lane_without_waiting_for_idle() {
-    let (fake, mut hub, _) = question_hub();
+    let (fake, mut hub, _) = discord_lane_hub();
     open(&hub, "owner-cost", &json!({}));
     let before = record(&hub, "owner-cost");
     let (mut bridge, meta) = lead_bridge(&hub);
@@ -2011,81 +2013,12 @@ fn owner_word_restarts_a_busy_lane_without_waiting_for_idle() {
     hub.stop();
 }
 
-/// COORD req. 47, plan §7: the lead creates the owner notes only on the owner's own message, once;
-/// a stranger's message, a forward, a quoted message and an invented citation create nothing. A
-/// save before that is refused and one after it passes the check.
-#[test]
-fn lead_creates_owner_notes_on_the_owners_request() {
-    let (fake, mut hub, _work) = question_hub();
-    let (mut b, meta) = lead_bridge(&hub);
-    let s = meta["session"].clone();
-    let save = json!({ "op": "profile.save", "text": "# Owner notes\n" });
-    let (why, err) = lead_tool(&mut b, &s, "p1", save);
-    assert!(err && why.contains("profile.create"), "{why}");
-    let (why, err) = lead_tool(&mut b, &s, "p2", json!({ "op": "profile.create" }));
-    assert!(err && why.contains("message"), "{why}");
-    let said = owner_says(&fake, &hub, 800_000_000_000_000_301, "keep owner notes");
-    for (n, message) in [
-        json!(null),
-        json!(42),
-        json!(" "),
-        json!("first\nsecond"),
-        json!("x".repeat(401)),
-        json!("discord:1/2"),
-        json!(said.stranger),
-        json!(said.forward),
-        json!(said.quoted),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let (why, err) = lead_tool(
-            &mut b,
-            &s,
-            &format!("invalid-{n}"),
-            json!({ "op": "profile.create", "message": message }),
-        );
-        assert!(err, "invalid citation {n} was accepted: {why}");
-        assert!(!hub.state().join("profile.md").exists());
-    }
-    let create = json!({ "op": "profile.create", "message": said.own });
-    let mut n = 0;
-    hub.until(WAIT, || {
-        n += 1;
-        let (why, err) = lead_tool(&mut b, &s, &format!("p3-{n}"), create.clone());
-        (!err).then_some(why)
-    });
-    let (why, err) = lead_tool(&mut b, &s, "p4", create);
-    assert!(err && why.contains("already exist"), "{why}");
-    let (shown, err) = lead_tool(&mut b, &s, "p5", json!({ "op": "profile.read" }));
-    assert!(!err, "{shown}");
-    assert!(
-        shown.contains(&format!("on the owner's request (message {})", said.own)),
-        "the create keeps the owner's message: {shown}"
-    );
-    let mut notes = shown.trim_end().to_string();
-    notes = notes.replacen(
-        "## Standing decisions",
-        "## Standing decisions\n\n- (2026-01-01) All pull requests come from one account.",
-        1,
-    );
-    let (why, err) = lead_tool(
-        &mut b,
-        &s,
-        "p6",
-        json!({ "op": "profile.save", "text": format!("{notes}\n") }),
-    );
-    assert!(!err, "{why}");
-    drop(b);
-    hub.stop();
-}
-
 /// Plan §7, owner decision 12 (DESIGN 12.1): the lead starts an update only on the owner's own
 /// message, one at a time, once its reply is posted; an update that ends without stopping the hub
 /// (here: no install to update) is told to the owner with the message that asked for it.
 #[test]
 fn the_lead_updates_only_on_the_owners_word() {
-    let (fake, mut hub, _work) = question_hub();
+    let (fake, mut hub, _work) = discord_lane_hub();
     let (mut b, meta) = lead_bridge(&hub);
     let s = meta["session"].clone();
     let base = 800_000_000_000_000_401;
@@ -2148,7 +2081,7 @@ fn the_lead_updates_only_on_the_owners_word() {
 /// again; a stranger's message, a forward, a quoted message or no message runs none of them.
 #[test]
 fn owner_bound_ops_run_on_the_owners_word_only() {
-    let (fake, mut hub, _work) = question_hub();
+    let (fake, mut hub, _work) = discord_lane_hub();
     let (mut b, meta) = lead_bridge(&hub);
     let s = meta["session"].clone();
     let base = 800_000_000_000_000_501;
@@ -2240,7 +2173,7 @@ fn owner_bound_ops_run_on_the_owners_word_only() {
 
 #[test]
 fn work_stop_requires_the_owners_word_and_cannot_repeat_on_a_reopened_run() {
-    let (fake, mut hub, _) = question_hub();
+    let (fake, mut hub, _) = discord_lane_hub();
     open(&hub, "owner-stop", &json!({}));
     let before = record(&hub, "owner-stop");
     let (mut bridge, meta) = lead_bridge(&hub);
@@ -2252,18 +2185,20 @@ fn work_stop_requires_the_owners_word_and_cannot_repeat_on_a_reopened_run() {
         "stop this work session",
     );
     for (n, message) in [
-        None,
-        Some(&said.stranger),
-        Some(&said.forward),
-        Some(&said.quoted),
+        Value::Null,
+        json!(42),
+        json!(" "),
+        json!("first\nsecond"),
+        json!("x".repeat(401)),
+        json!("discord:1/2"),
+        json!(said.stranger),
+        json!(said.forward),
+        json!(said.quoted),
     ]
     .into_iter()
     .enumerate()
     {
-        let mut input = json!({"op": "work.stop", "key": "owner-stop"});
-        if let Some(message) = message {
-            input["message"] = json!(message);
-        }
+        let input = json!({"op": "work.stop", "key": "owner-stop", "message": message});
         let (why, error) = lead_tool(&mut bridge, session, &format!("stop-refused-{n}"), input);
         assert!(error, "stopped without the owner's word: {why}");
         assert_eq!(record(&hub, "owner-stop")["live"], true);
@@ -2282,7 +2217,7 @@ fn work_stop_requires_the_owners_word_and_cannot_repeat_on_a_reopened_run() {
     hub.stop();
 }
 
-fn question_hub() -> (FakeDiscord, TestHub, PathBuf) {
+fn discord_lane_hub() -> (FakeDiscord, TestHub, PathBuf) {
     let fake = FakeDiscord::start();
     let (mut hub, work) = lane_hub("");
     let token = hub.private_file("token", "fake-token");
@@ -2319,146 +2254,6 @@ fn hub_posts(fake: &FakeDiscord, room: &str) -> Vec<Value> {
         .into_iter()
         .filter(|m| m["content"] != LANE_WORDS)
         .collect()
-}
-
-fn question_input(thread: Option<String>, room: Option<&str>) -> Value {
-    let mut v = json!({ "op": "question.ask", "text": "Which?", "source": "discord:1:2",
-        "options": ["a", "b"] });
-    if let Some(t) = thread {
-        v["thread"] = json!(t);
-    }
-    if let Some(r) = room {
-        v["room"] = json!(r);
-    }
-    v
-}
-
-/// Destination precedence and explicit refusals use the same posting path as lane questions.
-#[test]
-fn question_destinations_follow_parameters_and_refuse_invalid_rooms() {
-    let (fake, mut hub, _work) = question_hub();
-    let (mut b, meta) = lead_bridge(&hub);
-    let s = meta["session"].clone();
-    for (n, (thread, room, expected)) in [
-        (Some(format!("discord:{THREAD}")), Some(CH), CH),
-        (Some(format!("discord:{THREAD}")), Some(" "), THREAD),
-        (Some("telegram:5".into()), None, CH),
-        (None, None, CH),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let (said, err) = lead_tool(&mut b, &s, &format!("q{n}"), question_input(thread, room));
-        assert!(
-            !err && said.contains(&format!("posted in {expected}")),
-            "{said}"
-        );
-    }
-    assert_eq!(
-        (fake.bot_messages(THREAD).len(), fake.bot_messages(CH).len()),
-        (1, 3)
-    );
-    let (before, _) = lead_tool(&mut b, &s, "before", json!({ "op": "questions" }));
-    let denied = "123456789012345678";
-    fake.script_in(denied, &[403]);
-    for (n, room) in [format!("discord:{CH}"), denied.into()].iter().enumerate() {
-        let input = question_input(Some(format!("discord:{THREAD}")), Some(room));
-        let (why, err) = lead_tool(&mut b, &s, &format!("bad{n}"), input);
-        assert!(err && why.contains("room"), "{why}");
-    }
-    let (after, _) = lead_tool(&mut b, &s, "after", json!({ "op": "questions" }));
-    assert_eq!(before, after, "nothing recorded");
-    assert_eq!(
-        (fake.bot_messages(THREAD).len(), fake.bot_messages(CH).len()),
-        (1, 3)
-    );
-    drop(b);
-    hub.stop();
-}
-
-/// Both typed and button answers in a lane's thread reach the lead; later ordinary replies do not.
-#[test]
-fn question_ask_posts_in_its_thread() {
-    let (fake, mut hub, work) = question_hub();
-    lane_says(&hub);
-    open(
-        &hub,
-        "q-1",
-        &json!({ "thread": format!("discord:{THREAD}"), "cwd": work }),
-    );
-    let rec = record(&hub, "q-1");
-    let lane_file = || std::fs::read_to_string(rec["session_file"].as_str().unwrap()).unwrap();
-    let (mut b, meta) = lead_bridge(&hub);
-    let s = meta["session"].clone();
-    let lead = hub.json(&["lead", "status", "--json"]);
-    let lead_file = PathBuf::from(lead["session"]["session_file"].as_str().unwrap());
-    let in_thread = || Some(format!("discord:{THREAD}"));
-    let posts = |room: &str| hub_posts(&fake, room).len();
-    // The thread, when no room is given.
-    let (said, err) = lead_tool(&mut b, &s, "q1", question_input(in_thread(), None));
-    assert!(
-        !err && said.contains(&format!("posted in {THREAD}")),
-        "{said}"
-    );
-    assert_eq!((posts(THREAD), posts(CH)), (1, 0));
-    let asked = hub_posts(&fake, THREAD)[0]["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    // The owner answers the lead's question in the lane's thread: the lead gets it, the lane not.
-    let mut reply = FakeDiscord::message(THREAD, 700_000_000_000_000_001, OWNER, "1");
-    reply["message_reference"] = json!({ "message_id": asked, "channel_id": THREAD });
-    fake.say(reply);
-    hub.until(WAIT, || {
-        std::fs::read_to_string(&lead_file)
-            .unwrap()
-            .contains("answers question")
-            .then_some(())
-    });
-    assert!(
-        !lane_file().contains("answers question"),
-        "the lane does not get it"
-    );
-    // A later reply to the settled question is the lane's again.
-    let mut later = FakeDiscord::message(THREAD, 700_000_000_000_000_002, OWNER, "late follow-up");
-    later["message_reference"] = json!({ "message_id": asked, "channel_id": THREAD });
-    fake.say(later);
-    hub.until(WAIT, || {
-        lane_file().contains("late follow-up").then_some(())
-    });
-    // A reply to any other message in the lane's thread is still the lane's.
-    let mut other = FakeDiscord::message(THREAD, 700_000_000_000_000_004, OWNER, "lane reply");
-    other["message_reference"] =
-        json!({ "message_id": "700000000000000001", "channel_id": THREAD });
-    fake.say(other);
-    hub.until(WAIT, || lane_file().contains("lane reply").then_some(()));
-    // A second question in the same lane thread is answered by button, not handed to the lane.
-    let (said, err) = lead_tool(&mut b, &s, "q-button", question_input(in_thread(), None));
-    assert!(!err, "{said}");
-    let id = said.split_whitespace().nth(1).unwrap();
-    let message = said.split_whitespace().last().unwrap();
-    fake.press(OWNER, THREAD, message, &format!("cy:{id}:1"));
-    hub.until(WAIT, || {
-        std::fs::read_to_string(&lead_file)
-            .unwrap()
-            .contains(&format!("question {id}"))
-            .then_some(())
-    });
-    let edited = fake.wait(WAIT, |f| {
-        f.bot_messages(THREAD)
-            .into_iter()
-            .find(|m| m["id"] == message && m["components"].as_array().is_some_and(Vec::is_empty))
-    });
-    assert!(
-        edited["content"].as_str().unwrap().contains("2. b"),
-        "{edited}"
-    );
-    assert!(
-        !lane_file().contains(id),
-        "the button answer belongs to the lead"
-    );
-    drop(b);
-    hub.stop();
 }
 
 /// Owner-facing inventory uses the accepted bridge, not a local OMP session note.
@@ -2571,11 +2366,10 @@ fn nonstock_capabilities_reach_status_and_stay_scoped_to_live_connections() {
     });
 }
 
-/// Milestone 7 check 8: onboarding asks one consent question before reading anything (no tool is
-/// recorded before it), a "no" is stored and not asked again (also after a restart). Work the owner
-/// asks for meanwhile is not held back by onboarding (plan §7; refused before 0.2.9).
+/// Shell veto preserves harmless work and steers the lead to direct tool calls without granting
+/// permission to spend.
 #[test]
-fn onboarding_consent_is_stored_and_other_work_runs() {
+fn the_leads_shell_veto_refuses_spend_and_requires_direct_tool_calls() {
     let (mut hub, work) = lane_hub("");
     let text = std::fs::read_to_string(hub.config_path()).unwrap();
     hub.write_config(&format!(
@@ -2587,23 +2381,9 @@ fn onboarding_consent_is_stored_and_other_work_runs() {
     assert_eq!(meta["hello"]["role"], "lead");
     assert_eq!(meta["hello"]["shell"], true);
     let s = meta["session"].clone();
-    let (state, _) = lead_tool(&mut b, &s, "o1", json!({ "op": "onboarding" }));
-    assert!(state.contains("\"phase\":\"new\""), "{state}");
-    let (_, err) = lead_tool(&mut b, &s, "o2", json!({ "op": "onboarding.start" }));
-    assert!(!err);
-    // Nothing is read before the consent answer.
-    let early = json!({ "op": "onboarding.tool", "name": "mail", "reply": "allowed", "reads": "subjects", "message": "m1" });
-    let (_, err) = lead_tool(&mut b, &s, "o3", early);
-    assert!(err, "a tool before consent is refused");
-    // Work goes on while onboarding runs: questions, lanes and reads (these were refused before
-    // 0.2.9).
-    let ask = json!({ "op": "question.ask", "text": "Which?", "source": "discord:1:2", "options": ["a", "b"] });
-    let (why, _) = lead_tool(&mut b, &s, "o4", ask.clone());
-    assert!(!why.contains("onboarding"), "{why}");
-    let (why, _) = lead_tool(&mut b, &s, "o5", json!({ "op": "lane.open", "key": "k" }));
-    assert!(!why.contains("onboarding"), "{why}");
-    let (why, _) = lead_tool(&mut b, &s, "o6", json!({ "op": "lane.list" }));
-    assert!(!why.contains("onboarding"), "reads stay allowed: {why}");
+    let (listed, error) = lead_tool(&mut b, &s, "list", json!({ "op": "lane.list" }));
+    assert!(!error, "{listed}");
+    assert_eq!(serde_json::from_str::<Value>(&listed).unwrap(), json!([]));
     let shell = |b: &mut Bridge, command: &str| {
         b.call(
             "bridge.shell",
@@ -2625,7 +2405,7 @@ fn onboarding_consent_is_stored_and_other_work_runs() {
     // call, which is the only form OMP offers (DESIGN 12.2 A13).
     let own = shell(
         &mut b,
-        "cataly_lead onboarding.start 2>&1; echo ---; cataly_lead requests",
+        "cataly_lead lane.list 2>&1; echo ---; cataly_lead jobs",
     );
     assert_eq!(own["allow"], false);
     assert!(
@@ -2637,32 +2417,7 @@ fn onboarding_consent_is_stored_and_other_work_runs() {
     );
     assert_eq!(shell(&mut b, "cataly job run nightly")["allow"], true);
     assert_eq!(shell(&mut b, "ls ~/.config")["allow"], true);
-    // A "no" is stored and ends onboarding; it is not asked again.
-    let no = json!({ "op": "onboarding.consent", "reply": "no", "message": "owner-msg-1" });
-    let (_, err) = lead_tool(&mut b, &s, "o7", no);
-    assert!(!err);
-    let (why, err) = lead_tool(&mut b, &s, "o8", json!({ "op": "onboarding.start" }));
-    assert!(err && why.contains("declined"), "{why}");
-    let (why, _) = lead_tool(&mut b, &s, "o9", ask);
-    assert!(!why.contains("onboarding"), "{why}");
-    // Onboarding has ended; rule 0 still refuses the lead's spend (DESIGN 9.2).
-    assert_eq!(shell(&mut b, "omp usage reset")["allow"], false);
     assert_eq!(shell(&mut b, "cataly status")["allow"], true);
-    drop(b);
-    hub.stop();
-    start(&mut hub);
-    let (mut b, meta) = lead_bridge(&hub);
-    let s = meta["session"].clone();
-    let (why, err) = lead_tool(&mut b, &s, "p1", json!({ "op": "onboarding.start" }));
-    assert!(
-        err && why.contains("declined"),
-        "kept across a restart: {why}"
-    );
-    let (state, _) = lead_tool(&mut b, &s, "p2", json!({ "op": "onboarding" }));
-    assert!(state.contains("\"consent\":\"no\""), "{state}");
-    let reopen = json!({ "op": "onboarding.start", "reopen": true, "message": "owner-msg-2" });
-    let (_, err) = lead_tool(&mut b, &s, "p3", reopen);
-    assert!(!err, "the owner may raise it again");
     drop(b);
     hub.stop();
 }
@@ -3399,9 +3154,8 @@ fn resume_preserves_work(kind: &str, reopen: bool) {
         stall_resumes(&hub);
         start(&mut hub);
         hub.until(Duration::from_secs(400), || {
-            hub.events()
-                .iter()
-                .any(|e| e["kind"] == "lane.recap")
+            hub.json(&["status", "--json"])["resumed"]
+                .is_object()
                 .then_some(())
         });
     }

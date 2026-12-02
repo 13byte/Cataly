@@ -1353,19 +1353,15 @@ fn lead_follows_the_owners_omp_approval_settings_in_stock_omp() {
     let model = &lead_box.model;
     // The bash form, as the owner's lead wrote it: refused by the hub without a dialog.
     for line in [
-        format!("{LEAD_TOOL} onboarding.start 2>&1; echo ---; {LEAD_TOOL} requests 2>&1"),
-        format!("{LEAD_TOOL} question.ask --help 2>&1 | head -30"),
+        format!("{LEAD_TOOL} lane.list 2>&1; echo ---; {LEAD_TOOL} jobs 2>&1"),
+        format!("{LEAD_TOOL} lane.open --help 2>&1 | head -30"),
         format!("{LEAD_TOOL} --help 2>&1 | head -60"),
-        format!(
-            "{LEAD_TOOL} request.close --id 1 --text \"done\" 2>&1; {LEAD_TOOL} request.next --id 2 --text \"next\" 2>&1"
-        ),
     ] {
         let shell = lead_calls(&hub, model, "bash", &json!({ "command": line }));
         assert!(
             shell.contains("cataly_lead is a tool, not a shell command"),
             "{shell}"
         );
-        assert!(!shell.contains("Onboarding runs"), "{shell}");
     }
     // The direct call is offered and runs without asking.
     assert!(
@@ -1374,14 +1370,8 @@ fn lead_follows_the_owners_omp_approval_settings_in_stock_omp() {
             .last()
             .is_some_and(|b| b.to_string().contains("\"name\":\"cataly_lead\""))
     );
-    let start = json!({ "op": "onboarding.start" });
-    let direct = lead_calls(&hub, model, LEAD_TOOL, &start);
-    assert!(direct.contains("Onboarding runs"), "{direct}");
-    let direct = lead_calls(&hub, model, LEAD_TOOL, &json!({ "op": "requests" }));
-    assert!(
-        direct.contains("request-log") || direct.contains("next:"),
-        "{direct}"
-    );
+    let direct = lead_calls(&hub, model, LEAD_TOOL, &json!({ "op": "jobs" }));
+    assert!(direct.contains("no stream jobs"), "{direct}");
     // OMP's default (no approval setting of the owner's): commands run without a dialog.
     for (command, shows) in [("cat notes.txt", "READ-ME-OK"), ("ls -la", "notes.txt")] {
         let read = lead_calls(&hub, model, "bash", &json!({ "command": command }));

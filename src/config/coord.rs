@@ -1,15 +1,13 @@
-//! `[coord]` (milestone 3b): the owner-notes hour and queued launches (COORD req. 49, LANE req. 23).
+//! `[coord]`: queued launches (LANE req. 23).
 //! Removed feature settings are accepted and ignored.
 
 use std::time::Duration;
 
 use super::{ConfigError, Section};
 
-/// `[coord.planner]`: what is left after the planner's removal.
+/// `[coord.planner]`: only the queued launch expiry remains.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PlannerSettings {
-    /// Local hour of the daily owner-notes refresh (COORD req. 49).
-    pub(crate) notes_hour: Option<i64>,
     /// A queued launch expires after this (LANE req. 23).
     pub(crate) queue_expiry: Duration,
 }
@@ -17,7 +15,6 @@ pub(crate) struct PlannerSettings {
 impl Default for PlannerSettings {
     fn default() -> Self {
         Self {
-            notes_hour: None,
             queue_expiry: Duration::from_hours(24),
         }
     }
@@ -28,15 +25,13 @@ pub(crate) struct CoordSettings {
     pub(crate) planner: PlannerSettings,
 }
 
-/// `notes_hour` and `queue_expiry`; any other key under `[coord.planner]` is a removed planner
-/// setting, accepted and ignored.
+/// Any key other than `queue_expiry` is a removed setting, accepted and ignored.
 fn parse_planner(
     errors: &mut Vec<ConfigError>,
     p: &mut Section<'_>,
     planner: &mut PlannerSettings,
     retired: &mut Vec<String>,
 ) {
-    planner.notes_hour = p.integer(errors, "notes_hour", 0, 23);
     if let Some(d) = p.duration(
         errors,
         "queue_expiry",
@@ -71,6 +66,8 @@ pub(super) fn parse(
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     #[test]
     fn coord_section_parses_and_names_errors() {
         let config = crate::config::parse(
@@ -81,13 +78,14 @@ mod tests {
              [[coord.publish]]\nurl = \"https://x.test/p\"\n",
         )
         .unwrap();
-        assert_eq!(config.coord.planner.notes_hour, Some(9));
+        assert_eq!(config.coord.planner.queue_expiry, Duration::from_hours(24));
         assert_eq!(
             config.retired,
             [
                 "coord.slots",
                 "coord.planner.interval",
                 "coord.planner.max_open",
+                "coord.planner.notes_hour",
                 "coord.planner.something_else",
                 "coord.review",
                 "coord.events",
@@ -99,17 +97,12 @@ mod tests {
     }
 
     #[test]
-    fn notes_hour_is_checked_at_load() {
-        let paths = |text: &str| -> Vec<String> {
-            crate::config::parse(text)
-                .unwrap_err()
-                .into_iter()
-                .map(|e| e.path)
-                .collect()
-        };
-        assert_eq!(
-            paths("[coord.planner]\nnotes_hour = 24\n"),
-            ["coord.planner.notes_hour"]
-        );
+    fn retired_notes_hour_is_ignored_and_queue_expiry_still_applies() {
+        let config = crate::config::parse(
+            "[coord.planner]\nnotes_hour = \"not an hour\"\nqueue_expiry = \"3h\"\n",
+        )
+        .unwrap();
+        assert_eq!(config.retired, ["coord.planner.notes_hour"]);
+        assert_eq!(config.coord.planner.queue_expiry, Duration::from_hours(3));
     }
 }

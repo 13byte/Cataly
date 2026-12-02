@@ -730,17 +730,12 @@ impl<R: Runtime> Lanes<R> {
                 .map(|()| json!("answered")),
             "drift" => self.drift().await,
             "spend" => self.spend_view(p::KEY.text(input)).await,
-            other => self.coord_op(&caller, other, input).await,
+            other => self.coord_op(other, input).await,
         }
     }
 
     /// The coordination operations of milestone 3b for the lead and the owner.
-    async fn coord_op(
-        self: &Arc<Self>,
-        caller: &Caller,
-        op: &str,
-        input: &Value,
-    ) -> Result<Value, String> {
+    async fn coord_op(self: &Arc<Self>, op: &str, input: &Value) -> Result<Value, String> {
         let key = || p::KEY.some(input);
         let text = |t: String| Ok(json!(t));
         match op {
@@ -756,39 +751,11 @@ impl<R: Runtime> Lanes<R> {
                     Err(e) => json!({ "admit": false, "detail": e }),
                 },
             ),
-            "profile-create" | "profile-show" | "profile-check" | "profile-revert"
-            | "profile-list"
-                if *caller == Caller::Owner =>
-            {
-                self.notes_op(op, input)
-            }
             other => Err(format!(
                 "unknown lane op '{other}'; ops: open, list, board, history, reports, stop, \
                  submit, close, reopen, send, read, interrupt, model, answer, \
-                 drift, spend, queued, start, cancel, admission, \
-                 profile-create, profile-show, profile-check, \
-                 profile-revert, profile-list (owner)"
+                 drift, spend, queued, start, cancel, admission"
             )),
-        }
-    }
-
-    /// The owner's notes commands (COORD req. 47-52).
-    fn notes_op(&self, op: &str, input: &Value) -> Result<Value, String> {
-        let notes = crate::jobs::notes::Notes::new(&self.env.state_dir);
-        let today = crate::jobs::notes::Notes::today();
-        match op {
-            "profile-create" => notes.create(None).map(Value::String),
-            "profile-show" => notes.show().map(Value::String),
-            "profile-check" => {
-                let problems = notes.check_file(today)?;
-                if problems.is_empty() {
-                    Ok(json!("the check passes"))
-                } else {
-                    Err(problems.join("\n"))
-                }
-            }
-            "profile-revert" => notes.revert(p::NAME.some(input)?).map(Value::String),
-            _ => Ok(json!(notes.list())),
         }
     }
 

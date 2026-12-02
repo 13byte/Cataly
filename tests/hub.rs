@@ -257,10 +257,13 @@ fn a_real_0_2_6_config_still_passes_config_check() {
 fn events_since_and_follow() {
     let mut hub = TestHub::new(&probe("p", r#"["echo", "hello"]"#, ""));
     hub.start();
-    // The probe runs at creation and fires once (a new job starts primed).
+    // The primed probe fires once, and recovery emits its own startup event. Wait for both
+    // before following, so the dry run below is the first new event.
     hub.until(Duration::from_secs(10), || {
-        hub.event_kinds()
-            .contains(&"probe.fired".to_string())
+        let kinds = hub.event_kinds();
+        ["probe.fired", "hub.resumed"]
+            .iter()
+            .all(|expected| kinds.iter().any(|kind| kind.as_str() == *expected))
             .then_some(())
     });
     let since = String::from_utf8(hub.cli(&["events", "--since", "1h"]).stdout).unwrap();

@@ -16,7 +16,6 @@ use ring::digest;
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
-pub(crate) mod away;
 pub(crate) mod form;
 pub(crate) mod gateway;
 pub(crate) mod intake;

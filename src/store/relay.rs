@@ -13,10 +13,12 @@ pub(crate) const QUEUE_CAP_BYTES: i64 = 256 * 1024 * 1024;
 /// Hand-offs, read marks and reply receipts are kept at least this long (DISC-IN req. 52,
 /// DISC-OUT req. 29).
 const KEEP_MS: i64 = 7 * 24 * 3600 * 1000;
-/// Owed replies kept (DISC-OUT req. 34).
+/// Recent owed-reply rows kept in addition to any older outstanding ones (DISC-OUT req. 34).
 const OWED_KEEP: i64 = 200;
-/// Owed replies older than this are no longer reported (DISC-OUT req. 34).
+/// The relay's recent-reply window, not the lifetime of an outstanding reply.
 pub(crate) const OWED_WINDOW_MS: i64 = 30 * 60 * 1000;
+/// Retry eligibility is separate from whether the owner has received a confirmed answer.
+const OWED_OUTSTANDING: &str = "o.settled_ms IS NULL";
 /// A request's done mark is recorded as a read mark under the request's message with this suffix,
 /// which no platform's message ID carries (MSG-04).
 const DONE_MARK: &str = ":done";
@@ -382,7 +384,7 @@ fn advance(
     .map(drop)
 }
 
-/// Settles an owed reply once both its read mark and a confirmed linked reply exist (DISC-OUT req. 33).
+/// A reply is answered only after every part of its original turn is confirmed.
 fn settle(
     tx: &Transaction<'_>,
     relay: &str,
@@ -393,11 +395,10 @@ fn settle(
     tx.execute(
         "UPDATE owed_replies SET settled_ms = ?4 WHERE relay = ?1 AND room = ?2 AND message = ?3 \
          AND settled_ms IS NULL \
-         AND EXISTS (SELECT 1 FROM read_marks m WHERE m.relay = ?1 AND m.room = ?2 AND m.message = ?3 \
-                     AND m.at_ms >= owed_replies.admitted_ms) \
          AND EXISTS (SELECT 1 FROM outbox_parts p WHERE p.relay = ?1 AND p.room = ?2 AND p.source = ?3 \
-                     AND p.idx = 0 AND p.state = 'confirmed' AND p.linked = 1 \
-                     AND p.updated_ms >= owed_replies.admitted_ms)",
+                     AND p.turn = 0 AND p.state = 'confirmed') \
+         AND NOT EXISTS (SELECT 1 FROM outbox_parts p WHERE p.relay = ?1 AND p.room = ?2 \
+                         AND p.source = ?3 AND p.turn = 0 AND p.state != 'confirmed')",
         params![relay, room, message, now],
     )
     .map(drop)
@@ -607,13 +608,6 @@ fn write_rows(tx: &Transaction<'_>, change: &RelayWrite, now: i64) -> rusqlite::
                     "INSERT OR IGNORE INTO owed_replies (relay, room, message, admitted_ms, text) \
                      VALUES (?1, ?2, ?3, ?4, ?5)",
                     params![relay, room, message, now, text],
-                )?;
-                // The request log entry opens on admission (DESIGN 12.2 C16, OPC req. 56).
-                super::lead::open_request(tx, text, request_id, now)?;
-                tx.execute(
-                    "INSERT INTO meta (key, value) VALUES ('owner_last_ms', ?1) \
-                     ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-                    [now.to_string()],
                 )?;
             }
             Ok(RelayDone::Done)
@@ -977,8 +971,10 @@ pub(super) fn maintain(tx: &Transaction<'_>, now: i64) -> rusqlite::Result<()> {
     )?;
     tx.execute("DELETE FROM read_marks WHERE at_ms < ?1", [old])?;
     tx.execute(
-        "DELETE FROM owed_replies WHERE rowid NOT IN (SELECT rowid FROM owed_replies \
-         ORDER BY admitted_ms DESC LIMIT ?1)",
+        &format!(
+            "DELETE FROM owed_replies AS o WHERE NOT ({OWED_OUTSTANDING}) \
+             AND rowid NOT IN (SELECT rowid FROM owed_replies ORDER BY admitted_ms DESC LIMIT ?1)"
+        ),
         [OWED_KEEP],
     )
     .map(drop)
@@ -1265,6 +1261,15 @@ impl Reads {
             .collect()
     }
 
+    /// All outstanding owed replies, across relays and without an admission-time cutoff.
+    pub(crate) fn owed_reply_count(&self) -> rusqlite::Result<i64> {
+        self.0.query_row(
+            &format!("SELECT COUNT(*) FROM owed_replies o WHERE {OWED_OUTSTANDING}"),
+            [],
+            |r| r.get(0),
+        )
+    }
+
     /// Owed replies admitted since `since_ms`, newest first.
     pub(crate) fn owed(&self, relay: &str, since_ms: i64) -> rusqlite::Result<Vec<OwedRow>> {
         let mut stmt = self.0.prepare(
@@ -1503,7 +1508,7 @@ mod tests {
         assert_eq!(refused[0].attempted_ms, None);
     }
 
-    /// Settling needs the read mark and a confirmed linked first part (DISC-OUT req. 33).
+    /// A seen reaction cannot settle an answer while any original part is still pending.
     #[tokio::test]
     async fn owed_replies_settle() {
         let (store, _w, _dir) = open_temp("relay-settle");
@@ -1551,7 +1556,8 @@ mod tests {
         .await
         .unwrap();
         let owed = store.read(|q| q.owed("discord", 0)).await.unwrap();
-        assert!(owed[0].settled_ms.is_some());
+        assert_eq!(owed[0].settled_ms, None);
+        assert_eq!(store.read(Reads::owed_reply_count).await.unwrap(), 1);
         let h = store
             .read(|q| q.handoff("discord", "c", "12"))
             .await
@@ -1574,6 +1580,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(h.answer, "posted");
+        assert_eq!(store.read(Reads::owed_reply_count).await.unwrap(), 0);
     }
 
     #[tokio::test]
@@ -1607,7 +1614,7 @@ mod tests {
             relay: "discord".into(),
             room: "c".into(),
             source: "12".into(),
-            parts: vec![("n0".into(), "a".into())],
+            parts: vec![("n0".into(), "a".into()), ("n1".into(), "b".into())],
             to: None,
             files: None,
         })
@@ -1623,12 +1630,24 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert!(owed().await.is_empty(), "the answer is not posted yet");
+        assert_eq!(store.read(Reads::owed_reply_count).await.unwrap(), 1);
         r(RelayWrite::PartDone {
             relay: "discord".into(),
             room: "c".into(),
             source: "12".into(),
             idx: 0,
             remote: "100".into(),
+            linked: true,
+        })
+        .await
+        .unwrap();
+        assert_eq!(store.read(Reads::owed_reply_count).await.unwrap(), 1);
+        r(RelayWrite::PartDone {
+            relay: "discord".into(),
+            room: "c".into(),
+            source: "12".into(),
+            idx: 1,
+            remote: "101".into(),
             linked: true,
         })
         .await
@@ -1642,10 +1661,10 @@ mod tests {
                 .answer
         };
         assert_eq!(answer().await, "posted");
-        r(later(1, 1)).await.unwrap();
-        // A repeat of the same turn, or one at the wrong index, stores nothing.
         r(later(1, 2)).await.unwrap();
-        r(later(2, 3)).await.unwrap();
+        // A repeat of the same turn, or one at the wrong index, stores nothing.
+        r(later(1, 3)).await.unwrap();
+        r(later(2, 4)).await.unwrap();
         assert_eq!(
             answer().await,
             "posting",
@@ -1656,12 +1675,13 @@ mod tests {
             ["12"],
             "a later turn still to post never holds up the answer's done mark"
         );
+        assert_eq!(store.read(Reads::owed_reply_count).await.unwrap(), 0);
         let parts = store.read(|q| q.parts("discord", "c", "12")).await.unwrap();
         let kept: Vec<(i64, i64, &str)> = parts
             .iter()
             .map(|p| (p.idx, p.turn, p.text.as_str()))
             .collect();
-        assert_eq!(kept, [(0, 0, "a"), (1, 1, "turn 1")]);
+        assert_eq!(kept, [(0, 0, "a"), (1, 0, "b"), (2, 1, "turn 1")]);
     }
 
     #[tokio::test]
@@ -1757,6 +1777,59 @@ mod tests {
         );
         let lead = row("13").await.unwrap().expect("the lead hand-off is kept");
         assert_eq!(lead.answer, "waiting");
+    }
+
+    #[tokio::test]
+    async fn owed_count_keeps_old_outstanding_messages_after_history_retention() {
+        let (store, _w, dir) = open_temp("relay-owed-keep");
+        let old = 1;
+        {
+            let mut conn = rusqlite::Connection::open(dir.join("cataly.db")).unwrap();
+            let tx = conn.transaction().unwrap();
+            for relay in ["discord", "slack", "telegram"] {
+                write(
+                    &tx,
+                    &RelayWrite::Handed {
+                        relay: relay.into(),
+                        room: "c".into(),
+                        message: "12".into(),
+                        seq: 12,
+                        target: inbox::LEAD.into(),
+                        request_id: format!("{relay}:c:12"),
+                        digest: "d".into(),
+                        owed: Some("hi".into()),
+                    },
+                    old,
+                )
+                .unwrap();
+            }
+            write(
+                &tx,
+                &RelayWrite::Answer {
+                    relay: "telegram".into(),
+                    room: "c".into(),
+                    message: "12".into(),
+                    answer: "abandoned".into(),
+                },
+                old,
+            )
+            .unwrap();
+            tx.execute(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1) \
+                 INSERT INTO owed_replies (relay, room, message, admitted_ms, text, settled_ms) \
+                 SELECT 'discord', 'history', CAST(i AS TEXT), ?2, 'answered', ?2 FROM n",
+                params![OWED_KEEP, old + 1],
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        assert_eq!(store.read(Reads::owed_reply_count).await.unwrap(), 3);
+        store.maintain(old + OWED_WINDOW_MS + 1).await.unwrap();
+        assert_eq!(store.read(Reads::owed_reply_count).await.unwrap(), 3);
+        assert_eq!(
+            store.read(|r| r.owed("telegram", 0)).await.unwrap().len(),
+            1
+        );
     }
 
     /// Rooms an earlier version held for a hand-off in doubt, or because the transcript could not

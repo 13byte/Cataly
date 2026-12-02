@@ -18,7 +18,6 @@ use super::git::git;
 use super::record::{Record, State, Validated};
 use crate::config::Config;
 use crate::host::{Control as _, Runtime};
-use crate::jobs::event::{Emit, EventKind, Severity};
 use crate::params as p;
 use crate::sys::command::{KILL_GRACE, Output, Spec};
 use crate::worker::Place;
@@ -362,23 +361,8 @@ impl<R: Runtime> Lanes<R> {
             {
                 continue;
             }
-            let line = self.recover_one(&rec.key).await;
+            self.recover_one(&rec.key).await;
             let back = self.session(&rec.key).is_some_and(|s| s.alive());
-            self.emit(
-                Emit::new(
-                    EventKind::LaneRecap,
-                    if back {
-                        Severity::Info
-                    } else {
-                        Severity::Warning
-                    },
-                    true,
-                    &rec.key,
-                )
-                .for_owner()
-                .with("lane", &rec.key)
-                .with("detail", format!("{worker} is back: {line}")),
-            );
             if let Some(session) = self.session(&rec.key).filter(|_| back) {
                 self.flush_inbox(&rec.key, &session, false).await;
                 self.worker_note(&rec, &worker, true).await;

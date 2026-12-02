@@ -4,8 +4,8 @@ use serde_json::{Value, json};
 
 use super::super::Upload;
 use super::{
-    Card, Intake, Kind, Language, NAME, Press, Runtime, Snowflake, State, buttons, ledger, neutral,
-    nonce,
+    Card, DISCORD_LIMIT, Intake, Kind, Language, NAME, Press, Runtime, Snowflake, State, buttons,
+    neutral, nonce,
 };
 use crate::lanes::{ProofCard, ProofReceipt, ProofRender};
 use crate::log;
@@ -23,6 +23,34 @@ struct View {
     choices: Vec<String>,
     render: ProofRender,
     stop: Option<Value>,
+}
+
+/// Keep the proof footer visible when a result exceeds one Discord message.
+fn closed(body: &str, status: &str) -> String {
+    const CUT: &str = "…";
+    let tail = format!("\n\n{status}");
+    let full = body.encode_utf16().count() + tail.encode_utf16().count();
+    if full <= DISCORD_LIMIT {
+        return format!("{body}{tail}");
+    }
+    let room =
+        DISCORD_LIMIT.saturating_sub(tail.encode_utf16().count() + CUT.encode_utf16().count());
+    let mut used = 0;
+    let head: String = body
+        .chars()
+        .take_while(|c| {
+            used += c.len_utf16();
+            used <= room
+        })
+        .collect();
+    // A cut right after an escaping backslash would escape the mark instead.
+    let escaping = head.chars().rev().take_while(|c| *c == '\\').count() % 2 == 1;
+    let head = if escaping {
+        head.strip_suffix('\\').unwrap_or(&head)
+    } else {
+        &head
+    };
+    format!("{head}{CUT}{tail}")
 }
 
 impl View {
@@ -67,7 +95,7 @@ impl View {
         let attachment = (body.encode_utf16().count() + 2 + tail.encode_utf16().count()
             > super::DISCORD_LIMIT)
             .then(|| proof.body.clone());
-        let body = ledger::closed(&body, &tail);
+        let body = closed(&body, &tail);
         let choices = if render == ProofRender::Review {
             vec![finish.into(), again.into()]
         } else {
@@ -362,5 +390,24 @@ impl<T: Runtime> Intake<T> {
             }
         }
         self.lanes.approvals.notify_one();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_long_proof_keeps_its_footer_without_escaping_the_cut_mark() {
+        let status = "Proof result";
+        assert_eq!(closed("short", status), format!("short\n\n{status}"));
+        let cut = closed(&"😀".repeat(1200), status);
+        assert!(cut.encode_utf16().count() <= DISCORD_LIMIT);
+        assert!(cut.ends_with(&format!("…\n\n{status}")));
+        let escaped = closed(
+            &format!("{}\\*{}", "a".repeat(1986), "b".repeat(10)),
+            "Withdrawn.",
+        );
+        assert!(!escaped.contains("\\…"), "{escaped}");
     }
 }

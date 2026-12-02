@@ -127,17 +127,6 @@ impl Param {
         Ok(text)
     }
 
-    /// An ID: a text, or a number written as text.
-    pub(crate) fn id(&self, input: &Value) -> Option<String> {
-        input.get(self.name).and_then(|v| {
-            v.as_str()
-                .map(str::trim)
-                .map(str::to_string)
-                .or_else(|| v.as_i64().map(|n| n.to_string()))
-                .filter(|t| !t.is_empty())
-        })
-    }
-
     /// An integer; a number written as text counts too.
     pub(crate) fn int(&self, input: &Value) -> Option<i64> {
         input.get(self.name).and_then(|v| {
@@ -297,34 +286,22 @@ params! {
     OP: "op", Type::Text, "the operation", [Lead, Lane], true;
     /// Include closed, retired and inactive ones.
     ALL: "all", Type::Flag, "include closed and inactive ones", [Lead], false;
-    /// A question or message ID.
-    ID: "id", Type::Text, "a question or message ID", [Lead], false;
+    /// A message's idempotency key.
+    ID: "id", Type::Text, "lane.send: a stable message ID", [Lead], false;
+    /// A voice reply's subject.
+    TITLE: "title", Type::Text, "voice.reply: the subject", [Lead], false;
+    /// The work session's existing thread.
+    THREAD: "thread", Type::Text, "the work session's thread", [Lead], false;
     /// The text of the operation.
-    TEXT: "text", Type::Text, "the text: next step, note, result, question or answer", [Lead, Lane], false;
-    /// One line.
-    TITLE: "title", Type::Text, "one line", [Lead], false;
-    /// Where the item came from.
-    SOURCE: "source", Type::Text, "where it came from, such as discord:<room>:<message>; question.ask: lane:<key> for a lane's question", [Lead], false;
-    /// The thread or room.
-    THREAD: "thread", Type::Text, "the thread or room it belongs to; question.ask posts in a discord:<id> thread when room is not given", [Lead], false;
-    /// The channel to ask in.
-    ROOM: "room", Type::Text, "question.ask: the Discord channel ID to post in (default the discord:<id> thread, else the request's room, else the room of a lane:<key> source or of the lane events you are handling, else the home channel); answer: another room to post in", [Lead], false;
+    TEXT: "text", Type::Text, "the report or answer text", [Lead, Lane], false;
+    /// Another room to answer in.
+    ROOM: "room", Type::Text, "another room to post the answer in", [Lead], false;
     /// Files posted as Discord attachments.
     ATTACH: "attach", Type::Texts, "files to show as Discord attachments (images inline): at most 10, 24 MiB together; relative to your working directory", [Lead, Lane], false;
     /// A message ID.
     MESSAGE: "message", Type::Text, "the owner's message as received (discord:<room>/<message>), or the announcing message ID", [Lead], false;
     /// Why.
     REASON: "reason", Type::Text, "why", [Lead], false;
-    /// The question's options.
-    OPTIONS: "options", Type::Texts, "0 to 9 options, one line each; none asks for a free answer", [Lead], false;
-    /// The recommended option.
-    RECOMMENDED: "recommended", Type::Int, "the recommended option, from 1", [Lead], false;
-    /// The chosen option.
-    OPTION: "option", Type::Int, "the chosen option, from 1", [Lead], false;
-    /// Who settles it.
-    SETTLE: "settle", Type::Choice(&["owner", "lead"]), "owner (default) or lead", [Lead], false;
-    /// The request-log item a question belongs to.
-    REQUEST: "request", Type::Int, "the request-log item the question belongs to", [Lead], false;
     /// A job, integration or worker name.
     NAME: "name", Type::Text, "a name: the job's, the integration's or the worker's", [Lead], false;
     /// A job's command.
@@ -339,14 +316,6 @@ params! {
     SILENCE: "silence", Type::Int, "alert after this many quiet minutes", [Lead], false;
     /// A quiet job.
     LOW: "low", Type::Flag, "matches wait for the next wake", [Lead], false;
-    /// Where the digest starts.
-    SINCE: "since", Type::Text, "ISO instant the digest starts at", [Lead], false;
-    /// An onboarding answer.
-    REPLY: "reply", Type::Text, "onboarding: yes|no for consent, allowed|declined for a tool", [Lead], false;
-    /// What a tool would read.
-    READS: "reads", Type::Text, "onboarding: what the tool would read and why", [Lead], false;
-    /// Reopening onboarding.
-    REOPEN: "reopen", Type::Flag, "onboarding.start after the owner raised it again", [Lead], false;
     /// The lane's key.
     KEY: "key", Type::Text, "the lane's key", [Lead], false;
     /// The brief.
@@ -469,7 +438,6 @@ mod tests {
     /// The files whose functions read a tool's input.
     const OP_FILES: &[&str] = &[
         "src/hub/tool.rs",
-        "src/hub/onboarding.rs",
         "src/hub/owner.rs",
         "src/hub/streams.rs",
         "src/hub/updater.rs",
@@ -485,8 +453,9 @@ mod tests {
         match tool {
             Tool::Lead => vec![
                 ("src/hub/tool.rs", "call"),
-                ("src/hub/onboarding.rs", "call"),
                 ("src/hub/streams.rs", "start"),
+                // The hub delegates lane operations across a receiver boundary.
+                ("src/lanes/mod.rs", "call"),
             ],
             Tool::Lane => vec![("src/lanes/mod.rs", "lane_call")],
         }
@@ -892,7 +861,7 @@ mod tests {
     /// The JSON types each accessor reads.
     fn accessor_types(method: &str) -> &'static [Type] {
         match method {
-            "text" | "some" | "need" | "id" => &[Type::Text, Type::Choice(&[])],
+            "text" | "some" | "need" => &[Type::Text, Type::Choice(&[])],
             "int" | "uint" => &[Type::Int],
             "flag" => &[Type::Flag],
             "list" => &[Type::Texts],

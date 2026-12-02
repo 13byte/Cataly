@@ -120,7 +120,7 @@ impl<R: Runtime> Lanes<R> {
 
     /// Hub start (LANE req. 70; decision 9): finish recorded intents, bring every lane that was
     /// running back on its exact file once the lease is free, resume goals that were active, leave
-    /// held lanes held, then give the owner one recap.
+    /// held lanes held, then report the resumed-session and unanswered-message counts.
     pub(crate) async fn recover(self: &Arc<Self>) {
         let rows = match self.env.store.read(|r| r.lanes(true)).await {
             Ok(rows) => rows,
@@ -129,19 +129,10 @@ impl<R: Runtime> Lanes<R> {
                 return;
             }
         };
-        let mut lines = Vec::new();
         for row in rows {
-            let line = self.recover_one(&row.key).await;
-            lines.push(format!("{}: {line}", row.key));
+            self.recover_one(&row.key).await;
             let (this, key) = (Arc::clone(self), row.key.clone());
             tokio::spawn(async move { this.unposted_progress(&key).await });
-        }
-        if !lines.is_empty() {
-            self.emit(
-                Emit::new(EventKind::LaneRecap, Severity::Info, true, "lanes")
-                    .for_owner()
-                    .with("detail", lines.join("; ")),
-            );
         }
         let mut resumed: Vec<String> = self
             .live_map()
@@ -150,6 +141,33 @@ impl<R: Runtime> Lanes<R> {
             .map(|(key, _)| key.clone())
             .collect();
         resumed.sort();
+        match self
+            .env
+            .store
+            .read(crate::store::Reads::owed_reply_count)
+            .await
+        {
+            Ok(owed) => {
+                let count = resumed.len();
+                let notice = match self.cfg().hub.language {
+                    crate::config::Language::Korean => {
+                        format!("재시작: 작업 세션 {count}개 재개, 답할 메시지 {owed}개")
+                    }
+                    crate::config::Language::English => {
+                        format!(
+                            "Restarted: {count} work sessions resumed, {owed} messages awaiting replies"
+                        )
+                    }
+                };
+                self.emit(
+                    Emit::new(EventKind::HubResumed, Severity::Info, false, "hub")
+                        .with("resumed", count)
+                        .with("owed", owed)
+                        .with("notice", notice),
+                );
+            }
+            Err(error) => log::warn("restart counts unavailable", &[("error", &error)]),
+        }
         let _ = self.resumed.set(resumed);
         self.nudge.notify_one();
         self.prune_attempts().await;

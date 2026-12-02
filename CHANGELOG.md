@@ -4,6 +4,17 @@
 
 ### Upgrade notes
 
+- Questions use OMP's `ask` tool and Cataly's existing form cards. The separate question and
+  request ledgers are gone; their old database rows remain. The ops panel shows unanswered messages.
+- Memory follows your OMP `memory.backend` setting. On the first updated hub start, existing
+  `profile.md` contents are copied once into `[lead] instructions`; the original and archives stay.
+  If no instructions file was configured, Cataly creates one and records its path automatically.
+  Profile tools and daily refresh are gone; `notes_hour` is accepted with a warning and ignored.
+- Restart resumes the same OMP conversation and records only the resumed-work and unanswered-message
+  counts. Model-written recaps, the owner-return digest, and the onboarding conversation are gone.
+  `[discord] away` is accepted with a warning and ignored. Stored onboarding consent is preserved.
+- A completed Discord setup posts the ops panel and one fixed greeting in your home channel,
+  in your configured language. It does not ask the model to greet you.
 - Work-session cards and the ops panel now have an owner-only Stop button. Stopping interrupts
   OMP and keeps the conversation and files; an explicit reopen continues that conversation.
   The lead uses `work.stop` on the owner's message. The old pause/resume/park/abandon operations

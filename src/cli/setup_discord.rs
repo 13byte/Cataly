@@ -1274,8 +1274,8 @@ fn channel_name(all: &[Value], id: Snowflake) -> Option<&str> {
 /// The config with the guild, owner, the lead's channel, the work-session forum and the
 /// `cataly-ops` destination; a setting is written only when the file says something else, the
 /// destination only when setup sets it. The lead's channel and the forum are watched. A new
-/// channel to watch makes the lead's channel the home once there are several (the old home may be
-/// gone).
+/// channel to watch can make the lead's channel the home once there are several (the old home
+/// may be gone). If several already exist without a home, use setup's resolved lead channel.
 pub(super) fn config_text(
     config: &Config,
     mut text: String,
@@ -1299,9 +1299,9 @@ pub(super) fn config_text(
     }
     if channels != c.channels {
         text = file::set_rendered(&text, "discord", "channels", &file::string_list(&channels));
-        if channels.len() > 1 && c.home != Some(lead) {
-            text = file::set_key(&text, "discord", "home", &lead.to_string());
-        }
+    }
+    if channels.len() > 1 && c.home != Some(lead) {
+        text = file::set_key(&text, "discord", "home", &lead.to_string());
     }
     ops_text(text, ops.filter(|_| d.ops_set))
 }

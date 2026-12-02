@@ -83,26 +83,14 @@ pub(crate) fn set_lead_model(
             }
         }
         (None, Some(level)) => {
-            let site = assignment(
+            edits.push(insert_setting(
                 text,
                 lead.span(),
                 model_key.span().start,
                 model_value.span().end,
-            )?;
-            let start = site.prefix.start;
-            let prefix = text.get(site.prefix).ok_or("invalid [lead] key span")?;
-            let rendered = toml_string(level);
-            let insertion = match site.layout {
-                Layout::Inline(_) => format!("{prefix}thinking = {rendered}, "),
-                Layout::Line => {
-                    let before = text.get(..start).ok_or("invalid [lead] key span")?;
-                    let indent = before.rsplit('\n').next().unwrap_or_default();
-                    let indent = indent.trim_start_matches('\u{feff}');
-                    let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
-                    format!("{prefix}thinking = {rendered}{newline}{indent}")
-                }
-            };
-            edits.push((start..start, insertion));
+                "thinking",
+                level,
+            )?);
         }
         (None, None) => {}
     }
@@ -113,6 +101,62 @@ pub(crate) fn set_lead_model(
         output.replace_range(range, &replacement);
     }
     Ok(output)
+}
+
+/// Adds `[lead] instructions` without changing any existing source bytes.
+pub(crate) fn add_lead_instructions(text: &str, path: &str) -> Result<String, String> {
+    let document = DeTable::parse(text)
+        .map_err(|e| format!("cannot read [lead] settings ({})", e.message()))?;
+    let lead = document
+        .get_ref()
+        .get("lead")
+        .ok_or("cannot add [lead] instructions: [lead] is no longer configured")?;
+    let settings = lead
+        .get_ref()
+        .as_table()
+        .ok_or("cannot add [lead] instructions: [lead] must be a table")?;
+    if settings.get("instructions").is_some() {
+        return Err("cannot add [lead] instructions: it was configured meanwhile".into());
+    }
+    let (model_key, model_value) = settings
+        .get_key_value("model")
+        .ok_or("cannot add [lead] instructions: no [lead] model")?;
+    let (range, contents) = insert_setting(
+        text,
+        lead.span(),
+        model_key.span().start,
+        model_value.span().end,
+        "instructions",
+        path,
+    )?;
+    let mut output = text.to_owned();
+    output.replace_range(range, &contents);
+    Ok(output)
+}
+
+fn insert_setting(
+    text: &str,
+    table: Range<usize>,
+    anchor_start: usize,
+    anchor_end: usize,
+    key: &str,
+    value: &str,
+) -> Result<(Range<usize>, String), String> {
+    let site = assignment(text, table, anchor_start, anchor_end)?;
+    let start = site.prefix.start;
+    let prefix = text.get(site.prefix).ok_or("invalid [lead] key span")?;
+    let rendered = toml_string(value);
+    let insertion = match site.layout {
+        Layout::Inline(_) => format!("{prefix}{key} = {rendered}, "),
+        Layout::Line => {
+            let before = text.get(..start).ok_or("invalid [lead] key span")?;
+            let indent = before.rsplit('\n').next().unwrap_or_default();
+            let indent = indent.trim_start_matches('\u{feff}');
+            let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+            format!("{prefix}{key} = {rendered}{newline}{indent}")
+        }
+    };
+    Ok((start..start, insertion))
 }
 
 /// Adds the model to a `[lead]` table that lacks it, made when the file has none. A lead written
@@ -195,7 +239,7 @@ fn assignment(
 
 #[cfg(test)]
 mod tests {
-    use super::{Thinking, set_lead_model};
+    use super::{Thinking, add_lead_instructions, set_lead_model};
     use crate::config;
 
     #[test]
@@ -269,6 +313,30 @@ mod tests {
             let lead = config::parse(&out).unwrap().lead.unwrap();
             assert_eq!(lead.model, "fake/new");
             assert_eq!(lead.thinking.as_deref(), Some("high"));
+        }
+    }
+
+    #[test]
+    fn instructions_insertion_preserves_inline_and_dotted_lead_settings() {
+        for (before, expected) in [
+            (
+                "'lead' = { autostart = false, 'model' = 'fake/a' } # main\n",
+                "'lead' = { autostart = false, instructions = \"/prompt.md\", 'model' = 'fake/a' } # main\n",
+            ),
+            (
+                "\u{feff}\t'lead' . 'model' = 'fake/a' # main\r\nlead.autostart = false\r\n",
+                "\u{feff}\t'lead' . instructions = \"/prompt.md\"\r\n\t'lead' . 'model' = 'fake/a' # main\r\nlead.autostart = false\r\n",
+            ),
+        ] {
+            let saved = add_lead_instructions(before, "/prompt.md").unwrap();
+            assert_eq!(saved, expected);
+            let lead = config::parse(&saved).unwrap().lead.unwrap();
+            assert_eq!(
+                lead.instructions.as_deref(),
+                Some(std::path::Path::new("/prompt.md"))
+            );
+            assert_eq!(lead.model, "fake/a");
+            assert!(!lead.autostart);
         }
     }
 

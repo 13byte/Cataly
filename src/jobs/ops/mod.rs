@@ -37,7 +37,7 @@ use crate::lanes::docs::{self, BOARD};
 use crate::log;
 use crate::proto::JobView;
 use crate::relay::discord::{Rest, Snowflake, Upload, nonce};
-use crate::store::{EventRecord, Store};
+use crate::store::{EventRecord, Reads, Store};
 use crate::sys::now_ms;
 
 /// Coordination record kind of the ops room's state and the owner's mute.
@@ -799,8 +799,8 @@ async fn pass(ctx: &Arc<Ctx>, people: &PeopleFn) {
     turn.run(panel, events, &jobs, force).await;
 }
 
-/// The panel's facts: the host, usage, people, and jobs. The host is numbers only: the health job
-/// tells when it is low.
+/// The panel's facts: the host, usage, people, unanswered messages, and jobs. The host is
+/// numbers only: the health job tells when it is low.
 async fn gather(ctx: &Ctx, config: &Config, jobs: &[JobView], people: &PeopleFn) -> Panel {
     let limits = config
         .jobs
@@ -828,6 +828,16 @@ async fn gather(ctx: &Ctx, config: &Config, jobs: &[JobView], people: &PeopleFn)
         .read(ctx.omp.path().as_deref(), config.limits.cache, false)
         .await;
     let limits = read.snapshot.map(|s| worst_per_provider(&s.usage.limits));
+    let unanswered = match ctx.store.read(Reads::owed_reply_count).await {
+        Ok(count) => Some(count),
+        Err(e) => {
+            log::warn(
+                "ops panel: unanswered messages unreadable",
+                &[("error", &e)],
+            );
+            None
+        }
+    };
     let issues = jobs
         .iter()
         .filter(|j| j.error_streak > 0 || j.needs_ack)
@@ -841,6 +851,7 @@ async fn gather(ctx: &Ctx, config: &Config, jobs: &[JobView], people: &PeopleFn)
         host,
         limits,
         people,
+        unanswered,
         voice,
         jobs: jobs.len(),
         issues,

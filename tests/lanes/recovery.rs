@@ -218,7 +218,9 @@ fn held_recovery_keeps_its_first_reason_without_starting_or_alerting_again() {
     hub.stop();
     start(&mut hub);
     hub.until(WAIT, || {
-        (!events_of(&hub, "lane.recap").is_empty()).then_some(())
+        hub.json(&["status", "--json"])["resumed"]
+            .is_object()
+            .then_some(())
     });
     let after = record(&hub, "held");
     assert_eq!(after["reason"], before["reason"]);

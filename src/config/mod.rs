@@ -39,6 +39,8 @@ pub(crate) const LOG_DESTINATION: &str = "log";
 /// The built-in destination for the owner's home room: the lead's Discord channel, else the
 /// Telegram group (and topic) or DM. Not a valid configured name, so it cannot clash with one.
 pub(crate) const HOME_DESTINATION: &str = "@home";
+/// A hub-generated Discord destination pinned to its channel, independent of later config edits.
+pub(crate) const DISCORD_DESTINATION_PREFIX: &str = "@discord:";
 const PROBE_MIN: Duration = Duration::from_secs(30);
 const DAY: Duration = Duration::from_hours(24);
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -173,8 +175,6 @@ pub(crate) struct DiscordSettings {
     pub(crate) form_default_after: Duration,
     /// `cataly setup` sets Cataly's avatar and banner on the bot (off: it leaves the profile alone).
     pub(crate) profile: bool,
-    /// The owner counts as back when his message comes this long after his previous one (OJ req. 50).
-    pub(crate) away: Duration,
 }
 
 /// Most watched Discord channels (DISC-IN req. 5).
@@ -193,7 +193,6 @@ impl Default for DiscordSettings {
             remote_approvals: false,
             form_default_after: Duration::from_mins(3),
             profile: true,
-            away: Duration::from_hours(3),
         }
     }
 }
@@ -250,6 +249,11 @@ impl Config {
 
     /// A destination by name; [`HOME_DESTINATION`] is the owner's home room when a relay has one.
     pub(crate) fn destination(&self, name: &str) -> Option<Destination> {
+        if let Some(channel) = name.strip_prefix(DISCORD_DESTINATION_PREFIX) {
+            return Snowflake::parse(channel).map(|channel| Destination::Discord {
+                channel: ChannelRef::Id(channel),
+            });
+        }
         if name != HOME_DESTINATION {
             return self.destinations.get(name).cloned();
         }
@@ -1012,15 +1016,7 @@ fn discord_intake(
     ) {
         out.form_default_after = after;
     }
-    if let Some(away) = d.duration(
-        errors,
-        "away",
-        Duration::from_secs(1),
-        Duration::from_hours(720),
-    ) {
-        out.away = away;
-    }
-    for key in ["others", "others_alert", "others_drop"] {
+    for key in ["others", "others_alert", "others_drop", "away"] {
         d.retired(key, retired);
     }
     if out.channels.is_empty() != out.owner.is_none() {
@@ -1391,7 +1387,7 @@ dry_run = true
         let c = parse(
             "[discord]\nowner = \"100000000000000001\"\n\
              channels = [\"100000000000000002\"]\nothers = [\"100000000000000002\"]\n\
-             others_alert = \"2h\"\nothers_drop = \"1d\"\n",
+             others_alert = \"2h\"\nothers_drop = \"1d\"\naway = \"not a duration\"\n",
         )
         .unwrap();
         assert_eq!(
@@ -1399,7 +1395,8 @@ dry_run = true
             [
                 "discord.others",
                 "discord.others_alert",
-                "discord.others_drop"
+                "discord.others_drop",
+                "discord.away",
             ]
         );
     }

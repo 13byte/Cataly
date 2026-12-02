@@ -258,6 +258,8 @@ pub(crate) struct Panel {
     /// `None` when no usage data was read.
     pub(crate) limits: Option<Vec<Limit>>,
     pub(crate) people: People,
+    /// `None` when the unanswered-message count could not be read.
+    pub(crate) unanswered: Option<i64>,
     pub(crate) voice: Option<super::voice::Voice>,
     pub(crate) jobs: usize,
     pub(crate) issues: Vec<Issue>,
@@ -609,7 +611,7 @@ fn usage_value(limits: Option<&[Limit]>, lang: Language) -> String {
     lines.join("\n")
 }
 
-fn people_value(p: &People, lang: Language) -> String {
+fn people_value(p: &People, unanswered: Option<i64>, lang: Language) -> String {
     let lead = match p.lead {
         LeadState::Working => t(lang, "작업 중", "working"),
         LeadState::Idle => t(lang, "대기", "idle"),
@@ -640,12 +642,14 @@ fn people_value(p: &People, lang: Language) -> String {
     // The lanes in the words their threads show.
     let working = ThreadStatus::Working.word(lang);
     let needs = ThreadStatus::NeedsYou.word(lang);
+    let unanswered = unanswered.map_or_else(|| "?".to_string(), |n| n.to_string());
     format!(
-        "{}: {lead}{model}{fallback}\n{}: {working} {} · {needs} {}",
+        "{}: {lead}{model}{fallback}\n{}: {working} {} · {needs} {}\n{} {unanswered}",
         t(lang, "리드", "Lead"),
         t(lang, "레인", "Lanes"),
         p.running,
-        p.waiting
+        p.waiting,
+        t(lang, "답 안 한 메시지", "Unanswered messages")
     )
 }
 
@@ -729,7 +733,7 @@ pub(crate) fn panel(p: &Panel, lang: Language, version: &str) -> Value {
     let mut host = section(t(lang, "🖥️ 서버", "🖥️ Host"), host_value(&p.host, lang));
     let mut people = section(
         t(lang, "👥 리드와 레인", "👥 Lead and lanes"),
-        people_value(&p.people, lang),
+        people_value(&p.people, p.unanswered, lang),
     );
     let mut usage_title = format!("### {}", t(lang, "🔋 사용량", "🔋 Usage"));
     let mut usage = usage_value(p.limits.as_deref(), lang);
@@ -1466,6 +1470,7 @@ pub(crate) mod tests {
                 work: Vec::new(),
                 work_error: None,
             },
+            unanswered: Some(2),
             voice: None,
             jobs: 5,
             issues: Vec::new(),
@@ -1857,6 +1862,7 @@ pub(crate) mod tests {
             "세션 3",
             "### 👥 리드와 레인\n리드: 작업 중 · claude-opus-5-5",
             "레인: 진행 2 · 확인 필요 1",
+            "답 안 한 메시지 2",
             "### 🛠️ 작업\n✅ 모두 정상 (5개)",
             "### 📮 최근\n- 🐙 새 PR me/app#12 · <t:1700000000:R>",
             "<t:1800000000:R>",
@@ -1894,6 +1900,7 @@ pub(crate) mod tests {
             "### 🖥️ Host",
             "### 👥 Lead and lanes\nLead: working",
             "Lanes: In progress 2 · Needs you 1",
+            "Unanswered messages 2",
             "✅ all fine (5)",
             "🐙 New PR me/app#12",
         ] {

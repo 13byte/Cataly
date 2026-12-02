@@ -155,7 +155,9 @@ fn a_legacy_owner_paused_lane_stays_down_after_restart() {
     let launches = std::fs::read(data(&hub).join("launch")).unwrap();
     start(&mut hub);
     hub.until(WAIT, || {
-        (!events_of(&hub, "lane.recap").is_empty()).then_some(())
+        hub.json(&["status", "--json"])["resumed"]
+            .is_object()
+            .then_some(())
     });
     let after = record(&hub, "paused");
     assert_eq!(after["live"], false);

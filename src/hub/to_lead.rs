@@ -16,12 +16,12 @@ use crate::store::lead::LeadWrite;
 /// Event kinds the lead hears (WS req. 3, A24, OJ req. 7, 52). A held room is told to the lead once
 /// (DESIGN 9.3, COORD-13), besides the reply the relay posts in the room; intake stops are the
 /// owner's to fix and stay with him.
-const TO_LEAD: [EventKind; 20] = [
+const TO_LEAD: [EventKind; 18] = [
     EventKind::ModelFallback,
     EventKind::ModelRestored,
     EventKind::ModelUnexpected,
     EventKind::SpendOffer,
-    EventKind::Digest,
+    EventKind::HubResumed,
     EventKind::StreamLine,
     EventKind::StreamEnded,
     EventKind::PrFeedback,
@@ -34,9 +34,7 @@ const TO_LEAD: [EventKind; 20] = [
     EventKind::WorkEnded,
     EventKind::WorkerOffline,
     EventKind::WorkerOnline,
-    EventKind::QuestionAnswered,
     EventKind::LaneQueued,
-    EventKind::NotesRefresh,
 ];
 /// A body over this size goes to a private file (WS req. 5, OJ req. 52).
 const BODY_INLINE: usize = 64 * 1024;
@@ -56,21 +54,28 @@ fn wakes_lead(e: &EventRecord) -> bool {
     e.urgent && e.kind != EventKind::RelayHeld.name()
 }
 
-/// The inbox identity of an event. Recurring summaries carry one replacing identity per kind and
-/// subject, so an undelivered earlier one is retired instead of piling up while no lead runs; every
-/// other event is once-only by its ID.
+/// Each event is delivered once by its stored ID.
 fn identity_of(e: &EventRecord) -> String {
-    const LATEST: [EventKind; 2] = [EventKind::NotesRefresh, EventKind::Digest];
-    if LATEST.iter().any(|k| k.name() == e.kind) {
-        format!(
-            "{}{}:{}",
-            crate::store::host::LATEST_PREFIX,
-            e.kind,
-            e.subject
-        )
-    } else {
-        format!("event:{}", e.id)
+    format!("event:{}", e.id)
+}
+
+/// Establish the first cursor before session recovery can emit events. Existing installations
+/// retain their cursor; a new installation skips only events that predate this startup.
+pub(super) async fn prepare(store: &crate::store::Store) -> Result<(), String> {
+    let (cursor, last) = store
+        .read(|r| Ok((r.meta("lead_cursor")?, r.last_event_id()?)))
+        .await
+        .map_err(|e| e.to_string())?;
+    if cursor.is_none() {
+        store
+            .lead(LeadWrite::Meta {
+                key: "lead_cursor".into(),
+                value: last.to_string(),
+            })
+            .await
+            .map_err(|e| e.to_string())?;
     }
+    Ok(())
 }
 
 async fn cursor(hub: &Hub) -> Result<i64, String> {
@@ -93,6 +98,9 @@ async fn cursor(hub: &Hub) -> Result<i64, String> {
 /// The text the lead receives for one event. Deliver the full proof like an event body rather
 /// than shortening it to the event-log preview.
 fn text_of(hub: &Hub, e: &EventRecord) -> String {
+    if e.kind == EventKind::HubResumed.name() {
+        return format!("[event] {}", e.text);
+    }
     let proof = if e.kind == EventKind::WorkSubmitted.name() {
         field(e.fields.as_deref(), "proof")
     } else {

@@ -200,6 +200,7 @@ fn removed_features_settings_are_accepted_and_ignored() {
          [lanes.shell]\ndeny = [\"(\"]\nallow = 3\n\
          [transcribe]\ncommand = [\"/bin/echo\"]\nmax_mib = 25\n\
          [slack]\nrole = \"member\"\n\
+         [discord]\naway = \"3h\"\n\
          [jobs.host]\nkind = \"pressure\"\nenabled = false\nalert_load = 150\nready_load = 80\n\
          max_sessions = 20\nmin_free_memory = 0\nmin_free_disk_gb = 0\n\
          [lanes.oversight]\nenabled = false\nfirst_reminder = \"10m\"\nsecond_reminder = \"20m\"\n\
@@ -219,6 +220,7 @@ fn removed_features_settings_are_accepted_and_ignored() {
         "coord.planner.interval",
         "coord.planner.max_starts",
         "coord.planner.import_label",
+        "coord.planner.notes_hour",
         "coord.slots",
         "coord.publish",
         "coord.board",
@@ -231,6 +233,7 @@ fn removed_features_settings_are_accepted_and_ignored() {
         "lanes.identities",
         "transcribe",
         "slack.role",
+        "discord.away",
         "jobs.host.alert_load",
         "jobs.host.ready_load",
         "jobs.host.max_sessions",
@@ -254,7 +257,6 @@ fn removed_features_settings_are_accepted_and_ignored() {
             "{said}"
         );
     }
-    assert!(!said.contains("notes_hour"), "{said}");
     assert!(!said.contains("min_free"), "{said}");
     start(&mut hub);
     for op in [
@@ -276,85 +278,6 @@ fn removed_features_settings_are_accepted_and_ignored() {
         let refused = lane(&hub, op, &json!({ "pr": "o/r#7" })).unwrap_err();
         assert!(refused.contains("unknown lane op"), "{refused}");
     }
-    assert!(hub.stop().success());
-}
-
-/// Check 5: the profile check fails on a lost decision, a future date or a token-shaped string;
-/// revert saves a backup.
-#[test]
-fn profile_check_and_revert() {
-    let (mut hub, _) = coord_hub("");
-    start(&mut hub);
-    assert!(
-        lane(&hub, "profile-check", &json!({})).is_err(),
-        "off until created"
-    );
-    lane(&hub, "profile-create", &json!({})).unwrap();
-    assert!(lane(&hub, "profile-create", &json!({})).is_err());
-    let today = jiff_today(&hub);
-    let notes = |decision: &str, topic_date: &str| {
-        format!(
-            "# Owner notes\n\n## Likes and working style\n\n## Current topics\n- ({topic_date}) the release\n\n\
-             ## Standing decisions\n{decision}\n## Dislikes\n\n## Change log\n"
-        )
-    };
-    let file = hub.state().join("profile.md");
-    let dir = hub.state().join("files/profile");
-    let write = |path: &std::path::Path, text: &str| {
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, text).unwrap();
-        std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
-            .unwrap();
-    };
-    for d in [dir.parent().unwrap(), dir.as_path()] {
-        std::fs::create_dir_all(d).unwrap();
-        std::fs::set_permissions(d, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
-    }
-    write(
-        &dir.join(format!("{today}.md")),
-        &notes(&format!("- ({today}) ship on Fridays\n"), &today),
-    );
-    write(
-        &file,
-        &notes(&format!("- ({today}) ship on Fridays\n"), &today),
-    );
-    assert_eq!(
-        lane(&hub, "profile-check", &json!({})).unwrap(),
-        "the check passes"
-    );
-    write(&file, &notes("", &today));
-    assert!(
-        lane(&hub, "profile-check", &json!({}))
-            .unwrap_err()
-            .contains("decision lost")
-    );
-    write(
-        &file,
-        &notes(&format!("- ({today}) ship on Fridays\n"), "2999-01-01"),
-    );
-    assert!(
-        lane(&hub, "profile-check", &json!({}))
-            .unwrap_err()
-            .contains("future date")
-    );
-    let token = format!(
-        "- ({today}) ship on Fridays\n- ({today}) key ghp_{}\n",
-        "a1".repeat(18)
-    );
-    write(&file, &notes(&token, &today));
-    assert!(
-        lane(&hub, "profile-check", &json!({}))
-            .unwrap_err()
-            .contains("GitHub token")
-    );
-    let reverted = lane(&hub, "profile-revert", &json!({ "name": today })).unwrap();
-    assert!(reverted.as_str().unwrap().contains("backup-"), "{reverted}");
-    assert_eq!(
-        lane(&hub, "profile-check", &json!({})).unwrap(),
-        "the check passes"
-    );
-    let list = lane(&hub, "profile-list", &json!({})).unwrap();
-    assert!(list.to_string().contains("backup-"), "{list}");
     assert!(hub.stop().success());
 }
 
@@ -394,15 +317,4 @@ fn board_found_is_retired_and_preserves_the_uncertain_panel() {
     assert_eq!(saved["state"], "doubt");
     assert_eq!(saved["attempts"], 1);
     assert!(hub.stop().success());
-}
-
-/// Today's local date as the hub sees it (the snapshot name).
-fn jiff_today(hub: &TestHub) -> String {
-    let out = hub.command(&["status", "--json"]).output().unwrap();
-    assert!(out.status.success());
-    let date = std::process::Command::new("date")
-        .arg("+%Y-%m-%d")
-        .output()
-        .unwrap();
-    String::from_utf8_lossy(&date.stdout).trim().to_string()
 }

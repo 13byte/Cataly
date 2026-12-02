@@ -438,6 +438,7 @@ async fn handle(hub: &Hub, name: &str, raw: Value) -> Result<Value, Failure> {
                 code: code::REFUSED,
                 message,
             })?;
+            hub.setup_completion().await;
             ok(&proto::Reloaded { jobs })
         }
         method::HEALTH => health(hub).await,

@@ -590,9 +590,6 @@ impl<T: Runtime> Intake<T> {
 
     async fn recover(self: &Arc<Self>) -> Result<(), Stop> {
         self.close_left_open().await;
-        if !self.shared.presses_recovered.swap(true, Ordering::SeqCst) {
-            self.tell_untold_presses().await;
-        }
         self.baseline_listed().await?;
         // A queue left from before is drained after a full catch-up read (DISC-IN req. 28).
         let waiting = self
@@ -1485,22 +1482,7 @@ impl<T: Runtime> Intake<T> {
             self.pipeline.taken(row).await?;
             return Ok(Step::Done);
         }
-        let inbound = self.ledger_answer(row, inbound).await;
-        let previous = self
-            .store
-            .read(|r| r.meta("owner_last_ms"))
-            .await
-            .ok()
-            .flatten()
-            .and_then(|v| v.parse::<i64>().ok());
-        let away = crate::jobs::duration_ms(self.settings().away);
-        let step = self.pipeline.hand_off(row, &inbound, read_at, None).await;
-        if let Some(previous) = previous
-            && now_ms() - previous >= away
-        {
-            self.digest(previous);
-        }
-        step
+        self.pipeline.hand_off(row, &inbound, read_at, None).await
     }
 }
 

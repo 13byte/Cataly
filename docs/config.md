@@ -278,9 +278,15 @@ Present means the hub keeps one standing lead session. Absent means no lead.
 | `instructions` | string | none | absolute path to an owner-only file | Role instructions appended to the lead's system prompt. |
 | `autostart` | boolean | `true` | | Start the lead when the hub starts. |
 | `lane_threads` | string | `"lane"` | `lane`, `lead` | Who takes your messages in a lane's Discord thread. `lane`: the lane that owns the thread; two lanes claiming it hold the message. `lead`: the lead, like any other message, with a line naming the lane; it answers you there (the reply is owed like any other) and passes the lane its part with `lane.send`, so a lane busy with long work never leaves you without an answer. Replies and presses answering the lead's questions go to the lead either way. |
-| `idle_sleep` | duration | `"2h"` | `"0s"` (off), or `"5m"` to `"720h"` | Put the lead to sleep after it has been fully idle this long: no turn running, no message waiting for it or in doubt, no open question or approval card, no open owner question, no open lane and no message of yours still unanswered with a reminder to come (reminders reach only an awake lead). Quiet notes that wait for its next turn do not keep it awake; they go with its first turn after it wakes. The hub then stops the lead's OMP the orderly way (never during a turn) and keeps its session. A message that would start a turn (yours, an urgent event, a lane report, `cataly lead send`) resumes the same session and is delivered once it is accepted. `cataly lead stop` and `cataly lead start` work as usual on a sleeping lead, and an update keeps it asleep. |
+| `idle_sleep` | duration | `"2h"` | `"0s"` (off), or `"5m"` to `"720h"` | Put the lead to sleep after it has been fully idle this long: no turn running, no message waiting for it or in doubt, no open question or approval card, no open lane and no message of yours still unanswered with a reminder to come (reminders reach only an awake lead). Quiet notes that wait for its next turn do not keep it awake; they go with its first turn after it wakes. The hub then stops the lead's OMP the orderly way (never during a turn) and keeps its session. A message that would start a turn (yours, an urgent event, a lane report, `cataly lead send`) resumes the same session and is delivered once it is accepted. `cataly lead stop` and `cataly lead start` work as usual on a sleeping lead, and an update keeps it asleep. |
 | `answers` | string | `"final"` | `final`, `tool` | How the lead answers your messages. `final`: Cataly posts the lead's final message of the turn your message started, and the text of later turns after it. `tool`: Cataly posts no turn text by itself; each message handed to the lead says to answer it with its tool (`cataly_lead` op `answer`), which posts it the same way (split, into the thread started from your message), settles the owed reply and can add follow-ups. Unanswered messages still bring reminders. A change applies from your next message: a message already handed keeps the way it was handed with, so the turn text of one handed with `tool` is never posted, also after a change back to `final`. Either way, a turn only Cataly's own notices started (a lane report or alert, a watched job's line) answers none of your messages, and its text is not posted: the lead tells you with its tool, in the room the matter belongs to. |
 | `eval` | string | `"ask"` | `ask`, `deny` | The lead's OMP `eval` tool (browser and computer use). `ask`: offered, and every cell waits for your approval. `deny`: hidden and refused. Applies after a hub restart. See [`[sessions]`](#sessions) for what each sets and the risk. |
+
+Memory uses your OMP `memory.backend` setting; Cataly does not enable a backend for you. Fixed
+facts belong in `instructions`. At the first updated hub start, an existing `profile.md` is
+copied there once, preserving its original bytes and archives. If no file was configured,
+Cataly creates a private `lead-instructions.md` in its state directory and adds its absolute path
+to `[lead]`. Later edits to that file remain yours; the profile is not imported again.
 
 ```toml
 [lead]
@@ -350,11 +356,10 @@ when both `owner` and `channels` are set; setting one without the other is an er
 | `owner` | string | none | Discord user ID | Your account. | `--owner` (default: the application's owner) |
 | `channels` | list of strings | `[]` | Discord IDs, at most 256, duplicates dropped | Watched channels, threads, DMs and forums. Can also be set from the [ops panel](#ops)'s 📡 button; a change applies on the running connection. | `#cataly` and the forum `#cataly-work`, found or created |
 | `follow_threads` | boolean | `true` | | Also take threads under watched channels. Answers go into owner-started threads and lead work threads outside lanes. A lane-owned thread keeps its kickoff first and the lead's pointer in the channel. A definite refusal may move the remaining answer to the channel; an uncertain part stays at its saved destination, even after a restart or closure. Off: answers stay in the channel. | |
-| `home` | string | the one watched channel, if there is exactly one | one of `channels` | Where the lead's questions go when nothing else names a room: not a room or thread, a request-log item with a room, a lane (`source` `lane:<key>`: its thread, else the room it started from), nor lane events that woke the lead. OMP's questions in a run your message did not start go to the room of the lane events that woke it, else here. | `#cataly` when there are several |
+| `home` | string | the one watched channel, if there is exactly one | one of `channels` | Where OMP questions from an owner-started run go. Questions in a run started only by lane events go to that lane's room when known, otherwise here. Setup also posts its fixed completion greeting here. | `#cataly` when there are several |
 | `remote_approvals` | boolean | `false` | | Let you approve OMP permission requests by button, on a card in `[hub] language` with the command (or an eval cell's code) in a code block. A lane's eval approvals get such a card in the lane's thread. Cataly's own tools never ask; other approvals follow your OMP settings. Cataly adds no fixed read-only command list. The card replies to your message that started the lead's run; in a run that lane events woke, it goes to that lane's thread (else the room it started from); with neither, the request is denied. | `--approvals on\|off` (setup's default: on) |
-| `form_default_after` | duration | `"3m"` | 1s–1h | A question from OMP with one recommended choice takes it after this long. A question the lead records (`question.ask`) never takes its recommended option by itself. | |
+| `form_default_after` | duration | `"3m"` | 1s–1h | An OMP question with one recommended choice takes it after this long. | |
 | `profile` | boolean | `true` | | `cataly setup` puts Cataly's avatar and banner on the bot where the bot has none (or still has Cataly's older ones); an image you set yourself is kept. Off: setup leaves the profile alone. | `--profile` re-applies them |
-| `away` | duration | `"3h"` | 1s–720h | You count as back when your message comes this long after your previous one. | |
 
 **Work-session forum.** A forum in `channels` that is in `guild` and has a tag for every status
 (진행 / 확인 필요 / 끝남, or In progress / Needs you / Done; either language's names are recognised)
@@ -368,9 +373,9 @@ gone, a lane's thread opens on your message and its status shows only on the ops
 line. Lane thread titles carry no status word (one an earlier version put there comes off at the
 next status change).
 
-No longer used: `others`, `others_alert` and `others_drop` (0.2.11 removed the report of other
-people's unanswered messages). They are accepted and ignored; `cataly config check` warns once for
-each, and they can be deleted.
+No longer used: `others`, `others_alert`, `others_drop` and `away`. Reports of other people's
+unanswered messages and the owner-return digest are removed. These keys are accepted and ignored;
+`cataly config check` warns once for each, and they can be deleted.
 
 ```toml
 [discord]
@@ -593,16 +598,15 @@ model = "anthropic/claude-sonnet-4-5"
 
 ## Coordination: `[coord]`
 
-The owner-notes hour and worker-offline queued launches.
+Worker-offline queued launches.
 
-`[coord.planner]`: the planner itself is removed; these two keys remain.
+`[coord.planner]`: the planner itself is removed; only `queue_expiry` remains.
 
 | Key | Type | Default | Allowed | What it does |
 |---|---|---|---|---|
-| `notes_hour` | integer | none | 0–23 | Local hour of the daily owner-notes refresh. |
 | `queue_expiry` | duration | `"24h"` | 1h–720h | A queued launch expires after this. |
 
-No longer used: any other key under `[coord.planner]`, and `[coord.slots]`, `[coord.review]`,
+No longer used: `notes_hour` and every other key under `[coord.planner]`, and `[coord.slots]`, `[coord.review]`,
 `[coord.events]`, `[[coord.publish]]` and `coord.board`, belong to removed features (the planner,
 named slots and `cataly slot`, PR review, merge check and lane event commands, published files,
 the lane board). They are accepted and ignored; `cataly config check` warns once for each, and
@@ -610,7 +614,7 @@ they can be deleted. The ops panel is unaffected.
 
 ```toml
 [coord.planner]
-notes_hour = 8
+queue_expiry = "24h"
 ```
 
 ## `[outgoing]`
@@ -792,7 +796,7 @@ top it shows:
 - 🖥️ host: load bar and per cent, free memory and disk, and live sessions (the lead and the
   lanes), as numbers only (load and memory rounded to 5 %); a host low on memory or disk is told
   by its alert, not by the panel's colour;
-- 👥 lead and lanes: the lead's state and model, lanes running and waiting, and workers;
+- 👥 lead and lanes: the lead's state and model, lanes running and waiting, workers, and the number of unanswered messages;
 - 🔋 usage: one line per provider, by the name OMP reports, with its most used limit, a bar, the
   per cent and the reset time, and the 📊 details button beside it;
 - 🛠️ jobs: all fine, or which jobs need attention;

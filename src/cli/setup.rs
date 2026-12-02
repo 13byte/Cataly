@@ -27,6 +27,7 @@ use super::setup_discord::{self as discord, Discord};
 use super::{CALL_TIMEOUT, Failure, out};
 use crate::config::file::{self, Snapshot, set_key, set_rendered, snapshot, toml_string};
 use crate::config::{self, Config};
+use crate::hub::setup_completion;
 use crate::omp::transcript::model_selector;
 use crate::proto::{Status, method};
 use crate::sys::fs::read_private;
@@ -409,6 +410,7 @@ struct Decided {
     service: ServiceStep,
     items: Vec<Item>,
     voice: Option<super::setup_voice::Pending>,
+    greeting: bool,
 }
 
 pub(super) fn run(p: &Parsed, paths: &Paths, as_json: bool) -> Result<(), Failure> {
@@ -625,6 +627,15 @@ fn decide(
             profile = plan.set;
         }
     }
+    let greeting = discord.is_some()
+        && !setup_completion::registered(&paths.state_dir).map_err(Failure::Refused)?;
+    if greeting {
+        items.push(Item::new(
+            "greeting",
+            "one message in the home channel",
+            true,
+        ));
+    }
     let (mut text, voice) =
         super::setup_voice::decide(p, paths, planned, text, discord.as_ref(), &mut items)?;
     text = lead(planned, text, &mut items)?;
@@ -640,6 +651,7 @@ fn decide(
         service,
         items,
         voice,
+        greeting,
     })
 }
 
@@ -869,8 +881,8 @@ fn print_summary(paths: &Paths, items: &[Item], creating: bool, pending: bool) {
     );
 }
 
-/// Carries out what was decided, in order: the Discord channels, the profile, the home backup, the
-/// config file, the service, and a reload of a running hub. Returns the config text written.
+/// Carries out what was decided, then records successful Discord setup and reloads a running hub.
+/// Returns the config text written.
 fn apply(
     paths: &Paths,
     before: &Snapshot,
@@ -922,7 +934,6 @@ fn apply(
                 .map_err(Failure::Refused)?;
             notes.push(format!("service written to {} and started", file.display()));
             notes.extend(more.into_iter().map(|n| format!("  {n}")));
-            return Ok(text);
         }
         ServiceStep::Disable(layout) => {
             if let Some(file) =
@@ -933,7 +944,12 @@ fn apply(
         }
         ServiceStep::Keep => {}
     }
-    if changed && let Ok(mut hub) = super::client::Client::connect(&paths.socket) {
+    if decided.greeting {
+        setup_completion::register(&paths.state_dir).map_err(Failure::Refused)?;
+    }
+    if (changed || decided.greeting)
+        && let Ok(mut hub) = super::client::Client::connect(&paths.socket)
+    {
         match hub.call(method::CONFIG_RELOAD, json!({}), CALL_TIMEOUT) {
             Ok(_) => notes.push("the running hub applied it".into()),
             Err(e) => notes.push(format!(
