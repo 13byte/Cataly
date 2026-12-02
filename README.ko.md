@@ -183,4 +183,3 @@ Cataly는 [MIT 라이선스](LICENSE) 오픈소스이며, 소스는 이 저장�
 GNU AGPL 3.0으로 배포됐습니다.
 Cataly는 별도로 설치하는 [oh-my-pi (OMP)](https://github.com/can1357/oh-my-pi) 위에서
 돌아갑니다. 서드파티 라이선스는 모든 릴리스의 `THIRD-PARTY-NOTICES-<target>.txt`에 들어 있습니다.
-코드의 출처: [docs/provenance.md](docs/provenance.md).
