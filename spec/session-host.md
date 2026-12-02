@@ -4,7 +4,7 @@ Behaviour spec used to write Cataly 0.2; see docs/provenance.md.
 
 ## Purpose
 
-Cataly runs its work inside OMP sessions: the standing lead and duty sessions, and one session per lane. This
+Cataly runs its work inside OMP sessions: the standing lead session, and one session per lane. This
 area is the part that starts those sessions, owns their processes, sends them input, watches what they do, answers
 their questions, and stops them. Everything else in Cataly (messengers, lanes, schedules) reaches a session only
 through this part.
@@ -45,7 +45,7 @@ the lead session through Cataly commands, and the Cataly OMP extension running i
 | HOST-23 | Live event stream and transcript page | CLI, messengers | SIMPLIFY | Served once by the daemon for both runtimes. |
 | HOST-24 | Per-session listener inside the extension | CLI | MERGE into HOST-22 | The extension dials the daemon instead of listening. |
 | HOST-25 | Open or wake unregistered sessions; separate wake policy file | operator | DROP | Bypasses lane records; already dropped by the lane-lifecycle spec. |
-| HOST-26 | Standing role sessions (lead, duty) and resuming the last lead | daemon | SIMPLIFY | Keep the resume rule; the daemon's own record replaces the separate inventory files. |
+| HOST-26 | Standing lead session and resuming the last lead | daemon | SIMPLIFY | Keep the resume rule; the daemon's own record replaces the separate inventory files. |
 | HOST-27 | Plain loop roles hosted as their own processes | scheduler | DROP | They become daemon timers (watch-schedule area). |
 | HOST-28 | Crash recovery and orphan handling | daemon | SIMPLIFY | Old design left sessions "unknown" forever; use OMP's lease check and reconcile at start. |
 | HOST-29 | Capacity cap and memory admission before spawn | daemon | SIMPLIFY | One cap and one memory rule; thresholds live in the lane-lifecycle spec. |
@@ -77,7 +77,7 @@ the lead session through Cataly commands, and the Cataly OMP extension running i
 
 ### Records and start (HOST-02, HOST-09, HOST-37)
 
-6. Before spawning a child the daemon durably records: a new random session handle, role (lead, duty or lane),
+6. Before spawning a child the daemon durably records: a new random session handle, role (lead or lane),
    working directory (resolved to a real path), display name, group, requested model, runtime, start time, and
    whether this is a fresh start or a resume (with the expected OMP session id and transcript path).
 7. A start that crashes between "recorded" and "identity bound" leaves the record in a starting state. Such a
@@ -87,7 +87,7 @@ the lead session through Cataly commands, and the Cataly OMP extension running i
    place. Resume: the child gets `--resume=<absolute transcript path>`; the path must be an existing regular file.
 10. After a resume, the session id OMP reports must equal the expected id and the transcript path must equal the
     requested path after resolving symlinks. Any difference: close the child (HOST-20) and refuse with the two ids.
-11. Only lanes and the lead may resume. Duty always starts fresh.
+11. Only lanes and the lead may resume.
 12. State directories are mode 0700 and files 0600, owned by the daemon's user. A record that is a symlink, has
     looser permissions, another owner, or exceeds 4 MiB is refused as unreadable; the daemon does not guess.
 13. Records are replaced atomically: write a uniquely named temporary file, flush it, rename over the target, flush
@@ -283,7 +283,7 @@ the lead session through Cataly commands, and the Cataly OMP extension running i
 
 ### Standing role sessions (HOST-26)
 
-80. On daemon start the lead is started, then duty. Each must bind a session id distinct from every other live
+80. On daemon start the lead is started. It must bind a session id distinct from every other live
     session; otherwise start stops and nothing already running is replaced.
 81. The lead resumes its resume anchor (103): the last proven binding, whatever attempts failed since. It starts
     fresh only the first time ever or on the owner's explicit fresh request. A missing, unsafe, oversized or
@@ -294,7 +294,7 @@ the lead session through Cataly commands, and the Cataly OMP extension running i
 82. A deployment may require a specific lead session id. Then the lead must resume exactly that earlier binding, even
     behind newer attempts or conversations, or the daemon holds the lead; a fresh lead is never substituted. A pin
     and a fresh request together are refused.
-83. Stopping the roles refuses if a role is working or has a pending dialog. The lead is stopped before duty.
+83. Stopping the lead refuses if it is working or has a pending dialog.
 
 ### Recovery (HOST-28)
 

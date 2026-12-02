@@ -675,11 +675,7 @@ fn sessions(
         let (lanes, stop) = (Arc::clone(&lanes), shutdown.clone());
         supervisor.spawn("lanes", move || Arc::clone(&lanes).run(stop.clone()));
     }
-    {
-        let (slots, stop) = (Arc::clone(&lanes.slots), shutdown.clone());
-        supervisor.spawn("slots", move || Arc::clone(&slots).run(stop.clone()));
-        notes_task(paths, config, &events, &lead, supervisor, shutdown);
-    }
+    notes_task(paths, config, &events, &lead, supervisor, shutdown);
     #[cfg(feature = "voice")]
     let (voice, tap) = voice_task(
         paths,

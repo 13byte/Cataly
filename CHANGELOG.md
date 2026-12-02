@@ -18,6 +18,20 @@
   repository work that should outlast a restart. Ask for a thread and you get one as before.
 - The README is now in English and Korean only; the German, Italian, Japanese and Chinese pages
   are gone.
+- The ops panel shows this computer's load, memory and disk as numbers only; they no longer turn
+  the panel amber or red. You get one alert when the computer is low on free memory or disk and
+  one when it has room again, both from the `health` job (`host.low`, `host.cleared`, under
+  `[ops] alerts.pressure`). The "ready for heavy work" and "busy again" notices and the high-load
+  alert are gone. The `pressure` job only measures now; its `alert_load`, `ready_load` and
+  `max_sessions` are ignored (`cataly config check` names them; delete the lines).
+- New `pressure` defaults: memory is low below 10 % free, disk below 16 GB free; low memory
+  clears at 5 points above that, low disk at 8 GB above. A `min_free_memory` or
+  `min_free_disk_gb` in your file still applies.
+- `cataly slot` is gone; run heavy commands directly. `[coord.slots]` is ignored.
+- `cataly transcribe` is gone; `[transcribe]` is ignored.
+- Slack works only as the app's bot user. `[slack] role` is ignored, and the Slack token file
+  needs `api=xoxb-…` (a member's `api=xoxp-…` token is refused). `cataly setup --slack-role` is
+  gone.
 
 ### Models
 
@@ -128,6 +142,19 @@
   and `docs/config.md` only.
 - The README and its diagrams are written anew: what Cataly gives you, how it fits together, and
   what it does not do.
+
+### Removed
+
+- Named slots: `cataly slot`, its queue, the `lane.slots` op and `[coord.slots]` (accepted and
+  ignored with a warning).
+- `cataly transcribe` and `[transcribe]` (accepted and ignored with a warning).
+- The Slack member role and `--slack-role`; `[slack] role` is accepted and ignored with a warning.
+- The pressure job's load alert, ready and busy notices and session maximum: `pressure.alert`,
+  `pressure.clear`, `pressure.ready` and `pressure.busy` are no longer emitted, and `alert_load`,
+  `ready_load` and `max_sessions` are accepted and ignored with a warning. A low host is told by the
+  `health` job's `host` check as `host.low` and `host.cleared`.
+- Any key under `[coord.planner]` other than `notes_hour` and `queue_expiry` is accepted and
+  ignored with a warning, whatever its name.
 
 ## 0.2.10 (2026-11-30)
 

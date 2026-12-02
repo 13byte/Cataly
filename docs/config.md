@@ -35,7 +35,7 @@ trimmed, must not be empty). Default locations, next to the config file:
 |---|---|---|
 | Discord bot token | `secrets/discord-token` | `[discord] token_file` |
 | Telegram bot token | `secrets/telegram-token` | `[telegram] token_file` |
-| Slack tokens, one per line: `app=xapp-…` and `api=xoxb-…` (app role) or `api=xoxp-…` (member role) | `secrets/slack-tokens` | `[slack] token_file` |
+| Slack tokens, one per line: `app=xapp-…` and `api=xoxb-…` | `secrets/slack-tokens` | `[slack] token_file` |
 | Voice provider key | `secrets/voice-key` | `[voice] key_file` |
 
 Every `token_file` / `key_file` value must be an absolute path. A token file that is missing, empty,
@@ -86,7 +86,7 @@ Then the defaults, each applied only where the config says nothing yet:
 | Home backup | to `<gh login>/cataly-home`, private, created if absent, when `gh` is logged in (see [Home backup](#home-backup)) | `--backup on\|off`, `--backup-repo owner/name` |
 | Jobs | `[jobs.health]` and `[jobs.pressure]` with their defaults, notices to `#cataly-ops`, unless a job of that kind exists | |
 | Service | the user service, enabled and started (see [`cataly service enable`](#cataly-service-enable)); only for an installed release, and not once you turned it off (`[setup] service = false`) | `--service on\|off` |
-| Voice | off. `--voice on` turns on the [Discord voice assistant](#voice-and-transcribe) and fills in every `[voice]` key the file does not set (see below); `--voice off` sets `enabled = false` and keeps the rest | `--voice on\|off`, `--voice-channel <id\|name>`, `--voice-daily-minutes <n>`, `--voice-cap-usd <usd>`, `--voice-key-file <path>` |
+| Voice | off. `--voice on` turns on the [Discord voice assistant](#voice) and fills in every `[voice]` key the file does not set (see below); `--voice off` sets `enabled = false` and keeps the rest | `--voice on\|off`, `--voice-channel <id\|name>`, `--voice-daily-minutes <n>`, `--voice-cap-usd <usd>`, `--voice-key-file <path>` |
 
 Setup then shows one short summary (a `+` marks what this run changes; it also shows whether
 browser and computer use are on, from `[lead] eval` and `[lanes] eval`) and asks once; nothing
@@ -119,7 +119,7 @@ These flags write their keys as given:
 | `--omp` | `[omp] path` |
 | `--discord-token-file` | `[discord] token_file` |
 | `--telegram-token-file`, `--telegram-owner`, `--telegram-group`, `--telegram-topic` | `[telegram] token_file`, `owner`, `group`, `topic` |
-| `--slack-token-file`, `--slack-role`, `--slack-owner` | `[slack] token_file`, `role`, `owner` |
+| `--slack-token-file`, `--slack-owner` | `[slack] token_file`, `owner` |
 | `--fallback-on` | `[fallback] on` |
 | `--fallback-chain` (comma-separated `provider/id`) | `[fallback.chains] default` |
 | `--lead-model` (`provider/id`), `--lead-cwd` (absolute folder) | `[lead] model`, `cwd` |
@@ -389,19 +389,22 @@ topic = 1
 
 ## `[slack]`
 
-Intake runs when `owner` is set. Only your messages, and those of members in `allow`, are taken.
+Cataly takes part as the Slack app's bot user, which sees only conversations it is in. Intake runs
+when `owner` is set. Only your messages, and those of members in `allow`, are taken.
 
 | Key | Type | Default | Allowed | What it does | Setup |
 |---|---|---|---|---|---|
 | `token_file` | string | `secrets/slack-tokens` | absolute path | The tokens file (see [Tokens](#tokens-and-keys)). | `--slack-token-file` |
 | `api_base` | string | Slack's API | localhost only | Test override. | |
-| `role` | string | `"app"` | `app`, `member` | `app`: Cataly posts as the bot and reads only conversations the bot was added to; no extra cost. `member`: Cataly posts through the app's user token as that person and reads what that person can open; Slack bills that person as a paid seat. | `--slack-role` |
 | `owner` | string | none | member ID starting with `U` or `W`, such as `U0123ABCD` | Your account. | `--slack-owner` |
 | `allow` | list of strings | `[]` | Slack member IDs | Further members whose messages are taken. | |
 
+No longer used: `role` (the member role through a user token is removed; every Slack account is the
+app's bot user, and an `api=xoxp-…` token is refused). The key is accepted and ignored, `cataly
+config check` warns once, and it can be deleted.
+
 ```toml
 [slack]
-role = "app"
 owner = "U0000OWNER"
 ```
 
@@ -424,7 +427,7 @@ facts = true
 "discord:100000000000000010" = "the release room"
 ```
 
-## `[voice]` and `[transcribe]`
+## `[voice]`
 
 `[voice]` is the Discord voice assistant. It is off unless `enabled = true`; while off, its other
 keys are not read, but a key that is not in the table below is an error at load time either way.
@@ -496,18 +499,8 @@ updates its role's permissions).
 | `api_base` | string | `"https://api.openai.com"` | URL | Speech provider address. |
 | `key_file` | string | `secrets/voice-key` | absolute path | Provider key file. |
 
-`[transcribe]` is the owner command behind `cataly transcribe <file|url>`; the audio file's path is
-appended to it. A URL is downloaded first.
-
-| Key | Type | Default | Allowed | What it does |
-|---|---|---|---|---|
-| `command` | list of strings | none | program first, non-empty | The transcription command. |
-| `max_mib` | integer | `25` | 1–1024 | Largest download, in MiB. |
-
-```toml
-[transcribe]
-command = ["/usr/local/bin/whisper-cli", "--model", "base"]
-```
+No longer used: `[transcribe]` and the `cataly transcribe` command are removed. The section is
+accepted and ignored, `cataly config check` warns once, and it can be deleted.
 
 ## `[lanes]`
 
@@ -574,15 +567,7 @@ max = 4
 
 ## Coordination: `[coord]`
 
-Named slots, the owner-notes hour and worker-offline queued launches.
-
-`[coord.slots]`
-
-| Key | Type | Default | Allowed | What it does |
-|---|---|---|---|---|
-| `count` | integer | `1` | 1–64 | Slots per name unless `sizes` names it. |
-| `load` | integer | `80` | 1–10000 | Slot grants wait while the one-minute load per core is at or above this per cent. |
-| `sizes.<name>` | integer | `count` | 1–64; name: letter or digit, then letters, digits, `_`, `.`, `-`, at most 64 | Slots for that name. |
+The owner-notes hour and worker-offline queued launches.
 
 `[coord.planner]`: the planner itself is removed; these two keys remain.
 
@@ -591,17 +576,13 @@ Named slots, the owner-notes hour and worker-offline queued launches.
 | `notes_hour` | integer | none | 0–23 | Local hour of the daily owner-notes refresh. |
 | `queue_expiry` | duration | `"24h"` | 1h–720h | A queued launch expires after this. |
 
-Removed features' settings are still accepted and ignored; `cataly config check` warns once for
-each, and they can be deleted: the planner's `enabled`, `interval`, `max_open`, `max_starts`,
-`import_label` and `decision_label`, `[coord.review]` and `[coord.events]` of the removed PR
-review, merge check and lane event commands, `[[coord.publish]]` of the removed published files,
-and `coord.board` of the removed lane board. The ops panel is unaffected.
+No longer used: any other key under `[coord.planner]`, and `[coord.slots]`, `[coord.review]`,
+`[coord.events]`, `[[coord.publish]]` and `coord.board`, belong to removed features (the planner,
+named slots and `cataly slot`, PR review, merge check and lane event commands, published files,
+the lane board). They are accepted and ignored; `cataly config check` warns once for each, and
+they can be deleted. The ops panel is unaffected.
 
 ```toml
-[coord.slots]
-count = 2
-sizes = { build = 1 }
-
 [coord.planner]
 notes_hour = 8
 ```
@@ -642,7 +623,7 @@ warn_percent = 80
 
 | Key | Type | Default | What it does |
 |---|---|---|---|
-| `ignore` | list of strings | `[]` | Check names left out of the health status and the `health` job, such as `bridge`, `omp`, `config`, `discord.token`, `job.<name>`, `file.<path>`. |
+| `ignore` | list of strings | `[]` | Check names left out of the health status and the `health` job, such as `bridge`, `omp`, `config`, `discord.token`, `host`, `job.<name>`, `file.<path>`. |
 
 Each check reports `ok`, `info` or `warn`, and a warning names its fix:
 
@@ -655,6 +636,7 @@ Each check reports `ok`, `info` or `warn`, and a warning names its fix:
 | `lead` | a messenger is configured but there is no `[lead]`: messages wait with nobody to answer | `cataly setup --lead-model provider/id`, then `cataly config reload` |
 | `job.<name>` | a scheduled job has had no good tick for twice its cadence | `cataly job list` and the hub log |
 | `file.<path>` | a file watched by a `health` job is missing or older than its limit | check the path in the health job |
+| `host` | the enabled `pressure` job last found free memory or free disk low (or unreadable) | free some memory or disk; the ops panel shows the numbers |
 
 ```toml
 [health]
@@ -751,7 +733,7 @@ lines; the panel words them, in `[hub] language`, and the event log keeps them a
 |---|---|---|---|---|
 | `destination` | string | `"cataly-ops"` when that is a Discord destination | a Discord destination in `[destinations]`; `""` turns the room off | Where the panel and alerts go. |
 | `mute` | duration | `"1h"` | 1m–24h | How long the mute button silences new alerts. |
-| `alerts.pressure` | boolean | `true` | | Post when the host has been in alert for five minutes (`pressure.alert`). |
+| `alerts.pressure` | boolean | `true` | | Post when the host is low on memory or disk (`host.low`). |
 | `alerts.quota` | boolean | `true` | | Post when a provider limit reaches an alert level (`quota.level`). |
 | `alerts.jobs` | boolean | `true` | | Post when a job routed here fails twice in a row. |
 | `alerts.backup` | boolean | `true` | | Post when a backup is refused (`backup.refused`). |
@@ -770,21 +752,20 @@ posted again: it stays in doubt until the lead names the message it found (board
 up, with its record (destination `ops:<channel id>`), so a rolled-back hub posts its own panel
 again; the new panel it leaves behind can be deleted by hand.
 The accent colour of its container is the worst state: green when all is fine, amber when
-something is worth a look (host busy or recovering, a limit of a provider a live session uses at
-90 % or more, a job with a failure, the lead in error or recovering), red when it needs you (host
-in alert, the lead held by OMP's usage limit or for the owner, a job failing twice or waiting for
-your ack). A spent limit of a provider no live session uses does not change the colour. From the
+something is worth a look (a limit of a provider a live session uses at 90 % or more, a job with a
+failure, the lead in error or recovering), red when it needs you (the lead held by OMP's usage
+limit or for the owner, a job failing twice or waiting for your ack). The host's figures and a
+spent limit of a provider no live session uses do not change the colour. From the
 top it shows:
 
 - the banner;
 - a small "Cataly status" line with the last update as a relative time, then the state as a
   headline (🟢 All fine, 🟡 Worth a look, 🔴 Needs you); amber and red name every reason on the
-  line below, the most serious first (`디스크 여유 3 GB · 작업 실패 (github)`,
-  `anthropic limit 100%`), then the mute while alerts are muted;
-- 🖥️ host: load bar and per cent with the host's state (ready, busy, or in alert for its cause:
-  overloaded, low memory, low disk; recovering once the checks pass again until the pressure
-  job's next tick clears the alert), free memory and disk, live sessions (the lead and the lanes)
-  of `max_sessions` (load and memory rounded to 5 %);
+  line below, the most serious first (`작업 실패 (github)`, `anthropic limit 100%`), then the mute
+  while alerts are muted;
+- 🖥️ host: load bar and per cent, free memory and disk, and live sessions (the lead and the
+  lanes), as numbers only (load and memory rounded to 5 %); a host low on memory or disk is told
+  by its alert, not by the panel's colour;
 - 👥 lead and lanes: the lead's state and model, lanes running and waiting, and workers;
 - 🔋 usage: one line per provider, by the name OMP reports, with its most used limit, a bar, the
   per cent and the reset time, and the 📊 details button beside it;
@@ -834,9 +815,8 @@ leaves intake alone with one `relay.held` notice naming the missing permission; 
 channels are read as before. It is checked again at the next start or channel change.
 
 **Alerts** are small embeds with the thumbnail, each kind at most once an hour and none while
-muted. One whose condition clears (`pressure.clear`, `backup.clean`, the job working again) is
-edited to show it resolved and when, instead of a new post. Busy and ready changes never post;
-they only change the panel.
+muted. One whose condition clears (`host.cleared`, `backup.clean`, the job working again) is
+edited to show it resolved and when, instead of a new post.
 
 ```toml
 [ops]
@@ -1063,14 +1043,16 @@ missing one is created private once you say yes. Setup makes the state folder a 
 #### `health`: report problems
 
 Runs the same checks as `cataly health` and reports a warning only after `strikes` consecutive bad
-ticks, then its clearing once. Checks in `[health] ignore` are skipped.
+ticks, then its clearing once. Checks in `[health] ignore` are skipped. The `host` check is told
+as `host.low` and `host.cleared`; every other check as `health.problem` and `health.cleared`.
 
 | Key | Type | Default | Allowed | What it does |
 |---|---|---|---|---|
 | `strikes` | integer | `2` | 1–5 | Consecutive bad ticks before a problem is reported. |
 | `files` | list of tables | `[]` | each `{ path = "<absolute>", max_age = "12h" }`; `max_age` 1m–8760h, default 12h | Files that must have changed within `max_age` (check `file.<path>`). |
 
-Events: `health.problem` (`check`, `detail`), `health.cleared` (`check`).
+Events: `health.problem` (`check`, `detail`), `health.cleared` (`check`), `host.low` (`cause`:
+`disk`, `memory` or both; `detail`), `host.cleared`.
 
 #### `items`: new items from a command (mail watch)
 
@@ -1085,32 +1067,28 @@ there. The command runs at most 60 s and never longer than `timeout`.
 
 Events: `items.new` (`job`, `id`, `title`).
 
-#### `pressure`: host load, memory and disk
+#### `pressure`: host memory and disk
 
-Samples the host. Any failing check holds new session starts, and an unknown value always holds.
-Tells the lead once when the host has failed a check for five minutes in a row (alert) and once
-when it clears, and once when it becomes ready for heavy compute and once when it is busy again.
-Once in a state, the load must cross back 10 percentage points past the line before the state
-changes again (ready below `ready_load`, busy again at `ready_load` + 10; in alert above
-`alert_load`, clear at or below `alert_load` − 10), so a load near a line does not flip it every
-tick. Without a pressure job, session starts use the same rule with the defaults below.
-`alert_load` must be greater than `ready_load`.
+Measures the host and tells nobody itself: each tick it records whether free memory (or container
+headroom) or free disk is below its floor, or unreadable. The `health` job's `host` check reports
+that once as `host.low` and its end once as `host.cleared`; the ops panel shows the load, memory
+and disk as numbers. Low memory clears once free memory is 5 percentage points above
+`min_free_memory`, low disk once free disk is 8 GB above `min_free_disk_gb`, so a value near a
+floor does not flip it every tick. Below either floor new session starts wait, and an unknown value
+holds them too. Without a pressure job, session starts use the same rule with the defaults below.
 
 | Key | Type | Default | Allowed | What it does |
 |---|---|---|---|---|
-| `alert_load` | integer | `150` | 1–10000 | Load per core, in per cent, above which the host is in alert. |
-| `ready_load` | integer | `80` | 1–10000 | Load per core below which heavy compute is welcome. |
-| `min_free_memory` | integer | `20` | 0–100 | Free memory (and container headroom) share, in per cent, below which starts wait. |
-| `min_free_disk_gb` | integer | `50` | 0–1000000 | Free disk in GB below which starts wait. |
+| `min_free_memory` | integer | `10` | 0–100 | Free memory (and container headroom) share, in per cent, below which memory is low and starts wait. |
+| `min_free_disk_gb` | integer | `16` | 0–1000000 | Free disk in GB below which disk is low and starts wait. |
 | `disk_path` | string | your home folder | absolute path | File system checked for disk space. |
-| `max_sessions` | integer | `20` | 0–1000; `0` = off | Live sessions, the lead's included, at or above this hold lane starts. |
 
-Events: `pressure.alert` (`reasons`, `cause`: the failing checks among `disk`, `memory`, `load`),
-`pressure.clear`, `pressure.ready` (`load`), `pressure.busy` (`load`).
+No longer used: `alert_load`, `ready_load` and `max_sessions` (the load notices, the ready and busy
+notices and the pressure session maximum are removed; `[sessions] cap` limits sessions). They are
+accepted and ignored, `cataly config check` warns once for each, and they can be deleted.
 
 ```toml
 [jobs.host]
 kind = "pressure"
-min_free_disk_gb = 20
-max_sessions = 6
+min_free_disk_gb = 30
 ```

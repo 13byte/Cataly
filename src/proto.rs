@@ -63,8 +63,6 @@ pub(crate) mod method {
     pub(crate) const VOICE_STATUS: &str = "voice.status";
     pub(crate) const VOICE_RESTART: &str = "voice.restart";
     pub(crate) const VOICE_REPLY: &str = "voice.reply";
-    /// A held slot request (a stream for the life of the connection).
-    pub(crate) const SLOT: &str = "slot";
     /// The caller's authority as the hub assigned it (DESIGN 8): `owner`, `lead`, `lane` or
     /// `unplaced`. Commands that act locally with the owner's authority ask it first.
     pub(crate) const WHOAMI: &str = "whoami";

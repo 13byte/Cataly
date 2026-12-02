@@ -46,7 +46,6 @@ The specs use neutral words. Cataly uses the words below, and only these, in cod
 | Job / job kind | One configured instance / the built-in Rust code that runs it. | watcher, timer, monitor |
 | Tick | One run of a job. Compares conditions with **transition memory** and emits events only on change. | pass, sample |
 | Oversight | The per-lane watch: reminders, stall alert, stuck verdict, ceilings. | supervisor, lane loop |
-| Slot | A named, priority-ordered exclusive right to run a heavy command. | heavy-work slot, named slot |
 | Question | An owner question recorded by the lead, bound to the posted message. | owner question ledger entry |
 | Form / approval / dialog | OMP's `ask` form / a tool-approval prompt / any `extension_ui_request` awaiting an answer. | owner question (OMP), permission request |
 | Grant | A recorded owner authorisation naming act and target. | grant |
@@ -67,7 +66,7 @@ The specs use neutral words. Cataly uses the words below, and only these, in cod
 | Piece | Lifetime | Does |
 | --- | --- | --- |
 | `cataly hub` | Long-lived, one per OS user. Holds an exclusive OS file lock on `<state>/hub.lock`. | Everything: sessions, relays, voice, jobs, store, control socket. |
-| `cataly <verb>` | One request, then exit. | Owner commands, status, setup, install/update. Also `cataly slot` (stays until its wrapped command exits). |
+| `cataly <verb>` | One request, then exit. | Owner commands, status, setup, install/update. |
 | `cataly.ts` (bridge) | Inside every OMP process. Inert unless the hub accepts the session. | Hooks that only exist inside OMP, tool forwarding, evidence fingerprints, and (tern runtime only) control. |
 | OMP children | Started by the hub, one per headless session, over pipes. | The agent. |
 | Job children | Bounded subprocesses: `gh`, `git`, `omp usage --json`, `omp session lease --json`, owner-configured argv. | Inputs for jobs. Never resident helpers (OJ requirement 14). |
@@ -447,7 +446,7 @@ relay destinations, or kept locally. Messenger posts never mention anyone and pa
 
 | Data | Store | Why |
 | --- | --- | --- |
-| All records: sessions, receipts, deliveries, lanes and history, reports, steps, evidence, questions, grants, request log, owed replies, outbox, relay positions, arrival queue, inboxes, jobs, runs, transition memory, events, PR cursors, backlog, slots history, verdicts, voice ledger and reply queue, update state | **SQLite**, one file `<state>/cataly.db` | Many small records that must change together in one transaction (hand-off = queue removal + position + receipt, DISC-IN req. 49). WAL gives crash safety without the lock files, temp-file renames and torn-line repair the old product needed (EVR-41). One file to back up. Bundled SQLite means no system dependency. |
+| All records: sessions, receipts, deliveries, lanes and history, reports, steps, evidence, questions, grants, request log, owed replies, outbox, relay positions, arrival queue, inboxes, jobs, runs, transition memory, events, PR cursors, backlog, verdicts, voice ledger and reply queue, update state | **SQLite**, one file `<state>/cataly.db` | Many small records that must change together in one transaction (hand-off = queue removal + position + receipt, DISC-IN req. 49). WAL gives crash safety without the lock files, temp-file renames and torn-line repair the old product needed (EVR-41). One file to back up. Bundled SQLite means no system dependency. |
 | Configuration | TOML file `<config>/config.toml` | Owner-edited; strict validation; reload on request (WS-35). |
 | Secrets (relay tokens, voice key) | One file each in `<config>/secrets/`, 0600 | Read only by the hub; never in config, env of children, or logs (OPC-87). |
 | Job run output, spill bodies over 64 KiB, stderr logs of children (1 MiB cap), digest bodies | Files under `<state>/files/`, 0600 | Large opaque blobs; the store keeps paths and hashes. |
@@ -509,7 +508,7 @@ veto, model checks, bridge hellos and a worker's parent lookup read only the lan
   claimed: a bridge connection gets the role the hub gives its session at hello (lead, lane with key and run,
   none); a CLI connection is the owner, unless its peer PID descends from an OMP child the hub spawned, in which
   case it gets that session's role, which refuses every owner verb. This is the one gate on a session's `cataly`
-  commands: the shell veto does not judge them (section 9.1), so a lane may run `cataly slot` and read-only verbs.
+  commands: the shell veto does not judge them (section 9.1), so a lane may run read-only verbs.
   It does not claim to stop deliberate escape by code running as the owner.
 - **Protocol.** Newline-delimited JSON, at most 1 MiB per line, 64 connections, 60 s idle close (HOST req. 73-74).
   Request `{v, id, method, params}`; reply `{v, id, ok}` or `{v, id, err: {code, message}}`. Streams
@@ -727,7 +726,7 @@ privacy (`pub(crate)` at most) rather than by packages.
 
 | Crate | Contents | Why it is its own crate |
 | --- | --- | --- |
-| `cataly` (one package, `lib` + `bin` targets) | Modules: `cli`, `hub` (start-up, supervision, socket, dispatcher), `proto` (control and bridge messages), `sys` (paths, modes, atomic writes, locks, peer credentials, host readers, signals, sd_notify, stall detector), `log`, `store`, `omp` (rpc-ui client, launch, overlay, probe, session-file reader, usage and lease parsers), `host` (`Runtime` trait, headless, tern, session actors, deliveries, inboxes), `relay` (trait, pipeline, `http`, `text`, `discord`, `telegram`, `slack`), `jobs` (scheduler, events, routing, job kinds), `lanes` (lifecycle, reports, evidence, done checks, oversight, slots, questions, profile) | The product. The `lib` target exists only so integration tests and the contract suite can call modules directly. |
+| `cataly` (one package, `lib` + `bin` targets) | Modules: `cli`, `hub` (start-up, supervision, socket, dispatcher), `proto` (control and bridge messages), `sys` (paths, modes, atomic writes, locks, peer credentials, host readers, signals, sd_notify, stall detector), `log`, `store`, `omp` (rpc-ui client, launch, overlay, probe, session-file reader, usage and lease parsers), `host` (`Runtime` trait, headless, tern, session actors, deliveries, inboxes), `relay` (trait, pipeline, `http`, `text`, `discord`, `telegram`, `slack`), `jobs` (scheduler, events, routing, job kinds), `lanes` (lifecycle, reports, evidence, done checks, oversight, questions, profile) | The product. The `lib` target exists only so integration tests and the contract suite can call modules directly. |
 | `cataly-voice` (optional dependency behind the `voice` feature) | Discord voice connection, DAVE, Opus, resampling and pacing, realtime model over WebSocket and WebRTC, usage ledger, reply playback queue | (1) **Dependency kept out:** libopus (C), the DAVE/MLS stack and the WebRTC stack compile and link only in voice builds. (2) **Feature gate:** a build without voice contains none of it. (3) **Test seam:** the crate defines a small `VoiceHost` trait (lead delivery with receipt, status read, note post, Gateway voice events in); `cataly` implements it, and voice tests run against a fake host and a fake realtime server. Cargo forbids a dependency cycle, so the narrow trait is enforced by construction. |
 | `extension/cataly.ts` | The bridge, at most 600 code lines (non-blank, non-comment), with its own tests | Not Rust; OMP loads TypeScript. |
 
@@ -746,7 +745,7 @@ with the largest share is split out then, along a module line that already exist
 | HTTP policy (deadlines, caps, retries, 429, outcome classes) | `relay::http` | all relays, voice signalling, GitHub release check, web done checks |
 | Text splitting, table rendering, width and cuts | `relay::text` | all relays, board, CLI output |
 | Delivery into a session (inbox, batching, in doubt, receipts) | `host::inbox` | relay hand-off, job events, oversight, lead-to-lane messages, voice pass-to-lead |
-| Transition memory and once-per-change emission | `jobs::memory` | every job kind, pressure notices, oversight |
+| Transition memory and once-per-change emission | `jobs::memory` | every job kind, host notices, oversight |
 | Bounded subprocess (argv, timeout, cap, TERM then KILL) | `sys::command` | `omp --version`, usage, lease, `gh`, `git`, job commands, done checks |
 | Atomic owner-only file write | `sys::fs` | overlay, spill files, config setup, install |
 | Secret-shape masking | `sys::secrets` | backup scan, outbound posts, recall store, profile check |
@@ -1000,7 +999,7 @@ From `docs/decisions.md`. These are no longer assumptions.
 | 3 | Relays, voice, tern | Discord, Telegram, Slack (5.1), voice (5.2) and the tern runtime (4.3) are all built | — |
 | 4 | Windows | No Windows build or CI; Telegram on Windows dropped | A5 |
 | 5 | Lane goals | Lanes use OMP goals over rpc `goal` (verified present in 19.1.1, against HOST req. 65) | C2 |
-| 6 | Helper session | The lead is the only standing session; no `duty` role | C5, part of A26 |
+| 6 | Helper session | The lead is the only standing session | C5, part of A26 |
 | 7 | Model fallback | On: overlay pins `retry.modelFallback: true` and `cooldown-expiry` revert; chains from the owner's config; resets, credits and overage refused in code, except a reset the owner names, spent once per his message through the lead's `omp.reset` (plan §7); model job reports instead of repairing (4.2, 6.1, 9.2) | A1 |
 | 8 | Stuck OMP exit | End input, 15 s, SIGTERM, 5 s, SIGKILL, own children only (4.2) | A4 |
 | 9 | Hub restart | Running lanes resume their exact session only after writer-exit and free-lease checks. Explicit reopen continues its persisted episode, run, note and step. Owner-paused or held lanes without that intent stay down; no kickoff or reopen note is replayed (OPC-34). | A7 |
@@ -1052,8 +1051,8 @@ numbers are kept from the first draft so references stay stable; decided rows mo
 | A17 | Form timing (DISC-OUT Q2) | 3 minutes for a single recommended choice; no timeout otherwise | Config. |
 | A18 | Remote approvals by button (DISC-OUT Q3) | Built, off by default, fail closed | Removing it deletes one card type. |
 | A19 | Owner language, table rendering (DISC-OUT Q4, Q5) | One configured language; tables always rendered | Config. |
-| A20 | Slack member mode, Telegram send scope (TSV Q1, Q4) | Member via the app's user token; Telegram sends limited to the owner's DM and configured group/topic | Config. |
-| A22 | Voice-note transcription (TSV Q5) | On request; automatic is a config switch | Automatic transcription adds a call per voice note. |
+| A20 | Slack account role, Telegram send scope (TSV Q1, Q4) | The Slack app's bot user only; Telegram sends limited to the owner's DM and configured group/topic | Config. |
+| A22 | Voice-note transcription (TSV Q5) | Not offered: the on-request command is removed | A transcription command per voice note. |
 | A23 | Ceilings hold the lane (WS Q1) | Yes, plus `--max-cost` as an OMP-session backstop for metered fallback; not a provider billing firewall (9.2) | Advisory only. |
 | A24 | Auto report posting, PR events to threads, limit alerts, broken-off cron (WS Q2, Q4-6) | As C7; PR events to the lead only; quota job alerts on bands; broken-off jobs stay held until acknowledged | Config. |
 | A25 | Personal watch scripts (WS Q3) | Covered by the job kinds of 6.1 plus `probe` and `stream` | A new kind if a script needs carried state. |

@@ -10,7 +10,6 @@
 mod support;
 
 use std::path::PathBuf;
-use std::process::{Child, Stdio};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -82,96 +81,6 @@ fn record(hub: &TestHub, key: &str) -> Value {
         .unwrap_or(Value::Null)
 }
 
-fn slot(hub: &TestHub, args: &[&str]) -> Child {
-    let mut all = vec!["slot"];
-    all.extend_from_slice(args);
-    hub.command(&all)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap()
-}
-
-fn order(file: &std::path::Path) -> Vec<String> {
-    std::fs::read_to_string(file)
-        .unwrap_or_default()
-        .lines()
-        .map(str::to_string)
-        .collect()
-}
-
-/// Check 1: priority then arrival, the exit status passes through, the slot stays held until both
-/// client and command exited, and nothing is granted for 5 s after the hub starts.
-#[test]
-fn slots_order_hold_and_restart_grace() {
-    let (mut hub, work) = coord_hub("[coord.slots]\nload = 10000\n");
-    let file = work.join("order");
-    let started = start(&mut hub);
-    let log = |tag: &str, tail: &str| format!("echo {tag} >> {}; {tail}", file.display());
-    let first = format!("echo A >> {f}; sleep 2; echo A2 >> {f}", f = file.display());
-    let mut a = slot(&hub, &["build", "--", "sh", "-c", &first]);
-    hub.until(WAIT, || order(&file).first().cloned().filter(|l| l == "A"));
-    assert!(
-        started.elapsed() >= Duration::from_millis(4500),
-        "granted inside the grace"
-    );
-    let mut b = slot(
-        &hub,
-        &[
-            "build",
-            "--priority",
-            "5",
-            "--",
-            "sh",
-            "-c",
-            &log("B", "true"),
-        ],
-    );
-    std::thread::sleep(Duration::from_millis(300));
-    let mut c = slot(
-        &hub,
-        &[
-            "build",
-            "--priority",
-            "2",
-            "--",
-            "sh",
-            "-c",
-            &log("C", "true"),
-        ],
-    );
-    std::thread::sleep(Duration::from_millis(300));
-    let mut d = slot(
-        &hub,
-        &[
-            "build",
-            "--priority",
-            "2",
-            "--",
-            "sh",
-            "-c",
-            &log("D", "exit 7"),
-        ],
-    );
-    std::thread::sleep(Duration::from_millis(300));
-    let view = lane(&hub, "slots", &json!({})).unwrap();
-    assert_eq!(
-        view["slots"][0]["queue"].as_array().unwrap().len(),
-        3,
-        "{view}"
-    );
-    // Killing the client does not free the slot while its command runs.
-    a.kill().unwrap();
-    let _ = a.wait();
-    assert!(b.wait().unwrap().success());
-    assert!(c.wait().unwrap().success());
-    assert_eq!(d.wait().unwrap().code(), Some(7));
-    assert_eq!(order(&file), ["A", "A2", "C", "D", "B"]);
-    let unknown = hub.cli(&["slot", "bad name", "--", "true"]);
-    assert_eq!(unknown.status.code(), Some(1));
-    assert!(hub.stop().success());
-}
-
 /// Upgrading never drops dependencies from an already queued launch and runs it early.
 #[test]
 fn legacy_predecessor_launch_stays_held_and_can_be_cancelled() {
@@ -213,17 +122,23 @@ fn legacy_predecessor_launch_stays_held_and_can_be_cancelled() {
     assert!(hub.stop().success());
 }
 
-/// Review, merge, event commands, the planner, work items, published files and learned rules are
-/// gone: their ops are unknown, and their settings still pass `config check` with one warning each.
+/// Review, merge, event commands, the planner, work items, published files, learned rules, slots,
+/// transcription, the Slack member role and the load notices are gone: their ops are unknown, and
+/// their settings still pass `config check` with one warning each.
 #[test]
 fn removed_features_settings_are_accepted_and_ignored() {
     let (mut hub, _) = coord_hub(
         "[coord]\nboard = [\"discord:600000000000000101\"]\n\
          [coord.review]\ncommand = [\"/bin/echo\", \"VERDICT: approve\"]\n\
          [coord.events]\nfinished = [\"/bin/echo\", \"{key}\"]\n\
-         [coord.planner]\nenabled = true\nmax_open = 2\nnotes_hour = 8\n\
+         [coord.planner]\nenabled = true\nmax_open = 2\nnotes_hour = 8\ndecision_label = \"x\"\n\
+         [coord.slots]\ncount = 2\nload = 80\nsizes = { build = 1 }\n\
          [[coord.publish]]\ndir = \"/srv/pub\"\nurl = \"https://x.test/p\"\n\
-         [lanes.shell]\ndeny = [\"(\"]\nallow = 3\n",
+         [lanes.shell]\ndeny = [\"(\"]\nallow = 3\n\
+         [transcribe]\ncommand = [\"/bin/echo\"]\nmax_mib = 25\n\
+         [slack]\nrole = \"member\"\n\
+         [jobs.host]\nkind = \"pressure\"\nenabled = false\nalert_load = 150\nready_load = 80\n\
+         max_sessions = 20\nmin_free_memory = 0\nmin_free_disk_gb = 0\n",
     );
     let check = hub.cli(&["config", "check"]);
     assert!(check.status.success(), "{check:?}");
@@ -233,9 +148,16 @@ fn removed_features_settings_are_accepted_and_ignored() {
         "coord.events",
         "coord.planner.enabled",
         "coord.planner.max_open",
+        "coord.planner.decision_label",
+        "coord.slots",
         "coord.publish",
         "coord.board",
         "lanes.shell",
+        "transcribe",
+        "slack.role",
+        "jobs.host.alert_load",
+        "jobs.host.ready_load",
+        "jobs.host.max_sessions",
     ] {
         assert_eq!(
             said.matches(&format!("warning: {key} belongs to a removed feature"))
@@ -245,6 +167,7 @@ fn removed_features_settings_are_accepted_and_ignored() {
         );
     }
     assert!(!said.contains("notes_hour"), "{said}");
+    assert!(!said.contains("min_free"), "{said}");
     start(&mut hub);
     for op in [
         "review",
@@ -258,6 +181,7 @@ fn removed_features_settings_are_accepted_and_ignored() {
         "rule-add",
         "rule-retire",
         "rules",
+        "slots",
     ] {
         let refused = lane(&hub, op, &json!({ "pr": "o/r#7" })).unwrap_err();
         assert!(refused.contains("unknown lane op"), "{refused}");

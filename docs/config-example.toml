@@ -110,11 +110,8 @@ every = "15m"
 destinations = ["owner-dm"]
 templates = { "items.new" = "mail: {title}" }
 
-# Pressure limits: hold new session starts when the host is short of CPU, memory or disk.
+# Host memory and disk floors: below one, the health job tells you and new session starts wait.
 [jobs.pressure]
 kind = "pressure"
-alert_load = 150
-ready_load = 80
-min_free_memory = 20
-min_free_disk_gb = 20
-max_sessions = 6
+min_free_memory = 15
+min_free_disk_gb = 30

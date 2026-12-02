@@ -270,7 +270,7 @@ mod tests {
         // are text: rule 0 refused all of these before 0.2.9.
         for cmd in [
             "cataly status",
-            "cataly slot build -- cargo test",
+            "cataly job run nightly",
             "cataly lane close x",
             "x; cataly lead stop",
             "c=cataly; $c lane close x",
