@@ -507,17 +507,6 @@ impl Reads {
             .collect()
     }
 
-    /// The last-progress mark of a run: the newest acceptance with new evidence (EVR req. 16).
-    pub(crate) fn progress_mark(&self, key: &str, run: &str) -> rusqlite::Result<Option<i64>> {
-        self.0.query_row(
-            "SELECT MAX(at) FROM (SELECT MAX(at_ms) AS at FROM reports WHERE key = ?1 AND run_id = ?2 \
-             AND new_items > 0 UNION ALL SELECT MAX(at_ms) FROM steps WHERE key = ?1 AND run_id = ?2 \
-             AND new_items > 0)",
-            params![key, run],
-            |r| r.get(0),
-        )
-    }
-
     pub(crate) fn step(&self, key: &str, name: &str) -> rusqlite::Result<Option<StepRow>> {
         self.0
             .query_row(
@@ -654,7 +643,7 @@ mod tests {
             receipts: vec![receipt.into()],
             items: vec![("file:/y".into(), "h1".into())],
         };
-        // The step's new items are reported, so oversight can start a new round (COORD req. 7).
+        // The step's new items are counted and stored with it (COORD req. 7).
         assert_eq!(
             lanes(step("push", "c1")).await,
             LaneDone::Step {
@@ -677,8 +666,6 @@ mod tests {
             lanes(step("other", "c1")).await,
             LaneDone::Refused(_)
         ));
-        let mark = store.read(|r| r.progress_mark("a", "r1")).await.unwrap();
-        assert!(mark.is_some());
     }
 
     /// The run lookups return the lanes naming the handle or session in listing order, skip a

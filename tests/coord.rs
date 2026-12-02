@@ -213,8 +213,9 @@ fn legacy_predecessor_launch_stays_held_and_can_be_cancelled() {
     assert!(hub.stop().success());
 }
 
-/// Review, merge, event commands, the planner, work items, published files and learned rules are
-/// gone: their ops are unknown, and their settings still pass `config check` with one warning each.
+/// Review, merge, event commands, the planner, work items, published files, learned rules and lane
+/// oversight are gone: their ops are unknown, and their settings still pass `config check` with one
+/// warning each.
 #[test]
 fn removed_features_settings_are_accepted_and_ignored() {
     let (mut hub, _) = coord_hub(
@@ -223,7 +224,9 @@ fn removed_features_settings_are_accepted_and_ignored() {
          [coord.events]\nfinished = [\"/bin/echo\", \"{key}\"]\n\
          [coord.planner]\nenabled = true\nmax_open = 2\nnotes_hour = 8\n\
          [[coord.publish]]\ndir = \"/srv/pub\"\nurl = \"https://x.test/p\"\n\
-         [lanes.shell]\ndeny = [\"(\"]\nallow = 3\n",
+         [lanes.shell]\ndeny = [\"(\"]\nallow = 3\n\
+         [lanes.oversight]\nenabled = false\nfirst_reminder = \"10m\"\nsecond_reminder = \"20m\"\n\
+         stall = \"40m\"\nbusy = \"20m\"\nquiet = 20\nsweep = \"5m\"\nthread_quiet = \"20m\"\n",
     );
     let check = hub.cli(&["config", "check"]);
     assert!(check.status.success(), "{check:?}");
@@ -236,6 +239,14 @@ fn removed_features_settings_are_accepted_and_ignored() {
         "coord.publish",
         "coord.board",
         "lanes.shell",
+        "lanes.oversight.enabled",
+        "lanes.oversight.first_reminder",
+        "lanes.oversight.second_reminder",
+        "lanes.oversight.stall",
+        "lanes.oversight.busy",
+        "lanes.oversight.quiet",
+        "lanes.oversight.sweep",
+        "lanes.oversight.thread_quiet",
     ] {
         assert_eq!(
             said.matches(&format!("warning: {key} belongs to a removed feature"))

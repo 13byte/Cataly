@@ -13,8 +13,10 @@
 #                               process appends its PID to omp-data/pids.
 #   with omp-data/turns          a prompt or follow-up runs one turn: its user entry is appended to the
 #                               session file, then agent_start, one assistant answer (omp-data/answer.json,
-#                               a JSON string, else "ok") appended as a final message, agent_end,
-#                               prompt_result and session_settled. omp-data/slow makes the turn take 2 s
+#                               a JSON string, else "ok"; a lane's session, one under sessions/lanes,
+#                               answers omp-data/lane-answer.json instead when it exists) appended as a
+#                               final message, agent_end, prompt_result and session_settled.
+#                               omp-data/slow makes the turn take 2 s
 #                               in the background (get_state then reports streaming, and a prompt or
 #                               follow-up meanwhile waits for the turn end, as OMP's follow-up does);
 #                               a steer while a turn runs (slow or held) waits in OMP's steering queue
@@ -60,8 +62,6 @@
 #                               omp-data/steer-result: refuse rejects steering; unknown emits a broken
 #                               frame after receiving it, leaving the outcome uncertain.
 #                               omp-data/no-boundary: a running turn takes no steer in until it ends.
-#                               omp-data/tools: each tool boundary of a running turn first ends a
-#                               tool call (tool_execution_end), as a turn at work does.
 #                               omp-data/goal-refuse makes every goal create fail, as OMP refusing it.
 #   with omp-data/slow-start     the first rpc-ui start answers nothing until its input closes, then
 #                               exits 1 (a start slower than the probe allows, as after an OMP update
@@ -166,11 +166,8 @@ take() {
     return 1
 }
 
-# A tool boundary of the running turn: a tool call ends (with omp-data/tools), then one steer is
-# taken in (none with omp-data/no-boundary).
+# A tool boundary of the running turn: one steer is taken in (none with omp-data/no-boundary).
 boundary() {
-    [ -f "$dir/tools" ] &&
-        echo '{"type":"tool_execution_end","toolCallId":"fake-call","toolName":"bash","isError":false}'
     [ -f "$dir/no-boundary" ] || take || :
 }
 
@@ -254,6 +251,9 @@ turn() {
     fi
     answer='"ok"'
     [ -f "$dir/answer.json" ] && answer=$(cat "$dir/answer.json")
+    case $file in
+    */sessions/lanes/*) [ -f "$dir/lane-answer.json" ] && answer=$(cat "$dir/lane-answer.json") ;;
+    esac
     if [ -n "$held" ]; then
         touch "$dir/held-$id"
         (

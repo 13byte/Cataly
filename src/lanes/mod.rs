@@ -153,7 +153,7 @@ pub(crate) struct Lanes<R: Runtime> {
     worktree_use: RwLock<()>,
     overlay: OnceLock<()>,
     spend: Mutex<HashMap<String, crate::omp::transcript::SpendTree>>,
-    /// Wakes oversight early (a report, a state change, a claim).
+    /// Wakes the lane pass early (a state change, a claim, a turn end, a message to a lane).
     pub(crate) nudge: Notify,
     /// Wakes the Discord relay when a lane's dialog opens or closes, for its eval approval cards.
     pub(crate) approvals: Notify,
@@ -1389,18 +1389,13 @@ impl<R: Runtime> Lanes<R> {
         let Some(id) = thread.strip_prefix("discord:") else {
             return;
         };
-        let home = std::env::var("HOME").ok();
-        let body = evidence::thread_text(text, home.as_deref());
+        let body = evidence::thread_text(text);
         let seed = format!("lane-kickoff:{key}");
-        match self.env.threads.post(id, &body, &seed, &[]).await {
-            Posted::Confirmed => {
-                let now = now_ms();
-                self.keep(key, |r| r.watch.thread_post_ms = Some(now)).await;
-            }
-            Posted::Rejected(why) | Posted::Uncertain(why) => {
-                self.alert_home(key, "kickoff not posted", &why, false)
-                    .await;
-            }
+        if let Posted::Rejected(why) | Posted::Uncertain(why) =
+            self.env.threads.post(id, &body, &seed, &[]).await
+        {
+            self.alert_home(key, "kickoff not posted", &why, false)
+                .await;
         }
     }
 
@@ -1965,6 +1960,8 @@ impl<R: Runtime> Lanes<R> {
             .deliver(&mailbox, &message, session.as_deref())
             .await?;
         self.noted(key, notes, false).await;
+        // A message the lane's goal keeps out is told at once (LANE req. 47), as for the lead's.
+        self.nudge.notify_one();
         Ok(receipt)
     }
 

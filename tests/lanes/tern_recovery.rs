@@ -105,7 +105,7 @@ fn bridge_block(hub: &TestHub, file: &Path, number: usize) -> std::thread::JoinH
 }
 
 fn open_terminal_lane(owner_paused: bool) -> (TestHub, PathBuf, std::thread::JoinHandle<()>) {
-    let (mut hub, work) = lane_hub("[lanes.oversight]\nsweep = \"1s\"\n");
+    let (mut hub, work) = lane_hub("");
     let tern = hub.install_fake("tern");
     hub.fixture("omp", "tui", Some(""));
     hub.fixture(

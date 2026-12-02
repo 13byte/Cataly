@@ -288,11 +288,13 @@ pub(crate) fn cut(text: &str, max: usize) -> String {
     s
 }
 
-/// Thread text (EVR req. 20, WS req. 15): home as `~`, other absolute paths removed, links reduced to
-/// origin and path, backticks as plain quotes. Punctuation around a word is kept around its
-/// replacement, so "/etc/hosts," becomes "[path removed],".
-pub(crate) fn thread_text(text: &str, home: Option<&str>) -> String {
+/// Thread text (EVR req. 20, WS req. 15): masked as the hub masks all it shows (secrets, home as
+/// `~`), other absolute paths removed, links reduced to origin and path, backticks as plain quotes.
+/// Punctuation around a word is kept around its replacement, so "/etc/hosts," becomes
+/// "[path removed],".
+pub(crate) fn thread_text(text: &str) -> String {
     let flat = display(text);
+    let flat = crate::sys::secrets::mask(&flat);
     let mut out = Vec::new();
     for word in flat.split(' ') {
         let word = word.replace('`', "'");
@@ -303,8 +305,6 @@ pub(crate) fn thread_text(text: &str, home: Option<&str>) -> String {
         let cleaned = if core.starts_with("http://") || core.starts_with("https://") {
             let cut = core.find(['?', '#']).unwrap_or(core.len());
             core.get(..cut).unwrap_or(core).to_string()
-        } else if let Some(h) = home.filter(|h| !h.is_empty() && core.starts_with(*h)) {
-            format!("~{}", core.get(h.len()..).unwrap_or_default())
         } else if core.starts_with('/') && core.len() > 1 {
             "[path removed]".to_string()
         } else {
@@ -415,21 +415,22 @@ mod tests {
         );
     }
 
+    /// Thread text is masked by `secrets::mask` (the home directory, secrets), then cleaned.
     #[test]
     fn display_and_thread_text_clean() {
+        let home = std::env::var("HOME").unwrap();
         assert_eq!(display("a\u{1b}[31mb\n\nc\u{7}"), "ab c");
         assert_eq!(
-            thread_text(
-                "see /home/me/x.rs and /etc/passwd at https://h.io/p?q=1 `x`",
-                Some("/home/me")
-            ),
-            "see ~/x.rs and [path removed] at https://h.io/p 'x'"
+            thread_text(&format!(
+                "see {home}/x.rs and /etc/passwd at https://h.io/p?q=1 `x` ghp_{}",
+                "a1".repeat(18)
+            )),
+            "see ~/x.rs and [path removed] at https://h.io/p 'x' [masked]"
         );
         assert_eq!(
-            thread_text(
-                "(/etc/hosts), /home/me/a.txt. see https://h.io/p?q=1.",
-                Some("/home/me")
-            ),
+            thread_text(&format!(
+                "(/etc/hosts), {home}/a.txt. see https://h.io/p?q=1."
+            )),
             "([path removed]), ~/a.txt. see https://h.io/p."
         );
         assert_eq!(cut("abcdef", 3), "abc (truncated)");
