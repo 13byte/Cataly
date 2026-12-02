@@ -1,28 +1,25 @@
 name: ci watch
 
-# Looks after the open pull requests (scripts/ci-watch.sh): runs the failed jobs of a failed ci run
-# again, up to its third attempt, and merges a pull request labelled `automerge` once GitHub reports
-# every check passed, then dispatches ci and provenance on main. It runs when a ci or provenance run
-# finishes, when a pull request is labelled, every 15 minutes (a rerun started with the workflow
-# token does not start this workflow again when it finishes) and on dispatch.
+# Runs the failed jobs of a failed ci run on an open pull request again, up to the run's third
+# attempt (scripts/ci-watch.sh). It runs when a ci run finishes, every 15 minutes (a rerun started
+# with the workflow token does not start this workflow again when it finishes) and on dispatch. It
+# never merges.
 #
 # It never checks out or runs pull request code: every trigger runs main's copy of the script, so
 # the cue runners take it when CUE_RUNNER is `on`.
 
 on:
   workflow_run:
-    workflows: [ci, provenance]
+    workflows: [ci]
     types: [completed]
-  pull_request_target:
-    types: [labeled]
   schedule:
     - cron: "*/15 * * * *"
   workflow_dispatch:
 
 permissions:
   actions: write
-  contents: write
-  pull-requests: write
+  contents: read
+  pull-requests: read
 
 # One sweep at a time; a newer trigger waits for the running one and replaces any already waiting.
 concurrency:
@@ -40,7 +37,7 @@ jobs:
         with:
           ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
-      - name: Rerun failed ci runs, merge labelled pull requests
+      - name: Rerun failed ci jobs
         env:
           GH_TOKEN: ${{ github.token }}
         run: sh scripts/ci-watch.sh
