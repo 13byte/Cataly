@@ -133,8 +133,9 @@ cataly setup
 상태 방 `#cataly-ops`, 모델, 승인 버튼, 기본 작업, 그리고 허브를 띄우는 사용자
 서비스(Linux는 systemd, macOS는 launchd 에이전트)입니다. 끝나면 `#cataly`에 글을 쓰세요.
 
-`cataly setup --voice on`은 알맞은 기본값으로 Discord 음성 통화를 켭니다. 통화 요금은 사용자의
-OpenAI 키로 청구되며, 하루 30분, 3 USD로 제한됩니다.
+처음 Discord를 설정할 때 OpenAI 키 파일(`secrets/voice-key`, 권한 `600`)이 있으면 음성 통화도 켭니다.
+통화 요금은 이 키로 청구되며 기본 한도는 하루 30분, 3달러입니다. 키가 없어도 글로 대화할 수 있습니다.
+통화를 쓰지 않으려면 `--voice off`, 나중에 켜려면 `cataly setup --voice on`을 쓰세요.
 
 ## 평소 사용
 

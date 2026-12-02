@@ -644,12 +644,21 @@ fn config_warnings(hub: &TestHub) -> Value {
 
 #[cfg(feature = "voice")]
 #[test]
-fn voice_on_needs_a_key_then_fills_every_missing_key() {
+fn first_discord_setup_enables_voice_only_when_the_key_is_ready() {
     let (hub, fake) = sandbox(false);
     let token = hub.private_file("discord-token", TOKEN);
     fake.join(GUILD, "home");
     fake.named(LEAD, "cataly", 0, GUILD);
     let base = script(&token);
+
+    let (ok, preview, stderr) = run_with(&hub, &base, &[]);
+    assert!(ok, "{stderr}");
+    assert!(
+        item(&preview, "voice")["value"]
+            .as_str()
+            .unwrap()
+            .contains("not enabled")
+    );
 
     // No key file: the run stops before it enables anything or creates a channel.
     let (ok, _, stderr) = run_with(&hub, &base, &["--voice", "on", "--yes"]);
@@ -661,7 +670,7 @@ fn voice_on_needs_a_key_then_fills_every_missing_key() {
 
     // With the key and no voice channel, a `Cataly` voice channel is created.
     let key = voice_key(&hub);
-    let (ok, done, stderr) = run_with(&hub, &base, &["--voice", "on", "--yes"]);
+    let (ok, done, stderr) = run_with(&hub, &base, &["--yes"]);
     assert!(ok, "{stderr}");
     assert_eq!(done["applied"], true);
     let cost = item(&done, "voice cost")["value"].as_str().unwrap();
@@ -700,9 +709,26 @@ fn voice_on_needs_a_key_then_fills_every_missing_key() {
     assert_eq!(config_warnings(&hub), json!([]), "voice would start");
 
     // Again: nothing changes.
-    let (ok, again, stderr) = run_with(&hub, &base, &["--voice", "on"]);
+    let (ok, again, stderr) = run_with(&hub, &base, &[]);
     assert!(ok, "{stderr}");
     assert_eq!(again["action"], "keep", "{again}");
+}
+
+#[cfg(feature = "voice")]
+#[test]
+fn first_discord_setup_keeps_an_explicit_voice_opt_out() {
+    let (hub, fake) = sandbox(false);
+    fake.join(GUILD, "home");
+    voice_key(&hub);
+    let token = hub.private_file("discord-token", TOKEN);
+    let base = script(&token);
+    for flags in [&["--voice", "off", "--yes"][..], &["--yes"][..]] {
+        let (ok, _, stderr) = run_with(&hub, &base, flags);
+        assert!(ok, "{stderr}");
+        let file: toml::Table = toml::from_str(&read(&hub.config_path())).unwrap();
+        assert_eq!(file["voice"]["enabled"].as_bool(), Some(false));
+    }
+    assert!(!creates(&fake).iter().any(|name| name == "Cataly"));
 }
 
 #[cfg(feature = "voice")]
