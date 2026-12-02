@@ -235,29 +235,37 @@ fn hello(hub: &TestHub, rec: &Value) -> (Bridge, Value) {
     )
 }
 
-/// Check 1: preview writes nothing; bad inputs are refused; request-ID dedupe.
+/// Bad inputs, including retired open parameters, cannot create a lane; request IDs dedupe opens.
 #[test]
-fn open_preview_refusals_and_dedupe() {
+fn open_refusals_and_dedupe() {
     let (mut hub, work) = lane_hub("");
     start(&mut hub);
     let pids = || std::fs::read_to_string(data(&hub).join("pids")).unwrap_or_default();
     let before = pids();
-    let preview = open(&hub, "web-1", &json!({ "preview": true }));
-    assert_eq!(preview["preview"], true);
-    assert!(
-        preview["brief"]
-            .as_str()
-            .unwrap()
-            .contains("Lane instructions")
-    );
+    for (name, value) in [
+        ("preview", json!(true)),
+        ("priority", json!(1)),
+        ("ceilings", json!({"cost": 0.5})),
+    ] {
+        let mut input = json!({
+            "key": "web-1", "title": "Work", "brief": "Do the work",
+            "checks": [{"kind": "command", "argv": ["true"]}]
+        });
+        input[name] = value;
+        let refused = lane(&hub, "open", &input).unwrap_err();
+        assert!(
+            refused.contains(&format!("unknown field `{name}`")),
+            "{refused}"
+        );
+    }
     assert_eq!(
         lane(&hub, "list", &json!({ "all": true })).unwrap(),
         json!([])
     );
-    assert_eq!(pids(), before, "preview started no process");
+    assert_eq!(pids(), before, "a refused open started no process");
     assert!(
         !hub.state().join("sessions/lanes/web-1").exists(),
-        "preview made no session directory"
+        "a refused open made no session directory"
     );
     let base =
         json!({ "title": "t", "brief": "b", "checks": [{ "kind": "command", "argv": ["true"] }] });
@@ -272,6 +280,12 @@ fn open_preview_refusals_and_dedupe() {
     assert!(refused(json!({ "key": "lead" })).contains("reserved"));
     assert!(
         refused(json!({ "key": "ok-1", "checks": [{ "kind": "pr_merged" }] })).contains("signal 1")
+    );
+    assert!(
+        refused(json!({
+            "key": "ok-1", "checks": [{"kind": "pr_policy", "repo": "o/r", "number": 7}]
+        }))
+        .contains("pr_policy is no longer supported")
     );
     assert!(refused(json!({ "key": "ok-1", "checks": "merged" })).contains("list"));
     assert!(refused(json!({ "key": "ok-1", "model": "sonnet" })).contains("exact"));
@@ -1333,16 +1347,28 @@ fn shell_keeps_rule_zero_without_lane_grants() {
     hub.stop();
 }
 
-/// The removed oversight's settings change nothing, `enabled = false` included: an unopposed claim
-/// still closes after its window, and a reached cost ceiling, which reaches OMP as `--max-cost`,
-/// still holds the lane once a turn ends on it.
+/// Old oversight settings cannot turn off automatic closing. Retired ceilings also cannot pass
+/// a cost cap to OMP or hold a lane.
 #[test]
-fn the_retired_oversight_switch_leaves_claims_closing_and_ceilings_holding() {
+fn retired_lane_settings_leave_claims_closing_without_ceilings() {
     let (mut hub, _) = lane_hub(
         "[lanes.oversight]\nenabled = false\nfirst_reminder = \"1s\"\nsecond_reminder = \"2s\"\nstall = \"3s\"\nsweep = \"1s\"\n",
     );
+    let config = std::fs::read_to_string(hub.config_path()).unwrap();
+    hub.write_config(&config.replace(
+        "[lanes]\n",
+        "[lanes]\nceiling_cost = 0.5\nceiling_minutes = 0\n",
+    ));
     start(&mut hub);
-    open(&hub, "f-1", &json!({}));
+    assert_eq!(open(&hub, "f-1", &json!({}))["outcome"], "started");
+    let argv = std::fs::read_to_string(data(&hub).join("argv")).unwrap();
+    assert!(!argv.contains("--max-cost"), "{argv}");
+    let running = record(&hub, "f-1");
+    assert_eq!(
+        running["ceilings"],
+        json!({"cost": null, "minutes": null, "tokens": null})
+    );
+    assert_eq!(running["priority"], 5);
     lane(
         &hub,
         "claim",
@@ -1354,27 +1380,6 @@ fn the_retired_oversight_switch_leaves_claims_closing_and_ceilings_holding() {
         (r["state"] == "closed").then_some(r)
     });
     assert_eq!(closed["outcome"], "completed");
-    open(&hub, "f-2", &json!({ "ceilings": { "cost": 0.5 } }));
-    let argv = std::fs::read_to_string(data(&hub).join("argv")).unwrap();
-    assert!(argv.contains("--max-cost=0.5"), "{argv}");
-    let r2 = record(&hub, "f-2");
-    let mut f = std::fs::OpenOptions::new()
-        .append(true)
-        .open(r2["session_file"].as_str().unwrap())
-        .unwrap();
-    writeln!(
-        f,
-        r#"{{"type":"message","id":"u1","message":{{"role":"assistant","content":[],"usage":{{"input":10,"output":5,"cost":{{"total":0.75}}}}}}}}"#
-    )
-    .unwrap();
-    lane(&hub, "send", &json!({ "key": "f-2", "text": "go on" })).unwrap();
-    let held = hub.until(WAIT, || {
-        let r = record(&hub, "f-2");
-        (r["state"] == "held").then_some(r)
-    });
-    assert_eq!(held["held_by"], "oversight");
-    assert!(held["reason"].as_str().unwrap().contains("ceiling reached"));
-    assert_eq!(goal(&hub, &r2["session_id"]), "paused");
     hub.stop();
 }
 
@@ -1972,11 +1977,11 @@ fn clean_repository_without_a_remote_has_nothing_to_send() {
 }
 
 #[test]
-fn owner_word_opens_past_lane_count_and_pressure_holds() {
+fn owner_word_opens_past_session_cap() {
     let (fake, mut hub, _) = question_hub();
     open(&hub, "limit-one", &json!({}));
     let config = std::fs::read_to_string(hub.config_path()).unwrap();
-    hub.write_config(&config.replace("[lanes]\n", "[lanes]\nmax = 1\n"));
+    hub.write_config(&format!("{config}\n[sessions]\ncap = 2\n"));
     assert!(hub.cli(&["config", "reload"]).status.success());
     let (mut bridge, meta) = lead_bridge(&hub);
     let session = &meta["session"];
@@ -1985,12 +1990,12 @@ fn owner_word_opens_past_lane_count_and_pressure_holds() {
         "checks": [{"kind": "command", "argv": ["true"]}]
     });
     let (why, error) = lead_tool(&mut bridge, session, "open-guard", call.clone());
-    assert!(error && why.contains("maximum"), "{why}");
+    assert!(error && why.contains("session cap of 2"), "{why}");
     let words = owner_says(
         &fake,
         &hub,
         800_000_000_000_001_101,
-        "Open limit-two and pressure-three even past the lane count and pressure holds",
+        "Open limit-two even past the session cap",
     );
     for (n, message) in [&words.stranger, &words.forward, &words.quoted]
         .into_iter()
@@ -2004,95 +2009,31 @@ fn owner_word_opens_past_lane_count_and_pressure_holds() {
     }
     let mut input = call;
     input["message"] = json!(words.own);
-    let (why, error) = lead_tool(&mut bridge, session, "open-owner", input.clone());
+    let (why, error) = lead_tool(&mut bridge, session, "open-owner", input);
     assert!(!error, "{why}");
     assert_eq!(record(&hub, "limit-two")["state"], "running");
-    hub.write_config(&config.replace("min_free_disk_gb = 0", "min_free_disk_gb = 1000000"));
-    assert!(hub.cli(&["config", "reload"]).status.success());
-    input["key"] = json!("pressure-three");
-    input.as_object_mut().unwrap().remove("message");
-    let (why, error) = lead_tool(&mut bridge, session, "pressure-guard", input.clone());
-    assert!(error && why.contains("admission holds"), "{why}");
-    input["message"] = json!(words.own);
-    let (why, error) = lead_tool(&mut bridge, session, "pressure-owner", input);
-    assert!(!error, "{why}");
-    assert_eq!(record(&hub, "pressure-three")["state"], "running");
     hub.stop();
 }
 
 #[test]
-fn owner_word_updates_omps_cost_ceiling_and_continues_the_lane() {
-    let (fake, mut hub, _) = question_hub();
-    open(&hub, "owner-cost", &json!({"ceilings": {"cost": 0.5}}));
-    let before = record(&hub, "owner-cost");
-    let mut transcript = std::fs::OpenOptions::new()
-        .append(true)
-        .open(before["session_file"].as_str().unwrap())
-        .unwrap();
-    writeln!(transcript, r#"{{"type":"message","id":"cost","message":{{"role":"assistant","content":[],"usage":{{"input":10,"output":5,"cost":{{"total":0.75}}}}}}}}"#).unwrap();
-    drop(transcript);
-    lane(
-        &hub,
-        "send",
-        &json!({ "key": "owner-cost", "text": "go on" }),
-    )
-    .unwrap();
+fn host_pressure_and_old_lane_cap_do_not_hold_session_starts() {
+    let (mut hub, work) = lane_hub(
+        "[jobs.host]\nkind = \"pressure\"\nmin_free_memory = 100\nmin_free_disk_gb = 1000000\n",
+    );
+    let config = std::fs::read_to_string(hub.config_path()).unwrap();
+    let config = config.replace("[lanes]\n", "[lanes]\nmax = 1\n");
+    hub.write_config(&format!(
+        "{config}\n[lead]\nmodel = \"fake/primary\"\ncwd = \"{}\"\n",
+        work.display()
+    ));
+    start(&mut hub);
     hub.until(WAIT, || {
-        (record(&hub, "owner-cost")["state"] == "held").then_some(())
+        let status = hub.json(&["lead", "status", "--json"]);
+        status["session"]["session_id"].is_string().then_some(())
     });
-    let (mut bridge, meta) = lead_bridge(&hub);
-    let session = &meta["session"];
-    let call = json!({"op": "lane.ceiling", "key": "owner-cost", "ceilings": {"cost": 2}});
-    let (why, error) = lead_tool(&mut bridge, session, "cost-guard", call.clone());
-    assert!(error, "{why}");
-    let words = owner_says(
-        &fake,
-        &hub,
-        800_000_000_000_001_201,
-        "Raise owner-cost to 2 dollars and continue",
-    );
-    for (n, message) in [&words.stranger, &words.forward, &words.quoted]
-        .into_iter()
-        .enumerate()
-    {
-        let mut input = call.clone();
-        input["message"] = json!(message);
-        let (why, error) = lead_tool(&mut bridge, session, &format!("cost-data-{n}"), input);
-        assert!(error, "{why}");
-        assert_eq!(record(&hub, "owner-cost")["run_id"], before["run_id"]);
+    for key in ["pressure-one", "pressure-two"] {
+        assert_eq!(open(&hub, key, &json!({}))["outcome"], "started");
     }
-    let mut input = call;
-    input["message"] = json!(words.own);
-    let (why, error) = lead_tool(&mut bridge, session, "cost-owner", input);
-    assert!(!error && why.contains("resumed on session"), "{why}");
-    let raised = record(&hub, "owner-cost");
-    assert_eq!(raised["session_id"], before["session_id"]);
-    assert_ne!(raised["run_id"], before["run_id"]);
-    assert_eq!(raised["state"], "running");
-    let argv = std::fs::read_to_string(data(&hub).join("argv")).unwrap();
-    assert!(
-        argv.lines().last().unwrap().contains("--max-cost=2"),
-        "{argv}"
-    );
-    let words = owner_says(
-        &fake,
-        &hub,
-        800_000_000_000_001_301,
-        "Remove owner-cost's cost ceiling and restart now",
-    );
-    let off = json!({"op": "lane.ceiling", "key": "owner-cost", "ceilings": {"cost": "off"}, "message": words.own});
-    let (why, error) = lead_tool(&mut bridge, session, "cost-off", off.clone());
-    assert!(!error && why.contains("resumed on session"), "{why}");
-    let unlimited = record(&hub, "owner-cost");
-    assert_eq!(unlimited["state"], "running");
-    let argv = std::fs::read_to_string(data(&hub).join("argv")).unwrap();
-    assert!(
-        !argv.lines().last().unwrap().contains("--max-cost"),
-        "{argv}"
-    );
-    let (why, _) = lead_tool(&mut bridge, session, "cost-repeat", off);
-    assert!(why.contains("once per owner message"), "{why}");
-    assert_eq!(record(&hub, "owner-cost")["run_id"], unlimited["run_id"]);
     hub.stop();
 }
 

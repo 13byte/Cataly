@@ -18,6 +18,8 @@ use crate::sys::now_ms;
 const STARTING: &str = "starting";
 const STARTED: &str = "started";
 const PENDING: &str = "pending";
+/// Open inputs that are gone; a launch queued before their removal drops them when it starts.
+const REMOVED_INPUTS: [&str; 2] = ["ceilings", "priority"];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Queued {
@@ -26,6 +28,7 @@ pub(crate) struct Queued {
     pub(crate) input: Value,
     /// Written empty for rollback; a pre-upgrade dependency launch stays held until cancelled.
     pub(crate) after: Vec<String>,
+    /// No longer used; written for one version so 0.2.10 still reads the entry after a rollback.
     pub(crate) priority: u8,
     pub(crate) created_ms: i64,
     pub(crate) expires_ms: i64,
@@ -80,7 +83,7 @@ impl<R: Runtime> Lanes<R> {
             return Err("expires_hours must be a positive number".into());
         }
         if let Some(m) = input.as_object_mut() {
-            for param in [p::BRIEF_FILE, p::PREVIEW, p::REQUEST_ID, p::EXPIRES_HOURS] {
+            for param in [p::BRIEF_FILE, p::REQUEST_ID, p::EXPIRES_HOURS] {
                 m.remove(param.name());
             }
             m.insert(p::BRIEF.name().to_string(), json!(valid.brief));
@@ -95,7 +98,7 @@ impl<R: Runtime> Lanes<R> {
             key: key.clone(),
             input,
             after: Vec::new(),
-            priority: valid.priority,
+            priority: record::default_priority(),
             created_ms: now,
             expires_ms: now + (hours * 3_600_000.0) as i64,
             state: PENDING.into(),
@@ -214,8 +217,14 @@ impl<R: Runtime> Lanes<R> {
         self.readiness(&q, now)
             .await
             .map_err(|e| format!("not ready: {e}"))?;
+        let mut input = q.input.clone();
+        if let Some(m) = input.as_object_mut() {
+            for name in REMOVED_INPUTS {
+                m.remove(name);
+            }
+        }
         let open: OpenInput =
-            p::parse::<OpenInput>(&q.input).map_err(|e| format!("queued input: {e}"))?;
+            p::parse::<OpenInput>(&input).map_err(|e| format!("queued input: {e}"))?;
         let mut valid = record::validate(&open, &self.cfg().lanes)?;
         if let Some(message) = &q.owner_message {
             valid.owner_word =
@@ -273,7 +282,6 @@ impl<R: Runtime> Lanes<R> {
                 "key": q.key,
                 "state": q.state,
                 "after": q.after,
-                "priority": q.priority,
                 "expires_ms": q.expires_ms,
                 "ready": ready.is_ok(),
                 "held": ready.err(),

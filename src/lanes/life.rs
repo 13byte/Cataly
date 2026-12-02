@@ -603,7 +603,7 @@ impl<R: Runtime> Lanes<R> {
         match self.close_checks(&rec).await {
             Ok(lines) => {
                 if let Err(e) = self
-                    .commit_close(rec, rev, "closed after an unopposed claim", lines, None)
+                    .commit_close(rec, rev, "closed after an unopposed claim", lines)
                     .await
                 {
                     log::warn("lane settle failed", &[("lane", &key), ("error", &e)]);
@@ -628,7 +628,6 @@ impl<R: Runtime> Lanes<R> {
         &self,
         key: &str,
         note: &str,
-        lesson: Option<&str>,
         owner: Option<crate::hub::owner::Word>,
     ) -> Result<String, String> {
         self.starts.cancel(key);
@@ -656,15 +655,11 @@ impl<R: Runtime> Lanes<R> {
                         "closed on the owner's word; unsent work and completion checks waived"
                             .into(),
                     ],
-                    lesson.map(str::to_string),
                 )
                 .await;
         }
         match self.close_checks(&rec).await {
-            Ok(lines) => {
-                self.commit_close(rec, rev, note, lines, lesson.map(str::to_string))
-                    .await
-            }
+            Ok(lines) => self.commit_close(rec, rev, note, lines).await,
             Err(Some(reasons)) => Err(format!("not closed: {}", reasons.join("; "))),
             Err(None) => {
                 Err("not closed: messages are undelivered or the lane is busy; try again".into())
@@ -679,7 +674,6 @@ impl<R: Runtime> Lanes<R> {
         rev: Revision,
         note: &str,
         lines: Vec<String>,
-        lesson: Option<String>,
     ) -> Result<String, String> {
         if let Some(s) = self.session(&rec.key)
             && s.snapshot().session_id != rec.session_id
@@ -693,7 +687,7 @@ impl<R: Runtime> Lanes<R> {
             checks: lines.clone(),
             step: "intent".into(),
             receipt: lines,
-            lesson,
+            lesson: None,
             quiescence: crate::host::startup::Cleanup::Unknown,
         });
         rec.prev = Some(rec.state);

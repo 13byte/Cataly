@@ -1,5 +1,5 @@
 //! The lane record (LANE req. 28-35) and the pure rules of opening a lane (LANE req. 1-14): key,
-//! model, origin, ceilings and brief validation, and the assembled brief with its instruction block.
+//! model, origin and brief validation, and the assembled brief with its instruction block.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -43,7 +43,7 @@ impl State {
     }
 }
 
-/// Ceilings of one lane; `None` is no ceiling (WS req. 24).
+/// No longer used; written for one version so 0.2.10 still reads the record after a rollback.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Ceilings {
     pub(crate) minutes: Option<f64>,
@@ -68,6 +68,7 @@ pub(crate) struct Intent {
     pub(crate) checks: Vec<String>,
     pub(crate) step: String,
     pub(crate) receipt: Vec<String>,
+    /// No longer used; written for one version so 0.2.10 still reads the record after a rollback.
     pub(crate) lesson: Option<String>,
     /// Durable exit evidence; legacy close intents have no authority to discard work.
     #[serde(default)]
@@ -96,7 +97,9 @@ pub(crate) struct Watch {
     pub(crate) stuck: bool,
     /// As `round_ms`.
     pub(crate) active_ms: i64,
+    /// As `round_ms`.
     pub(crate) ceiling: Option<String>,
+    /// As `round_ms`.
     pub(crate) ceiling_warned: Vec<String>,
     pub(crate) dialogs: Vec<String>,
     /// A held lane started a turn and the lead heard it for this active stretch (LANE req. 47).
@@ -122,6 +125,7 @@ pub(crate) struct Record {
     pub(crate) thinking: Option<String>,
     pub(crate) origin: Option<String>,
     pub(crate) look_only: bool,
+    /// No longer used; written for one version so 0.2.10 still reads the record after a rollback.
     pub(crate) ceilings: Ceilings,
     pub(crate) worktrees: Vec<String>,
     pub(crate) state: State,
@@ -160,7 +164,7 @@ pub(crate) struct Record {
     pub(crate) watch: Watch,
     /// Final spend reading of the run: tokens and cost (WS req. 29).
     pub(crate) spend: Option<(f64, f64)>,
-    /// 1 runs first, 9 last; shared with items and slot waiters (COORD req. 41).
+    /// No longer used; written for one version so 0.2.10 still reads the record after a rollback.
     #[serde(default = "default_priority")]
     pub(crate) priority: u8,
     /// The runtime the lane's session was started with; a resume or reopen stays on it (HOST req. 91).
@@ -231,11 +235,8 @@ pub(crate) struct OpenInput {
     pub(crate) model: Option<String>,
     pub(crate) origin: Option<String>,
     pub(crate) look_only: bool,
-    pub(crate) ceilings: Option<Value>,
-    pub(crate) preview: bool,
     pub(crate) request_id: Option<String>,
     pub(crate) worktree: Option<Worktree>,
-    pub(crate) priority: Option<u8>,
     /// A queued launch expires after this many hours (LANE req. 23).
     pub(crate) expires_hours: Option<f64>,
     /// A configured worker to run the lane on (docs/design/workers.md 2.6).
@@ -263,10 +264,7 @@ pub(crate) struct Validated {
     pub(crate) thinking: Option<String>,
     pub(crate) origin: Option<String>,
     pub(crate) look_only: bool,
-    pub(crate) ceilings: Ceilings,
     pub(crate) worktree: Option<Worktree>,
-    pub(crate) priority: u8,
-    pub(crate) warnings: Vec<String>,
     pub(crate) worker: Option<String>,
     /// Authenticated for this attempt; never serialized into a lane record.
     pub(super) owner_word: Option<crate::hub::owner::Word>,
@@ -345,51 +343,6 @@ pub(crate) fn origin_ok(origin: &str) -> bool {
     }
 }
 
-/// LANE req. 6 and WS req. 24: a number of at least 0, `"off"`, or absent (the configured default).
-pub(super) fn ceilings(
-    input: Option<&Value>,
-    defaults: &crate::config::lanes::Ceilings,
-) -> Result<Ceilings, String> {
-    let empty = serde_json::Map::new();
-    let map = match input {
-        None | Some(Value::Null) => &empty,
-        Some(Value::Object(m)) => m,
-        Some(_) => return Err("ceilings must be an object of minutes, tokens and cost".into()),
-    };
-    if let Some(k) = map.keys().find(|k| {
-        !crate::params::CEILING_FIELDS
-            .iter()
-            .any(|f| f.name == k.as_str())
-    }) {
-        return Err(format!("unknown ceiling {k}"));
-    }
-    let one = |name: &str, default: Option<f64>| match map.get(name) {
-        None => Ok(default),
-        Some(Value::String(s)) if s == "off" => Ok(None),
-        Some(v) => match v.as_f64() {
-            Some(f) if f.is_finite() && f >= 0.0 => Ok(Some(f)),
-            _ => Err(format!(
-                "ceiling {name} must be a finite number of at least 0 or \"off\""
-            )),
-        },
-    };
-    Ok(Ceilings {
-        minutes: one("minutes", defaults.minutes)?,
-        tokens: one("tokens", defaults.tokens)?,
-        cost: one("cost", defaults.cost)?,
-    })
-}
-
-/// 1 runs first, 9 last; 5 when not given (COORD req. 41).
-fn priority(given: Option<u8>) -> Result<u8, String> {
-    let p = given.unwrap_or(default_priority());
-    if (1..=9).contains(&p) {
-        Ok(p)
-    } else {
-        Err("priority must be 1 to 9".into())
-    }
-}
-
 fn thread(given: Option<&str>) -> Result<Option<String>, String> {
     match given.map(str::trim) {
         None | Some("") => Ok(None),
@@ -429,7 +382,6 @@ pub(crate) fn validate(input: &OpenInput, settings: &LaneSettings) -> Result<Val
         return Err("the brief must hold 1 byte to 64 KiB of text".into());
     }
     let checks = checks::parse(&input.checks)?;
-    let priority = priority(input.priority)?;
     if let Some(o) = &input.origin
         && !origin_ok(o)
     {
@@ -449,7 +401,6 @@ pub(crate) fn validate(input: &OpenInput, settings: &LaneSettings) -> Result<Val
         Some((b, t)) if THINKING.contains(&t) => (b.to_string(), Some(t.to_string())),
         _ => (model, None),
     };
-    let ceilings = ceilings(input.ceilings.as_ref(), &settings.ceilings)?;
     let cwd = input
         .cwd
         .as_deref()
@@ -473,10 +424,6 @@ pub(crate) fn validate(input: &OpenInput, settings: &LaneSettings) -> Result<Val
     {
         return Err("worktree needs an absolute path, a branch and a base".into());
     }
-    let mut warnings = Vec::new();
-    if thread.is_none() {
-        warnings.push("no thread: reports stay with the lead".into());
-    }
     Ok(Validated {
         key: input.key.clone(),
         title: title.to_string(),
@@ -488,10 +435,7 @@ pub(crate) fn validate(input: &OpenInput, settings: &LaneSettings) -> Result<Val
         thinking,
         origin: input.origin.clone(),
         look_only: input.look_only,
-        ceilings,
         worktree: input.worktree.clone(),
-        priority,
-        warnings,
         worker: named(input.worker.as_deref()),
         owner_word: None,
     })
@@ -510,9 +454,10 @@ pub(crate) fn digest(input: &OpenInput) -> String {
         input.model,
         input.origin,
         input.look_only,
-        input.ceilings,
+        // The removed ceilings and priority keep their places, so earlier digests stay the same.
+        Value::Null,
         input.worktree,
-        input.priority,
+        Value::Null,
         [], // Preserve pre-0.2.9 request digests for opens without predecessors.
     ]);
     // Added last and only when set, so digests of earlier local opens stay the same.
@@ -520,18 +465,6 @@ pub(crate) fn digest(input: &OpenInput) -> String {
         list.push(serde_json::json!(worker));
     }
     crate::config::sha256_hex(doc.to_string().as_bytes())
-}
-
-fn ceiling_text(c: &Ceilings) -> String {
-    let one = |v: Option<f64>, unit: &str| {
-        v.map_or_else(|| format!("no {unit} ceiling"), |v| format!("{v} {unit}"))
-    };
-    format!(
-        "{}, {}, {}",
-        one(c.minutes, "minutes"),
-        one(c.tokens, "tokens"),
-        one(c.cost, "USD")
-    )
 }
 
 /// The lane's kickoff: the owner's brief, then the fixed instruction block (LANE req. 12-13,
@@ -562,13 +495,11 @@ pub(crate) fn kickoff(rec: &Record, steps: &[(String, String)]) -> String {
          - Never redeem coupons or resets, spend or buy credits, enable overage, or switch account, \
          provider or model yourself. OMP's configured fallback may change the model for you; when \
          it is exhausted, stop, save progress and report.\n\
-         - Ceilings: {ceilings}.\n\
          - Merging, deploying, publishing, spending and destroying data need an explicit owner grant.\n",
         key = rec.key,
         thread = rec.thread.as_deref().unwrap_or("none"),
         checks = checks.join("; "),
         cwd = rec.cwd,
-        ceilings = ceiling_text(&rec.ceilings),
     );
     if rec.look_only {
         text.push_str("- Look only: read and write up findings; change nothing.\n");
@@ -641,11 +572,7 @@ mod tests {
         assert!(origin_ok("slack:C0123/1700000000.000100"));
         assert!(origin_ok("telegram:-100123/42"));
         let mut i = input();
-        i.ceilings = Some(json!({ "cost": -1 }));
-        assert!(validate(&i, &settings).is_err());
-        i.ceilings = Some(json!({ "cost": "off", "minutes": 30 }));
-        let v = validate(&i, &settings).unwrap();
-        assert_eq!((v.ceilings.cost, v.ceilings.minutes), (None, Some(30.0)));
+        i.look_only = true;
         assert_ne!(digest(&input()), digest(&i));
     }
 }

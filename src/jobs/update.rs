@@ -810,12 +810,12 @@ mod tests {
         assert!(!event.text.contains("lead를 이어서"), "{}", event.text);
         let other = Some(Resumed {
             lead_start: Some(LeadStart::NotRunning),
-            lead_reason: Some("memory admission holds the start: memory".into()),
+            lead_reason: Some("the OMP executable was not found".into()),
             ..Resumed::default()
         });
         assert_eq!(
             resumed_text(Language::English, other),
-            "The lead is not running: memory admission holds the start: memory."
+            "The lead is not running: the OMP executable was not found."
         );
         let asleep = Some(Resumed {
             lead_start: Some(LeadStart::NotRunning),

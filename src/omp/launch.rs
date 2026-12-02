@@ -45,8 +45,6 @@ pub(crate) struct Launch<'a> {
     pub(crate) instructions: Option<&'a Path>,
     /// Owner-approved extra flags, already validated by the config.
     pub(crate) extra: &'a [String],
-    /// `--max-cost` (a lane's cost ceiling, WS-18).
-    pub(crate) max_cost: Option<f64>,
     /// Tool policy role; transport does not alter the policy.
     pub(crate) role: Role,
 }
@@ -86,9 +84,6 @@ impl Launch<'_> {
         }
         if let Some(file) = self.instructions {
             argv.push(format!("--append-system-prompt={}", file.display()));
-        }
-        if let Some(cost) = self.max_cost {
-            argv.push(format!("--max-cost={cost}"));
         }
         if let Some(tools) = tools::selection(self.role) {
             argv.push(format!("--tools={tools}"));
@@ -243,7 +238,6 @@ mod tests {
             overlay: Path::new("/o.yml"),
             instructions: Some(Path::new("/lead.md")),
             extra: &extra,
-            max_cost: None,
             role: Role::Lead,
         };
         assert_eq!(

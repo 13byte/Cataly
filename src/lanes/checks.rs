@@ -6,9 +6,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::time::Instant;
 
-use crate::jobs::owner::gh_list;
 use crate::sys::command::{self, Output, Spec};
 use crate::worker::Place;
 
@@ -17,7 +15,6 @@ pub(super) const LIMIT: Duration = Duration::from_secs(120);
 const WEB_LIMIT: Duration = Duration::from_secs(30);
 const OUTPUT_CAP: u64 = 2 * 1024 * 1024;
 const DETAIL: usize = 120;
-const FILES_MAX: usize = 3000;
 
 /// One machine-checkable signal (EVR req. 54).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,11 +49,14 @@ pub(crate) enum Signal {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pattern: Option<String>,
     },
+    /// Retained in stored records for rollback, but no longer accepted or run as a check.
     PrPolicy {
         repo: String,
         number: u64,
     },
 }
+
+const PR_POLICY_REMOVED: &str = "pr_policy is no longer supported; use a command check instead";
 
 /// One signal's result (EVR req. 56).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -92,10 +92,11 @@ impl Signal {
 
     fn invalid(&self) -> Option<String> {
         match self {
-            Self::PrMerged { repo, number }
-            | Self::IssueClosed { repo, number }
-            | Self::PrPolicy { repo, number } => (!repo_ok(repo) || *number == 0)
-                .then(|| "expected repo owner/name and a positive number".into()),
+            Self::PrPolicy { .. } => Some(PR_POLICY_REMOVED.into()),
+            Self::PrMerged { repo, number } | Self::IssueClosed { repo, number } => {
+                (!repo_ok(repo) || *number == 0)
+                    .then(|| "expected repo owner/name and a positive number".into())
+            }
             Self::Command { argv, pattern } => {
                 if argv.is_empty() || argv.iter().any(String::is_empty) {
                     Some("argv must be a non-empty list of non-empty strings".into())
@@ -226,16 +227,7 @@ pub(crate) async fn gh(path: &str, cwd: &Path) -> Result<Value, String> {
 
 /// One bounded `gh` call with the shared environment; the answer is read as JSON.
 pub(crate) async fn gh_args(args: &[&str], cwd: &Path) -> Result<Value, String> {
-    gh_command("gh", args, cwd, LIMIT).await
-}
-
-async fn gh_command(
-    program: &str,
-    args: &[&str],
-    cwd: &Path,
-    limit: Duration,
-) -> Result<Value, String> {
-    let words: Vec<String> = std::iter::once(program)
+    let words: Vec<String> = std::iter::once("gh")
         .chain(args.iter().copied())
         .map(str::to_string)
         .collect();
@@ -248,7 +240,7 @@ async fn gh_command(
         argv: &words,
         cwd: Some(cwd),
         env: &env,
-        timeout: limit,
+        timeout: LIMIT,
         kill_grace: command::KILL_GRACE,
         output_cap: OUTPUT_CAP,
         output: Output::Capture,
@@ -256,7 +248,7 @@ async fn gh_command(
     .await
     .map_err(|e| e.to_string())?;
     if done.timed_out {
-        return Err(format!("no answer within {} s", limit.as_secs()));
+        return Err(format!("no answer within {} s", LIMIT.as_secs()));
     }
     crate::jobs::owner::gh_answer(args, &done)
 }
@@ -279,8 +271,8 @@ fn field<'a>(value: &'a Value, path: &str) -> Option<&'a Value> {
 }
 
 /// Where a lane's checks run (docs/design/workers.md 2.7): `command` and `file` where the lane works,
-/// in its directory; `pr_merged`, `issue_closed`, `web` and `pr_policy` on the hub, with its `gh`
-/// login, from `hub_dir`.
+/// in its directory; `pr_merged`, `issue_closed` and `web` on the hub, with its `gh` login, from
+/// `hub_dir`.
 pub(crate) struct Site<'a> {
     pub(crate) place: &'a Place,
     pub(crate) cwd: &'a Path,
@@ -336,13 +328,10 @@ fn file(
 }
 
 /// One signal read back live.
-async fn check(
-    signal: &Signal,
-    site: &Site<'_>,
-    identities: &[(String, String)],
-) -> Result<String, String> {
+async fn check(signal: &Signal, site: &Site<'_>) -> Result<String, String> {
     let (cwd, hub) = (site.cwd, site.hub_dir);
     match signal {
+        Signal::PrPolicy { .. } => Err(PR_POLICY_REMOVED.into()),
         Signal::PrMerged { repo, number } => {
             let pr = gh(&format!("repos/{repo}/pulls/{number}"), hub).await?;
             let merged = pr.get("merged").and_then(Value::as_bool) == Some(true);
@@ -429,148 +418,14 @@ async fn check(
                 _ => Ok(format!("status {want}")),
             }
         }
-        Signal::PrPolicy { repo, number } => {
-            let gh = PolicyGh {
-                program: "gh",
-                cwd: hub,
-                deadline: Instant::now() + LIMIT,
-            };
-            policy(repo, *number, &gh, identities).await
-        }
     }
-}
-
-/// One deadline covers both PR snapshots and every commit/file page (EVR req. 58).
-struct PolicyGh<'a> {
-    program: &'a str,
-    cwd: &'a Path,
-    deadline: Instant,
-}
-
-impl PolicyGh<'_> {
-    async fn read(&self, path: &str) -> Result<Value, String> {
-        let limit = self.deadline.saturating_duration_since(Instant::now());
-        if !limit.is_zero() {
-            let args = crate::jobs::owner::gh_api(path);
-            let read = gh_command(self.program, &args, self.cwd, limit);
-            // The absolute deadline also bounds process cleanup and pipe draining. Dropping
-            // the runner kills its child; neither cleanup nor another page extends the read.
-            if let Ok(result) = tokio::time::timeout_at(self.deadline, read).await
-                && Instant::now() < self.deadline
-            {
-                return result;
-            }
-        }
-        Err("pull-request policy read deadline reached".into())
-    }
-}
-
-fn policy_count(pr: &Value, field: &str) -> Result<usize, String> {
-    pr.get(field)
-        .and_then(Value::as_u64)
-        .and_then(|n| usize::try_from(n).ok())
-        .ok_or_else(|| format!("missing or invalid PR {field} count"))
-}
-
-/// The pull-request policy (EVR req. 58).
-async fn policy(
-    repo: &str,
-    number: u64,
-    gh: &PolicyGh<'_>,
-    identities: &[(String, String)],
-) -> Result<String, String> {
-    let identity = identities
-        .iter()
-        .find(|(r, _)| r.eq_ignore_ascii_case(repo))
-        .map(|(_, e)| e.to_lowercase())
-        .ok_or("the repository has no configured identity")?;
-    let path = format!("repos/{repo}/pulls/{number}");
-    let before = gh.read(&path).await?;
-    let commit_count = policy_count(&before, "commits")?;
-    let file_count = policy_count(&before, "changed_files")?;
-    if file_count > FILES_MAX {
-        return Err("more than 3000 files".into());
-    }
-    // Bounded by the PR's counts; a short page (GitHub lists at most 250 commits) is checked below.
-    let read = |p: String| async move { gh.read(&p).await };
-    let (commits, _) = gh_list(&format!("{path}/commits"), None, Some(commit_count), read).await?;
-    let (files, _) = gh_list(&format!("{path}/files"), None, Some(file_count), read).await?;
-    let after = gh.read(&path).await?;
-    if before.pointer("/head/sha") != after.pointer("/head/sha")
-        || ["body", "commits", "changed_files"]
-            .iter()
-            .any(|key| before.get(key) != after.get(key))
-    {
-        return Err("moved while being checked".into());
-    }
-    for (name, rows, expected) in [
-        ("commits", &commits, commit_count),
-        ("files", &files, file_count),
-    ] {
-        if rows.len() != expected {
-            return Err(format!(
-                "incomplete {name}: read {}, expected {expected}",
-                rows.len()
-            ));
-        }
-    }
-    let mut fix = false;
-    for c in commits {
-        let email = |who: &str| {
-            c.pointer(&format!("/commit/{who}/email"))
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_lowercase()
-        };
-        let merge = c
-            .get("parents")
-            .and_then(Value::as_array)
-            .is_some_and(|p| p.len() > 1);
-        if email("author") != identity
-            || (email("committer") != identity
-                && !(merge && email("committer") == "noreply@github.com"))
-        {
-            return Err("a commit's identity is not the configured one".into());
-        }
-        let message = c
-            .pointer("/commit/message")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        fix |= message.starts_with("fix");
-    }
-    let name = |f: &Value| {
-        f.get("filename")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string()
-    };
-    let test = |n: &str| n.contains("test") || n.contains("spec");
-    let docs = |n: &str| {
-        Path::new(n)
-            .extension()
-            .is_some_and(|x| x.eq_ignore_ascii_case("md"))
-    };
-    let source = files.iter().map(name).any(|n| !test(&n) && !docs(&n));
-    let tested = files.iter().map(name).any(|n| test(&n));
-    let reason = after
-        .get("body")
-        .and_then(Value::as_str)
-        .is_some_and(|b| b.to_lowercase().contains("no test:"));
-    if fix && source && !tested && !reason {
-        return Err("a fix changes source without a test or a no-test reason".into());
-    }
-    Ok("policy holds".into())
 }
 
 /// Reads every signal back live, in parallel (EVR req. 56). A worker lane's signals name where they
 /// ran (docs/design/workers.md 2.7).
-pub(crate) async fn run_all(
-    signals: &[Signal],
-    site: &Site<'_>,
-    identities: &[(String, String)],
-) -> Vec<Outcome> {
+pub(crate) async fn run_all(signals: &[Signal], site: &Site<'_>) -> Vec<Outcome> {
     let futures = signals.iter().map(|s| async move {
-        let result = check(s, site, identities).await;
+        let result = check(s, site).await;
         let signal = match site.place {
             Place::Local => s.name(),
             Place::Worker(_) => format!("{} ({})", s.name(), site.of(s)),
@@ -614,97 +469,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn policy_pages_share_one_deadline() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let dir = crate::sys::fs::tests::scratch("policy-deadline");
-        let program = dir.join("gh");
-        std::fs::copy(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/fake-gh"),
-            &program,
-        )
-        .unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let data = dir.join("gh-data");
-        std::fs::create_dir(&data).unwrap();
-        // A start is refused ("Text file busy") while a child another test thread is starting
-        // still holds the copy's write descriptor. Once one start succeeds, none can be left.
-        let busy_until = std::time::Instant::now() + Duration::from_secs(2);
-        while let Err(e) = std::process::Command::new(&program).output() {
-            assert!(
-                e.kind() == std::io::ErrorKind::ExecutableFileBusy
-                    && std::time::Instant::now() < busy_until,
-                "{e}"
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        std::fs::write(data.join("calls.log"), "").unwrap();
-        let fixture = |suffix: &str, value: &Value| {
-            std::fs::write(
-                data.join(format!("repos_o_r_pulls_7{suffix}.json")),
-                value.to_string(),
-            )
-            .unwrap();
-        };
-        fixture(
-            "",
-            &json!({
-                "head": { "sha": "head" }, "body": "", "commits": 1, "changed_files": 101
-            }),
-        );
-        fixture(
-            "_commits",
-            &json!([{ "commit": {
-            "author": { "email": "owner@example.com" },
-            "committer": { "email": "owner@example.com" },
-            "message": "fix: the edge case"
-        } }]),
-        );
-        let mut files: Vec<Value> = (0..100)
-            .map(|n| json!({ "filename": format!("docs/{n}.md") }))
-            .collect();
-        files[0] = json!({ "filename": "src/fix.rs" });
-        fixture("_files", &json!(files));
-        fixture("_files.page-2", &json!([{ "filename": "tests/fix.rs" }]));
-        // The second file page never answers: the shared deadline, not a page's own limit, ends
-        // the read. Under load it may end at an earlier read; the error and the skipped final
-        // snapshot prove expiry either way.
-        let hang = data.join("repos_o_r_pulls_7_files.page-2.json.hang");
-        std::fs::write(&hang, "").unwrap();
-        let gh = PolicyGh {
-            program: program.to_str().unwrap(),
-            cwd: &dir,
-            deadline: Instant::now() + Duration::from_millis(500),
-        };
-        let identities = [("o/r".into(), "owner@example.com".into())];
-        let why = policy("o/r", 7, &gh, &identities).await.unwrap_err();
-        assert_eq!(why, "pull-request policy read deadline reached");
-        let calls = std::fs::read_to_string(data.join("calls.log")).unwrap();
-        // Under load, the deadline may expire before even the first snapshot is logged.
-        let snapshots = calls
-            .lines()
-            .filter(|line| line.ends_with("repos/o/r/pulls/7"))
-            .count();
-        assert!(
-            snapshots <= 1,
-            "the final snapshot must not start after the deadline: {calls}"
-        );
-        assert!(gh.read("repos/o/r/pulls/7").await.is_err());
-        assert_eq!(
-            std::fs::read_to_string(data.join("calls.log")).unwrap(),
-            calls
-        );
-
-        // The same complete PR passes once the page answers, under a fresh budget.
-        std::fs::remove_file(hang).unwrap();
-        let gh = PolicyGh {
-            deadline: Instant::now() + Duration::from_secs(5),
-            ..gh
-        };
-        assert_eq!(
-            policy("o/r", 7, &gh, &identities).await.unwrap(),
-            "policy holds"
-        );
+    async fn a_stored_policy_check_stays_readable_but_cannot_pass() {
+        let stored = json!([{"kind": "pr_policy", "repo": "o/r", "number": 7}]);
+        let checks: Vec<Signal> = serde_json::from_value(stored.clone()).unwrap();
+        let site = Site::local(Path::new("."));
+        let out = run_all(&checks, &site).await;
+        assert!(!out[0].pass);
+        assert!(out[0].detail.contains("no longer supported"));
+        assert_eq!(serde_json::to_value(checks).unwrap(), stored);
     }
 
     /// Local signals only: a GitHub signal would run the real `gh` with the user's login.
@@ -719,7 +491,7 @@ mod tests {
             { "kind": "file", "path": "a.json", "field": "v.n", "value": 3 }
         ]))
         .unwrap();
-        let out = run_all(&signals, &Site::local(&dir), &[]).await;
+        let out = run_all(&signals, &Site::local(&dir)).await;
         let pass: Vec<bool> = out.iter().map(|o| o.pass).collect();
         assert_eq!(pass, [true, false, true, false]);
         assert!(out.iter().all(|o| o.detail.chars().count() <= DETAIL));

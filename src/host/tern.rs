@@ -104,7 +104,6 @@ impl Tern {
             overlay: &overlay,
             instructions: spec.instructions.as_deref(),
             extra: &self.extra_flags,
-            max_cost: spec.max_cost,
             role: spec.tool_role(),
         }
         .tui_argv();

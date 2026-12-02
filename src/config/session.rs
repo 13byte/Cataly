@@ -23,7 +23,7 @@ pub(crate) const THINKING: [&str; 8] = [
 /// `retry.fallbackOn` values.
 pub(crate) const FALLBACK_ON: [&str; 3] = ["any", "usage-limit", "except-usage-limit"];
 /// Flags the hub sets itself or that would change what the hub controls (HOST req. 18-19).
-const RESERVED_FLAGS: [&str; 24] = [
+const RESERVED_FLAGS: [&str; 23] = [
     "mode",
     "session-dir",
     "resume",
@@ -46,7 +46,6 @@ const RESERVED_FLAGS: [&str; 24] = [
     "append-system-prompt",
     "system-prompt",
     "tools",
-    "max-cost",
     "no-session",
 ];
 

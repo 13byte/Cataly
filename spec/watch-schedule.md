@@ -40,9 +40,9 @@ lead's OMP session. The new model: **one Rust daemon, one job table, one typed e
 | WS-15 | Notice that a lane is held by a pending dialog | lead | KEEP | Owner-visible; once per distinct set of dialogs. |
 | WS-16 | Stuck-lane detection (busy a long time with no fresh evidence) | lead | SIMPLIFY | Use OMP's busy-since time, not an on-screen timer. |
 | WS-17 | Evidence sampling from git status, declared files, submodules and side-effect path bookkeeping | stuck detection | SIMPLIFY | One bounded fingerprint per sample; drop the window and re-sample machinery. |
-| WS-18 | Per-lane ceilings: wall-clock minutes, tokens, cost | owner | KEEP | Core spend safety; enforce, do not only advise. |
+| WS-18 | Per-lane ceilings: wall-clock minutes, tokens, cost | owner | DROP | Set time and cost limits in OMP; Cataly still reports estimated spend. |
 | WS-19 | External spend-reader command and external cost-recording command | owner | DROP | OMP session files are the one source; one implementation per concern. |
-| WS-20 | Token and cost totals per lane from OMP session files, including subagents | owner, ceilings | SIMPLIFY | Keep the counting rules; read incrementally in the daemon instead of re-parsing whole trees. |
+| WS-20 | Token and cost totals per lane from OMP session files, including subagents | owner | SIMPLIFY | Keep the counting rules; read incrementally in the daemon instead of re-parsing whole trees. |
 | WS-21 | Final spend reading recorded once per lane run at close | owner | KEEP | Stable history; trivial. |
 | WS-22 | Spend report grouped by lane, thread or day | owner | KEEP | Small read-only view over WS-20. |
 | WS-23 | Show provider account limits (rolling windows) | owner | KEEP | Read-only, bounded, no account changes. |
@@ -123,7 +123,7 @@ lead's OMP session. The new model: **one Rust daemon, one job table, one typed e
 18. Dialog hold: when OMP reports the lane held by pending dialogs, emit one urgent event listing their kinds and
     IDs; emit again only when the set changes; clear silently when none remain.
 
-### C. Stuck lanes and ceilings (WS-16, WS-17, WS-18, WS-21)
+### C. Lane supervision (WS-16, WS-17, WS-18, WS-21)
 
 19. Oversight covers every working lane whose report log exists. It never acts on a held, closing, replaced or
     reopened run: each action re-checks that the run (opening time, run ID, session ID) is the one observed.
@@ -139,17 +139,7 @@ lead's OMP session. The new model: **one Rust daemon, one job table, one typed e
     the latest report is not an obstacle, stopped or finished. Then append a stuck activity record to the report log
     and emit one urgent event. An incomplete sample never declares a lane stuck.
 23. Recovery: new evidence after a stuck verdict appends a running activity record and emits a non-urgent note.
-24. Ceilings: wall-clock minutes since the lane opened, tokens, cost in US dollars. Effective ceiling per kind: the
-    lane's own launch value, else the configured per-lane value, else the configured default; none or "off" means no
-    ceiling. Values must be finite and non-negative.
-25. Ceilings are checked on every evaluation and do not depend on a successful evidence sample. A kind is reached
-    when the observed value is at or above its ceiling.
-26. On reaching any ceiling: append an obstacle report naming every reached ceiling (skipped if the latest report
-    has identical text), emit one urgent event per distinct text, and hold the lane (interrupt the turn and suspend
-    its goal, through the lane-lifecycle hold). The lead may raise or remove the ceiling and continue the lane. A
-    stopped or finished lane gets no ceiling actions.
-27. If a token or cost ceiling is set but that total is unknown (see 30), emit one warning per kind that the
-    ceiling cannot be checked. Unknown never counts as "below the ceiling" in summaries or health reports.
+24.–27. Cataly no longer evaluates, alerts on or holds lanes for per-lane ceilings.
 28. Oversight failures (sampling, spend reading) are advisory: reported once per distinct reason, cleared silently
     after the next complete evaluation. Report sending and delivery continue regardless.
 29. At close, record one final token and cost reading per lane run (lane plus opening time). A retried close reuses
@@ -308,9 +298,8 @@ lead's OMP session. The new model: **one Rust daemon, one job table, one typed e
     failed check). Producing it changes nothing.
 77. Health report checks, each OK, INFO or WARN with an optional next step: configuration valid; OMP executable found
     and its version supports the public surfaces Cataly needs; lead session live with its observed model; each open
-    lane's requested versus observed model; lane records and report logs readable; active lanes with no ceiling at
-    all (WARN); repositories in completion conditions without a configured commit identity (WARN); damaged request or
-    lesson logs; each messenger credential present or absent (never its value); each built-in job's last good tick
+    lane's requested versus observed model; lane records and report logs readable; damaged request or lesson
+    logs; each messenger credential present or absent (never its value); each built-in job's last good tick
     within twice its cadence; job store valid.
 78. The owner may list check names to ignore in configuration. Output is text or JSON; exit status 1 when any
     non-ignored WARN remains.
@@ -320,12 +309,12 @@ lead's OMP session. The new model: **one Rust daemon, one job table, one typed e
 79. One configuration file in the Cataly home directory. The environment may override only the Cataly home, the
     configuration file path and the state directory. Built-in defaults apply beneath the file.
 80. Validation is strict: unknown keys, wrong types, negative or non-finite numbers and out-of-range values are
-    refused with the exact setting path. Ceilings accept a number or "off".
+    refused with the exact setting path. Retired settings are accepted with a warning and ignored.
 81. Settings in this area, with defaults: progress prompt after 15 min; send after 20 min; sending on, allowed
-    report kinds (all), raw text allowed (yes); busy threshold 20 min; quiet threshold 20 min; default ceilings
-    (none); per-lane ceilings; declared work files; git sampling on; account limits view (off), cache 5 min, warning
-    percentage (none); automatic PR following (off); own GitHub login and bot logins; commit identities per
-    repository; health checks to ignore; backlog limits (6). Host-pressure thresholds belong to LANE-08 and LANE-09.
+    report kinds (all), raw text allowed (yes); busy threshold 20 min; quiet threshold 20 min; declared work
+    files; git sampling on; account limits view (off), cache 5 min, warning percentage (none); automatic PR
+    following (off); own GitHub login and bot logins; health checks to ignore; backlog limits (6). Host-pressure
+    thresholds are for alerts (LANE-09).
 82. The daemon reloads configuration on request. An invalid new file is refused, the running settings are kept and
     the error is reported once. New cadences and thresholds apply from the next evaluation.
 
@@ -349,7 +338,7 @@ lead's OMP session. The new model: **one Rust daemon, one job table, one typed e
   run), stream job restart count. Run output files.
 - Per lane: last prompt and last prompt failure; last automatic send (time, report ID, receipt); last pass-on by
   the lead; last notice per kind and per wait; current dialog set; last oversight error; stuck state, last
-  evidence time, last fingerprint, busy-since; ceiling notices sent; final spend reading per run.
+  evidence time, last fingerprint, busy-since; final spend reading per run.
 - Followed PRs (repo, number, lane, thread, start, last follow time) and per-PR cursor (head, commit list, seen
   feedback and check keys, state, close time, last read).
 - Transition memory of every watcher, including host pressure state and per-subject warnings.
@@ -374,7 +363,6 @@ lead's OMP session. The new model: **one Rust daemon, one job table, one typed e
 - Evidence sampling used per-lane writer locks named by hashed run identity, a file window persisted before
   hashing, submodule special cases and a second sample to absorb side-effect changes. Better: one bounded
   fingerprint per minute inside the single writer.
-- Ceilings only wrote an obstacle report; a lane could keep spending. Better: hold the lane (fail closed).
 - Spend could come from an external command or from session files, and another external command recorded costs.
   Better: session files only, read incrementally.
 - Thread sends went through a configurable command template. Better: native messenger clients.
@@ -385,8 +373,7 @@ lead's OMP session. The new model: **one Rust daemon, one job table, one typed e
 
 ## Questions for the owner
 
-1. Should reaching a time, token or cost ceiling hold the lane automatically (this spec's default), or stay
-   advisory as before?
+1. Resolved: OMP handles time and cost limits.
 2. Should lane reports still go to messenger threads automatically after 20 quiet minutes, or should the lead always
    pass them on? Which report kinds may go out without the lead?
 3. Where do your personal watch scripts live and what do they check? This spec assumes condition jobs and stream

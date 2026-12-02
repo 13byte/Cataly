@@ -153,7 +153,6 @@ impl Headless {
             overlay: &overlay,
             instructions: spec.instructions.as_deref(),
             extra: &self.extra_flags,
-            max_cost: spec.max_cost,
             role: spec.tool_role(),
         }
         .argv();
@@ -416,7 +415,6 @@ impl Headless {
             overlay: &overlay_there,
             instructions: instructions_there.as_deref(),
             extra: &self.extra_flags,
-            max_cost: spec.max_cost,
             role: spec.tool_role(),
         }
         .argv();

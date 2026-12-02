@@ -45,7 +45,7 @@ The specs use neutral words. Cataly uses the words below, and only these, in cod
 | Event | One typed fact in the hub's event stream, **urgent** (starts a lead turn) or **quiet** (waits). | wake line, tagged line, notice |
 | Job / job kind | One configured instance / the built-in Rust code that runs it. | watcher, timer, monitor |
 | Tick | One run of a job. Compares conditions with **transition memory** and emits events only on change. | pass, sample |
-| Oversight | The per-lane watch: reminders, stall alert, stuck verdict, ceilings. | supervisor, lane loop |
+| Oversight | The per-lane watch: claim settlement, dialogs and held messages. | supervisor, lane loop |
 | Question | An owner question recorded by the lead, bound to the posted message. | owner question ledger entry |
 | Form / approval / dialog | OMP's `ask` form / a tool-approval prompt / any `extension_ui_request` awaiting an answer. | owner question (OMP), permission request |
 | Grant | A recorded owner authorisation naming act and target. | grant |
@@ -241,8 +241,8 @@ time with immediate "busy" refusal; delivery receipts keyed by request ID (HOST-
 - Command line built from structured config (HOST-04, req. 17-18): one `omp` executable; the hub adds
   `--mode rpc-ui --config <overlay> --model <p/id> [--thinking L]` (no approval mode: decision 19) plus
   `--session-dir <dir>` (fresh) or `--resume=<file>` (resume), `--append-system-prompt <role file>` for the
-  lead and lanes, `--tools <read-only set>` for look-only lanes (OPC-46), and `--max-cost <usd>` when a lane has
-  a cost ceiling (an OMP-side backstop to WS-18). Extra owner flags may not touch any of these.
+  lead and lanes, and `--tools <read-only set>` for look-only lanes (OPC-46). Extra owner flags
+  may not touch any of these.
 - The bridge is found through OMP's global extension folder (11.2), not passed with `-e`. Passing `-e` as
   well would load it twice. Health fails, and starts are refused, if the extension link is missing or stale.
 - Overlay file (written once per hub run, mode 0600): `ask.timeout: 0`; `goal.continuationModes` including
@@ -267,9 +267,9 @@ time with immediate "busy" refusal; delivery receipts keyed by request ID (HOST-
   `PI_NOTIFICATIONS=off`, `CATALY_LAUNCH=<single-use token>`, `CATALY_SOCKET=<path>`, then the policy's
   pins, which a listed credential of the same name never replaces. No relay token, no Cataly secret,
   nothing secret in argv (HOST-06, req. 21).
-- Start sequence (HOST req. 23-28): record first, spawn, `ready` within 15 s, two equal `get_state`
-  answers bind identity, model readback, bridge hello within the start budget (a lane without its bridge
-  cannot have shell rules, so it fails closed), 30 s total (lanes 180 s, LANE-15).
+- Start sequence: record first, then spawn. The lead and lanes have 60 s per attempt to confirm
+  readiness and identity, a notice at 15 s, and a 5-minute window for exact-session retry after a
+  timeout with proven exit. See the startup rules in [configuration](docs/config.md#lead).
 - Close: end stdin, wait 15 s, SIGTERM, 5 s, SIGKILL; signals only to the hub's own unreaped child.
 - At binding time the transcript is whatever `get_state` reports, not the path the hub asked for: OMP gives a
   process a fresh sibling file (new session ID, `parentSession` set) when another live process already holds the
@@ -555,11 +555,9 @@ inviting the bot.
   `model.set` (model and fallback), `worker.add`, `omp.reset` (spends a reset only when the owner names it,
   once), `secret.show` (text unmasked, to the owner alone by Discord direct message), `profile.create`, and
   `question.choose` on an owner-only question ("you decide").
-- Lane overrides with `message` use the same `word` and `once`: `lane.open` past the lane cap or a pressure
-  hold, `lane.close` despite unsent work or open checks, `lane.reopen` of a live lane, and `lane.ceiling` to
-  raise or remove its cost cap. The new cost cap and restart intent are saved together before the old
-  process stops; worktree preservation, session identity, spending and proven writer-exit boundaries still
-  hold. Without the word each limit holds as before.
+- Lane overrides with `message` use the same `word` and `once`: `lane.open` past the session or
+  worker cap, `lane.close` despite unsent work or open checks, and `lane.reopen` of a live lane.
+  Worktree preservation, session identity, spending and proven writer-exit boundaries still hold.
 - Lane tools cannot open, close, post to the owner or lift their own limits (OPC-57).
 - The lead's goal tool may not create goals (the lead idles without one, OPC-36); lane goals are set by the
   hub from the brief and done checks. OMP refusing a lane's goal warns the owner and the lane runs.
@@ -602,8 +600,8 @@ not establish a hard no-spend guarantee:
 - The hub itself changes a session's model only back to that session's requested model, with readback; it has
   no code path that picks another provider, account or model. Only `model.set` on the owner's word changes
   the requested model, as the owner names it.
-- A fallback to a metered (API-key) model bills per token. The lane's cost ceiling also goes to OMP as
-  `--max-cost` (WS-18); it is a session backstop, not a provider billing firewall.
+- A fallback to a metered (API-key) model bills per token. An owner-set OMP cost limit is a
+  session backstop, not a provider billing firewall.
 - Quota exhausted for good (a turn ends with a usage-limit error in `prompt_result`, meaning the chain is
   exhausted or absent) marks the session quota-blocked: no nudges, reminders or deliveries other than owner
   requests; the lead is told once (OPC-58, OPC-64). A completed turn ends the block. The lead's block
@@ -775,7 +773,7 @@ checked on crates.io on 2026-11-25.
 | regex | MIT OR Apache-2.0 | A linear-time engine for owner-supplied patterns: shell rules, stream filters, secret patterns, spend phrases |
 | unicode-width, unicode-segmentation | MIT OR Apache-2.0 | Unicode tables for display width and grapheme-safe cuts (DISC-OUT req. 43, COORD req. 64) |
 | rustix (fs, process) | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | Safe `statvfs`, `getrusage` and `kill(SIGTERM)` to own children without `unsafe` |
-| sysctl (macOS only) | MIT | Safe in-process reads of host memory, memory level and load average, so admission never waits on a spawned `sysctl`; brings byteorder, enum-as-inner and heck |
+| sysctl (macOS only) | MIT | Safe in-process reads of host memory, memory level and load average; brings byteorder, enum-as-inner and heck |
 | base64 | MIT OR Apache-2.0 | Strict decoding for rpc v2 chunks and avatar data URIs; adds no weight because reqwest already depends on it. If reqwest goes, a 60-line in-house decoder replaces it. |
 
 | Crate (`cataly-voice` only) | Licence | What it saves |
@@ -1019,7 +1017,7 @@ numbers are kept from the first draft so references stay stable; decided rows mo
 | C1 | Control of headless sessions: rpc or bridge (EXT Q1 vs LANE, HOST) | rpc for headless; bridge controls only tern (3.5) | Bridge-based control would add a command channel in `cataly.ts` and a second liveness rule; the `Runtime` trait would stay. |
 | C3 | Lead events through the bridge's `sendMessage` (WS req. 5) vs rpc | Inbox in the hub; urgent = rpc wake, quiet waits for the next wake as part of one batch | None at the owner level; only a change of mechanism. |
 | C4 | Typing indicator: DROP in DISC-OUT-26, OPC-07, MSG-10; MERGE in OJ-30 | Keep Discord typing driven by turn state (OJ requirement 57); no helper for other relays. Changed in 0.2.11: it also stops on a session fault or stop and after 30 minutes of one turn. | Typing and message reactions show different stages of the same request. |
-| C6 | Quiet-lane nudges: WS-10 (15 min prompt) vs COORD-06 (10 and 20 min reminders, 40 min alert) vs WS-16 stuck | One `oversight` job: COORD timings and texts (the reminder also asks for the progress line), WS-10 gating conditions, WS-16 stuck verdict and WS-18 ceilings beside them | Different timings are configuration only. |
+| C6 | Quiet-lane nudges, stall alerts and Cataly ceilings | Removed; claim settlement, dialogs and held messages still run through one lane watch | — |
 | C7 | Report relay to threads: at once (EVR-19) vs after 20 quiet minutes (WS-11) | Stuck, waiting-on-owner, stopped and finished post at once; progress posts by the quiet rule, at most one per 20 minutes | Policy lists in config. |
 | C8 | Owed replies: OPC-14/15 (60 s reminder, any reply closes) vs DISC-OUT-09 (linked reply + read mark, stop gate) | DISC-OUT req. 33 settle rule; the stop gate's reminders have a cap of 3 and the 30-minute window. | Changed in 0.2.11: the 60 s wake is gone. |
 | C9 | Seen mark timing: after hand-off (DISC-IN req. 44) vs on admission (DISC-OUT req. 30, OPC-13, MSG-04) | On durable admission, all routes, in parallel with hand-off. | Failure to react never causes redelivery. |
@@ -1027,7 +1025,7 @@ numbers are kept from the first draft so references stay stable; decided rows mo
 | C11 | Auto-pick of a recommended form answer after 3 min (DISC-OUT-17) vs "never forward timed-out flags" (HOST req. 47) and "silence never authorises" (OPC-10) | Kept for OMP forms with exactly one recommended option: the hub submits that value explicitly (no timed-out flag), says so in the question; never for approvals or confirms | Turning it off makes unattended forms wait until answered. |
 | C12 | Hand-off proof: user entry with room and message IDs (DISC-IN req. 48) vs `custom_message` with delivery ID (PATCH-01) | Headless: envelope line in the `user` entry; tern: `details` of a `custom_message` | None. |
 | C13 | In-doubt handling differs across DISC-IN req. 50, COORD-20, EVR req. 62, PATCH-01 req. 11 | By kind, as in 9.3 | Owner confirmation for every owner-message resend (DISC-IN Q3) would fence the room instead. |
-| C14 | Session cap: HOST-29 (8, range 1-32) vs LANE req. 18 lane count (20) | One cap `max_sessions` = 8 including the lead | Raise the number; memory admission still applies. |
+| C14 | Session capacity | One `[sessions] cap` (default 8, including the lead); workers keep their own caps | Host memory and disk are measured for alerts, not for startup. |
 | C15 | Owner notes (COORD-34 to 37) vs owner profile (OPC-79) | One profile file with COORD format, checker, snapshots and OPC-79's evidence rule | Two files if the owner wants them separate. |
 | C16 | Request log: lead adds (EVR req. 44) vs hub opens on admission (OPC-80) | Hub opens an entry per admitted request; lead keeps next step and closes | None. |
 | C17 | Thread status: lead-set check-mark prefix (DISC-OUT-12) vs hub-set status words from lane state, no emoji (OPC-25, OPC-03) | Changed in 0.2.11: the hub derives one status from the stored lane state (in progress, needs you, done; done refused while another lane on the thread is open); it is the post's tag in the work-session forum (the watched forum with a status tag) and the ops panel's lanes line, never a title word; nothing is archived, and a word an earlier version put in a title comes off at the next change | Tag names are matched in either language. |
@@ -1053,7 +1051,7 @@ numbers are kept from the first draft so references stay stable; decided rows mo
 | A19 | Owner language, table rendering (DISC-OUT Q4, Q5) | One configured language; tables always rendered | Config. |
 | A20 | Slack account role, Telegram send scope (TSV Q1, Q4) | The Slack app's bot user only; Telegram sends limited to the owner's DM and configured group/topic | Config. |
 | A22 | Voice-note transcription (TSV Q5) | Not offered: the on-request command is removed | A transcription command per voice note. |
-| A23 | Ceilings hold the lane (WS Q1) | Yes, plus `--max-cost` as an OMP-session backstop for metered fallback; not a provider billing firewall (9.2) | Advisory only. |
+| A23 | Time and cost limits | Set in OMP, not per lane in Cataly | OMP's cost limit is not a provider billing firewall (9.2). |
 | A24 | Auto report posting, PR events to threads, limit alerts, broken-off cron (WS Q2, Q4-6) | As C7; PR events to the lead only; quota job alerts on bands; broken-off jobs stay held until acknowledged | Config. |
 | A25 | Personal watch scripts (WS Q3) | Covered by the job kinds of 6.1 plus `probe` and `stream` | A new kind if a script needs carried state. |
 | A26 | Coordination questions (COORD Q2-5) | No usage counts or telemetry at all (owner, 2026-11-26); event commands kept (removed in 0.2.9, owner 2026-11-28); planner defaults kept; profile kept | Each of the rest is one feature. |

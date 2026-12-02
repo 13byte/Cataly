@@ -28,7 +28,7 @@ Tailscale claims cite their public documentation (Sources at the end). Estimates
   by Git origin; the worker uses its own clone and a worktree at the requested commit; uncommitted hub
   edits are not carried, and the open says so.
 - **Checks where the facts are.** `command` and `file` run on the worker; `pr_merged`, `issue_closed`,
-  `web` and `pr_policy` run on the hub.
+  and `web` run on the hub.
 
 ## 2. Decisions and reasons
 
@@ -235,14 +235,13 @@ changes, because tools come from the hub.
   list, not an allow-list: the worker fetches with its own Git credentials.
 - **Not synced:** uncommitted edits and untracked files of the hub checkout. The open reply carries a
   warning when the hub checkout is dirty, and the thread shows the commit used.
-- A remote lane counts toward `[lanes] max` (the lead's span) and the worker's `lanes`, not toward
-  `[sessions] cap` (this machine's processes).
+- Remote starts use the selected worker's `lanes` cap instead of the hub's session admission check.
 
 ### 2.7 Done checks
 
 `command` runs through `exec` in the lane's worktree with today's bounds. `file` reads through `read`,
 relative to the worktree, and the hash or JSON field is checked on the hub. `pr_merged`, `issue_closed`,
-`web` and `pr_policy` stay on the hub with its `gh` login. The claim card names where each check ran. A
+and `web` stay on the hub with its `gh` login. The claim card names where each check ran. A
 worker can lie about its own `command` and `file` results (2.9); merges still need the owner's
 authorisation and `pr_merged` is read on the hub. File evidence in a report or step is read the same
 way: `stat`, `read` (8 MiB at most) and `stat` again on the worker, hashed on the hub.

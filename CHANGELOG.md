@@ -49,8 +49,19 @@
   when the hub starts again.
 - `[lanes.oversight]` no longer does anything: `enabled`, `first_reminder`, `second_reminder`,
   `stall`, `busy`, `quiet`, `sweep` and `thread_quiet` are accepted and ignored, and
-  `cataly config check` warns once for each. Closing a claim after its window, dialog notices,
-  ceilings and held messages work as before.
+  `cataly config check` warns once for each. Closing a claim after its window, dialog notices and
+  held messages work as before.
+- Low memory or disk still raises an alert, but no longer stops the lead or a work session from
+  starting. `[sessions] cap` limits session starts; workers keep their own caps. `[lanes] max`
+  is ignored.
+- Work sessions use the lead's fixed startup timing: 60 seconds per attempt, one notice at
+  15 seconds, and retries on the same conversation within five minutes after a timeout and
+  confirmed exit. `[lanes] start_budget` is ignored.
+- Cataly no longer sets per-lane time, token or cost ceilings. Use OMP's cost or time limits if
+  you want them. Lane priority, launch previews, close lessons and the pull request policy check
+  are gone. Use a command check if your repository needs a policy check. `cataly config check`
+  warns once about each retired setting (`ceiling_minutes`, `ceiling_tokens`, `ceiling_cost`,
+  `[lanes.identities]`) that is still present.
 - Your home folder now shows as `~` everywhere Cataly masks secrets (replies, posts and logs).
   Lane thread posts and claim evidence now mask secrets too.
 - Discord and Slack now mark your message ⏳ when Cataly receives it and replace that mark with

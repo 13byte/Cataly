@@ -13,7 +13,7 @@ died, and repairing state after a crash. It also covers the shared limit on heav
 
 Users: the lead session (opens, holds, closes, reopens lanes), the owner (authorises closing and cleanup, grants
 exceptions), the lane session itself (reports, claims completion), and the daemon (enforces every rule below).
-Message delivery to a lane, report storage, supervision ceilings and the completion-signal checker are specified
+Message delivery to a lane, report storage and the completion-signal checker are specified
 in their own areas; this spec only states what lifecycle needs from them.
 
 ## Capabilities
@@ -23,12 +23,12 @@ in their own areas; this spec only states what lifecycle needs from them.
 | LANE-01 | Open a lane from validated inputs | lead | KEEP | The core action; inputs and refusals are simple to test. |
 | LANE-02 | Assemble the brief the lane receives (owner text plus lane instructions) | launch | SIMPLIFY | Keep a short appended instruction block; stop rewriting the owner's brief file in place. |
 | LANE-03 | Brief templates with variables and includes | operator | DROP | The lead writes briefs; reusable text can live in OMP's own prompt templates. |
-| LANE-04 | Preview a launch without side effects | lead | MERGE into LANE-01 | A flag on open, not a separate path. |
+| LANE-04 | Preview a launch without side effects | lead | DROP | Launch preview is no longer available. |
 | LANE-05 | Pin the model and check it before the first prompt | launch | KEEP | Prevents silent cost or quality changes; one exact comparison. |
 | LANE-06 | Confirm that the lane really started and has its goal | launch | SIMPLIFY | Use OMP's rpc answers and events; drop screen reading and failure-phrase lists. |
 | LANE-07 | Origin message, per-start run identity, idempotent launch by request ID | launch, reports | SIMPLIFY | Keep two plain identifiers and a dedupe table; drop the replayed event journal. |
-| LANE-08 | Admission guard: memory, container headroom, disk, session count | launch, reopen, queue | SIMPLIFY | Keep the checks, apply them to every start, and treat unknown as "hold". |
-| LANE-09 | Host pressure notices (alert and clear) | lead | SIMPLIFY | One daemon sampler that reports only on change. |
+| LANE-08 | Session capacity guard | launch, reopen, queue | SIMPLIFY | Use `[sessions] cap`, with a separate cap for each worker. |
+| LANE-09 | Host pressure notices (alert and clear) | owner | SIMPLIFY | The pressure job samples; health reports the start and end of low memory or disk. |
 | LANE-10 | Heavy-work slots for builds and test runs | lanes | SIMPLIFY | A fair in-daemon semaphore instead of lock directories polled every 15 s. |
 | LANE-11 | Launch after predecessor lanes (queued launch) | lead | DROP | Removed in 0.2.9. Worker-offline queuing stays; old predecessor entries stay held and cancellable. |
 | LANE-12 | Adopt an already running terminal session as a lane | lead | DROP | A second way in that has no trusted identity; launch covers the need. |
@@ -66,11 +66,8 @@ and operation. Without that word the original guards hold.
 - Close accepts the owner's decision despite unsent work or failing completion checks, and records
   that decision without claiming the checks passed. Worktree preservation still applies.
 - A clean repository with no remote has nothing to send; uncommitted tracked changes still hold.
-- Open bypasses lane/session counts and pressure holds on the owner's word, not identity, placement,
+- Open bypasses the session or worker cap on the owner's word, not identity, placement,
   file ownership or spending checks. Worker-offline queues reauthenticate the citation at start.
-- `lane.ceiling` takes `ceilings: {cost: <higher number or "off">}` and the owner's `message`.
-  The new cap and reopen intent are recorded together, then the same conversation is reopened so
-  OMP receives its new launch cap. It does not merely resume under the old `--max-cost`.
 - Reopen can interrupt a live lane immediately on the owner's word. Its durable intent precedes
   stopping the old writer; the existing exit-proof and lease checks still precede a new process.
 
@@ -79,9 +76,7 @@ and operation. Without that word the original guards hold.
 1. Only the lead session or the owner may open a lane. A lane session may not open, close or reopen other lanes.
 2. Inputs: key, title, brief (a file path or inline text), completion condition, and optionally messenger thread,
    working directory (default: configured default directory), model (default: configured default model), origin
-   message ID, a new git worktree to create (path, branch, base), runtime (headless default, or tern), supervision
-   ceilings (wall minutes, tokens, cost; empty means the configured default, an explicit "off" disables one), and
-   extra paths whose changes count as activity.
+   message ID, a new git worktree to create (path, branch, base) and a worker to run on.
 3. Key rule: 2 to 61 characters, lowercase letters, digits, dot, underscore and hyphen, starting with a letter or
    digit. The word "lead" is reserved. A key already used by any lane record (open or closed) or by a live queued
    launch is refused.
@@ -89,10 +84,9 @@ and operation. Without that word the original guards hold.
    An unparseable or empty condition is refused at open time, never discovered at close time.
 5. The origin message ID, when given, must have the exact form of a Discord, Telegram or Slack message reference.
    Anything else is refused. It is metadata: it never proves delivery or completion.
-6. Ceilings must be finite and non-negative; anything else is refused.
+6. Time and cost limits are set in OMP itself.
 7. The working directory must exist and is stored in canonical form (symlinks resolved).
-8. A preview option runs every validation and prints the assembled brief and warnings, then stops. It writes no
-   file, creates no record and starts no process.
+8. Retired `preview`, `priority` and `ceilings` inputs are not accepted by an open.
 9. Opens of the same key are serialised; a second open of the same key while one is in progress is refused at
    once with "busy", not queued.
 10. Request-ID dedupe: an open may carry a caller request ID. The daemon stores a digest of the inputs with it.
@@ -108,12 +102,12 @@ and operation. Without that word the original guards hold.
     lead owns the thread's title and finished state; to keep to the recorded repository, branch and acceptance; to
     ask the lead about missing or conflicting facts instead of inventing them; never to redeem coupons, spend or buy
     credits, enable overage or switch account, provider or model, and to stop and report when a quota is reached;
-    how to report and claim completion through the extension's tools; its ceilings; and the git identity to use
-    per repository when one is configured. It must not contain secrets or channel/user IDs beyond the thread
-    reference.
+    and how to report and claim completion through the extension's tools. It must not contain secrets or
+    channel/user IDs beyond the thread reference.
 14. Model rule: the model must be one exact provider/model pair, optionally with one of OMP's thinking-level
     suffixes. Aliases, lists and wildcards are refused before any process starts.
-15. Start sequence for a headless lane, all within one start deadline (default 180 s, configurable):
+15. Headless lanes use the lead's start rule: a 60-second attempt, one notice at 15 seconds, and
+    exact-session retries after timeouts with proven exit within five minutes. Start sequence:
     a. check admission (LANE-08); on hold, refuse with the reasons and change nothing;
     b. create the git worktree if requested (refuse if the path exists) and record it as owned by the lane;
     c. write the lane record in a "starting" state before spawning anything;
@@ -138,24 +132,16 @@ and operation. Without that word the original guards hold.
 
 ### Host capacity and heavy work (LANE-08, LANE-09, LANE-10)
 
-18. Admission is checked for every open, queued start and reopen. Any one failing check holds the start:
-    - free memory below the minimum share (default 20 %). On Linux, free means available over total memory; on
-      macOS, the kernel's memory pressure level;
-    - on Linux, container memory headroom below the same minimum (see 19);
-    - free disk on the working directory's filesystem below the minimum (default 50 GB);
-    - number of live lane sessions at or above the maximum (default 20; 0 disables the check);
-    - any of these values unknown or unreadable. Unknown always holds; it never counts as "plenty".
+18. The session cap is checked for opens, queued starts and reopens. A worker uses its own cap.
+    Free memory, container headroom and disk do not gate starts.
 19. Container headroom (Linux): find the process's memory cgroup (v2, or v1 when the memory controller is still
     there), walk from it up to the highest visible ancestor, and at each level with a limit compute headroom as
     limit minus usage plus clean reclaimable page cache, as a share of the limit. Reclaimable cache is file cache
     minus shared, mapped, dirty and writeback pages, never below zero or above usage. Check the hard limit and the
     soft (high) limit separately and use the smallest headroom of each. "max" and v1's huge sentinel value mean no
     limit. A path containing ".." or an unreadable control file makes the sample unknown.
-20. Pressure notices: the daemon samples load, memory, headroom, disk and session count every minute. It sends the
-    lead one notice when the host enters alert (load above the alert level, default 150, or any admission check
-    failing, or sessions above the maximum) and one when it clears, and separately one when load drops below the
-    "ready for heavy compute" level (default 80) and one when it rises again. No notice repeats while the state is
-    unchanged.
+20. The pressure job samples memory, headroom and disk. Health reports low or unreadable memory
+    or disk once and reports when it clears; the panel shows host figures.
 21. Heavy-work slots: a lane (or any local command) may wrap a heavy command in a request for a slot. The daemon
     grants slots first-come first-served, only while there are free slots (default 1) and the one-minute load is
     below the configured level (default 80). Waiters are re-evaluated when a slot frees or every 15 s. A slot is
@@ -275,8 +261,7 @@ and operation. Without that word the original guards hold.
     claim. Before closing it checks, in order: no unsent work in the lane's worktrees (60); every completion signal
     reads back live now; no undelivered accepted messages. Unsent work or a failing signal turns into an automatic
     objection naming the reasons. Undelivered messages or a busy lane postpone the settle; it is retried every 30 s.
-57. A lead close runs exactly the same checks, without the window. It may attach a lesson (rule plus evidence) that
-    is handed to the lessons area only after a successful close.
+57. A lead close runs exactly the same checks, without the window.
 58. Close commit: confirm the session is idle with no open dialog and matches the record, then record the close intent
     (note, check results, identity including process start time) in the lane record. From then on no claim,
     objection or message changes the decision. Then ask OMP to shut the session down, wait up to 30 s for the process
@@ -375,7 +360,8 @@ and operation. Without that word the original guards hold.
 ## State that must survive a restart
 
 - Every lane record: inputs, identity (35), state, revision history, claim, objection, close or park intent,
-  receipt, thread, owned worktrees, ceilings, run ID, earlier session IDs.
+  receipt, thread, owned worktrees, run ID, earlier session IDs. Retired ceilings, priority and
+  close-lesson fields are kept for one version so a rollback still reads these records.
 - The assembled brief text per lane.
 - Per lane, its recovery episode (retries, next retry, deadline, state, first cause) and the cleanup evidence of
   its last start attempt.

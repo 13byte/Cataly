@@ -1,5 +1,5 @@
 //! The standing lead (COORD-01, COORD-02, HOST-26, HOST-28, HOST-29): one session the hub starts,
-//! with its resume rules, crash recovery, the session cap and memory admission, and the API other
+//! with its resume rules, crash recovery, the session cap, and the API other
 //! parts use to reach it:
 //!
 //! - [`Lead::deliver`] stores a message in the lead's inbox and delivers it when the lead can read;
@@ -385,7 +385,6 @@ fn lead_spec(
         target,
         expected_id,
         instructions: settings.instructions.clone(),
-        max_cost: None,
         look_only: false,
         worker: None,
         quota_blocked,
@@ -825,8 +824,9 @@ impl<R: Runtime> Lead<R> {
         lease
     }
 
-    /// Why a start must wait now, if it must (HOST req. 89-90; DESIGN 3.4).
-    async fn admission(&self, config: &Config) -> Result<PathBuf, String> {
+    /// Why a start must wait now, if it must (HOST req. 89; DESIGN 3.4): the session cap is the
+    /// one limit, as for lanes.
+    fn admission(&self, config: &Config) -> Result<PathBuf, String> {
         let report = self.env.omp.report().ok_or("OMP has not been probed yet")?;
         report.sessions()?;
         let exe = self
@@ -840,27 +840,6 @@ impl<R: Runtime> Lead<R> {
             return Err(format!(
                 "the session cap of {} is reached",
                 config.sessions.cap
-            ));
-        }
-        let pressure = config
-            .jobs
-            .values()
-            .find_map(|j| match &j.work {
-                crate::config::Work::Owner(crate::config::Owner::Pressure(p)) => Some(p.clone()),
-                _ => None,
-            })
-            .unwrap_or_default();
-        let sample = crate::jobs::owner::pressure::sample(&self.env.state_dir).await;
-        // Only the memory part of the rule applies to the lead's start (HOST req. 90).
-        let sample = crate::jobs::owner::pressure::Sample {
-            disk_free_gb: Some(f64::INFINITY),
-            ..sample
-        };
-        let held = crate::jobs::owner::pressure::admission(&sample, &pressure);
-        if !held.is_empty() {
-            return Err(format!(
-                "memory admission holds the start: {}",
-                held.join(", ")
             ));
         }
         Ok(exe)
@@ -949,7 +928,7 @@ impl<R: Runtime> Lead<R> {
         let Some(settings) = config.lead.clone() else {
             return Err("no [lead] section in the config".into());
         };
-        let exe = self.admission(&config).await?;
+        let exe = self.admission(&config)?;
         // A new session's folder: `[lead] cwd`, else the home folder, never the hub's own.
         let default = settings
             .cwd
@@ -2057,7 +2036,7 @@ impl<R: Runtime> Lead<R> {
 
     /// After start-up recovery and the automatic start: how the lead came back in this hub run.
     /// `None` while it may still come up.
-    /// An automatic start the hub refused (memory admission, ...) settles it too:
+    /// A refused automatic start settles it too:
     /// the lead is not running, and the reason says why.
     pub(crate) fn settled(&self) -> Option<LeadStart> {
         if let Some(how) = self.came.get() {

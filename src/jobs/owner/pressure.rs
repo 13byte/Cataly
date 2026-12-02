@@ -1,8 +1,7 @@
 //! The host sampler (LANE-08, LANE-09, WS-36). Each tick the pressure job keeps in its memory
 //! whether free memory or free disk is low (`host`/`low`: `disk`, `memory` or both). The health job
 //! reports a low host once and its end once; without an enabled health job the pressure job does,
-//! to its own destinations. The panel shows the numbers. The admission rule is a library used by
-//! session starts: any failing check holds a start, and an unknown value always holds.
+//! to its own destinations. The panel shows the numbers. Pressure does not gate session starts.
 
 use std::path::{Path, PathBuf};
 
@@ -34,35 +33,6 @@ pub(crate) struct Sample {
     pub(crate) memory_free_percent: Option<f64>,
     pub(crate) headroom: Headroom,
     pub(crate) disk_free_gb: Option<f64>,
-}
-
-/// Why a session start must wait now (LANE req. 18); empty when it may go ahead.
-pub(crate) fn admission(s: &Sample, p: &Pressure) -> Vec<String> {
-    let mut held = Vec::new();
-    let min = f64::from(p.min_free_memory);
-    match s.memory_free_percent {
-        Some(m) if m < min => held.push(format!("free memory {m:.0}% below {min:.0}%")),
-        Some(_) => {}
-        None => held.push("free memory unknown".into()),
-    }
-    match s.headroom {
-        #[cfg(target_os = "linux")]
-        Headroom::Percent(h) if h < min => {
-            held.push(format!("container headroom {h:.0}% below {min:.0}%"));
-        }
-        #[cfg(target_os = "linux")]
-        Headroom::Percent(_) => {}
-        Headroom::NoLimit => {}
-        Headroom::Unknown => held.push("container headroom unknown".into()),
-    }
-    #[allow(clippy::cast_precision_loss)]
-    let disk_min = p.min_free_disk_gb as f64;
-    match s.disk_free_gb {
-        Some(d) if d < disk_min => held.push(format!("free disk {d:.0} GB below {disk_min:.0} GB")),
-        Some(_) => {}
-        None => held.push("free disk unknown".into()),
-    }
-    held
 }
 
 /// Takes one sample.
@@ -241,60 +211,6 @@ mod tests {
             headroom: Headroom::NoLimit,
             disk_free_gb: Some(200.0),
         }
-    }
-
-    #[test]
-    fn admission_holds_on_any_failure_and_on_unknown() {
-        assert_eq!(admission(&good(), &limits()), Vec::<String>::new());
-        let low = Sample {
-            memory_free_percent: Some(5.0),
-            ..good()
-        };
-        assert_eq!(admission(&low, &limits()), ["free memory 5% below 12%"]);
-        let unknown = Sample {
-            headroom: Headroom::Unknown,
-            disk_free_gb: None,
-            ..good()
-        };
-        assert_eq!(admission(&unknown, &limits()).len(), 2);
-        let busy = Sample {
-            load_percent: Some(900.0),
-            ..good()
-        };
-        assert!(admission(&busy, &limits()).is_empty(), "load never holds");
-        #[cfg(target_os = "linux")]
-        {
-            let low = Sample {
-                headroom: Headroom::Percent(5.0),
-                ..unknown
-            };
-            assert_eq!(admission(&low, &limits()).len(), 2);
-        }
-    }
-
-    /// The default rule (no pressure job configured) holds a start below the default free disk;
-    /// the integration tests set their own floors so they never depend on the host's disk.
-    #[test]
-    fn the_default_rule_refuses_a_small_disk() {
-        let d = Pressure::default();
-        #[allow(clippy::cast_precision_loss)]
-        let floor = d.min_free_disk_gb as f64;
-        let small = Sample {
-            disk_free_gb: Some(floor - 4.0),
-            ..good()
-        };
-        assert_eq!(
-            admission(&small, &d),
-            [format!(
-                "free disk {:.0} GB below {floor:.0} GB",
-                floor - 4.0
-            )]
-        );
-        let enough = Sample {
-            disk_free_gb: Some(floor),
-            ..good()
-        };
-        assert_eq!(admission(&enough, &d), Vec::<String>::new());
     }
 
     fn tick_of<'a>(ctx: &'a crate::jobs::Ctx, job: &'a crate::config::Job) -> Tick<'a> {

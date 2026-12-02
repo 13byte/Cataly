@@ -53,8 +53,6 @@ pub(crate) struct StartSpec {
     /// The OMP session ID a resume must bind (HOST req. 10).
     pub(crate) expected_id: Option<String>,
     pub(crate) instructions: Option<PathBuf>,
-    /// `--max-cost` in US dollars: OMP's own backstop to a lane's cost ceiling (WS-18).
-    pub(crate) max_cost: Option<f64>,
     /// The inspection profile of a review lane (OPC-46), rendered by the hosted-tool policy.
     pub(crate) look_only: bool,
     /// The worker the session runs on (design 2.1); `None` runs it here.

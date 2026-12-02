@@ -42,7 +42,7 @@ struct Alert<'a> {
     what: &'a str,
     /// The facts for the lead, English; the owner does not read them.
     detail: &'a str,
-    /// A hold, a ceiling, a dialog waiting, a delivery in doubt: the owner hears it even with
+    /// A hold, a dialog waiting, a delivery in doubt: the owner hears it even with
     /// `[lanes] owner_alerts` off.
     urgent: bool,
     /// Off for an alert about a post to the lane's thread that failed: it goes to the home room.
@@ -111,14 +111,6 @@ fn said(key: &str, what: &str) -> Said {
         "messages undelivered" => (
             "주인님이나 lead의 메시지를 아직 받지 못하고 있습니다.",
             "Messages from you or the lead wait undelivered.",
-        ),
-        "ceiling" => (
-            "정해 둔 상한에 닿아 멈췄습니다. 상한을 올리면 이어서 합니다.",
-            "It reached its ceiling and is on hold; raise the ceiling to continue.",
-        ),
-        "ceiling unchecked" => (
-            "사용량 합계를 알 수 없어 상한을 확인하지 못합니다.",
-            "Its spend is unknown, so its ceiling cannot be checked.",
         ),
         "delivery in doubt" => (
             "보낸 메시지가 닿았는지 확실하지 않아 다시 보내지 않았습니다.",

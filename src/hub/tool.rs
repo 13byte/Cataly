@@ -57,21 +57,20 @@ pub(crate) fn definition() -> Value {
     whole file, checked), \
     profile.snapshot, profile.check, profile.archive (text: decision lines moved out), profile.undo; secret.show \
     (text, message: the owner's message asking to see it unmasked; it goes to him alone by direct message). Lanes: \
-    lane.open (key, title, brief or brief_file, checks: list of {kind: pr_merged|issue_closed|command|file|web|pr_policy, \
+    lane.open (key, title, brief or brief_file, checks: list of {kind: pr_merged|issue_closed|command|file|web, \
     ...}, thread? or thread_from? discord:<room>/<message> (a message in a lane thread starts a new thread beside it), \
-    kickoff? (with thread_from: one line posted first in the new thread), cwd?, model?, origin?, look_only?, ceilings?, \
+    kickoff? (with thread_from: one line posted first in the new thread), cwd?, model?, origin?, look_only?, \
     worktree? {path, branch, base} (the lane works there), worker? (a configured worker from lane.workers, only on \
     evidence: the owner named it or a platform only it has, or the repository is listed for it), \
-    priority? 1-9, expires_hours? (worker-offline wait), preview?, message?: owner's word to bypass count/pressure holds), lane.list (all?), lane.board (key?), \
+    expires_hours? (worker-offline wait), message?: owner's word to bypass the session or worker cap), lane.list (all?), lane.board (key?), \
     lane.pause|resume (key, reason?), lane.park|abandon (key, reason, condition?), lane.object (key, reason), \
-    lane.close (key, note?, lesson?, message?: close on owner's word despite unsent work or failing checks), \
+    lane.close (key, note?, message?: close on owner's word despite unsent work or failing checks), \
     lane.reopen (key, note?, message?: restart now even while live, keeping the session and work), \
-    lane.ceiling (key, ceilings: {cost: higher number or \"off\"}, message: owner's word; reopens with OMP's new cost cap), \
     lane.send (key, text, id?, steer?), lane.release \
     (key, note), lane.read (key, count?), lane.answer (key, dialog, answer), \
-    lane.drift, lane.spend (key?), lane.priority (key, priority). Queued launches: lane.queued (key?), lane.start \
+    lane.drift, lane.spend (key?). Queued launches: lane.queued (key?), lane.start \
     (key), lane.cancel (key). Ops panel: lane.board-found (destination, message). \
-    Host: lane.admission (cwd?, worker?), lane.workers (name, OS and arch, state, lanes in use, repos). \
+    Host: lane.admission (worker?), lane.workers (name, OS and arch, state, lanes in use, repos). \
     Onboarding (it only reads the owner's tools; other work runs meanwhile): onboarding (state), onboarding.start \
     (reopen?, message?: only when the owner raised it again), \
     onboarding.consent (reply yes|no, message), onboarding.tool (name, reply allowed|declined, reads, message), \

@@ -126,8 +126,8 @@ impl<R: Runtime> Lanes<R> {
         Err(format!("{worker} is offline ({reason})"))
     }
 
-    /// Admission of a lane on a worker (design 2.6): the lead's span, the worker reachable and
-    /// compatible, and below its own `lanes`. It does not count toward this machine's session cap.
+    /// Admission of a lane on a worker (design 2.6): the worker is reachable, compatible and below
+    /// its own `lanes` cap. Remote starts don't check the hub's session cap.
     pub(super) async fn remote_admission(
         &self,
         config: &Config,
@@ -143,11 +143,6 @@ impl<R: Runtime> Lanes<R> {
             .workers
             .get(worker)
             .ok_or_else(|| format!("no worker named {worker}"))?;
-        let live = self.live_map().values().filter(|s| s.alive()).count();
-        let max = usize::try_from(config.lanes.max).unwrap_or(usize::MAX);
-        if !owner && max > 0 && live >= max {
-            return Err(format!("{live} live lanes reach the maximum of {max}"));
-        }
         let link = self.worker_up(worker).await?;
         let used = link.lanes.load(std::sync::atomic::Ordering::Acquire);
         if !owner && used >= usize::try_from(settings.lanes).unwrap_or(usize::MAX) {
@@ -330,7 +325,6 @@ impl<R: Runtime> Lanes<R> {
 
     /// Reads a lane's done checks back live where their facts are (design 2.7).
     pub(super) async fn read_checks(&self, rec: &Record) -> Vec<Outcome> {
-        let identities = self.cfg().lanes.identities.clone();
         let place = rec.place();
         let cwd = PathBuf::from(&rec.cwd);
         let site = match &place {
@@ -341,7 +335,7 @@ impl<R: Runtime> Lanes<R> {
                 hub_dir: &self.env.state_dir,
             },
         };
-        super::checks::run_all(&rec.checks, &site, &identities).await
+        super::checks::run_all(&rec.checks, &site).await
     }
 
     /// Brings back every lane a dropped worker connection lost, once its worker answers again

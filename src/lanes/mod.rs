@@ -583,12 +583,11 @@ impl<R: Runtime> Lanes<R> {
         Ok(())
     }
 
-    /// Admission for every open, reopen and restart (LANE req. 18; C14). A lane on a worker is
-    /// admitted by that worker's rules (docs/design/workers.md 2.6).
+    /// Admission for every open, reopen and restart (LANE req. 18; C14): the session cap is the one
+    /// limit. A lane on a worker is admitted by that worker's rules (docs/design/workers.md 2.6).
     async fn admission(
         &self,
         config: &Config,
-        cwd: &Path,
         worker: Option<&str>,
         owner: bool,
     ) -> Result<PathBuf, String> {
@@ -613,27 +612,6 @@ impl<R: Runtime> Lanes<R> {
                 "the session cap of {} is reached",
                 config.sessions.cap
             ));
-        }
-        let max = usize::try_from(config.lanes.max).unwrap_or(usize::MAX);
-        if !owner && max > 0 && live >= max {
-            return Err(format!("{live} live lanes reach the maximum of {max}"));
-        }
-        if owner {
-            self.overlay(config)?;
-            return Ok(exe);
-        }
-        let pressure = config
-            .jobs
-            .values()
-            .find_map(|j| match &j.work {
-                crate::config::Work::Owner(crate::config::Owner::Pressure(p)) => Some(p.clone()),
-                _ => None,
-            })
-            .unwrap_or_default();
-        let sample = crate::jobs::owner::pressure::sample(cwd).await;
-        let held = crate::jobs::owner::pressure::admission(&sample, &pressure);
-        if !held.is_empty() {
-            return Err(format!("admission holds the start: {}", held.join(", ")));
         }
         self.overlay(config)?;
         Ok(exe)
@@ -707,20 +685,14 @@ impl<R: Runtime> Lanes<R> {
                 self.close(
                     key()?,
                     p::NOTE.text(input).unwrap_or("closed by the lead"),
-                    p::LESSON.text(input),
                     self.owner_word(input).await?,
                 )
                 .await?,
             ),
             "reopen" => text(
-                self.reopen(
-                    key()?,
-                    p::NOTE.text(input),
-                    self.owner_word(input).await?.map(reopen::Override::Restart),
-                )
-                .await?,
+                self.reopen(key()?, p::NOTE.text(input), self.owner_word(input).await?)
+                    .await?,
             ),
-            "ceiling" => text(self.raise_cost(input).await?),
             "send" => text(
                 self.send(
                     key()?,
@@ -771,28 +743,19 @@ impl<R: Runtime> Lanes<R> {
         let key = || p::KEY.some(input);
         let text = |t: String| Ok(json!(t));
         match op {
-            "priority" => text(self.set_priority(key()?, input).await?),
             "queued" => self.queued(input).await,
             "start" => self.start_queued(key()?).await,
             "cancel" => text(self.cancel_queued(key()?).await?),
             "board-found" => self.board_found(input).await,
-            "admission" => {
-                let config = self.cfg();
-                let cwd = p::CWD
-                    .text(input)
-                    .map(PathBuf::from)
-                    .or_else(|| config.lanes.cwd.clone())
-                    .unwrap_or_else(|| PathBuf::from("/"));
-                Ok(
-                    match self
-                        .admission(&config, &cwd, p::WORKER.text(input), false)
-                        .await
-                    {
-                        Ok(_) => json!({ "admit": true, "detail": "a start may go ahead now" }),
-                        Err(e) => json!({ "admit": false, "detail": e }),
-                    },
-                )
-            }
+            "admission" => Ok(
+                match self
+                    .admission(&self.cfg(), p::WORKER.text(input), false)
+                    .await
+                {
+                    Ok(_) => json!({ "admit": true, "detail": "a start may go ahead now" }),
+                    Err(e) => json!({ "admit": false, "detail": e }),
+                },
+            ),
             "profile-create" | "profile-show" | "profile-check" | "profile-revert"
             | "profile-list"
                 if *caller == Caller::Owner =>
@@ -801,29 +764,12 @@ impl<R: Runtime> Lanes<R> {
             }
             other => Err(format!(
                 "unknown lane op '{other}'; ops: open, list, board, history, reports, pause, resume, park, \
-                 abandon, claim, object, close, reopen, ceiling, send, release, read, interrupt, model, answer, \
-                 drift, spend, priority, queued, start, cancel, board-found, admission, \
+                 abandon, claim, object, close, reopen, send, release, read, interrupt, model, answer, \
+                 drift, spend, queued, start, cancel, board-found, admission, \
                  profile-create, profile-show, profile-check, \
                  profile-revert, profile-list (owner)"
             )),
         }
-    }
-
-    /// Changes an open lane's priority (COORD req. 41).
-    async fn set_priority(&self, key: &str, input: &Value) -> Result<String, String> {
-        let priority = p::PRIORITY
-            .uint(input)
-            .and_then(|p| u8::try_from(p).ok())
-            .filter(|p| (1..=9).contains(p))
-            .ok_or("priority must be 1 to 9")?;
-        let _turn = self.turn(key).await?;
-        let (mut rec, rev) = self.load(key).await?;
-        if !rec.open() {
-            return Err(format!("lane {key} is closed"));
-        }
-        rec.priority = priority;
-        self.save(&rec, Some(rev), None).await?;
-        Ok(format!("lane {key} has priority {priority}"))
     }
 
     /// The owner's notes commands (COORD req. 47-52).
@@ -1150,7 +1096,7 @@ impl<R: Runtime> Lanes<R> {
             .map(Some)
     }
 
-    /// Validation, preview, dedupe, then the start (LANE req. 1-16).
+    /// Validation, dedupe, then the start (LANE req. 1-16).
     async fn open(self: &Arc<Self>, input: &Value) -> Result<Value, String> {
         let thread_from = p::THREAD_FROM.text(input).map(str::to_string);
         let kickoff = match p::KICKOFF.text(input) {
@@ -1167,14 +1113,6 @@ impl<R: Runtime> Lanes<R> {
         let mut valid = record::validate(&open, &config.lanes)?;
         valid.owner_word = self.owner_word(input).await?;
         remote::placement(&config, &valid)?;
-        let preview_rec = Self::build(&valid, &config, String::new());
-        if open.preview {
-            return Ok(json!({
-                "preview": true,
-                "brief": record::kickoff(&preview_rec, &[]),
-                "warnings": valid.warnings,
-            }));
-        }
         if let Some(queued) = self
             .wait_for_worker(
                 &open,
@@ -1254,7 +1192,7 @@ impl<R: Runtime> Lanes<R> {
             thinking: v.thinking.clone(),
             origin: v.origin.clone(),
             look_only: v.look_only,
-            ceilings: v.ceilings,
+            ceilings: record::Ceilings::default(),
             worktrees: Vec::new(),
             state: State::Starting,
             prev: None,
@@ -1287,7 +1225,7 @@ impl<R: Runtime> Lanes<R> {
                 ..record::Watch::default()
             },
             spend: None,
-            priority: v.priority,
+            priority: record::default_priority(),
             runtime: config.sessions.runtime,
             worker: v.worker.clone(),
         }
@@ -1307,12 +1245,7 @@ impl<R: Runtime> Lanes<R> {
         }
         let config = self.cfg();
         let exe = self
-            .admission(
-                &config,
-                &valid.cwd,
-                valid.worker.as_deref(),
-                valid.owner_word.is_some(),
-            )
+            .admission(&config, valid.worker.as_deref(), valid.owner_word.is_some())
             .await?;
         let mut rec = Self::build(&valid, &config, crate::host::random_hex(8));
         self.tern_spend(&config, &rec).await?;
@@ -2081,7 +2014,7 @@ impl<R: Runtime> Lanes<R> {
     }
 
     /// Reads the lane's session file and its subagent and advisor transcripts incrementally (WS req.
-    /// 30-35): a ceiling that ignored subagents could be passed by spawning them. The reader is kept
+    /// 30-35), so the totals include the spend of subagents. The reader is kept
     /// only while the lane's session is live; the final read at close drops it (the record keeps
     /// the totals), so closed lanes leave no reader behind.
     fn read_spend(&self, rec: &Record) -> Result<(f64, f64), String> {

@@ -252,7 +252,7 @@ usable by hosted code. See [the safety limits](../DESIGN.md#92-accidental-spend-
 |---|---|---|---|---|
 | `cap` | integer | `8` | 1–32 | Live OMP sessions at most, all roles together. |
 | `credentials` | list of strings | `[]` | environment variable names: upper-case letters, digits, `_`, not starting with a digit, not starting with `CATALY_` | Variables passed from the hub's environment to OMP (provider keys). Nothing else is passed. A name the hosted policy pins (`PI_PY`, `PI_JS`) gets the overlay's value instead. |
-| `extra_flags` | list of strings | `[]` | `--name` or `--name=value` only | Extra OMP command-line flags. Refused: flags the hub sets itself (`--mode`, `--session-dir`, `--resume`/`-r`, `--continue`/`-c`, `--restore`, `--fork`, `--print`/`-p`, `--goal`, `--plan`, `--approval-mode`, `--auto-approve`, `--yolo`, `--cwd`, `--config`, `--model`, `--thinking`, `--append-system-prompt`, `--system-prompt`, `--tools`, `--max-cost`, `--no-session`), `--extension`, and anything starting with `approval` or containing `approve`. |
+| `extra_flags` | list of strings | `[]` | `--name` or `--name=value` only | Extra OMP command-line flags. Refused: flags the hub sets itself (`--mode`, `--session-dir`, `--resume`/`-r`, `--continue`/`-c`, `--restore`, `--fork`, `--print`/`-p`, `--goal`, `--plan`, `--approval-mode`, `--auto-approve`, `--yolo`, `--cwd`, `--config`, `--model`, `--thinking`, `--append-system-prompt`, `--system-prompt`, `--tools`, `--no-session`), `--extension`, and anything starting with `approval` or containing `approve`. |
 | `spend_phrases` | list of strings | `[]` | any; matched case-insensitively, blanks dropped | Extra phrases that mark an OMP dialog as an offer to spend money, beside the built-in ones. Such dialogs are never accepted for you. |
 | `runtime` | string | `"headless"` | `headless`, `tern` | Where new sessions run. A stored session keeps the runtime it started with. |
 | `tern` | string | `"tern"` | non-blank; absolute path or name on `PATH` | The Tern executable, used when `runtime = "tern"`. |
@@ -529,29 +529,22 @@ Defaults for lanes (worker sessions the lead opens) and the rules they run under
 |---|---|---|---|---|
 | `model` | string | OMP's default | `provider/id` | Model of new lanes. |
 | `cwd` | string | none | absolute path | Default working folder of new lanes. |
-| `max` | integer | `20` | 0–1000; `0` = no limit | Live lanes at most. |
-| `start_budget` | duration | `"180s"` | 10s–30m | How long a lane may take to start. |
 | `objection` | duration | `"5m"` | 1s–24h | Window in which you can object to a proposed lane. |
-| `ceiling_minutes` | number | no ceiling | finite, 0 or more | Default run-time ceiling per lane. |
-| `ceiling_tokens` | number | no ceiling | finite, 0 or more | Default token ceiling per lane. |
-| `ceiling_cost` | number | no ceiling | finite, 0 or more | Default cost ceiling per lane. |
 | `post_kinds` | list of strings | all five | `progress`, `stuck`, `waiting`, `stopped`, `finished` | Report kinds posted to the lane's thread automatically. |
 | `post_raw` | boolean | `true` | | Post the lane's own report text (else only summaries). |
 | `thread_member` | boolean | `true` | | Add you to lane threads the hub creates. |
-| `owner_alerts` | boolean | `true` | | Post every lane alert to you as well as to the lead: in the lane's own thread, or in the room the lane started from when it has no thread. Your home room gets one only when the lane has neither (or started from Telegram or Slack) or that post fails. Alerts are worded in your `[hub] language`. With `false` only urgent ones still reach you (a held start or turn, a reached ceiling, a dialog waiting, a delivery in doubt), so you learn of a held lane even while no lead runs; the rest (a goal OMP refused, a report or kickoff not posted, a lane restored and the like) reach only the lead, which decides what to pass on. A report, kickoff or recovery result that could not be posted in the lane's thread is told in your home room. Lane recaps still come to you. |
-| `identities.<owner/name>` | string | none | an email address | The commit identity the policy check expects in that repository. |
+| `owner_alerts` | boolean | `true` | | Post every lane alert to you as well as to the lead: in the lane's own thread, or in the room the lane started from when it has no thread. Your home room gets one only when the lane has neither (or started from Telegram or Slack) or that post fails. Alerts are worded in your `[hub] language`. With `false` only urgent ones still reach you (a held start or turn, a dialog waiting, a delivery in doubt); the rest reach only the lead. A report, kickoff or recovery result that could not be posted in the lane's thread is told in your home room. Lane recaps still come to you. |
 | `eval` | string | `"ask"` | `ask`, `deny` | The lanes' OMP `eval` tool (browser and computer use). `ask`: offered, and every cell waits for your approval on a card in the lane's thread; the lead cannot approve it. `deny`: hidden and refused. Look-only lanes always deny. Applies after a hub restart. See [`[sessions]`](#sessions). |
 
-A lane that was running comes back on its own conversation after a hub restart, an update or
-its worker reconnecting, with the lead's fixed limits: 60 seconds per start attempt, a notice at
-15 seconds, and retries of a timed-out attempt within 5 minutes. A lane that cannot come back is
-held with the reason, and keeps its record, conversation, messages and worktrees; nothing is
-rolled back. `cataly lane reopen` answers `resumed`, `recovering` (the final result follows in the
-lane's thread) or `held`.
+A work session starts under the same fixed rules as the lead: 60 seconds per attempt, one notice
+if it is still starting at 15 seconds, and retries within 5 minutes when resuming a known session
+after a timeout with proven exit. After a hub restart, update or worker reconnection, a lane
+resumes its own conversation. If it cannot come back, it is held with the reason and keeps its
+record, conversation, messages and worktrees. `cataly lane reopen` answers `resumed`,
+`recovering` (the final result follows in the lane's thread) or `held`.
 
-On your own message, the lead can close despite unsent work or failed checks, open past the lane
-count or pressure hold, or restart a live lane now. `lane.ceiling` raises or removes a lane's cost
-cap (`ceilings: {cost: 2}` or `{cost: "off"}`), reopening its conversation with the new OMP cap.
+On your own message, the lead can close despite unsent work or failed checks, open past the
+session or worker cap, or restart a live lane now.
 These overrides cite your admitted message, not forwarded text, and do not ask you again.
 
 Closing a lane removes a worktree only when nothing in it would be lost. A worktree with
@@ -565,6 +558,13 @@ makes it. When one of the lane's turns ends without a report, the hub posts what
 said in that turn to its thread, once; home folder paths show as `~` and secret-shaped text is
 masked, as in the hub's other posts. A turn that made a report posts only the report.
 
+No longer used: `[lanes] max`, `start_budget`, `ceiling_minutes`, `ceiling_tokens`,
+`ceiling_cost` and the `[lanes.identities]` table. `cataly config check` warns once for each, and
+they can be deleted. Use `[sessions] cap` to limit sessions. To set a cost or time limit in OMP,
+use its `session.maxCost` setting or pass `--max-cost=…` or `--max-time=…` in
+`[sessions] extra_flags`. If you roll back to 0.2.10, remove `--max-cost` from `extra_flags`;
+that version only accepts the cap from its lane settings.
+
 No longer used: `[lanes.oversight]` (`enabled`, `first_reminder`, `second_reminder`, `stall`,
 `busy`, `quiet`, `sweep` and `thread_quiet`) belonged to the removed reminders and stall and stuck
 alerts. The keys are still accepted and ignored; `cataly config check` warns once for each, and
@@ -577,7 +577,6 @@ session. Lane records keep the retired fields for one version so rollback can re
 ```toml
 [lanes]
 model = "anthropic/claude-sonnet-4-5"
-max = 4
 ```
 
 ## Coordination: `[coord]`
@@ -866,8 +865,8 @@ coordination documents of kind `worker` (no schema migration).
 Lanes on a worker: `lane.open` takes `worker = <name>` (the lead sets it only from evidence). The
 worker keeps one bare clone per Git origin under `<root>/repos/` and a worktree per lane under
 `<root>/lanes/<key>`, at a commit that must be on the origin; the session file stays under
-`<root>/sessions/`. A remote lane counts toward `[lanes] max` and the worker's `lanes`, not toward
-`[sessions] cap`; it runs headless only. `repos` is placement evidence, not an allow-list.
+`<root>/sessions/`. Remote starts use the worker's `lanes` cap and run headless only. `repos` is
+placement evidence, not an allow-list.
 
 ```toml
 [workers.linux-box]
@@ -1091,13 +1090,12 @@ and its end once as `host.cleared`; when no `health` job is enabled, the pressur
 two events itself. The ops panel shows the load, memory and disk as numbers. Low memory clears once
 free memory is 5 percentage points above `min_free_memory` (half the room left above a floor
 higher than 90), low disk once free disk is 8 GB above `min_free_disk_gb`, so a value near a floor
-does not flip it every tick. Below either floor new session starts wait, and an unknown value holds
-them too. Without a pressure job, session starts use the same rule with the defaults below.
+does not flip it every tick. Neither floor gates session starts.
 
 | Key | Type | Default | Allowed | What it does |
 |---|---|---|---|---|
-| `min_free_memory` | integer | `10` | 0–100 | Free memory (and container headroom) share, in per cent, below which memory is low and starts wait. |
-| `min_free_disk_gb` | integer | `16` | 0–1000000 | Free disk in GB below which disk is low and starts wait. |
+| `min_free_memory` | integer | `10` | 0–100 | Free memory (and container headroom) share, in percent, below which memory is low. |
+| `min_free_disk_gb` | integer | `16` | 0–1000000 | Free disk in GB below which disk is low. |
 | `disk_path` | string | your home folder | absolute path | File system checked for disk space. |
 
 No longer used: `alert_load`, `ready_load` and `max_sessions` (the load notices, the ready and busy

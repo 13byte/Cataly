@@ -53,7 +53,6 @@ impl<R: Runtime> Lanes<R> {
             target,
             expected_id: expected,
             instructions: None,
-            max_cost: rec.ceilings.cost,
             look_only: rec.look_only,
             worker: rec.worker.clone(),
             quota_blocked: None,
@@ -99,9 +98,10 @@ impl<R: Runtime> Lanes<R> {
             }
         };
         let runtime = (self.env.make)(config, &exe, rec.runtime);
-        let budget = config.lanes.start_budget.max(
-            crate::host::startup::STARTUP_BUDGET + crate::host::startup::STARTUP_CLEANUP_BUDGET,
-        );
+        // The start and the kickoff's confirmation share the lead's start rule: one attempt's time
+        // and its cleanup.
+        let budget =
+            crate::host::startup::STARTUP_BUDGET + crate::host::startup::STARTUP_CLEANUP_BUDGET;
         let launch = supervisor::Launch {
             record: &mut rec,
             revision: &mut rev,

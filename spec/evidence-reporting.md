@@ -58,7 +58,7 @@ lane lifecycle area consumes the completion checker, the step records and the pu
 | EVR-36 | Owner requests not yet answered, and the reminder before the lead stops | lead | MERGE into DISC-OUT-09 | Specified in the outbound area. |
 | EVR-37 | Extra prompt block for one model family about batching bookkeeping | lanes | DROP | Model-specific prompt patch; one tool call replaces the shell chain. |
 | EVR-38 | Compare lane records with live sessions and store found session IDs | lead | MERGE into LANE-27 | Same as the drift report. |
-| EVR-39 | Pull-request policy check (commit identity, fixes need tests) | lanes | MERGE into EVR-32 | An optional signal kind; drop the UI test loop heuristic. |
+| EVR-39 | Pull-request policy check (commit identity, fixes need tests) | lanes | DROP | Use a command check for repository-specific policy. |
 | EVR-40 | Thread title "finished" mark and last-lane-in-thread election | lifecycle | MERGE into LANE-16 | Thread binding owns it. |
 | EVR-41 | File locks with owner records, stale takeover, readback nonces, torn-line repair, stat caches | all records | DROP | One daemon writer and one embedded store make all of it unnecessary. |
 | EVR-42 | Files posted as Discord attachments with a report or a lead answer | lanes, lead, owner | NEW | Mockups and screenshots belong in the thread or the answer. |
@@ -234,7 +234,7 @@ lane lifecycle area consumes the completion checker, the step records and the pu
 54. A completion condition is a non-empty list of signals given in structured form at launch. Kinds: pull request
     merged (repository and number); issue closed (repository and number); command succeeds (argument list, optional
     output pattern); file check (path, optional SHA-256, optional JSON field path and expected value); web check (URL,
-    expected status default 200, optional body pattern); pull request passes policy (repository and number).
+    expected status default 200, optional body pattern).
 55. Launch refuses a condition with no signals or with an invalid signal, naming each one.
 56. A check runs all signals in parallel and returns per signal pass or fail and a detail of at most 120 characters.
     The condition holds only if every signal passes. A signal that cannot be evaluated fails with the reason.
@@ -242,16 +242,8 @@ lane lifecycle area consumes the completion checker, the step records and the pu
     a shell in the lane's directory, 120 s limit, exit 0 and the pattern (if any) matches standard output. File: path
     relative to the lane directory or home-relative, exists, hash equal and JSON field equal when given. Web: one GET,
     30 s limit, status equal and pattern (if any) matches the body. Every GitHub call is bounded at 120 s.
-58. Policy pass: every commit's author and committer email equals the repository's configured identity (case
-    insensitive), except that a merge commit's committer may be GitHub's no-reply address; and if any fix-type commit
-    changes source files, the pull request adds or changes a test file or its description gives an explicit no-test
-    reason. All commit and file pages are read; their totals must match the pull request's commit and changed-file
-    counts, or the check fails as incomplete. Pull requests with more than 250 commits are refused because GitHub
-    lists at most 250 commits. The head, description and both counts are read before and after; any change fails
-    with "moved while being checked". Both snapshots and every page share one 120 s read deadline: each call gets
-    only the remaining time, and expiry fails with a deadline reason. More than 3000 files in a commit or the
-    pull request fails.
-    A repository without a configured identity fails.
+58. `pr_policy` is no longer run or accepted at launch. An older lane that recorded it still loads,
+    but the check reports that it cannot be evaluated. Its completion condition does not silently pass.
 
 ### Message from the lead to a lane (EVR-33, EVR-34)
 
@@ -344,6 +336,6 @@ lane lifecycle area consumes the completion checker, the step records and the pu
 1. Published files: do you use the public-link feature at all? If not, it can be dropped and the worktree-keeping
    rule with it.
 2. Should progress-kind reports wake the lead (start a turn), or only wait for its next turn as proposed?
-3. The pull-request policy check (commit identity, fixes need tests): keep it as a completion signal, or drop it?
+3. Resolved: repository-specific pull-request policy can use a command check.
 4. Text caps are new (8000 characters per report, 500 per summary, 1 GiB per evidence file). Are they acceptable?
 5. Request log versus OMP's own goals and todos: keep a separate request log for the lead, or rely on OMP's?

@@ -62,7 +62,7 @@ pub fn output_of(cmd: &mut Command) -> Output {
     }
 }
 
-/// The test admission floors `TestHub::write_config` adds.
+/// The disabled pressure fixture in the default hub test configuration.
 pub const ADMISSION: &str = "\n[jobs.test-admission]\nkind = \"pressure\"\nenabled = false\n\
     min_free_memory = 0\nmin_free_disk_gb = 0\n";
 
@@ -149,11 +149,8 @@ impl TestHub {
         self.root.join("state/cataly")
     }
 
-    /// Writes the config file with mode 0600, replacing it. Unless the text names its own pressure
-    /// job, a disabled one is added whose floors (memory, disk) are 0: session-start admission
-    /// reads its floors from the pressure job, and without one the product defaults (a free disk
-    /// floor among them) would make tests depend on the host. The default refusal is
-    /// `pressure::tests::the_default_rule_refuses_a_small_disk`.
+    /// Writes the config file with mode 0600, replacing it. Unless the test names its own
+    /// pressure job, keep the default disabled pressure fixture.
     pub fn write_config(&self, text: &str) {
         let path = self.config_path();
         let _ = std::fs::remove_file(&path);

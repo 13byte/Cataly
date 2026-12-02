@@ -1,8 +1,8 @@
 //! Reports, steps and the lane pass (EVR-01 to EVR-20; WS-10 to WS-21; COORD-06): report
 //! acceptance with evidence novelty, the lead's wake line and the thread relay (each report at
 //! once), the lane's last words of a turn without a report, step records, and the pass over every
-//! open lane for claims, ceilings, dialog holds and held messages. The pass sleeps until the next
-//! deadline (at most [`BACKSTOP`]) and wakes early on events.
+//! open lane for claims, dialog holds and held messages. The pass sleeps until the next deadline
+//! (at most [`BACKSTOP`]) and wakes early on events.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -24,7 +24,7 @@ use crate::store::lanes::{LaneDone, LaneWrite, ReportRow};
 use crate::sys::now_ms;
 
 /// The longest the lane pass sleeps; events and deadlines wake it sooner. It catches what changes
-/// without either, such as spend in a long turn or a queued launch whose worker became ready.
+/// without either, such as a queued launch whose worker became ready.
 const BACKSTOP: Duration = Duration::from_mins(1);
 
 impl<R: Runtime> Lanes<R> {
@@ -335,8 +335,8 @@ impl<R: Runtime> Lanes<R> {
         }
     }
 
-    /// The lane pass task (COORD-06): closing after the objection window, dialog notices,
-    /// ceilings, held messages, lost worker lanes and queued launches.
+    /// The lane pass task (COORD-06): closing after the objection window, dialog notices, held
+    /// messages, lost worker lanes and queued launches.
     pub(crate) async fn run(
         self: Arc<Self>,
         mut stop: watch::Receiver<bool>,
@@ -407,8 +407,8 @@ impl<R: Runtime> Lanes<R> {
         next
     }
 
-    /// One lane: a claim past its window settles, a dialog set is told, a reached ceiling holds,
-    /// held messages are handled. Returns the lane's next deadline.
+    /// One lane: a claim past its window settles, a dialog set is told, held messages are
+    /// handled. Returns the lane's next deadline.
     async fn oversee(self: &Arc<Self>, rec: &Record) -> Option<i64> {
         let now = now_ms();
         if rec.state == State::Claimed {
@@ -429,9 +429,7 @@ impl<R: Runtime> Lanes<R> {
         if !matches!(rec.state, State::Running | State::Rejected) {
             return None;
         }
-        if !self.ceilings(rec, now).await {
-            self.held_back(rec, &session).await;
-        }
+        self.held_back(rec, &session).await;
         None
     }
 
@@ -498,112 +496,6 @@ impl<R: Runtime> Lanes<R> {
         }
         let why = why.map(str::to_string);
         self.keep(&rec.key, |r| r.watch.held_back = why).await;
-    }
-
-    /// Raise or remove the cost cap on the owner's word. OMP receives its cap at launch, so the
-    /// existing session is reopened with the new cap instead of only changing Cataly's ledger.
-    pub(super) async fn raise_cost(self: &Arc<Self>, input: &Value) -> Result<String, String> {
-        let word = crate::hub::owner::word(&self.env.store, input).await?;
-        let key = p::KEY.some(input)?;
-        let value = p::CEILINGS
-            .raw(input)
-            .ok_or("ceilings: {cost: number or \"off\"} is required")?;
-        if !value
-            .as_object()
-            .is_some_and(|m| m.len() == 1 && m.contains_key("cost"))
-        {
-            return Err("lane.ceiling changes only ceilings.cost".into());
-        }
-        let cost =
-            super::record::ceilings(Some(value), &crate::config::lanes::Ceilings::default())?.cost;
-        self.reopen(
-            key,
-            Some("continue with the owner's new cost ceiling"),
-            Some(super::reopen::Override::Ceiling(word, cost)),
-        )
-        .await
-    }
-
-    /// Ceilings (WS req. 24-27): reached ones hold the lane; unknown totals warn once per kind.
-    async fn ceilings(&self, rec: &Record, now: i64) -> bool {
-        let c = rec.ceilings;
-        let mut reached = Vec::new();
-        #[allow(clippy::cast_precision_loss)]
-        let minutes = (now - rec.opened_ms) as f64 / 60_000.0;
-        if let Some(limit) = c.minutes
-            && minutes >= limit
-        {
-            reached.push(format!("wall {minutes:.0} of {limit} minutes"));
-        }
-        if c.tokens.is_some() || c.cost.is_some() {
-            match self.read_spend(rec) {
-                Ok((tokens, cost)) => {
-                    if let Some(limit) = c.tokens
-                        && tokens >= limit
-                    {
-                        reached.push(format!("{tokens} of {limit} tokens"));
-                    }
-                    if let Some(limit) = c.cost
-                        && cost >= limit
-                    {
-                        reached.push(format!("{cost:.4} of {limit} USD (estimate)"));
-                    }
-                }
-                Err(issue) => {
-                    let kinds: Vec<&str> = [("tokens", c.tokens), ("cost", c.cost)]
-                        .iter()
-                        .filter(|(_, v)| v.is_some())
-                        .map(|(k, _)| *k)
-                        .filter(|k| !rec.watch.ceiling_warned.iter().any(|w| w == k))
-                        .collect();
-                    if !kinds.is_empty() {
-                        self.alert(
-                            &rec.key,
-                            "ceiling unchecked",
-                            &format!("{} total unknown: {issue}", kinds.join(" and ")),
-                            false,
-                        )
-                        .await;
-                        let kinds: Vec<String> = kinds.iter().map(|k| (*k).to_string()).collect();
-                        self.keep(&rec.key, |r| r.watch.ceiling_warned.extend(kinds))
-                            .await;
-                    }
-                }
-            }
-        }
-        if reached.is_empty() {
-            return false;
-        }
-        let text = format!("ceiling reached: {}", reached.join(", "));
-        if rec.watch.ceiling.as_deref() != Some(text.as_str()) {
-            let _ = self
-                .env
-                .store
-                .lanes(LaneWrite::Report {
-                    key: rec.key.clone(),
-                    run_id: rec.run_id.clone(),
-                    kind: "stuck".into(),
-                    text: text.clone(),
-                    summary: None,
-                    evidence: "{}".into(),
-                    items: Vec::new(),
-                    relay: "held: hub report".into(),
-                })
-                .await;
-            self.alert(
-                &rec.key,
-                "ceiling",
-                &format!("{text}; the lane is held. Raise or remove the ceiling and continue it."),
-                true,
-            )
-            .await;
-            let t = text.clone();
-            self.keep(&rec.key, |r| r.watch.ceiling = Some(t)).await;
-        }
-        if let Err(e) = self.pause(&rec.key, "oversight", &text).await {
-            log::warn("ceiling hold failed", &[("lane", &rec.key), ("error", &e)]);
-        }
-        true
     }
 }
 

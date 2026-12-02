@@ -174,8 +174,7 @@ impl Cause {
             Self::NoAnchor
         } else if has("runtime '") {
             Self::Runtime
-        } else if has("admission")
-            || has("session cap")
+        } else if has("session cap")
             || has("OMP has not been probed")
             || has("OMP probe failed")
             || has("no session can start")
@@ -640,7 +639,6 @@ NoAnchor|the earlier lead has no proven identity; conversation retained, held fo
 NoAnchor|no proven lead anchor; held, never automatically replaced
 NoAnchor|no proven lead binding in migrated history
 Runtime|lead session {id} was started on the runtime '{}', which this Cataly does not run;
-Admission|memory admission holds the start: {}
 Admission|the session cap of {} is reached
 Admission|OMP has not been probed yet
 Admission|OMP probe failed: {e}

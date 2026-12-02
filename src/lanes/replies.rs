@@ -52,7 +52,7 @@ impl<R: Runtime> Lanes<R> {
         self: &Arc<Self>,
         key: &str,
         note: Option<&str>,
-        owner: Option<super::reopen::Override>,
+        owner: Option<crate::hub::owner::Word>,
     ) -> Result<String, String> {
         let (first, answer) = oneshot::channel();
         let mut reply = Reply {
@@ -63,11 +63,11 @@ impl<R: Runtime> Lanes<R> {
         let lanes = Arc::clone(self);
         let key = key.to_string();
         let note = match &owner {
-            Some(request) => Some(format!(
+            Some(word) => Some(format!(
                 "{}; owner {}: {}",
                 note.unwrap_or("restart now"),
-                request.word().tag(),
-                request.word().text
+                word.tag(),
+                word.text
             )),
             None => note.map(str::to_string),
         };

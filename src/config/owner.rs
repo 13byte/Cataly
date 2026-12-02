@@ -106,17 +106,15 @@ pub(crate) struct Items {
 /// `kind = "pressure"`: measures the host's free memory and disk (LANE-08, LANE-09, WS-36).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Pressure {
-    /// Free memory and container headroom below this share, in per cent, is low and holds starts.
+    /// Free memory or container headroom below this share, in percent, is low.
     pub(crate) min_free_memory: u32,
-    /// Free disk below this, in GB, is low and holds starts.
+    /// Free disk below this, in GB, is low.
     pub(crate) min_free_disk_gb: u64,
     /// The file system checked for disk space; default the home directory.
     pub(crate) disk_path: Option<PathBuf>,
 }
 
 impl Default for Pressure {
-    /// The one rule for admission: a pressure job's defaults, and what session starts use when no
-    /// pressure job is configured (HOST req. 90).
     fn default() -> Self {
         Self {
             min_free_memory: 10,
@@ -602,7 +600,7 @@ patterns = ['\d{4}-\d{2}', '(?i)secret', '\bkey\s*=\s*\w+']
     }
 
     #[test]
-    fn pressure_defaults_are_the_admission_rule_and_old_keys_are_ignored() {
+    fn pressure_defaults_apply_and_old_keys_are_ignored() {
         let c = parse("[jobs.host]\nkind = \"pressure\"\n").unwrap();
         let Work::Owner(super::Owner::Pressure(p)) = &c.jobs["host"].work else {
             panic!("pressure kind");

@@ -300,37 +300,8 @@ pub(crate) const WORKTREE_FIELDS: &[Prop] = &[
     },
 ];
 
-/// The `ceilings` object: a number of at least 0, or `"off"`.
-pub(crate) const CEILING_FIELDS: &[Prop] = &[
-    Prop {
-        name: "minutes",
-        ty: Type::Either(&[Type::Number, Type::Text]),
-        about: "minutes of run time, or \"off\"",
-        required: false,
-    },
-    Prop {
-        name: "tokens",
-        ty: Type::Either(&[Type::Number, Type::Text]),
-        about: "tokens, or \"off\"",
-        required: false,
-    },
-    Prop {
-        name: "cost",
-        ty: Type::Either(&[Type::Number, Type::Text]),
-        about: "US dollars, or \"off\"",
-        required: false,
-    },
-];
-
 /// The signals a completion check may be.
-pub(crate) const SIGNAL_KINDS: &[&str] = &[
-    "pr_merged",
-    "issue_closed",
-    "command",
-    "file",
-    "web",
-    "pr_policy",
-];
+pub(crate) const SIGNAL_KINDS: &[&str] = &["pr_merged", "issue_closed", "command", "file", "web"];
 
 /// Declares the parameters: name, JSON type, description, tools, and whether it is required.
 macro_rules! params {
@@ -432,18 +403,12 @@ params! {
     ORIGIN: "origin", Type::Text, "the Discord, Telegram or Slack message it comes from", [Lead], false;
     /// A read-only lane.
     LOOK_ONLY: "look_only", Type::Flag, "read only: no edits and no pushes", [Lead], false;
-    /// The ceilings.
-    CEILINGS: "ceilings", Type::Object(CEILING_FIELDS), "spend ceilings; omit for the configured ones", [Lead], false;
     /// A worktree.
     WORKTREE: "worktree", Type::Object(WORKTREE_FIELDS), "a worktree the lane works in", [Lead], false;
     /// A worker.
     WORKER: "worker", Type::Text, "a configured worker from lane.workers, only on evidence", [Lead], false;
-    /// The lane's priority.
-    PRIORITY: "priority", Type::Int, "1 runs first, 9 last (default 5)", [Lead], false;
     /// How long a queued launch waits.
     EXPIRES_HOURS: "expires_hours", Type::Number, "a queued launch expires after this many hours", [Lead], false;
-    /// A dry open.
-    PREVIEW: "preview", Type::Flag, "check and show the brief without starting", [Lead], false;
     /// The request ID.
     REQUEST_ID: "request_id", Type::Text, "a request ID: one open per ID", [Lead], false;
     /// A board's destination.
@@ -456,8 +421,6 @@ params! {
     CONDITION: "condition", Type::Text, "the condition that lifts the objection", [Lead], false;
     /// A close note.
     NOTE: "note", Type::Text, "a note for the record", [Lead], false;
-    /// A lesson.
-    LESSON: "lesson", Type::Text, "one line worth keeping", [Lead], false;
     /// A lane's revision.
     REVISION: "revision", Type::Text, "opened:length, the revision the caller saw", [Lead], false;
     /// Steering a message.
@@ -1237,11 +1200,6 @@ mod tests {
         });
         let worktree = serde_fields::<crate::lanes::record::Worktree>("Worktree");
         check_props("Worktree", &worktree, WORKTREE_FIELDS);
-        let ceilings: Vec<String> = ["minutes", "tokens", "cost"]
-            .iter()
-            .map(|f| (*f).to_string())
-            .collect();
-        check_props("Ceilings", &ceilings, CEILING_FIELDS);
     }
 
     /// One struct's fields are exactly the declared ones, and it accepts a sample of each type.
@@ -1279,7 +1237,7 @@ mod tests {
         }
     }
 
-    /// The `checks` item is exactly what the signals parse, kinds and fields.
+    /// The `checks` item matches the available signals; stored records can also carry `pr_policy`.
     #[test]
     fn the_checks_match_the_signals() {
         use crate::lanes::checks::Signal;
@@ -1292,6 +1250,7 @@ mod tests {
                     |e| e.to_string(),
                 ),
         );
+        let tags: Vec<_> = tags.into_iter().filter(|tag| tag != "pr_policy").collect();
         assert_eq!(tags, SIGNAL_KINDS, "the kinds the schema offers");
         let kind = CHECK_FIELDS
             .iter()

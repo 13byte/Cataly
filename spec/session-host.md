@@ -48,7 +48,7 @@ the lead session through Cataly commands, and the Cataly OMP extension running i
 | HOST-26 | Standing lead session and resuming the last lead | daemon | SIMPLIFY | Keep the resume rule; the daemon's own record replaces the separate inventory files. |
 | HOST-27 | Plain loop roles hosted as their own processes | scheduler | DROP | They become daemon timers (watch-schedule area). |
 | HOST-28 | Crash recovery and orphan handling | daemon | SIMPLIFY | Old design left sessions "unknown" forever; use OMP's lease check and reconcile at start. |
-| HOST-29 | Capacity cap and memory admission before spawn | daemon | SIMPLIFY | One cap and one memory rule; thresholds live in the lane-lifecycle spec. |
+| HOST-29 | Capacity cap before spawn | daemon | SIMPLIFY | `[sessions] cap` includes the lead. Host pressure only reports. |
 | HOST-30 | Choosing the runtime for a new session | daemon | SIMPLIFY | Config only; drop environment and PATH sniffing. |
 | HOST-31 | Tern runtime hosting | owner who wants to watch | SIMPLIFY | Keep visible sessions, but control them through the extension link, not the screen. |
 | HOST-32 | Screen reading, paste-and-Enter delivery, process-table identity checks | tern path | DROP | Fragile, slow and replaced by HOST-31. |
@@ -314,8 +314,7 @@ the lead session through Cataly commands, and the Cataly OMP extension running i
 89. A configured cap (default 8, range 1-32) limits live OMP children, roles included. A start beyond it is refused.
     The lead's slot is reserved while `[lead]` is configured: a lane start counts it whether or not the lead runs,
     and the cap never refuses a lead start or wake.
-90. Before every spawn the daemon applies the memory admission rule of the lane-lifecycle spec. An unreadable
-    memory reading refuses the start.
+90. Low or unreadable memory and disk can trigger a host alert. They do not refuse a session start.
 
 ### Runtimes (HOST-30, HOST-31)
 
