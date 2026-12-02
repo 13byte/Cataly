@@ -4,6 +4,9 @@
 
 ### Upgrade notes
 
+- Cataly is now licensed under the MIT License. Releases up to 0.2.10 stay available under
+  AGPL-3.0-only. Contributions are licensed under MIT as well; the contributor licence agreement
+  (`CLA.md`) and its pull request check are gone.
 - A lead or lane started by an older Cataly extension refuses a model change from the ops panel
   ("update the extension and restart the session"); restart the session after updating.
 - Browser and computer use are on by default. The lead and lanes now have OMP's `eval` tool

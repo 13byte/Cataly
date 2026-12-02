@@ -16,7 +16,7 @@
   <a href="https://github.com/vntrevx/Cataly/releases/latest"><img alt="最新发行版" src="https://img.shields.io/github/v/release/vntrevx/Cataly?label=release&labelColor=2b2d33&color=c8102e"></a>
   <a href="https://www.npmjs.com/package/cataly"><img alt="npm" src="https://img.shields.io/npm/v/cataly?label=npm&labelColor=2b2d33&color=8b9099"></a>
   <a href="https://omp.sh"><img alt="OMP 19.1.1 或更高版本" src="https://img.shields.io/badge/omp-%E2%89%A519.1.1-8b9099?labelColor=2b2d33"></a>
-  <a href="LICENSE"><img alt="许可证：AGPL-3.0" src="https://img.shields.io/badge/license-AGPL--3.0-8b9099?labelColor=2b2d33"></a>
+  <a href="LICENSE"><img alt="许可证：MIT" src="https://img.shields.io/badge/license-MIT-8b9099?labelColor=2b2d33"></a>
 </p>
 
 <p align="center">
@@ -140,4 +140,4 @@ cataly setup
 
 ## 许可证
 
-Cataly 是基于 [GNU AGPL 3.0](LICENSE) 的开源软件，源代码就在本仓库中。如需不受 AGPL 义务约束的商业许可，请联系 [vntrevx](https://github.com/vntrevx)。Cataly 运行在需单独安装的 [oh-my-pi (OMP)](https://github.com/can1357/oh-my-pi) 之上。第三方许可证随每个发行版附带于 `THIRD-PARTY-NOTICES-<target>.txt` 中。
+Cataly 是基于 [MIT 许可证](LICENSE) 的开源软件，源代码就在本仓库中。0.2.10 及之前的版本以 GNU AGPL 3.0 发布。Cataly 运行在需单独安装的 [oh-my-pi (OMP)](https://github.com/can1357/oh-my-pi) 之上。第三方许可证随每个发行版附带于 `THIRD-PARTY-NOTICES-<target>.txt` 中。
