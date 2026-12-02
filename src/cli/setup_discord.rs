@@ -42,11 +42,12 @@ const MESSAGE_CONTENT_LIMITED: u64 = 1 << 19;
 /// The application flags a bot may set itself: the presence, members and message content intents
 /// of a bot in fewer than 100 servers.
 const LIMITED_INTENTS: u64 = (1 << 13) | (1 << 15) | MESSAGE_CONTENT_LIMITED;
-/// What Cataly does in its server: manage channels (setup creates its own), view channels, send
-/// messages, read message history, connect and speak in a voice channel (voice calls), manage
-/// threads, create public threads, send messages in threads, pin messages (the ops panel pins its
-/// message; it works unpinned without).
+/// What Cataly does in its server: manage channels (setup creates its own), add reactions, view
+/// channels, send messages, read message history, connect and speak in a voice channel (voice
+/// calls), manage threads, create public threads, send messages in threads, pin messages (the ops
+/// panel pins its message; it works unpinned without).
 const PERMISSIONS: u64 = (1 << 4)
+    | (1 << 6)
     | VIEW_CHANNEL
     | (1 << 11)
     | (1 << 16)
@@ -1482,7 +1483,7 @@ mod tests {
 
     #[test]
     fn invite_permissions_are_the_ones_cataly_uses() {
-        assert_eq!(PERMISSIONS, 2_252_126_234_414_096);
+        assert_eq!(PERMISSIONS, 2_252_126_234_414_160);
         assert_eq!(PERMISSIONS & (CONNECT | SPEAK), CONNECT | SPEAK);
     }
 

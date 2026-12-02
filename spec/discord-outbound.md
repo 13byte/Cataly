@@ -26,7 +26,7 @@ decision to write to Discord has been made.
 | DISC-OUT-05 | Refuse text containing a shell command-substitution marker | posting | DROP | Symptom fix for text built in a shell; a structured tool call cannot have that problem. |
 | DISC-OUT-06 | Resolve a destination by ID or by unique channel name | sessions | SIMPLIFY | Keep exact ID and unique-name lookup; one code path. |
 | DISC-OUT-07 | Post a session's final answer as the reply to the owner's message, exactly once | lead, lanes | KEEP | The main answer path; must be idempotent across crashes. |
-| DISC-OUT-08 | Read receipt reaction on admitted owner messages; general reactions | daemon, sessions | KEEP | Owner relies on it to know a message was taken. Removed in 0.2.11 (owner, 2026-12-02): typing while the lead works replaces the read receipt (req. 30). |
+| DISC-OUT-08 | Read receipt reaction on admitted owner messages; general reactions | daemon, sessions | KEEP | Owner relies on it to know a message was taken. |
 | DISC-OUT-09 | Track what the owner is owed and remind the lead before it stops | lead | SIMPLIFY | Mostly structural once the daemon posts the answer itself; keep a small fallback. |
 | DISC-OUT-10 | Durable record of confirmed replies, linkable to reports | lead, reports | MERGE into DISC-OUT-07 | The reply outbox already holds the confirmed IDs; no second log. |
 | DISC-OUT-11 | Create threads (text, from a message, forum posts with tags); change title, tags, archive | lead | KEEP | Work is organised in threads. Changed in 0.2.11: a lane's thread is a post in the work-session forum (the watched forum with a status tag); nothing is archived. |
@@ -251,21 +251,13 @@ Totals: KEEP 12, SIMPLIFY 8, MERGE 4, DROP 4.
     channel; emoji are URL-encoded in the reaction route. Adding a reaction to an owner request
     counts as its read mark.
 
-    Changed in 0.2.11: 30 and 31 no longer apply. No reaction is added, replaced or removed on
-    any message. While a lead turn runs, typing shows where the answer would go (req. 25),
-    renewed every 8 s, for at most 30 minutes of one turn, and it stops when the turn ends or the
-    lead's session faults or stops. After a rollback to 0.2.10 that version must not add a check
-    mark to an answer posted since, so the daemon still records the done mark of each posted
-    answer for one version, without any reaction.
-
 ### Owner obligations (DISC-OUT-09)
 
 32. Every owner request admitted to the lead creates an obligation keyed by channel and message,
     holding the admission time and the first 500 UTF-16 units of the text. Duplicates are ignored.
 33. An obligation is settled when both a read mark (30/31) and a confirmed linked reply (16, 25 or 29)
     for that exact message exist, each no earlier than its admission. Posting in the channel, a
-    reaction on another message, or an unlinked post do not settle it. Changed in 0.2.11: the
-    confirmed linked reply alone settles it.
+    reaction on another message, or an unlinked post do not settle it.
 34. Obligations admitted more than 30 minutes ago are no longer reported, so a restart after a long
     outage does not dredge up old work. Keep at most the 200 newest obligations.
 35. When the lead session is about to stop (stop hook of the extension API) and open obligations

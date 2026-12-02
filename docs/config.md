@@ -66,11 +66,11 @@ asks only what Discord forces, then fills in defaults without asking:
 2. **Message Content intent**: switched on through `PATCH /applications/@me` (Discord allows it for
    a bot in fewer than 100 servers). If Discord does not take it, setup names the place: Developer
    Portal, your application, **Bot**, **Privileged Gateway Intents**, **Message Content Intent**.
-3. **Invite link**: `https://discord.com/oauth2/authorize?client_id=<application>&scope=bot&permissions=2252126234414096`,
+3. **Invite link**: `https://discord.com/oauth2/authorize?client_id=<application>&scope=bot&permissions=2252126234414160`,
    exactly the permissions Cataly uses (Manage Channels, View Channels, Send Messages, Read Message
-   History, Connect and Speak for voice calls, Create Public Threads, Send Messages in Threads,
-   Manage Threads, Pin Messages; the ops panel pins its message with it and works unpinned
-   without). Setup
+   History, Add Reactions, Connect and Speak for voice calls, Create Public Threads, Send Messages
+   in Threads, Manage Threads, Pin Messages; the ops panel pins its message with it and works
+   unpinned without). Setup
    reads the bot's servers every 3 s until it joins (10 minutes at a terminal; `--wait 5m` in a
    script, none by default). With several servers it asks which (`--guild <id>`).
 

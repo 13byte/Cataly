@@ -38,7 +38,7 @@ operator who configures the daemon (in practice the same person).
 | DISC-IN-16 | Oversize message spill to a file | lead, thread sessions | KEEP | Bounds what enters a session. |
 | DISC-IN-17 | Channel facts line (names, topic, owner's note) | sessions | KEEP | Optional, bounded, never blocks delivery. |
 | DISC-IN-18 | Earlier-conversation lookup line | sessions | SIMPLIFY | Optional; keep the idea, drop hand-ported regex and Unicode tables. |
-| DISC-IN-19 | Seen reaction after hand-off to a non-lead route | owner | KEEP | Visible feedback; failure is harmless. Removed in 0.2.11 (owner, 2026-12-02): no reaction; typing shows the lead at work. |
+| DISC-IN-19 | Seen reaction after hand-off to a non-lead route | owner | KEEP | Visible feedback; failure is harmless. |
 | DISC-IN-20 | Intake health state | operator, status | SIMPLIFY | Keep the definition of healthy; publish it from the daemon, not a separate record file. |
 | DISC-IN-21 | Reply obligation recorded for lead-bound messages | outbound | MERGE into discord-outbound reply tracking | Belongs with sending; intake only signals "message delivered". |
 | DISC-IN-22 | Proof that an action came from a specific owner message | thread and note commands | KEEP | Lets the lead act "on behalf of" a message without trusting its own claim. |
@@ -227,8 +227,7 @@ operator who configures the daemon (in practice the same person).
 44. After a successful hand-off to step (a) or (b), the daemon adds a 👀 reaction to the owner's
     message. A failed reaction is logged and never causes a second hand-off. The lead's own read
     mark, and the ✅ that replaces the 👀 once the answer is posted, are part of the outbound spec
-    (DISC-OUT req. 30). Changed in 0.2.11: no reaction is added on any route; while the lead works,
-    Discord typing shows it instead (DISC-OUT req. 30).
+    (DISC-OUT req. 30).
 45. Delivered text over 64 KiB is written to a private file and the session receives a short line
     giving its size and path instead.
 

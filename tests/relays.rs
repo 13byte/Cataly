@@ -111,17 +111,22 @@ fn slack_posts_in(slack: &FakeSlack, channel: &str, thread: &str) -> Vec<fake_sl
         .collect()
 }
 
-/// Waits until `n` owed replies of `relay` are settled: their answers are posted.
-fn settled(hub: &TestHub, relay: &str, n: u64) {
-    hub.until(WAIT, || {
-        (status(hub, relay)["counts"]["owed_settled"] == n).then_some(())
+/// Waits until the done mark replaced the seen mark on each of `messages`. Both follow the answer
+/// in the background, and taking the seen mark off is the last request for a request.
+fn slack_done(slack: &FakeSlack, messages: &[&str]) {
+    slack.wait(WAIT, |f| {
+        let removed = f.calls("reactions.remove");
+        messages
+            .iter()
+            .all(|m| removed.iter().any(|s| s.body["timestamp"] == *m))
+            .then_some(())
     });
 }
 
-/// Check 5: a Telegram and a Slack request each get the lead's answer in place, with no mark on
-/// the request. Also measures intake latency per relay and Telegram receive lag.
+/// Check 5: a Telegram and a Slack request each get the lead's answer in place with a seen mark,
+/// then a done mark. Also measures intake latency per relay and Telegram receive lag.
 #[test]
-fn telegram_and_slack_requests_are_answered_in_place() {
+fn telegram_and_slack_requests_are_answered_in_place_with_seen_marks() {
     let tg = FakeTelegram::start();
     let slack = FakeSlack::start();
     let mut hub = relay_hub(Some(&tg), Some(&slack), "");
@@ -139,10 +144,39 @@ fn telegram_and_slack_requests_are_answered_in_place() {
         answer.body["reply_parameters"]["allow_sending_without_reply"],
         false
     );
+    // The done mark replaces the seen mark: ✅ is not a reaction bots may set, 👌 is.
+    let marks = tg.wait(WAIT, |f| {
+        let m = f.calls("setMessageReaction");
+        (m.len() >= 2).then_some(m)
+    });
+    assert_eq!(marks.len(), 2, "one seen mark, one done mark");
+    assert_eq!(marks[0].body["message_id"], 11);
+    assert_eq!(marks[0].body["reaction"][0]["emoji"], "\u{1F440}");
+    assert_eq!(marks[1].body["message_id"], 11);
+    assert_eq!(
+        marks[1].body["reaction"],
+        json!([{"type": "emoji", "emoji": "\u{1F44C}"}])
+    );
     lead_idle(&hub);
     let ts = slack.say(DM, fake_slack::OWNER, "hello from slack", None);
     let posted = slack.wait(WAIT, |f| slack_posts_in(f, DM, &ts).pop());
     assert_eq!(posted.body["text"], "the answer");
+    // The seen mark, replaced by the done mark once the answer is posted: added first, then the
+    // eyes go.
+    let replaced = [
+        "reactions.add eyes",
+        "reactions.add white_check_mark",
+        "reactions.remove eyes",
+    ];
+    let marks = |f: &FakeSlack| -> Vec<String> {
+        f.seen()
+            .into_iter()
+            .filter(|s| s.method.starts_with("reactions."))
+            .inspect(|s| assert_eq!(s.body["timestamp"], ts.as_str()))
+            .map(|s| format!("{} {}", s.method, s.body["name"].as_str().unwrap()))
+            .collect()
+    };
+    slack.wait(WAIT, |f| (marks(f) == replaced).then_some(()));
     assert!(
         slack
             .acks()
@@ -163,8 +197,8 @@ fn telegram_and_slack_requests_are_answered_in_place() {
             (s["counts"]["owed_settled"] == 1 && s["counts"]["queued"] == 0).then_some(())
         });
     }
-    // An edit is delivered as kind "edit" labelled with the message it edits (TELE req. 26, MSG
-    // req. 6).
+    // An edit is delivered as kind "edit" labelled with the message it edits, and gets no seen
+    // mark (TELE req. 26, MSG req. 6).
     let mut edit = FakeTelegram::message(11, FakeTelegram::dm(), 7, "hello again, edited");
     edit["edit_date"] = json!(2_000_000_000);
     tg.push("edited_message", edit);
@@ -177,16 +211,13 @@ fn telegram_and_slack_requests_are_answered_in_place() {
         edited.contains("this edits the owner's earlier message 11"),
         "{edited}"
     );
+    assert_eq!(
+        tg.calls("setMessageReaction").len(),
+        2,
+        "no seen mark on an edit"
+    );
     // Its answer replies to the edited message.
     tg.wait(WAIT, |f| (tg_replies_to(f, 11).len() == 2).then_some(()));
-    assert!(tg.calls("setMessageReaction").is_empty(), "no mark");
-    assert!(
-        slack
-            .seen()
-            .iter()
-            .all(|s| !s.method.starts_with("reactions.")),
-        "no mark"
-    );
     let stats = hub.json(&["stats", "--json"]);
     for key in [
         "telegram_wake_latency",
@@ -306,8 +337,8 @@ fn slack_threads_allowlist_acks_and_uploads() {
     slack.wait(WAIT, |f| {
         (slack_posts_in(f, GEN, &root).len() >= 2).then_some(())
     });
-    // Wait for both answers to settle, so any request counted below comes from the uploads.
-    settled(&hub, "slack", 2);
+    // Wait for both done marks, so any request counted below comes from the uploads.
+    slack_done(&slack, &[&root, &reply]);
     assert_eq!(
         requests(&hub, &format!("[slack {GEN}:{root}/{reply}]")).len(),
         1
@@ -316,6 +347,13 @@ fn slack_threads_allowlist_acks_and_uploads() {
         assert!(
             requests(&hub, dropped).is_empty(),
             "{dropped} reached the lead"
+        );
+        assert!(
+            !slack
+                .calls("reactions.add")
+                .iter()
+                .any(|s| s.body["timestamp"] == dropped.as_str()),
+            "no seen mark for a dropped message"
         );
     }
     let acks = slack.acks();
@@ -1147,6 +1185,11 @@ fn telegram_offset_and_replay_guard_hold_across_restarts() {
     std::thread::sleep(Duration::from_secs(3));
     assert_eq!(tg_replies_to(&tg, 21).len(), 1, "one answer only");
     assert_eq!(requests(&hub, "[telegram 7/21]").len(), 1);
+    assert_eq!(
+        tg.calls("setMessageReaction").len(),
+        2,
+        "one seen mark and one done mark, not again after the restart"
+    );
     assert!(hub.stop().success());
 }
 
