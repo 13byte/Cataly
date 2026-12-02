@@ -1,15 +1,15 @@
 <p align="center">
-  <img src="docs/cataly-portrait.webp" width="320" alt="Cataly のキャラクター肖像：銀色の髪と深紅の光輪">
+  <img src="docs/cataly-portrait.webp" width="320" alt="Cataly の肖像">
 </p>
 
 <h1 align="center">Cataly</h1>
 
 <p align="center">
-  <strong>意図を理解し、文脈を読み取り、最後までやり遂げる。</strong>
+  <strong>チャットで頼めば、作業はあなたのマシンで進み、証拠とともに戻ってきます。</strong>
 </p>
 
 <p align="center">
-  Cataly は、ソフトウェア開発のための AI のチームメイトです。一つひとつの手順を指示する代わりに、目標と守るべき条件を伝えてください。Discord、Telegram、Slack のルームで依頼を受け取り、あなたのマシン上の追跡可能な <a href="https://omp.sh">OMP</a> コーディングセッションで作業し、あなた自身が確かめられる成果を返します。
+  Cataly は Discord、Telegram、Slack のルームを、あなたのコンピューター上の <a href="https://omp.sh">OMP</a> コーディングセッションにつなぎます。必要なことと変えてはいけないことを伝えると、追跡しているセッションに作業を任せ、作業が終わったことを示すチェックの結果で答えます。
 </p>
 
 <p align="center">
@@ -31,41 +31,22 @@
   <a href="README.de.md">Deutsch</a> · <a href="README.it.md">Italiano</a> · <a href="README.zh.md">中文</a>
 </p>
 
-## 手順ではなく成果を任せる
+## ひとつの依頼の始まりから終わりまで
 
-<table width="100%"><tr><td>
+> **あなた：** 大きなアカウントで夜間エクスポートがタイムアウトする。遅い部分を見つけて直して。ただし CSV の形式はそのままにして。修正前後の所要時間を添えて PR を開いて。
 
-**依頼の例**
+- **あなたが決めること。** 求める結果（最後まで終わるエクスポート）と制約（同じ CSV）が、Cataly が変えてよい範囲を決めます。
+- **作業するもの。** レーン、つまり専用の worktree で動く別の OMP セッションが、タイムアウトを再現し、修正し、計測します。
+- **受け取るもの。** PR、計測結果、実行したテスト、そして確認できなかったことの一覧。
 
-*不安定なログインテストを調査して。公開 API は変えずに、関連するテストを実行し、原因と検証結果をまとめた PR を作成して。*
-
-</td></tr></table>
-
-<table>
-  <tr>
-    <td width="33%" valign="top">
-      <h4>意図を理解する</h4>
-      不安定なテストは症状にすぎません。目標は、公開 API を保ったまま、あなたがレビューできる修正です。Cataly はこの違いをもとに、何を調べ、何に手を付けないかを決めます。
-    </td>
-    <td width="33%" valign="top">
-      <h4>文脈を読み取る</h4>
-      会話、リポジトリの慣習、制約、あなたが伝えた好みが次の一手を決めます。日常的な判断は Cataly が担い、本当のトレードオフや権限に関わる判断はあなたが下します。
-    </td>
-    <td width="33%" valign="top">
-      <h4>最後までやり遂げる</h4>
-      パッチを書いたら終わりではありません。合意した成果を確認し、根拠を報告し、まだ検証できていないことを伝えます。
-    </td>
-  </tr>
-</table>
-
-違いは、新しいチャット画面にあるのではありません。依頼と、その作業セッションと、完了の根拠とを結びつけることにあります。
+チャットは頼む場所にすぎません。どの依頼も、それを進めるセッションと、完了を確かめるチェックに結びついています。
 
 ## 仕組み
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/how-it-works-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="docs/how-it-works-light.svg">
-  <img src="docs/how-it-works-light.svg" width="100%" alt="ワークフロー：依頼が届き、リードが割り当て、レーンが作業して報告し、完了が確認されたうえで、検証できる成果が根拠とともにあなたへ戻ります。">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/flow-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/flow-light.svg">
+  <img src="docs/flow-light.svg" width="100%" alt="図：チャットルームの依頼があなたのマシン上の Cataly ハブに届き、リードセッションが並行して動くレーンに作業を任せ、完了チェックを経て結果がルームに戻ります。">
 </picture>
 
 1. **依頼が届く。** ホームルーム（セットアップ後は `#cataly`）に書き込みます。あなたのマシンで動く Cataly のハブが、返信の文脈を含めてメッセージをリードに渡します。

@@ -1,19 +1,18 @@
 <p align="center">
-  <img src="docs/cataly-portrait.webp" width="320" alt="Ritratto del personaggio Cataly: capelli argentati e un'aureola cremisi">
+  <img src="docs/cataly-portrait.webp" width="320" alt="Ritratto di Cataly">
 </p>
 
 <h1 align="center">Cataly</h1>
 
 <p align="center">
-  <strong>Capire l'intento. Leggere il contesto. Portare il lavoro fino in fondo.</strong>
+  <strong>Chiedi in chat. Il lavoro gira sulla tua macchina. Tornano le prove.</strong>
 </p>
 
 <p align="center">
-  Cataly è un compagno di squadra AI per il lavoro sul software. Dagli un obiettivo e
-  i vincoli che contano, non un comando per ogni passo. Riceve le tue richieste in una
-  stanza Discord, Telegram o Slack, lavora in sessioni di coding
-  <a href="https://omp.sh">OMP</a> tracciate sulla tua macchina e ti restituisce un
-  risultato che puoi verificare.
+  Cataly collega una stanza Discord, Telegram o Slack a sessioni di coding
+  <a href="https://omp.sh">OMP</a> sul tuo computer. Di' cosa ti serve e cosa deve
+  restare com'è. Cataly affida il lavoro a sessioni che tiene sotto controllo e
+  risponde con le verifiche che dimostrano che il lavoro è finito.
 </p>
 
 <p align="center">
@@ -35,48 +34,28 @@
   <a href="README.de.md">Deutsch</a> · <strong>Italiano</strong> · <a href="README.zh.md">中文</a>
 </p>
 
-## Un risultato da ottenere, non un copione
+## Una richiesta, dall'inizio alla fine
 
-<table width="100%"><tr><td>
+> **Tu:** L'esportazione notturna va in timeout sugli account grandi. Trova la parte
+> lenta e correggila, ma il formato CSV deve restare identico. Apri una PR con i
+> tempi prima e dopo.
 
-**Esempio di richiesta**
+- **Cosa decidi tu.** Il risultato (un'esportazione che arriva in fondo) e il limite
+  (lo stesso CSV) stabiliscono cosa Cataly può cambiare.
+- **Chi lavora.** Una lane, una sessione OMP a sé nel proprio worktree, riproduce il
+  timeout, lo corregge e misura.
+- **Cosa ricevi.** La PR, i tempi, i test eseguiti e un elenco chiaro di ciò che non
+  è stato possibile verificare.
 
-*Indaga sul test di login instabile. Lascia invariata l'API pubblica, esegui i test
-pertinenti e apri una PR con la causa e i risultati della verifica.*
-
-</td></tr></table>
-
-<table>
-  <tr>
-    <td width="33%" valign="top">
-      <h4>Capire l'intento</h4>
-      Il test instabile è il sintomo. L'obiettivo è una correzione che puoi
-      revisionare, con l'API pubblica intatta. Cataly usa questa distinzione per
-      scegliere cosa indagare e cosa lasciare stare.
-    </td>
-    <td width="33%" valign="top">
-      <h4>Leggere il contesto</h4>
-      La conversazione, le convenzioni del repository, i vincoli e le preferenze che
-      hai espresso orientano il passo successivo. Le decisioni di routine spettano a
-      Cataly; i veri compromessi e le decisioni sui permessi spettano a te.
-    </td>
-    <td width="33%" valign="top">
-      <h4>Portare il lavoro fino in fondo</h4>
-      Una patch non è il traguardo. Verificare il risultato concordato, riportare le
-      prove e dire cosa resta non verificato.
-    </td>
-  </tr>
-</table>
-
-La differenza non è un'altra interfaccia di chat. È il legame tra la richiesta, la
-sua sessione di lavoro e la prova che è stata completata.
+La chat è solo il posto dove chiedi. Ogni richiesta resta legata alla sessione che
+la svolge e alle verifiche che la chiudono.
 
 ## Come funziona
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/how-it-works-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="docs/how-it-works-light.svg">
-  <img src="docs/how-it-works-light.svg" width="100%" alt="Flusso di lavoro: arriva una richiesta, il lead la assegna, una lane lavora e riferisce, e il completamento viene verificato prima che ti torni un risultato verificabile, con le relative prove.">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/flow-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/flow-light.svg">
+  <img src="docs/flow-light.svg" width="100%" alt="Diagramma: una richiesta dalla stanza di chat arriva all'hub di Cataly sulla tua macchina, la sessione lead affida il lavoro a lane che girano in parallelo e le verifiche di completamento girano prima che il risultato torni nella stanza.">
 </picture>
 
 1. **Arriva una richiesta.** Scrivi nella tua stanza principale (`#cataly` dopo la

@@ -86,14 +86,37 @@ With the repository variable `CUE_RUNNER` set to `on`, every Linux x64 job of th
 request, and the CI that `release.yml` calls, always run on GitHub's runners. Each runner keeps
 its own Cargo target folders on the machine's disk (`~/.cache/cataly-ci/targets`), per job,
 target, `Cargo.lock` and branch, at most 5 per runner; one unused for 7 days goes, and while less
-than a quarter of the disk is free the least recently used go first. The machine needs, besides
+than 30 GiB or a quarter of the disk is free, whichever is more, the least recently used go
+first. The machine needs a disk with room for that floor besides the system, so that three jobs
+starting together on a new branch do not fill it. It also needs, besides
 the Actions runner: `rustup` owned by the runner user, a C toolchain with `cmake`, `git`, `curl`,
 `unzip`, `jq`, `gh`, `openssl` and `flock`. Unset the variable (or set it to anything else) and
 the jobs go back to `ubuntu-latest`.
 
+Between jobs, `scripts/cue/disk-guard.sh` keeps the same 30 GiB free on that machine: every
+5 minutes it removes the least recently used target folders no job is using, then the runner
+user's files in `/tmp` older than 6 hours. Install it as root:
+
+```sh
+install -D -m 0755 scripts/cue/disk-guard.sh /usr/local/lib/cataly-ci/disk-guard.sh
+install -m 0644 scripts/cue/cataly-ci-disk-guard.service scripts/cue/cataly-ci-disk-guard.timer /etc/systemd/system/
+systemctl daemon-reload && systemctl enable --now cataly-ci-disk-guard.timer
+```
+
 In a fork, no workflow runs (each would spend the fork owner's Actions minutes, macOS at ten
 times the rate) unless the fork sets the repository variable `FORK_CI` to `on`. A pull request
 from a fork into `vntrevx/Cataly` still runs the full CI here, in this repository.
+
+### Reruns and merges
+
+`.github/workflows/ci-watch.yml` (logic in `scripts/ci-watch.sh`) runs when a ci or provenance run
+finishes, when a pull request is labelled, every 15 minutes and on dispatch, on the cue runners
+while `CUE_RUNNER` is `on`. For each open pull request it runs the failed jobs of a failed ci run
+again until the run's third attempt; a third failure stays for a person to read. A pull request
+with the label `automerge` is merged with a merge commit once GitHub reports every check passed,
+pinned to the commit that passed. That merge is made with the workflow token, which starts no push
+run, so ci and provenance are then dispatched on `main`. Only people who can label pull requests
+can ask for a merge; the workflow never runs pull request code.
 
 ### Following OMP releases
 
@@ -156,5 +179,7 @@ firewall. See [`DESIGN.md` 9.2](DESIGN.md#92-accidental-spend-guards-fallback-al
 Cataly is licensed under AGPL-3.0-only (see `LICENSE` and `NOTICE`); vntrevx also offers it
 under commercial licences. So that this stays possible, every contribution needs the
 [Contributor Licence Agreement](CLA.md). Accept it by ticking "I accept the CLA in CLA.md" in
-the pull request template, or by writing the sentence in `CLA.md` in your pull request. Pull
+the pull request template, or by writing the sentence in `CLA.md` in your pull request. The
+`provenance` check (`scripts/provenance-check.sh`) fails until you do, and also refuses history or
+names from projects Cataly takes nothing from ([`docs/provenance.md`](docs/provenance.md)). Pull
 requests without it are not merged.
