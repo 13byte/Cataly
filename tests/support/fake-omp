@@ -59,6 +59,8 @@
 #                               omp-data/steer-result: refuse rejects steering; unknown emits a broken
 #                               frame after receiving it, leaving the outcome uncertain.
 #                               omp-data/no-boundary: a running turn takes no steer in until it ends.
+#                               omp-data/tools: each tool boundary of a running turn first ends a
+#                               tool call (tool_execution_end), as a turn at work does.
 #                               omp-data/goal-refuse makes every goal create fail, as OMP refusing it.
 #   with omp-data/slow-start     the first rpc-ui start answers nothing until its input closes, then
 #                               exits 1 (a start slower than the probe allows, as after an OMP update
@@ -161,8 +163,11 @@ take() {
     return 1
 }
 
-# A tool boundary of the running turn: one steer is taken in (none with omp-data/no-boundary).
+# A tool boundary of the running turn: a tool call ends (with omp-data/tools), then one steer is
+# taken in (none with omp-data/no-boundary).
 boundary() {
+    [ -f "$dir/tools" ] &&
+        echo '{"type":"tool_execution_end","toolCallId":"fake-call","toolName":"bash","isError":false}'
     [ -f "$dir/no-boundary" ] || take || :
 }
 

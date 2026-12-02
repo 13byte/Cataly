@@ -335,6 +335,24 @@ async fn deliveries_go_through_the_bridge_and_not_current_keeps_them_pending() {
     assert!(spill.join("delivery-b16b16b1.txt").exists());
 }
 
+/// The bridge's finished tool calls and model turns are the running turn's work, for oversight.
+#[tokio::test]
+async fn a_finished_tool_call_or_model_turn_is_work_of_the_turn() {
+    let (session, _) = bound(|_| json!({ "sent": true })).await;
+    session.port.event(&json!({ "kind": "agent_start" }));
+    assert_eq!(session.snapshot().worked_ms, None);
+    session.port.event(
+        &json!({ "kind": "tool_execution_end", "call": "c1", "tool": "bash", "error": false }),
+    );
+    let first = session
+        .snapshot()
+        .worked_ms
+        .expect("a tool call's end is work");
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    session.port.event(&json!({ "kind": "turn_end" }));
+    assert!(session.snapshot().worked_ms.is_some_and(|at| at > first));
+}
+
 #[tokio::test]
 async fn interrupt_model_goal_and_shutdown_are_bridge_commands() {
     // A create is refused "busy" once (OMP restoring its saved modes), then enters goal mode.

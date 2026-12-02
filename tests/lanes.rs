@@ -1570,6 +1570,74 @@ fn a_long_turn_with_changing_files_is_not_stuck_until_the_files_stop() {
     hub.stop();
 }
 
+/// Oversight timings for a long-turn stuck test: `busy` and `quiet` 3 s, no reminder or stall in
+/// the test's time.
+const LONG_TURN: &str = "[lanes.oversight]\nfirst_reminder = \"1m\"\nsecond_reminder = \"2m\"\n\
+                         stall = \"10m\"\nbusy = \"3s\"\nquiet = \"3s\"\nsweep = \"1s\"\n";
+
+fn stuck_alerts(hub: &TestHub) -> usize {
+    events_of(hub, "lane.alert")
+        .into_iter()
+        .filter(|e| e["text"].as_str().unwrap().contains(STUCK))
+        .count()
+}
+
+/// The stuck verdict counts the turn's own work (WS req. 22): a lane in one long turn whose OMP
+/// keeps finishing tool calls is never called stuck, also outside a git work tree where no file
+/// change can show; once the tool calls stop for `quiet`, the turn still running, it is.
+#[test]
+fn a_long_turn_with_tool_calls_is_not_stuck_until_they_stop() {
+    let (mut hub, _work) = lane_hub(LONG_TURN);
+    start(&mut hub);
+    // The brief's turn runs until released, finishing a tool call at every boundary.
+    std::fs::write(data(&hub).join("hold"), "Lane instructions").unwrap();
+    std::fs::write(data(&hub).join("tools"), "").unwrap();
+    open(&hub, "c-1", &json!({}));
+    // Ten seconds of tool calls in the long turn, past `busy` and `quiet` three times over.
+    std::thread::sleep(Duration::from_secs(10));
+    assert_eq!(
+        stuck_alerts(&hub),
+        0,
+        "a long turn finishing tool calls was called stuck"
+    );
+    // The tool calls stop; the turn goes on: stuck.
+    std::fs::remove_file(data(&hub).join("tools")).unwrap();
+    hub.until(WAIT, || (stuck_alerts(&hub) == 1).then_some(()));
+    std::fs::write(data(&hub).join("release"), "").unwrap();
+    hub.stop();
+}
+
+/// Reports in a long turn count as its work, also without new evidence: a lane that keeps reporting
+/// progress is never called stuck; once it stops for `quiet`, the turn still running, it is.
+#[test]
+fn a_long_turn_that_keeps_reporting_is_not_stuck_until_it_stops() {
+    let (mut hub, _work) = lane_hub(LONG_TURN);
+    start(&mut hub);
+    std::fs::write(data(&hub).join("hold"), "Lane instructions").unwrap();
+    open(&hub, "r-1", &json!({}));
+    let rec = record(&hub, "r-1");
+    let (mut b, _) = hello(&hub, &rec);
+    for n in 0..10 {
+        let text = format!("step {n} of the long turn");
+        let reply = b.lane_tool(
+            &format!("r{n}"),
+            &rec["session_id"],
+            json!({ "op": "report", "kind": "progress", "text": text }),
+        );
+        assert_eq!(reply["error"], false, "{reply}");
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    assert_eq!(
+        stuck_alerts(&hub),
+        0,
+        "a long turn reporting progress was called stuck"
+    );
+    // The reports stop; the turn goes on: stuck.
+    hub.until(WAIT, || (stuck_alerts(&hub) == 1).then_some(()));
+    std::fs::write(data(&hub).join("release"), "").unwrap();
+    hub.stop();
+}
+
 /// Check 9: stuck and finished reports post to the thread at once, progress by the quiet rule;
 /// paths are cleaned; each report posts at most once.
 #[test]

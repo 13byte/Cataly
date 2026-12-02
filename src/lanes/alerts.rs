@@ -232,14 +232,15 @@ pub(super) fn stall(
     (said, detail)
 }
 
-/// A stuck alert's words for the owner: one turn has run `minutes` with nothing moving.
+/// A stuck alert's words for the owner: one turn has run `minutes` and nothing in it moves any more.
 pub(super) fn stuck(key: &str, minutes: i64) -> Said {
     Said {
         korean: format!(
-            "{key}: 한 턴이 {minutes}분째 이어지는데 그동안 보고도 파일 변화도 없습니다."
+            "{key}: 한 턴이 {minutes}분째 이어지는데 보고도 파일 변화도 도구 실행도 멈췄습니다."
         ),
         english: format!(
-            "{key}: One turn has run for {minutes} minutes with no report and no file change."
+            "{key}: One turn has run for {minutes} minutes, and its reports, file changes and tool \
+             calls have stopped."
         ),
     }
 }
