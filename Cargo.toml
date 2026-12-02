@@ -97,6 +97,8 @@ strip = "symbols"
 # without changing the optimization level of dependencies, including the real-time voice crate.
 [profile.release.package.cataly]
 opt-level = "s"
+# Cargo 1.100 does not inherit the top-level strip setting in this package override.
+strip = "symbols"
 
 # These crates parse the owner's configuration, including the spans used to edit a lead model.
 [profile.release.package.toml]

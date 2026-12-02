@@ -484,8 +484,10 @@ struct State {
     turn_ended_ms: Option<i64>,
     /// When OMP last reported a tool call or a model turn finished.
     worked_ms: Option<i64>,
-    /// A turn completed since the last idle readback (HOST req. 25).
-    turn_done: bool,
+    /// A run ended since the last idle readback; `Some(true)` requires a transcript even if none
+    /// has existed yet. OMP can leave a first run with no durable assistant message as a draft.
+    turn_done: Option<bool>,
+    transcript_seen: bool,
     quota_blocked: Option<String>,
     spend_offers: VecDeque<i64>,
     cancelled_offers: VecDeque<String>,
@@ -887,6 +889,7 @@ impl Session {
         {
             let mut st = inner.lock();
             st.bound = Some((first.session_id.clone(), reported_file.clone()));
+            st.transcript_seen = inner.worker.is_none() && Path::new(&first.session_file).is_file();
             st.held.clone_from(&held);
             if let Proof::Resolved(mut r) = proof {
                 r.record_headless_start(&spec.model, first.model_state());
@@ -1314,11 +1317,14 @@ impl Inner {
                         .to_string(),
                 );
             } else if state.idle()
-                && std::mem::take(&mut st.turn_done)
+                && let Some(required) = st.turn_done.take()
                 && self.worker.is_none()
-                && !Path::new(&state.session_file).exists()
             {
-                fault = Some("the transcript is missing after a completed turn".into());
+                if Path::new(&state.session_file).is_file() {
+                    st.transcript_seen = true;
+                } else if required || st.transcript_seen {
+                    fault = Some("the transcript is missing after a completed turn".into());
+                }
             }
             if state.idle() && st.turn_started_ms.take().is_some() {
                 st.turn_ended_ms = Some(now_ms());
@@ -1580,6 +1586,23 @@ impl Inner {
         });
     }
 
+    fn terminal_requires_file(frame: &Value) -> bool {
+        // OMP defers its first file until it has a durable assistant message.
+        // Unknown/legacy events still require the transcript.
+        frame
+            .get("messages")
+            .and_then(Value::as_array)
+            .is_none_or(|messages| {
+                messages.iter().any(|message| {
+                    message.get("role").and_then(Value::as_str) == Some("assistant")
+                        && !matches!(
+                            message.get("stopReason").and_then(Value::as_str),
+                            Some("error" | "aborted")
+                        )
+                })
+            })
+    }
+
     async fn on_frame(self: &Arc<Self>, frame: &Value) {
         let kind = frame
             .get("type")
@@ -1606,9 +1629,7 @@ impl Inner {
                     frame.get("isTerminal") == Some(&Value::Bool(false)) || awaiting;
                 let mut st = self.lock();
                 st.fresh = false;
-                // The wire also uses agent_end for a pause. Only the end of the run promises
-                // a completed turn's transcript; between attempts it can still be a draft.
-                st.turn_done = !will_continue;
+                st.turn_done = (!will_continue).then(|| Self::terminal_requires_file(frame));
                 self.emit(
                     &mut st,
                     SessionEvent::TurnEnded {
@@ -2414,6 +2435,28 @@ mod tests {
             .inner
             .on_frame(&json!({"type": "agent_end", "isTerminal": true}))
             .await;
+        fake.wait_for(&session, |s| s.status == Status::Error).await;
+    }
+
+    #[tokio::test]
+    async fn an_unsaved_failed_first_turn_does_not_look_like_a_lost_transcript() {
+        let fake = Fake::start();
+        let session = started(&fake).await;
+        let failed = json!({
+            "type": "agent_end",
+            "isTerminal": true,
+            "messages": [{"role": "assistant", "stopReason": "error"}]
+        });
+        assert!(!fake.file().exists());
+        session.inner.on_frame(&failed).await;
+        session.refresh().await.unwrap();
+        assert_eq!(session.snapshot().status, Status::Idle);
+
+        std::fs::write(fake.file(), "{\"type\":\"session\"}\n").unwrap();
+        session.inner.on_frame(&failed).await;
+        session.refresh().await.unwrap();
+        std::fs::remove_file(fake.file()).unwrap();
+        session.inner.on_frame(&failed).await;
         fake.wait_for(&session, |s| s.status == Status::Error).await;
     }
 
