@@ -13,8 +13,8 @@
   (where OMP's `browser` and `computer` helpers run), and every eval run waits for your
   approval; nothing runs eval without it. Set `eval = "deny"` under `[lead]` or `[lanes]` to turn
   it off again. The setting takes effect when the hub restarts.
-- Discord shows Cataly typing while it works on your message. The existing 👀 and ✅ reactions
-  stay, as do the receipt and answer reactions on Telegram and Slack.
+- Discord and Slack now mark your message ⏳ when Cataly receives it and replace that mark with
+  ✅ once the answer is posted. Discord also shows Cataly typing. Telegram keeps 👀 and 👌.
 - The lead no longer gets a reminder a minute after your message is still unanswered; the answer
   posted at the end of its turn, and the reminder when a turn ends without one, stay.
 - Work-session threads no longer carry `[working]`, `[waiting]` or `[done]` in their titles and

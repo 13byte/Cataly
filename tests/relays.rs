@@ -161,12 +161,11 @@ fn telegram_and_slack_requests_are_answered_in_place_with_seen_marks() {
     let ts = slack.say(DM, fake_slack::OWNER, "hello from slack", None);
     let posted = slack.wait(WAIT, |f| slack_posts_in(f, DM, &ts).pop());
     assert_eq!(posted.body["text"], "the answer");
-    // The seen mark, replaced by the done mark once the answer is posted: added first, then the
-    // eyes go.
+    // Once the answer is posted, add the check mark before removing the hourglass.
     let replaced = [
-        "reactions.add eyes",
+        "reactions.add hourglass_flowing_sand",
         "reactions.add white_check_mark",
-        "reactions.remove eyes",
+        "reactions.remove hourglass_flowing_sand",
     ];
     let marks = |f: &FakeSlack| -> Vec<String> {
         f.seen()

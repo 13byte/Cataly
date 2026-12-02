@@ -48,8 +48,8 @@ const UNKNOWN_CHANNEL: u64 = 10_003;
 const ARCHIVED_THREAD: u64 = 50_083;
 /// Discord's epoch, in Unix milliseconds.
 const EPOCH_MS: u64 = 1_420_070_400_000;
-/// The seen mark, eyes (U+1F440), URL-encoded for the reaction route (DISC-OUT req. 30).
-pub(crate) const SEEN: &str = "%F0%9F%91%80";
+/// The receipt mark, hourglass not done (U+23F3), URL-encoded for the reaction route.
+pub(crate) const SEEN: &str = "%E2%8F%B3";
 /// The done mark once the answer is posted, a white heavy check mark (U+2705) (DISC-OUT req. 30).
 pub(crate) const DONE: &str = "%E2%9C%85";
 
