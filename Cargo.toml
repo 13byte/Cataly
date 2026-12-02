@@ -93,6 +93,11 @@ codegen-units = 1
 lto = "fat"
 strip = "symbols"
 
+# The hub and CLI mostly coordinate subprocesses, I/O and SQL. Keep their release code compact
+# without changing the optimization level of dependencies, including the real-time voice crate.
+[profile.release.package.cataly]
+opt-level = "s"
+
 # These crates parse the owner's configuration, including the spans used to edit a lead model.
 [profile.release.package.toml]
 opt-level = "s"

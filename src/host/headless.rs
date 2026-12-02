@@ -1606,7 +1606,9 @@ impl Inner {
                     frame.get("isTerminal") == Some(&Value::Bool(false)) || awaiting;
                 let mut st = self.lock();
                 st.fresh = false;
-                st.turn_done = true;
+                // The wire also uses agent_end for a pause. Only the end of the run promises
+                // a completed turn's transcript; between attempts it can still be a draft.
+                st.turn_done = !will_continue;
                 self.emit(
                     &mut st,
                     SessionEvent::TurnEnded {
@@ -2393,6 +2395,26 @@ mod tests {
         let snap = fake.wait_for(&session, |s| s.status == Status::Idle).await;
         assert!(snap.busy().is_none(), "{snap:?}");
         assert_eq!(fake.seen("get_state").len(), asked + 2);
+    }
+
+    #[tokio::test]
+    async fn a_nonterminal_end_does_not_fence_a_session_whose_first_turn_is_still_a_draft() {
+        let fake = Fake::start();
+        let session = started(&fake).await;
+        assert!(!fake.file().exists());
+
+        session
+            .inner
+            .on_frame(&json!({"type": "agent_end", "isTerminal": false}))
+            .await;
+        session.refresh().await.unwrap();
+        assert_eq!(session.snapshot().status, Status::Idle);
+
+        session
+            .inner
+            .on_frame(&json!({"type": "agent_end", "isTerminal": true}))
+            .await;
+        fake.wait_for(&session, |s| s.status == Status::Error).await;
     }
 
     #[tokio::test]
