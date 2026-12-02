@@ -1,18 +1,18 @@
 <p align="center">
-  <img src="docs/cataly-portrait.webp" width="320" alt="Cataly character portrait: silver hair and a crimson halo">
+  <img src="docs/cataly-portrait.webp" width="320" alt="Portrait of Cataly">
 </p>
 
 <h1 align="center">Cataly</h1>
 
 <p align="center">
-  <strong>Understand the intent. Read the context. See the work through.</strong>
+  <strong>Ask in chat. The work runs on your machine. Proof comes back.</strong>
 </p>
 
 <p align="center">
-  Cataly is an AI teammate for software work. Give it a goal and the constraints
-  that matter, not a command for every step. It takes your requests in a Discord,
-  Telegram or Slack room, works in tracked <a href="https://omp.sh">OMP</a> coding
-  sessions on your machine, and brings back a result you can verify.
+  Cataly links a Discord, Telegram or Slack room to <a href="https://omp.sh">OMP</a>
+  coding sessions on your own computer. Say what you need and what has to stay as
+  it is. Cataly hands the work to sessions it keeps track of and answers with the
+  checks that show the work is done.
 </p>
 
 <p align="center">
@@ -34,48 +34,28 @@
   <a href="README.de.md">Deutsch</a> · <a href="README.it.md">Italiano</a> · <a href="README.zh.md">中文</a>
 </p>
 
-## Give it an outcome, not a script
+## One request, start to finish
 
-<table width="100%"><tr><td>
+> **You:** The nightly export times out for large accounts. Find the slow part and
+> fix it, but keep the CSV format exactly as it is. Open a PR with timings before
+> and after.
 
-**Example request**
+- **What you set.** The outcome (an export that finishes) and the limit (the same
+  CSV) decide what Cataly may change.
+- **Who does the work.** A lane, its own OMP session in its own worktree,
+  reproduces the timeout, makes the fix and measures it.
+- **What you get.** The PR, the timings, the tests that ran, and a plain list of
+  anything that could not be checked.
 
-*Investigate the flaky login test. Keep the public API unchanged, run the
-relevant tests, and open a PR with the cause and the verification results.*
-
-</td></tr></table>
-
-<table>
-  <tr>
-    <td width="33%" valign="top">
-      <h4>Understand the intent</h4>
-      The flaky test is the symptom. The goal is a fix you can review, with the
-      public API intact. Cataly uses that distinction to choose what to
-      investigate and what to leave alone.
-    </td>
-    <td width="33%" valign="top">
-      <h4>Read the context</h4>
-      The conversation, repository conventions, constraints, and your stated
-      preferences inform the next step. Routine decisions belong to Cataly; real
-      tradeoffs and permission decisions belong to you.
-    </td>
-    <td width="33%" valign="top">
-      <h4>See the work through</h4>
-      A patch is not the finish line. Check the agreed outcome, report the
-      evidence, and say what remains unverified.
-    </td>
-  </tr>
-</table>
-
-The difference is not another chat interface. It is the link between the request,
-its working session, and the evidence that it is done.
+Chat is only where you ask. Each request stays tied to the session doing it and to
+the checks that close it.
 
 ## How it works
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/how-it-works-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="docs/how-it-works-light.svg">
-  <img src="docs/how-it-works-light.svg" width="100%" alt="Workflow: a request arrives, the lead assigns it, a lane works and reports, and completion is checked before a result you can verify, with its evidence, comes back to you.">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/flow-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/flow-light.svg">
+  <img src="docs/flow-light.svg" width="100%" alt="Diagram: a request from your chat room reaches the Cataly hub on your machine, the lead session hands the work to lanes running in parallel, and done checks run before the result goes back to the room.">
 </picture>
 
 1. **A request arrives.** You write in your home room (`#cataly` after setup).
@@ -96,7 +76,7 @@ jobs post what is worth knowing: GitHub repositories and pull requests, provider
 quotas, host load, new mail from a command, backups and health. With voice
 turned on, you can also talk to the lead in a Discord voice channel.
 
-## You stay in control
+## You decide
 
 - Cataly uses your accounts, your OMP and your permissions. Your word does it:
   ask once and the lead acts, without asking again. On its own it never spends,

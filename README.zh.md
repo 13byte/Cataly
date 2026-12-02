@@ -1,15 +1,15 @@
 <p align="center">
-  <img src="docs/cataly-portrait.webp" width="320" alt="Cataly 角色肖像：银色头发与深红色光环">
+  <img src="docs/cataly-portrait.webp" width="320" alt="Cataly 肖像">
 </p>
 
 <h1 align="center">Cataly</h1>
 
 <p align="center">
-  <strong>理解意图。读懂上下文。把工作做到底。</strong>
+  <strong>在聊天里提出，工作在你的机器上进行，带着证据回来。</strong>
 </p>
 
 <p align="center">
-  Cataly 是面向软件工作的 AI 队友。交给它一个目标和需要遵守的约束，而不是每一步的指令。它在 Discord、Telegram 或 Slack 房间里接收你的请求，在你机器上可追踪的 <a href="https://omp.sh">OMP</a> 编码会话中工作，并交回你可以核验的结果。
+  Cataly 把 Discord、Telegram 或 Slack 房间连接到你自己电脑上的 <a href="https://omp.sh">OMP</a> 编码会话。说出你需要什么、哪些必须保持原样；Cataly 把工作交给它持续跟踪的会话，并用能证明工作已完成的检查结果来答复。
 </p>
 
 <p align="center">
@@ -31,41 +31,22 @@
   <a href="README.de.md">Deutsch</a> · <a href="README.it.md">Italiano</a> · <strong>中文</strong>
 </p>
 
-## 交给它结果而不是脚本
+## 一个请求，从头到尾
 
-<table width="100%"><tr><td>
+> **你：** 大账户的夜间导出会超时。找到慢的部分并修好，但 CSV 格式必须完全不变。开一个 PR，附上修改前后的耗时。
 
-**请求示例**
+- **由你决定的。** 想要的结果（能跑完的导出）和限制（同样的 CSV）决定了 Cataly 可以改动的范围。
+- **谁来做。** 一条 lane，即在独立 worktree 中运行的单独 OMP 会话，复现超时、修复并测量。
+- **你得到的。** PR、耗时、运行过的测试，以及一份无法核验事项的清单。
 
-*排查那个时好时坏的登录测试。保持公共 API 不变，运行相关测试，并提交一个写明原因和验证结果的 PR。*
-
-</td></tr></table>
-
-<table>
-  <tr>
-    <td width="33%" valign="top">
-      <h4>理解意图</h4>
-      时好时坏的测试只是症状。目标是一个你可以审查、且公共 API 保持不变的修复。Cataly 依据这一区别来决定该调查什么、不该动什么。
-    </td>
-    <td width="33%" valign="top">
-      <h4>读懂上下文</h4>
-      对话、仓库约定、约束条件以及你表达过的偏好，共同决定下一步。常规决定由 Cataly 负责；真正的取舍和权限决定由你来做。
-    </td>
-    <td width="33%" valign="top">
-      <h4>把工作做到底</h4>
-      写出补丁并不是终点。核对约定的结果，报告证据，并说明哪些内容尚未验证。
-    </td>
-  </tr>
-</table>
-
-区别不在于又多了一个聊天界面，而在于把请求、它的工作会话和完成的证据连在一起。
+聊天只是提出请求的地方。每个请求都与执行它的会话、以及确认它完成的检查绑定在一起。
 
 ## 工作方式
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/how-it-works-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="docs/how-it-works-light.svg">
-  <img src="docs/how-it-works-light.svg" width="100%" alt="工作流程：请求到达，lead 分派任务，lane 工作并汇报，完成情况经过检查后，一个可核验的结果连同证据回到你手中。">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/flow-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/flow-light.svg">
+  <img src="docs/flow-light.svg" width="100%" alt="示意图：聊天房间里的请求到达你机器上的 Cataly hub，lead 会话把工作交给并行运行的 lane，完成检查通过后结果回到房间。">
 </picture>
 
 1. **请求到达。** 你在主房间（设置完成后为 `#cataly`）里发消息。Cataly 的 hub 运行在你的机器上，把你的消息连同回复上下文转交给 lead。

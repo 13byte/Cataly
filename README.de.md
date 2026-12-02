@@ -1,19 +1,19 @@
 <p align="center">
-  <img src="docs/cataly-portrait.webp" width="320" alt="Porträt der Figur Cataly: silbernes Haar und ein purpurroter Heiligenschein">
+  <img src="docs/cataly-portrait.webp" width="320" alt="Porträt von Cataly">
 </p>
 
 <h1 align="center">Cataly</h1>
 
 <p align="center">
-  <strong>Die Absicht verstehen. Den Kontext erfassen. Die Arbeit zu Ende bringen.</strong>
+  <strong>Im Chat fragen. Die Arbeit läuft auf deinem Rechner. Belege kommen zurück.</strong>
 </p>
 
 <p align="center">
-  Cataly ist ein KI-Teammitglied für Softwarearbeit. Gib ihm ein Ziel und die
-  Bedingungen, auf die es ankommt, statt einer Anweisung für jeden Schritt. Es nimmt
-  deine Anfragen in einem Discord-, Telegram- oder Slack-Raum entgegen, arbeitet in
-  nachverfolgbaren <a href="https://omp.sh">OMP</a>-Coding-Sessions auf deinem
-  Rechner und liefert ein Ergebnis, das du überprüfen kannst.
+  Cataly verbindet einen Discord-, Telegram- oder Slack-Raum mit
+  <a href="https://omp.sh">OMP</a>-Coding-Sessions auf deinem eigenen Computer. Sag,
+  was du brauchst und was so bleiben muss, wie es ist. Cataly gibt die Arbeit an
+  Sessions, die es im Blick behält, und antwortet mit den Prüfungen, die zeigen,
+  dass die Arbeit erledigt ist.
 </p>
 
 <p align="center">
@@ -35,48 +35,28 @@
   <strong>Deutsch</strong> · <a href="README.it.md">Italiano</a> · <a href="README.zh.md">中文</a>
 </p>
 
-## Ein Ziel statt eines Drehbuchs
+## Eine Anfrage von Anfang bis Ende
 
-<table width="100%"><tr><td>
+> **Du:** Der nächtliche Export bricht bei großen Konten mit einem Timeout ab. Finde
+> den langsamen Teil und behebe ihn, aber das CSV-Format bleibt genau so. Öffne einen
+> PR mit den Zeiten vorher und nachher.
 
-**Beispielanfrage**
+- **Was du festlegst.** Das Ergebnis (ein Export, der durchläuft) und die Grenze
+  (dasselbe CSV) bestimmen, was Cataly ändern darf.
+- **Wer arbeitet.** Eine Lane, eine eigene OMP-Session in einem eigenen Worktree,
+  reproduziert den Timeout, behebt ihn und misst nach.
+- **Was du bekommst.** Den PR, die Zeiten, die gelaufenen Tests und eine klare Liste
+  dessen, was nicht geprüft werden konnte.
 
-*Untersuche den instabilen Login-Test. Lass die öffentliche API unverändert, führe
-die relevanten Tests aus und öffne einen PR mit der Ursache und den Prüfergebnissen.*
-
-</td></tr></table>
-
-<table>
-  <tr>
-    <td width="33%" valign="top">
-      <h4>Die Absicht verstehen</h4>
-      Der instabile Test ist das Symptom. Das Ziel ist eine Korrektur, die du prüfen
-      kannst, bei unveränderter öffentlicher API. Anhand dieser Unterscheidung
-      entscheidet Cataly, was untersucht wird und was unangetastet bleibt.
-    </td>
-    <td width="33%" valign="top">
-      <h4>Den Kontext erfassen</h4>
-      Gespräch, Konventionen des Repositorys, Einschränkungen und deine genannten
-      Vorlieben bestimmen den nächsten Schritt. Alltägliche Entscheidungen trifft
-      Cataly; echte Abwägungen und Berechtigungsfragen entscheidest du.
-    </td>
-    <td width="33%" valign="top">
-      <h4>Die Arbeit zu Ende bringen</h4>
-      Ein Patch ist nicht das Ziel. Das vereinbarte Ergebnis prüfen, die Belege
-      berichten und sagen, was noch unbestätigt ist.
-    </td>
-  </tr>
-</table>
-
-Der Unterschied ist nicht eine weitere Chat-Oberfläche. Es ist die Verbindung zwischen
-der Anfrage, ihrer Arbeits-Session und dem Beleg, dass sie erledigt ist.
+Der Chat ist nur der Ort, an dem du fragst. Jede Anfrage bleibt mit der Session
+verbunden, die sie bearbeitet, und mit den Prüfungen, die sie abschließen.
 
 ## So funktioniert es
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/how-it-works-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="docs/how-it-works-light.svg">
-  <img src="docs/how-it-works-light.svg" width="100%" alt="Ablauf: Eine Anfrage trifft ein, der Lead weist sie zu, eine Lane arbeitet und berichtet, und der Abschluss wird geprüft, bevor ein überprüfbares Ergebnis samt Belegen zu dir zurückkommt.">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/flow-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/flow-light.svg">
+  <img src="docs/flow-light.svg" width="100%" alt="Diagramm: Eine Anfrage aus deinem Chat-Raum erreicht den Cataly-Hub auf deinem Rechner, die Lead-Session gibt die Arbeit an parallel laufende Lanes, und Abschlussprüfungen laufen, bevor das Ergebnis in den Raum zurückgeht.">
 </picture>
 
 1. **Eine Anfrage trifft ein.** Du schreibst in deinem Heimraum (`#cataly` nach der
