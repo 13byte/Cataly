@@ -12,7 +12,7 @@ use crate::sys::fs::{create_atomic, read_private, write_atomic};
 
 mod lead_model;
 
-pub(crate) use lead_model::set_lead_model;
+pub(crate) use lead_model::{Thinking, set_lead_model};
 
 /// Device, inode, mode, owner, group, size and the modification and change times.
 type Identity = (u64, u64, u32, u32, u32, u64, i64, i64, i64, i64);
@@ -263,7 +263,7 @@ mod tests {
         let before = snapshot(&path).unwrap();
 
         let result = edit(&path, "", |current| {
-            set_lead_model(current, "fake/ab", None)
+            set_lead_model(current, "fake/ab", Thinking::Clear)
         });
 
         assert!(

@@ -990,7 +990,11 @@ impl Jobs {
             if on_disk != observed || self.ctx.config().lead.as_ref() != Some(observed) {
                 return Err("[lead] settings changed during the model switch".into());
             }
-            file::set_lead_model(text, &expected.model, expected.thinking.as_deref())
+            let thinking = expected
+                .thinking
+                .as_deref()
+                .map_or(file::Thinking::Clear, file::Thinking::Set);
+            file::set_lead_model(text, &expected.model, thinking)
         })
         .map_err(|e| {
             format!("Live lead model changed to {selected}. Saving [lead] failed ({e}).")

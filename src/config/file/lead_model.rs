@@ -1,4 +1,6 @@
-//! Edits the lead's start settings using source spans from the TOML parser.
+//! The one writer of the lead's model settings (`[lead] model` and `thinking`): setup, the
+//! owner's `model.set` and the ops panel all write through it. It edits using source spans from the
+//! TOML parser, so comments and the file's own spelling of the table stay as they are.
 
 use std::cmp::Reverse;
 use std::ops::Range;
@@ -9,18 +11,33 @@ use toml_parser::lexer::TokenKind;
 
 use super::toml_string;
 
-/// Updates the existing lead model and explicit thinking, leaving unedited source bytes intact.
+/// What a lead model edit does to `[lead] thinking`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Thinking<'a> {
+    /// Leaves it as it is (setup and `model.set` change only the model).
+    Keep,
+    /// Sets this explicit level.
+    Set(&'a str),
+    /// Removes it (a bare model chosen on the ops panel).
+    Clear,
+}
+
+/// Sets the lead's model and applies `thinking`, leaving unedited source bytes intact. A file with
+/// no `[lead] model` gets one in its `[lead]` table, made when missing.
 pub(crate) fn set_lead_model(
     text: &str,
     model: &str,
-    thinking: Option<&str>,
+    thinking: Thinking<'_>,
 ) -> Result<String, String> {
     let document = DeTable::parse(text)
         .map_err(|e| format!("cannot read [lead] model settings ({})", e.message()))?;
-    let lead = document
-        .get_ref()
-        .get("lead")
-        .ok_or("cannot read [lead] model settings (missing field `lead`)")?;
+    let Some(lead) = document.get_ref().get("lead").filter(|lead| {
+        lead.get_ref()
+            .as_table()
+            .is_some_and(|t| t.get("model").is_some())
+    }) else {
+        return add_lead_model(text, model, thinking);
+    };
     let settings = lead
         .get_ref()
         .as_table()
@@ -28,6 +45,13 @@ pub(crate) fn set_lead_model(
     let (model_key, model_value) = settings
         .get_key_value("model")
         .ok_or("cannot read [lead] model settings (missing field `model`)")?;
+    let thinking = match thinking {
+        Thinking::Keep => settings
+            .get("thinking")
+            .and_then(|field| field.get_ref().as_str()),
+        Thinking::Set(level) => Some(level),
+        Thinking::Clear => None,
+    };
     let old_model = model_value
         .get_ref()
         .as_str()
@@ -91,6 +115,25 @@ pub(crate) fn set_lead_model(
     Ok(output)
 }
 
+/// Adds the model to a `[lead]` table that lacks it, made when the file has none. A lead written
+/// as an inline table or with dotted keys and no model is refused rather than given a second table.
+fn add_lead_model(text: &str, model: &str, thinking: Thinking<'_>) -> Result<String, String> {
+    let added = super::set_key(text, "lead", "model", model);
+    let has_model = DeTable::parse(&added).is_ok_and(|document| {
+        document
+            .get_ref()
+            .get("lead")
+            .and_then(|lead| lead.get_ref().as_table())
+            .is_some_and(|t| t.get("model").is_some())
+    });
+    if !has_model {
+        return Err(
+            "cannot add [lead] model: write the lead's settings under a [lead] table".into(),
+        );
+    }
+    set_lead_model(&added, model, thinking)
+}
+
 struct Assignment {
     /// Text preceding the leaf key, e.g. the quoted or spaced prefix of a dotted key.
     prefix: Range<usize>,
@@ -152,7 +195,7 @@ fn assignment(
 
 #[cfg(test)]
 mod tests {
-    use super::set_lead_model;
+    use super::{Thinking, set_lead_model};
     use crate::config;
 
     #[test]
@@ -194,7 +237,12 @@ mod tests {
                 Some("high"),
             ),
         ] {
-            let out = set_lead_model(before, "ollama/qwen:high", thinking).unwrap();
+            let out = set_lead_model(
+                before,
+                "ollama/qwen:high",
+                thinking.map_or(Thinking::Clear, Thinking::Set),
+            )
+            .unwrap();
             assert_eq!(out, after);
             let lead = config::parse(&out).unwrap().lead.unwrap();
             assert_eq!(lead.model, "ollama/qwen:high");
@@ -205,7 +253,48 @@ mod tests {
     #[test]
     fn unchanged_lead_settings_keep_their_original_string_spelling() {
         let text = "\u{feff}[lead]\r\n\"m\\u006fdel\" = \"\"\"\r\nollama/qwen@stable:high\"\"\" # selected\r\n 'thinking' = '''high'''\r\n";
-        let saved = set_lead_model(text, "ollama/qwen@stable:high", Some("high")).unwrap();
+        let saved = set_lead_model(text, "ollama/qwen@stable:high", Thinking::Set("high")).unwrap();
         assert_eq!(saved, text);
+    }
+
+    /// Setup and `model.set` change the model only: the thinking level and comments stay.
+    #[test]
+    fn keep_changes_the_model_and_leaves_thinking() {
+        for text in [
+            "[lead] # main\nmodel = \"fake/old\" # picked\nthinking = \"high\"\n",
+            "lead = { model = 'fake/old', thinking = 'high' } # main\n",
+        ] {
+            let out = set_lead_model(text, "fake/new", Thinking::Keep).unwrap();
+            assert!(out.contains("# main"), "{out}");
+            let lead = config::parse(&out).unwrap().lead.unwrap();
+            assert_eq!(lead.model, "fake/new");
+            assert_eq!(lead.thinking.as_deref(), Some("high"));
+        }
+    }
+
+    /// A file with no lead model gets one in its `[lead]` table, made when missing; a lead spelled
+    /// with dotted keys and no model is refused instead of being given a second table.
+    #[test]
+    fn a_missing_lead_model_is_added_to_the_lead_table() {
+        let out =
+            set_lead_model("[hub]\nlog_level = \"info\"\n", "fake/a", Thinking::Keep).unwrap();
+        assert_eq!(
+            out,
+            "[hub]\nlog_level = \"info\"\n\n[lead]\nmodel = \"fake/a\"\n"
+        );
+        let out = set_lead_model(
+            "[lead] # main\ncwd = \"/w\"\n",
+            "fake/a",
+            Thinking::Set("low"),
+        )
+        .unwrap();
+        assert!(out.starts_with("[lead] # main\n"), "{out}");
+        assert_eq!(out.matches("[lead]").count(), 1, "{out}");
+        let lead = config::parse(&out).unwrap().lead.unwrap();
+        assert_eq!(
+            (lead.model.as_str(), lead.thinking.as_deref()),
+            ("fake/a", Some("low"))
+        );
+        assert!(set_lead_model("lead.cwd = \"/w\"\n", "fake/a", Thinking::Keep).is_err());
     }
 }
