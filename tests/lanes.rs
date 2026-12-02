@@ -142,21 +142,6 @@ fn alert_detail(hub: &TestHub, words: &str) -> Option<String> {
         .ok()
 }
 
-/// Discord hand-offs to `target` in the hub's store.
-fn handed_to(hub: &TestHub, target: &str) -> i64 {
-    let db = rusqlite::Connection::open_with_flags(
-        hub.state().join("cataly.db"),
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )
-    .unwrap();
-    db.query_row(
-        "SELECT COUNT(*) FROM handoffs WHERE relay = 'discord' AND target = ?1",
-        [target],
-        |r| r.get(0),
-    )
-    .unwrap()
-}
-
 /// Whether the hub recorded the Discord message as handed to its target (confirmed in the session
 /// file), which can be a moment after the session file shows it.
 fn handed(hub: &TestHub, message: u64) -> bool {
@@ -426,9 +411,9 @@ fn steer_request_id_is_retryable_after_definite_refusal() {
     hub.stop();
 }
 
-/// An uncertain steering command fences later messages, and release never erases its receipt.
+/// An uncertain steering command retains its receipt without blocking later messages.
 #[test]
-fn steer_request_id_survives_an_uncertain_result_and_release() {
+fn steer_request_id_survives_uncertainty_without_blocking_later_input() {
     let (mut hub, _) = lane_hub("");
     start(&mut hub);
     open(&hub, "steer-a", &json!({}));
@@ -447,17 +432,11 @@ fn steer_request_id_survives_an_uncertain_result_and_release() {
             .contains("uncertain-id")
     );
     assert!(has_steering_receipt(&hub, "steer-a", "uncertain-id"));
-    let blocked = lane(
+    hub.fixture("omp", "steer-result", None);
+    lane(
         &hub,
         "send",
         &json!({ "key": "steer-a", "text": "next instruction", "id": "new-id" }),
-    )
-    .unwrap_err();
-    assert!(blocked.contains("in doubt"), "{blocked}");
-    lane(
-        &hub,
-        "release",
-        &json!({ "key": "steer-a", "note": "checked the transcript" }),
     )
     .unwrap();
     let again = lane(&hub, "send", &request).unwrap();
@@ -553,9 +532,9 @@ fn a_message_to_a_lane_in_a_long_turn_is_steered_in_and_confirmed() {
     hub.stop();
 }
 
-/// Both sides of the write retain the same durable fence when the hub dies before settlement.
+/// Both sides of an interrupted write retain the receipt that prevents duplicate steering.
 #[test]
-fn steer_request_id_crash_keeps_the_fence_after_restart() {
+fn steer_request_id_crash_preserves_deduplication_without_fencing() {
     for (point, written) in [("steer_reserved", 0), ("steer_written", 1)] {
         let (mut hub, _) = lane_hub("");
         hub.env.push(("CATALY_FAULT".into(), PathBuf::from(point)));
@@ -580,19 +559,12 @@ fn steer_request_id_crash_keeps_the_fence_after_restart() {
                 .is_some_and(|d| d.contains("crash-id")),
             "{point}: {rec}"
         );
-        let repeat = lane(&hub, "send", &request).unwrap_err();
-        assert!(repeat.contains("in doubt"), "{repeat}");
-        let fresh = lane(
+        let repeat = lane(&hub, "send", &request).unwrap();
+        assert!(repeat.as_str().unwrap().contains("earlier"), "{repeat}");
+        lane(
             &hub,
             "send",
             &json!({ "key": "steer-a", "text": "new instruction", "id": "new-id" }),
-        )
-        .unwrap_err();
-        assert!(fresh.contains("in doubt"), "{fresh}");
-        lane(
-            &hub,
-            "release",
-            &json!({ "key": "steer-a", "note": "checked the transcript" }),
         )
         .unwrap();
         let again = lane(&hub, "send", &request).unwrap();
@@ -600,7 +572,7 @@ fn steer_request_id_crash_keeps_the_fence_after_restart() {
         assert_eq!(
             steering_commands(&hub).len(),
             written,
-            "restart and release never resend"
+            "restart never resends an uncertain steering request"
         );
         hub.stop();
     }
@@ -781,7 +753,7 @@ fn reports_need_the_current_run_and_accept_plain_text() {
             .contains("the lane moved on")
     );
     // An earlier run: park and reopen; the old connection's run is gone.
-    lane(&hub, "park", &json!({ "key": "r-1", "reason": "later" })).unwrap();
+    lane(&hub, "stop", &json!({ "key": "r-1", "reason": "later" })).unwrap();
     let closed = report(&mut b, "c4", &rec["session_id"]);
     assert!(
         closed["text"]
@@ -802,84 +774,26 @@ fn reports_need_the_current_run_and_accept_plain_text() {
     hub.stop();
 }
 
-/// EVR req. 31: repeating a recorded step does not reopen its file evidence or alter the record.
+/// Removed step operations neither read evidence nor write the retained rollback table.
 #[test]
-fn repeated_step_with_removed_file_is_unchanged() {
-    let (mut hub, work) = lane_hub("");
-    start(&mut hub);
-    open(&hub, "step-file", &json!({}));
-    let rec = record(&hub, "step-file");
-    let (mut b, _) = hello(&hub, &rec);
-    std::fs::write(work.join("out.txt"), "result").unwrap();
-    let input = json!({
-        "op": "step", "name": "build", "result": "built", "evidence": "out.txt",
-        "receipts": ["build-1"], "files": ["out.txt"]
-    });
-    let first = b.lane_tool("first", &rec["session_id"], input.clone());
-    assert_eq!(first["text"], "step 'build' recorded", "{first}");
-    let before = b.lane_tool("before", &rec["session_id"], json!({ "op": "steps" }));
-
-    std::fs::remove_file(work.join("out.txt")).unwrap();
-    let again = b.lane_tool("again", &rec["session_id"], input.clone());
-    assert_eq!(again["error"], false, "{again}");
-    assert_eq!(again["text"], "step 'build' unchanged (recorded before)");
-    let after = b.lane_tool("after", &rec["session_id"], json!({ "op": "steps" }));
-    assert_eq!(after, before, "the original step stays intact");
-
-    for (field, value) in [
-        ("result", json!("different")),
-        ("evidence", json!("elsewhere.txt")),
-        ("receipts", json!(["build-2"])),
-    ] {
-        let mut changed = input.clone();
-        changed[field] = value;
-        let refused = b.lane_tool(field, &rec["session_id"], changed);
-        assert_eq!(refused["error"], true, "{refused}");
-        assert_eq!(
-            refused["text"],
-            "step 'build' is recorded with other content"
-        );
-    }
-    let mut fresh = input;
-    fresh["name"] = json!("another");
-    let refused = b.lane_tool("fresh", &rec["session_id"], fresh);
-    assert_eq!(refused["error"], true, "{refused}");
-    assert_eq!(refused["text"], "out.txt: missing");
-    hub.stop();
-}
-
-/// The unchanged reply also survives the bridge no longer having a tool's evidence facts.
-#[test]
-fn repeated_step_without_tool_facts_is_unchanged() {
+fn step_operations_are_retired_without_changing_stored_receipts() {
     let (mut hub, _) = lane_hub("");
     start(&mut hub);
-    open(&hub, "step-tool", &json!({}));
-    let rec = record(&hub, "step-tool");
-    let (mut b, _) = hello(&hub, &rec);
-    let input = json!({
-        "op": "step", "name": "build", "result": "built", "evidence": "write-1",
-        "calls": ["write-1"]
-    });
-    let first = b.call(
-        "bridge.tool",
-        json!({
-            "call": "first", "tool": "cataly_lane", "session": rec["session_id"],
-            "input": input,
-            "facts": [{ "call": "write-1", "tool": "write", "seen": true, "fingerprint": "result" }]
-        }),
-    );
-    assert_eq!(first["text"], "step 'build' recorded", "{first}");
-    let again = b.lane_tool("again", &rec["session_id"], input.clone());
-    assert_eq!(again["error"], false, "{again}");
-    assert_eq!(again["text"], "step 'build' unchanged (recorded before)");
-    let mut fresh = input;
-    fresh["name"] = json!("another");
-    let refused = b.lane_tool("fresh", &rec["session_id"], fresh);
-    assert_eq!(refused["error"], true, "{refused}");
-    assert_eq!(
-        refused["text"],
-        "no tool facts from the bridge; nothing was recorded"
-    );
+    open(&hub, "retired-step", &json!({}));
+    let rec = record(&hub, "retired-step");
+    let (mut bridge, _) = hello(&hub, &rec);
+    for op in ["step", "steps"] {
+        let reply = bridge.lane_tool(op, &rec["session_id"], json!({"op": op}));
+        assert_eq!(reply["error"], true, "{reply}");
+        assert!(
+            reply["text"].as_str().unwrap().contains("unknown op"),
+            "{reply}"
+        );
+    }
+    let count: i64 = recovery::db(&hub)
+        .query_row("SELECT count(*) FROM steps", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(count, 0);
     hub.stop();
 }
 
@@ -1009,89 +923,47 @@ fn submission_returns_failures_and_close_survives_a_crash() {
     hub.stop();
 }
 
-/// Check 5: pause confirms the goal paused first; resume restores; a held lane that starts a turn
-/// stays held and the lead hears it once per active stretch. A held lane's goal is paused, so the
-/// hub delivers nothing into it (HOST req. 50): the owner's thread message waits in the lane's inbox
-/// until the resume, and the turn a held lane starts is its own (a background job's result).
+/// Stopping preserves the work and conversation, stays stopped over a hub restart, and only
+/// an explicit reopen starts another run on that same conversation.
 #[test]
-fn pause_resume_and_a_held_lane_that_turns() {
-    let fake = FakeDiscord::start();
+fn stopped_work_stays_down_until_reopened_on_its_session() {
     let (mut hub, work) = lane_hub("");
-    let token = hub.private_file("token", "fake-token");
-    fake.channel(CH, 0, None);
-    fake.thread(THREAD, CH);
-    let config = std::fs::read_to_string(hub.config_path()).unwrap();
-    hub.write_config(&format!("{config}{}", fake.config(&token, OWNER, &[CH])));
     start(&mut hub);
-    open(
-        &hub,
-        "p-1",
-        &json!({ "thread": format!("discord:{THREAD}"), "cwd": work }),
-    );
-    let rec = record(&hub, "p-1");
-    let id = rec["session_id"].as_str().unwrap();
-    let session_file = || std::fs::read_to_string(rec["session_file"].as_str().unwrap()).unwrap();
-    assert_eq!(goal(&hub, &rec["session_id"]), "active");
+    open(&hub, "p-1", &json!({"cwd": work}));
+    let before = record(&hub, "p-1");
+    std::fs::write(work.join("kept.txt"), "unfinished work").unwrap();
     lane(
         &hub,
-        "pause",
-        &json!({ "key": "p-1", "reason": "owner said wait" }),
+        "stop",
+        &json!({"key": "p-1", "reason": "owner said wait"}),
     )
     .unwrap();
-    let held = record(&hub, "p-1");
+    let stopped = record(&hub, "p-1");
+    assert_eq!(stopped["state"], "closed");
+    assert_eq!(stopped["outcome"], "parked");
+    assert_eq!(stopped["live"], false);
+    assert_eq!(stopped["session_id"], before["session_id"]);
+    assert_eq!(stopped["session_file"], before["session_file"]);
     assert_eq!(
-        (held["state"].clone(), goal(&hub, &rec["session_id"])),
-        (json!("held"), "paused".to_string())
+        std::fs::read_to_string(work.join("kept.txt")).unwrap(),
+        "unfinished work"
     );
-    // The owner writes in the lane's thread: the message is the lane's and waits while it is held.
-    hub.until(WAIT, || {
-        (hub.json(&["discord", "status", "--json"])["healthy"] == true).then_some(())
-    });
-    fake.say(FakeDiscord::message(
-        THREAD,
-        700_000_000_000_000_001,
-        OWNER,
-        "how is it going?",
-    ));
-    // Handed to the lane: its answer is the lane's, so the relay counts no answer waiting for it.
-    hub.until(WAIT, || (handed_to(&hub, "p-1") == 1).then_some(()));
-    assert_eq!(
-        hub.json(&["discord", "status", "--json"])["counts"]["answers_waiting"],
-        0
-    );
-    // The held lane turns by itself: it stays held, the lead hears it once for the stretch.
-    let held_alerts = || {
-        events_of(&hub, "lane.alert")
-            .into_iter()
-            .filter(|e| e["text"].as_str().unwrap().contains("보류 중에 턴을"))
-            .count()
-    };
-    std::fs::write(data(&hub).join(format!("background-{id}")), "").unwrap();
-    hub.until(WAIT, || (held_alerts() == 1).then_some(()));
-    hub.until(WAIT, || {
-        session_file()
-            .contains("background result read")
-            .then_some(())
-    });
-    assert_eq!(record(&hub, "p-1")["state"], "held");
-    assert_eq!(goal(&hub, &rec["session_id"]), "paused");
-    assert!(
-        !session_file().contains("how is it going?"),
-        "nothing is delivered into a held lane"
-    );
-    // The next stretch after it went idle is reported again.
-    std::thread::sleep(Duration::from_secs(1));
-    std::fs::write(data(&hub).join(format!("background-{id}")), "").unwrap();
-    hub.until(WAIT, || (held_alerts() == 2).then_some(()));
-    lane(&hub, "resume", &json!({ "key": "p-1" })).unwrap();
-    let back = record(&hub, "p-1");
-    assert_eq!(
-        (back["state"].clone(), goal(&hub, &rec["session_id"])),
-        (json!("running"), "active".to_string())
-    );
-    hub.until(WAIT, || {
-        session_file().contains("how is it going?").then_some(())
-    });
+    hub.stop();
+    start(&mut hub);
+    open(&hub, "witness", &json!({}));
+    assert_eq!(record(&hub, "p-1")["live"], false);
+    lane(
+        &hub,
+        "reopen",
+        &json!({"key": "p-1", "note": "continue now"}),
+    )
+    .unwrap();
+    let after = record(&hub, "p-1");
+    assert_eq!(after["state"], "running");
+    assert_eq!(after["session_id"], before["session_id"]);
+    assert_eq!(after["session_file"], before["session_file"]);
+    assert_ne!(after["run_id"], before["run_id"]);
+    assert_eq!(goal(&hub, &after["session_id"]), "active");
     hub.stop();
 }
 
@@ -1198,7 +1070,7 @@ fn waiting_lane_gets_the_answer(config: &str) {
 /// Check 6: park, then reopen on the exact file with a new run ID; a header naming another session
 /// refuses the reopen.
 #[test]
-fn park_and_reopen_on_the_exact_session() {
+fn stop_and_reopen_on_the_exact_session() {
     let (mut hub, _) = lane_hub("");
     start(&mut hub);
     open(&hub, "k-1", &json!({}));
@@ -1206,7 +1078,7 @@ fn park_and_reopen_on_the_exact_session() {
     let before = record(&hub, "k-1");
     let parked = lane(
         &hub,
-        "park",
+        "stop",
         &json!({ "key": "k-1", "reason": "waiting for review", "condition": "PR approved" }),
     )
     .unwrap();
@@ -1231,7 +1103,7 @@ fn park_and_reopen_on_the_exact_session() {
     assert_eq!(after["session_id"], before["session_id"]);
     assert_eq!(after["session_file"], before["session_file"]);
     assert_ne!(after["run_id"], before["run_id"]);
-    lane(&hub, "park", &json!({ "key": "k-2", "reason": "later" })).unwrap();
+    lane(&hub, "stop", &json!({ "key": "k-2", "reason": "later" })).unwrap();
     let k2 = record(&hub, "k-2");
     let path = k2["session_file"].as_str().unwrap();
     let text = std::fs::read_to_string(path).unwrap();
@@ -1335,7 +1207,7 @@ fn shell_keeps_rule_zero_without_lane_grants() {
     // A session that belongs to no open lane is blocked.
     lane(
         &hub,
-        "abandon",
+        "stop",
         &json!({ "key": "s-1", "reason": "done with it" }),
     )
     .unwrap();
@@ -1766,8 +1638,7 @@ fn report_attachments_reach_the_thread() {
     hub.stop();
 }
 
-/// Running lanes resume on their exact files; an owner-paused lane stays down with its goal paused.
-/// The owner receives the recap of both outcomes.
+/// Running lanes resume on their exact files; stopped lanes stay down and are not resumed.
 #[test]
 fn hub_restart_brings_lanes_back_on_their_files() {
     let (mut hub, _) = lane_hub("");
@@ -1778,7 +1649,7 @@ fn hub_restart_brings_lanes_back_on_their_files() {
     }
     lane(
         &hub,
-        "pause",
+        "stop",
         &json!({ "key": "a-3", "reason": "owner said wait" }),
     )
     .unwrap();
@@ -1803,22 +1674,21 @@ fn hub_restart_brings_lanes_back_on_their_files() {
         (goal(&hub, &after[1]["session_id"]) == "active").then_some(())
     });
     assert_eq!(goal(&hub, &after[0]["session_id"]), "active");
-    assert_eq!(goal(&hub, &after[2]["session_id"]), "paused");
-    assert_eq!(after[2]["state"], "held");
+    assert_eq!(after[2]["state"], "closed");
     assert_eq!(after[2]["live"], false);
     let recap = hub.until(WAIT, || {
         let r = events_of(&hub, "lane.recap");
         (!r.is_empty()).then_some(r)
     });
     let text = recap[0]["text"].as_str().unwrap();
-    assert!(text.contains("a-3: held:"), "{text}");
+    assert!(!text.contains("a-3:"), "{text}");
     assert!(text.contains("a-1: restarted; goal active"), "{text}");
     owner.wait(WAIT, |fake| {
         fake.bot_messages(CH)
             .iter()
             .any(|message| {
                 let text = message["content"].as_str().unwrap();
-                text.contains("a-1: restarted") && text.contains("a-3: held:")
+                text.contains("a-1: restarted") && !text.contains("a-3:")
             })
             .then_some(())
     });
@@ -2365,6 +2235,50 @@ fn owner_bound_ops_run_on_the_owners_word_only() {
     });
     assert_eq!(again["pid"], pid, "the hub restarted in place");
     drop(b);
+    hub.stop();
+}
+
+#[test]
+fn work_stop_requires_the_owners_word_and_cannot_repeat_on_a_reopened_run() {
+    let (fake, mut hub, _) = question_hub();
+    open(&hub, "owner-stop", &json!({}));
+    let before = record(&hub, "owner-stop");
+    let (mut bridge, meta) = lead_bridge(&hub);
+    let session = &meta["session"];
+    let said = owner_says(
+        &fake,
+        &hub,
+        800_000_000_000_000_601,
+        "stop this work session",
+    );
+    for (n, message) in [
+        None,
+        Some(&said.stranger),
+        Some(&said.forward),
+        Some(&said.quoted),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut input = json!({"op": "work.stop", "key": "owner-stop"});
+        if let Some(message) = message {
+            input["message"] = json!(message);
+        }
+        let (why, error) = lead_tool(&mut bridge, session, &format!("stop-refused-{n}"), input);
+        assert!(error, "stopped without the owner's word: {why}");
+        assert_eq!(record(&hub, "owner-stop")["live"], true);
+    }
+    let input = json!({"op": "work.stop", "key": "owner-stop", "message": said.own});
+    let (result, error) = lead_tool(&mut bridge, session, "stop-once", input.clone());
+    assert!(!error, "{result}");
+    let stopped = record(&hub, "owner-stop");
+    assert_eq!(stopped["state"], "closed");
+    assert_eq!(stopped["session_file"], before["session_file"]);
+    lane(&hub, "reopen", &json!({"key": "owner-stop"})).unwrap();
+    let (why, error) = lead_tool(&mut bridge, session, "stop-again", input);
+    assert!(error && why.contains("once per owner message"), "{why}");
+    assert_eq!(record(&hub, "owner-stop")["live"], true);
+    drop(bridge);
     hub.stop();
 }
 
@@ -3474,7 +3388,7 @@ fn resume_preserves_work(kind: &str, reopen: bool) {
     if reopen {
         lane(
             &hub,
-            "park",
+            "stop",
             &json!({"key":"preserve", "reason":"wait", "condition":"owner"}),
         )
         .unwrap();
@@ -3759,7 +3673,7 @@ fn close_shared_worktree(usage: &str) {
     } else if usage == "closed" {
         lane(
             &hub,
-            "park",
+            "stop",
             &json!({"key": "shared-reader", "reason": "review finished"}),
         )
         .unwrap();
@@ -3863,7 +3777,7 @@ fn failed_fresh_worktree_removal_keeps_record() {
 }
 
 #[test]
-fn parking_cancels_an_existing_session_start_without_losing_work() {
+fn stopping_cancels_an_existing_session_start_without_losing_work() {
     let (mut hub, work) = lane_hub("");
     let repo = pushed_repo(&work);
     let tree = work.join("lane-tree");
@@ -3885,7 +3799,7 @@ fn parking_cancels_an_existing_session_start_without_losing_work() {
     });
     let parked = lane(
         &hub,
-        "park",
+        "stop",
         &json!({
             "key":"cancel-resume", "reason":"owner stopped recovery", "condition":"explicit retry"
         }),

@@ -248,12 +248,6 @@ pub(crate) enum HostWrite {
         state: String,
         detail: Option<String>,
     },
-    /// The owner or lead confirms (it arrived) or releases (it did not) an in-doubt inbox row.
-    Settle {
-        target: String,
-        inbox_id: i64,
-        confirm: bool,
-    },
     /// Ends a target's unsent rows: they belonged to a run that is over (a closed lane's notes).
     Retire {
         target: String,
@@ -392,28 +386,6 @@ pub(super) fn write(
             Ok(HostDone::Admitted(admitted))
         }
         HostWrite::Resolve { id, state, detail } => resolve(tx, id, state, detail.as_deref(), now),
-        HostWrite::Settle {
-            target,
-            inbox_id,
-            confirm,
-        } => {
-            let (to, delivery) = if *confirm {
-                ("delivered", "delivery_id")
-            } else {
-                ("pending", "NULL")
-            };
-            let rows = tx.execute(
-                &format!(
-                    "UPDATE inbox SET state = '{to}', delivery_id = {delivery}, updated_ms = ?3 \
-                     WHERE id = ?1 AND target = ?2 AND state = 'in_doubt'"
-                ),
-                params![inbox_id, target, now],
-            )?;
-            if *confirm {
-                remember_identities(tx, &format!("id = {inbox_id}"), now)?;
-            }
-            Ok(HostDone::Rows(rows))
-        }
         HostWrite::Retire { target } => tx
             .execute(
                 "UPDATE inbox SET state = 'failed', updated_ms = ?2 \
@@ -622,17 +594,6 @@ fn admit(tx: &Transaction<'_>, a: &Admit, now: i64) -> rusqlite::Result<Admitted
         )?;
     }
     Ok(Admitted::Stored(id))
-}
-
-fn remember_identities(tx: &Transaction<'_>, filter: &str, now: i64) -> rusqlite::Result<()> {
-    tx.execute(
-        &format!(
-            "INSERT OR REPLACE INTO once_ids (target, identity, at_ms) \
-             SELECT target, identity, ?1 FROM inbox WHERE identity IS NOT NULL AND {filter}"
-        ),
-        [now],
-    )
-    .map(drop)
 }
 
 fn resolve(
@@ -947,26 +908,18 @@ mod tests {
             .unwrap();
         let rows = store.read(|r| r.inbox_open("lead")).await.unwrap();
         assert!(rows.iter().all(|r| r.state == "in_doubt"), "{rows:?}");
-        let settled = store
-            .host(HostWrite::Settle {
-                target: "lead".into(),
-                inbox_id: id,
-                confirm: false,
-            })
-            .await
-            .unwrap();
-        assert_eq!(settled, HostDone::Rows(1));
-        let row = store.read(move |r| r.inbox_row(id)).await.unwrap().unwrap();
-        assert_eq!((row.state.as_str(), row.delivery_id), ("pending", None));
         store
-            .host(HostWrite::Settle {
-                target: "lead".into(),
-                inbox_id: once_id(&rows, "x:1"),
-                confirm: true,
+            .host(HostWrite::Resolve {
+                id: "d1".into(),
+                state: "delivered".into(),
+                detail: Some("found in the session transcript".into()),
             })
             .await
             .unwrap();
-        // Confirmed identities stay remembered after the row is gone.
+        let row = store.read(move |r| r.inbox_row(id)).await.unwrap().unwrap();
+        assert_eq!(row.state, "delivered");
+        assert_eq!(row.delivery_id.as_deref(), Some("d1"));
+        // Confirmed identities stay remembered.
         assert_eq!(
             store
                 .host(admit("lead", None, "n", Some("x:1")))
@@ -974,13 +927,6 @@ mod tests {
                 .unwrap(),
             HostDone::Admitted(Admitted::Seen)
         );
-    }
-
-    fn once_id(rows: &[InboxRow], identity: &str) -> i64 {
-        rows.iter()
-            .find(|r| r.identity.as_deref() == Some(identity))
-            .unwrap()
-            .id
     }
 }
 

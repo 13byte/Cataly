@@ -218,22 +218,10 @@ pub(super) fn relay_verbs(
     let [relay, verb] = p.spec.path else {
         return None;
     };
-    let (status, release, reset) = match *relay {
-        "discord" => (
-            method::DISCORD_STATUS,
-            method::DISCORD_RELEASE,
-            method::DISCORD_RESET,
-        ),
-        "telegram" => (
-            method::TELEGRAM_STATUS,
-            method::TELEGRAM_RELEASE,
-            method::TELEGRAM_RESET,
-        ),
-        "slack" => (
-            method::SLACK_STATUS,
-            method::SLACK_RELEASE,
-            method::SLACK_RESET,
-        ),
+    let (status, reset) = match *relay {
+        "discord" => (method::DISCORD_STATUS, method::DISCORD_RESET),
+        "telegram" => (method::TELEGRAM_STATUS, method::TELEGRAM_RESET),
+        "slack" => (method::SLACK_STATUS, method::SLACK_RESET),
         _ => return None,
     };
     let result = match *verb {
@@ -241,7 +229,6 @@ pub(super) fn relay_verbs(
             .call(status, json!({}), CALL_TIMEOUT)
             .map_err(Failure::from)
             .and_then(|v| show(v, as_json, |v: Value| print_relay(relay, &v))),
-        "release" => simple(hub, release, json!({ "room": p.args.first() }), as_json),
         "reset" => simple(hub, reset, json!({}), as_json),
         "upload" if *relay == "slack" => {
             let file = p.args.get(1).map(|f| {
@@ -272,11 +259,6 @@ pub(super) fn relay_verbs(
 /// `lead` verbs; `None` for anything else.
 pub(super) fn verbs(p: &Parsed, hub: &mut Client, as_json: bool) -> Option<Result<(), Failure>> {
     let arg = |n: usize| p.args.get(n).cloned().unwrap_or_default();
-    let index = || {
-        arg(0)
-            .parse::<usize>()
-            .map_err(|_| Failure::Usage(format!("'{}' is not an entry number", arg(0))))
-    };
     let result = match p.spec.path {
         ["lead", verb @ ("start" | "stop")] => {
             let (m, params) = if *verb == "start" {
@@ -320,14 +302,6 @@ pub(super) fn verbs(p: &Parsed, hub: &mut Client, as_json: bool) -> Option<Resul
                     }
                 })
             }),
-        ["lead", verb @ ("confirm" | "release")] => index().and_then(|n| {
-            let m = if *verb == "confirm" {
-                method::LEAD_CONFIRM
-            } else {
-                method::LEAD_RELEASE
-            };
-            simple(hub, m, json!({ "index": n }), as_json)
-        }),
         ["lead", "interrupt"] => simple(hub, method::LEAD_INTERRUPT, json!({}), as_json),
         ["lead", "model"] => simple(hub, method::LEAD_MODEL, json!({ "model": arg(0) }), as_json),
         ["lead", "accept-model"] => simple(hub, method::LEAD_ACCEPT_MODEL, json!({}), as_json),
@@ -397,7 +371,8 @@ fn send(p: &Parsed, hub: &mut Client, as_json: bool) -> Result<(), Failure> {
     match state.as_str() {
         "in_doubt" => Err(Failure::Status(
             exit::IN_DOUBT,
-            "in doubt: do not send it again; check, then `cataly lead confirm` or `release`".into(),
+            "delivery is uncertain; it will not be sent again, and later messages can continue"
+                .into(),
         )),
         "failed" => Err(Failure::Refused(
             "the message could not be delivered".into(),

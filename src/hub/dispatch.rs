@@ -57,7 +57,7 @@ struct Method {
     mutating: bool,
 }
 
-const METHODS: [Method; 46] = [
+const METHODS: [Method; 41] = [
     Method {
         name: method::STATUS,
         needs: Needs::Any,
@@ -156,16 +156,6 @@ const METHODS: [Method; 46] = [
         mutating: false,
     },
     Method {
-        name: method::LEAD_CONFIRM,
-        needs: Needs::Owner,
-        mutating: true,
-    },
-    Method {
-        name: method::LEAD_RELEASE,
-        needs: Needs::Owner,
-        mutating: true,
-    },
-    Method {
         name: method::LEAD_INTERRUPT,
         needs: Needs::Owner,
         mutating: true,
@@ -196,11 +186,6 @@ const METHODS: [Method; 46] = [
         mutating: false,
     },
     Method {
-        name: method::DISCORD_RELEASE,
-        needs: Needs::Owner,
-        mutating: true,
-    },
-    Method {
         name: method::DISCORD_RESET,
         needs: Needs::Owner,
         mutating: true,
@@ -211,11 +196,6 @@ const METHODS: [Method; 46] = [
         mutating: false,
     },
     Method {
-        name: method::TELEGRAM_RELEASE,
-        needs: Needs::Owner,
-        mutating: true,
-    },
-    Method {
         name: method::TELEGRAM_RESET,
         needs: Needs::Owner,
         mutating: true,
@@ -224,11 +204,6 @@ const METHODS: [Method; 46] = [
         name: method::SLACK_STATUS,
         needs: Needs::Any,
         mutating: false,
-    },
-    Method {
-        name: method::SLACK_RELEASE,
-        needs: Needs::Owner,
-        mutating: true,
     },
     Method {
         name: method::SLACK_RESET,
@@ -699,13 +674,6 @@ async fn lead_method(hub: &Hub, name: &str, raw: Value) -> Result<Value, Failure
             }
         }
         method::LEAD_INBOX => ok(&lead.inbox().await.map_err(refused)?),
-        method::LEAD_CONFIRM | method::LEAD_RELEASE => {
-            let index = p.index.unwrap_or(0);
-            lead.settle(index, name == method::LEAD_CONFIRM)
-                .await
-                .map_err(refused)?;
-            done()
-        }
         method::LEAD_INTERRUPT => ok(&lead.interrupt().await.map_err(refused)?),
         method::LEAD_MODEL => ok(&lead
             .set_model(p.model.as_deref().unwrap_or_default())
@@ -792,25 +760,6 @@ async fn relay_method(hub: &Hub, name: &str, raw: Value) -> Result<Value, Failur
                 "owed": open,
                 "receive_lag": lag,
             }))
-        }
-        "release" => {
-            let room = p
-                .room
-                .filter(|r| !r.is_empty() && r.len() <= 128)
-                .ok_or(Failure {
-                    code: code::BAD_REQUEST,
-                    message: "name the room".into(),
-                })?;
-            hub.store
-                .relay(RelayWrite::Hold {
-                    relay: relay_name,
-                    room,
-                    reason: None,
-                })
-                .await
-                .map_err(store_failure)?;
-            shared.kick.notify_one();
-            Ok(Value::Object(serde_json::Map::new()))
         }
         "reset" => {
             hub.store

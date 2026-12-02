@@ -39,7 +39,7 @@ A는 같은 네트워크의 일반 SSH, B는 Tailscale(Tailscale SSH가 켜진 L
 8. 전달 중 끊김: 스레드에 메시지를 보내자마자 워커 네트워크를 끕니다. 다시 연결된 뒤
    그 메시지는 레인 세션에 한 번 있거나, `cataly events --since 10m | grep 'in doubt'`에
    `in doubt, not resent`로 나옵니다. 같은 메시지가 레인에 **두 번 들어가면 실패**.
-   in doubt면 리드가 확인하고 풀 때까지(`lane.release`) 리드의 `lane.send`가 막힙니다.
+   in doubt 기록은 남지만 다음 `lane.send`는 수동 해제 없이 전달됩니다.
 9. 강제 종료: 워커에서 `pkill -KILL -f 'cataly worker serve'` → 7과 같이 이어 감.
 10. 재부팅: 워커 `sudo reboot` → 워커에 Cataly 서비스 없이 sshd만 뜨면 레인이 이어 감.
 11. (선택, 워커의 SSH 신원이 바뀜) 호스트 키 변경:

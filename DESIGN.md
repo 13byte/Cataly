@@ -290,12 +290,11 @@ time with immediate "busy" refusal; delivery receipts keyed by request ID (HOST-
 - Dialogs belong to the person at the terminal. The hub observes approvals and reports the session blocked; it
   never answers. Forms may be mirrored to the owner's thread (EXT requirement 42); first answer wins.
 - Session switches by the user are detected and fenced as in PATCH-01 rules 6-9 and 12-14.
-- Tern lanes support the full lifecycle (open, pause, resume, park, abandon, claim, close, reopen); only remote
-  dialog answers are missing. Losing the bridge connection (45 s without heartbeat) marks the lane lost.
+- Tern work sessions support open, stop, submit, close and reopen; only remote dialog answers
+  are missing. Losing the bridge connection marks the work session disconnected.
 - Automatic goal resume on an owner or lead answer is headless-only and never clears an owner
-  hold, pending reopen, in-doubt input or budget block. Tern cannot prove who paused its goal;
-  it keeps the goal paused and asks for an explicit terminal resume or `lane.pause` followed by
-  `lane.resume`.
+  hold or pending reopen. Tern cannot prove who paused its goal; it keeps the goal paused until
+  an explicit terminal resume or a stop followed by reopen.
 
 ### 4.4 Headless on a worker
 
@@ -551,7 +550,7 @@ inviting the bot.
   one. `owner::once` makes an act single-use per owner message where repeating it would spend or disrupt.
   Timeouts, silence and recommendations never authorise (OPC-05, OPC-09, OPC-51).
 - Owner-bound lead ops (`cataly_lead`): `update.install`, `hub.restart`, `lead.restart`, `config.reload`,
-  `job.enable`/`job.disable`, `pr.follow`/`pr.unfollow`, `relay.release`, `voice.restart`, `voice.reply`,
+  `job.enable`/`job.disable`, `pr.follow`/`pr.unfollow`, `work.stop`, `voice.restart`, `voice.reply`,
   `model.set` (model and fallback), `worker.add`, `omp.reset` (spends a reset only when the owner names it,
   once), `secret.show` (text unmasked, to the owner alone by Discord direct message), `profile.create`, and
   `question.choose` on an owner-only question ("you decide").
@@ -629,15 +628,17 @@ budgets, no reset/billing/account mutations, and provider-side overage disabled.
 or equivalent filesystem/process isolation must protect owner state and the hub's owner-only control
 path, including remote workers and shared MCP/LSP brokers. This credential isolation is not built.
 
-### 9.3 Fail closed on uncertain delivery
+### 9.3 Uncertain delivery without duplicate effects
 
-- Every outside write ends confirmed, rejected or in doubt. In doubt is never repeated automatically, with
-  four exceptions written in code: a Discord create carrying an enforced deterministic nonce; an owner
-  request whose target session file is final (process gone) and does not contain it (DISC-IN req. 50); a tern
-  delivery resent once with the same delivery ID, which the bridge deduplicates (PATCH-01 rule 11); a batch
-  carrying an owner message a relay handed on, resent once in doubt (below).
-- Hub notices in doubt are never resent; the lead is told once and may confirm or release (COORD-13).
-  Lead-to-lane messages in doubt fence the lane's inbox until the lead releases it (EVR req. 62).
+- Every outside write ends confirmed, rejected or uncertain. `sys::retry_once` permits one
+  replay only where the receiver deduplicates the original ID or absence is proven. A Discord
+  nonce replay is limited to 60 seconds from the first attempt, inside its recent-nonce window.
+  Telegram and Slack uncertain writes are not replayed. A final headless transcript proving
+  absence after the process exits permits one replay into that same conversation; a missing
+  entry in a live process does not. Tern keeps its existing delivery-ID deduplication.
+- Uncertain outcomes stay visible, but do not fence later messages or prevent lead idle sleep.
+  No manual confirm/release operation changes them. Panel creation is reconciled against the
+  bot's own history: edit the found panel, create only on proven absence, and wait on a failed read.
 - A message found in another session's file is "misdelivered": never resent, owner told once.
 - A message to a busy session goes in at its next tool boundary, not at the end of its turn: a turn OMP
   streams gets a `steer`, a turn that only waits for background work a `follow_up` (with nothing streaming,
@@ -656,22 +657,10 @@ path, including remote workers and shared MCP/LSP brokers. This credential isola
 - A session that takes no input (held for its model, a dialog open, its goal paused or blocked) gets no batch:
   nothing is recorded or written for it, and its waiting messages are not polled. The lead's inbox is flushed
   again when the session takes input again (an accepted model, a resumed goal, an answered dialog).
-- An owner message a relay handed to the lead or a lane never holds its room while its delivery is
-  uncertain (the owner's decision: an occasional duplicate is allowed, a loss is not). Its batch in doubt is
-  written once more, whole, with the same delivery ID into the same session, and its 30 s run again from that
-  resend; a write whose answer never came stays unconfirmed for that check. The other messages of the batch
-  may come twice too. The resend is recorded before it is written, so no stop leads to a third write; when
-  nothing was written the record is put back and the next check tries again. Still in doubt after its resend,
-  or in doubt where it cannot be resent (another session, a record that was not stored), it is never handed
-  again, its queue item is finished, nothing is posted in the room, and the room's next messages go on. A
-  lane batch in doubt then still fences the lane as above. For the lead, and for a lane batch made only of
-  relayed owner messages, the lead hears of it from a notice stored before the queue item goes, under the
-  batch's once-only identity, so it is made once (the lead inbox's own in-doubt notice, or the lanes' notice
-  of the relayed messages). A lane batch that also carries other messages is told by the lanes' usual alert
-  instead, raised with the fence before the queue item goes, without that identity, so it may come more than
-  once. A failed hand-off (refused, or proven absent after its resend) still holds its room for the owner.
-  Rooms an earlier version held for a hand-off in doubt lose that hold when the hub starts; their messages
-  are settled as above.
+- A relayed owner message with an uncertain result never holds its room. Its original request
+  and outcome remain recorded, the lead hears once, and later messages continue. The same ID
+  is never treated as a fresh request. A failed hand-off remains distinct from uncertainty.
+  Rooms an earlier version held for an uncertain hand-off lose that hold when the hub starts.
 - **Early wake (decision 15).** An owner request from a relay that goes to the lead alone is written before its
   records commit, under a delivery marker derived from its request ID; on Discord, whose Gateway never
   replays a message to a new session, a live message is also handed off while its arrival commits (the

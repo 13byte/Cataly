@@ -43,7 +43,7 @@ impl<R: Runtime> Lanes<R> {
         owner: Option<crate::hub::owner::Word>,
         reply: &mut Reply,
     ) -> Result<String, String> {
-        self.starts.cancel(key);
+        self.starts.cancel(key, None);
         self.starts.wait(Some(key)).await;
         let _turn = self.turn(key).await?;
         let (mut rec, mut rev) = self.load(key).await?;
@@ -170,8 +170,8 @@ impl<R: Runtime> Lanes<R> {
     }
 
     pub(super) async fn finish_reopen(&self, key: &str) -> Result<String, String> {
-        let (_finishing, mut cancel) = self.starts.enter(key)?;
         let (mut rec, mut rev) = self.load(key).await?;
+        let (_finishing, mut cancel) = self.starts.enter(key, &rec.run_id)?;
         let pending = rec
             .pending_reopen
             .as_ref()

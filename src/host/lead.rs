@@ -2126,13 +2126,6 @@ impl<R: Runtime> Lead<R> {
             .collect())
     }
 
-    pub(crate) async fn settle(&self, index: usize, confirm: bool) -> Result<(), String> {
-        self.mailbox.settle(index, confirm).await?;
-        self.touch();
-        self.wake.notify_one();
-        Ok(())
-    }
-
     /// The running lead process, if there is one.
     pub(crate) fn live(&self) -> Result<Arc<R::Session>, String> {
         self.current()

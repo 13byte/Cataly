@@ -4,6 +4,15 @@
 
 ### Upgrade notes
 
+- Work-session cards and the ops panel now have an owner-only Stop button. Stopping interrupts
+  OMP and keeps the conversation and files; an explicit reopen continues that conversation.
+  The lead uses `work.stop` on the owner's message. The old pause/resume/park/abandon operations
+  and step-receipt tools are gone; existing database records remain readable.
+- Uncertain delivery no longer blocks later messages or idle sleep. A replay is attempted at
+  most once with the original ID only when duplicate prevention or proven absence makes it
+  safe. Telegram, Slack and an unconfirmed write to a live headless OMP session are not replayed.
+  An uncertain ops-panel create is reconciled against the bot's history before another create.
+  Manual delivery confirm/release commands and `lane.board-found` are gone.
 - A new Discord setup enables voice when your private OpenAI key file is ready. Setup shows the
   call costs before you apply. Without a key you still get text chat, and so you do when the key
   file is open to others or the bot cannot speak in the voice channel: setup says why voice was

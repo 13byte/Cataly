@@ -1,10 +1,5 @@
-//! Reports, steps and the lane pass (EVR-01 to EVR-20; WS-10 to WS-21; COORD-06): report
-//! acceptance with evidence novelty, the lead's wake line and the thread relay (each report at
-//! once), the lane's last words of a turn without a report, step records, and the pass over every
-//! open lane for claims, dialog holds and held messages. The pass sleeps until the next deadline
-//! (at most [`BACKSTOP`]) and wakes early on events.
+//! Report delivery, turn-end posting, proof settlement and the pass over open work sessions.
 
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -222,85 +217,6 @@ impl<R: Runtime> Lanes<R> {
         {
             self.alert_home(key, "last words not posted", &why, false)
                 .await;
-        }
-    }
-
-    /// A step record (EVR req. 30-32).
-    pub(super) async fn step(
-        &self,
-        rec: &Record,
-        run: Option<String>,
-        input: &Value,
-    ) -> Result<String, String> {
-        let field = |param: &crate::params::Param, max: usize| -> Result<String, String> {
-            let t = param.text(input).unwrap_or_default();
-            if t.is_empty() || t.chars().count() > max {
-                return Err(format!("{} must hold 1 to {max} characters", param.name()));
-            }
-            Ok(t.to_string())
-        };
-        let name = field(&p::NAME, 200)?;
-        let result = field(&p::RESULT, 1000)?;
-        let evidence_ref = field(&p::EVIDENCE, 1000)?;
-        let receipts = p::RECEIPTS.list(input);
-        if receipts
-            .iter()
-            .any(|r| r.is_empty() || r.chars().count() > 500)
-        {
-            return Err("each receipt holds 1 to 500 characters".into());
-        }
-        let key = rec.key.clone();
-        let step_name = name.clone();
-        if let Some(earlier) = self
-            .env
-            .store
-            .read(move |r| r.step(&key, &step_name))
-            .await
-            .map_err(|e| e.to_string())?
-        {
-            // Repeated steps do not read evidence again (EVR req. 31). The writer still checks
-            // atomically in case another call records this name after the read.
-            return if earlier.result == result
-                && earlier.evidence == evidence_ref
-                && earlier.receipts == receipts
-            {
-                Ok(format!("step '{name}' unchanged (recorded before)"))
-            } else {
-                Err(format!("step '{name}' is recorded with other content"))
-            };
-        }
-        let mut items = Vec::new();
-        for f in p::FILES.list(input) {
-            items.push(evidence::place_file_item(&rec.place(), Path::new(&rec.cwd), &f).await?);
-        }
-        let calls = p::CALLS.list(input);
-        items.extend(evidence::tool_items(&calls, p::FACTS.raw(input))?);
-        let unverified = run.is_none();
-        let write = LaneWrite::Step {
-            key: rec.key.clone(),
-            name: name.clone(),
-            run_id: run,
-            result,
-            evidence: evidence_ref,
-            receipts,
-            items,
-        };
-        match self
-            .env
-            .store
-            .lanes(write)
-            .await
-            .map_err(|e| e.to_string())?
-        {
-            LaneDone::Step { stored: true, .. } => Ok(format!(
-                "step '{name}' recorded{}",
-                if unverified { " (run unverified)" } else { "" }
-            )),
-            LaneDone::Step { stored: false, .. } => {
-                Ok(format!("step '{name}' unchanged (recorded before)"))
-            }
-            LaneDone::Refused(why) => Err(why),
-            other => Err(format!("step not stored: {other:?}")),
         }
     }
 

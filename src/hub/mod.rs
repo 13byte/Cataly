@@ -947,6 +947,8 @@ fn ops_people(
                 waiting: counts.waiting,
                 models,
                 workers,
+                work: counts.work,
+                work_error: counts.work_error,
             }
         })
     }));

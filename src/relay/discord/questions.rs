@@ -35,6 +35,7 @@ mod models;
 mod panel;
 mod proof;
 mod typed;
+mod work;
 /// The longest excerpt of a waiting dialog in its local notice.
 const NOTICE_DETAIL: usize = 300;
 /// The question summary may be at most this long (DISC-OUT req. 63).
@@ -1268,6 +1269,15 @@ impl<T: Runtime> Intake<T> {
         }
         if press.custom_id == models::OPEN || press.custom_id.starts_with("ops:model:") {
             return self.model_press(press, lang).await;
+        }
+        if press
+            .custom_id
+            .starts_with(crate::jobs::ops::render::work::STOP)
+            || press
+                .custom_id
+                .starts_with(crate::jobs::ops::render::work::LIST)
+        {
+            return self.work_press(press, lang).await;
         }
         let body = if press.custom_id == crate::jobs::ops::render::WATCHED {
             self.jobs.watch_channels(&press.values).await

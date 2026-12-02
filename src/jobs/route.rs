@@ -1,9 +1,6 @@
-//! Routing (WS req. 7, OJ req. 7): every event goes to the rotating owner-readable event log; events
-//! with destinations get one attempt per destination. An attempt is marked durably once a destination
-//! slot is held, before it starts. A hub that stops mid-attempt leaves it "uncertain" and it is never
-//! repeated (DESIGN 9.3); deliveries still waiting for a slot remain queued across a restart.
-//! Destinations: local commands and Discord channels. Full delivery pages wake the router again so
-//! queued destinations drain without another event, under the same concurrency limit.
+//! Event destinations record an attempt before sending. An uncertain delivery gets at most one
+//! replay while receiver deduplication is known to apply; otherwise it remains visible and the
+//! router continues with other destinations. Local commands are never replayed after uncertainty.
 
 use std::fmt::Write as _;
 use std::fs::File;
@@ -145,7 +142,9 @@ async fn deliver_waiting(ctx: &Arc<Ctx>) -> Result<(), JobsError> {
     let full_page = waiting.len() == PAGE as usize;
     let config = ctx.config();
     let mut shutdown = ctx.shutdown.clone();
-    for (event_id, destination) in waiting {
+    for pending in waiting {
+        let event_id = pending.event_id;
+        let destination = pending.destination;
         let Some(dest) = config.destination(&destination) else {
             let detail = Some("destination no longer configured".to_string());
             ctx.store
@@ -153,6 +152,24 @@ async fn deliver_waiting(ctx: &Arc<Ctx>) -> Result<(), JobsError> {
                 .await?;
             continue;
         };
+        if pending.uncertain {
+            let duplicate_safe = matches!(dest, Destination::Discord { .. })
+                && pending.attempted_ms.is_some_and(|at| {
+                    (0..crate::relay::discord::NONCE_RETRY_MS)
+                        .contains(&(crate::sys::now_ms() - at))
+                });
+            if !crate::sys::retry_once(pending.retry_done, duplicate_safe) {
+                ctx.store
+                    .delivery(
+                        event_id,
+                        destination,
+                        Delivery::UncertainFinal,
+                        Some("outcome uncertain; no safe replay; other deliveries continue".into()),
+                    )
+                    .await?;
+                continue;
+            }
+        }
         let Some(event) = ctx.store.read(move |r| r.event(event_id)).await? else {
             continue;
         };
@@ -180,6 +197,9 @@ async fn deliver_waiting(ctx: &Arc<Ctx>) -> Result<(), JobsError> {
                     "delivery result not recorded",
                     &[("destination", &destination), ("error", &e)],
                 );
+            }
+            if state == Delivery::Uncertain {
+                task_ctx.route_wake.notify_one();
             }
         });
     }
@@ -475,6 +495,63 @@ mod tests {
             waiting.len(),
             300,
             "unstarted deliveries must remain queued"
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_decisions_survive_recovery_and_commands_are_not_replayed() {
+        let (ctx, _stop, _dir) = ctx_with(
+            "[destinations.sink]\nkind = \"command\"\nargv = [\"false\"]\n",
+            "route-retry-recovery",
+        );
+        let records = ctx
+            .stream
+            .append(vec![event("j", "run.done", &["sink"])])
+            .await
+            .unwrap();
+        let id = records[0].id;
+        ctx.store
+            .delivery(id, "sink".into(), Delivery::Attempting, None)
+            .await
+            .unwrap();
+        assert_eq!(ctx.store.recover(0).await.unwrap().uncertain_deliveries, 1);
+        deliver_waiting(&ctx).await.unwrap();
+        let rows = ctx.store.read(move |r| r.deliveries(id)).await.unwrap();
+        assert_eq!(rows[0].1, "uncertain", "the command was not executed again");
+        assert!(
+            ctx.store
+                .read(|r| r.waiting_deliveries(10))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        let records = ctx
+            .stream
+            .append(vec![event("j", "run.done", &["sink"])])
+            .await
+            .unwrap();
+        let id = records[0].id;
+        ctx.store
+            .delivery(id, "sink".into(), Delivery::Attempting, None)
+            .await
+            .unwrap();
+        ctx.store.recover(0).await.unwrap();
+        let before = ctx.store.read(|r| r.waiting_deliveries(10)).await.unwrap();
+        assert!(before[0].uncertain && !before[0].retry_done);
+        assert!(before[0].attempted_ms.is_some());
+        ctx.store
+            .delivery(id, "sink".into(), Delivery::Attempting, None)
+            .await
+            .unwrap();
+        ctx.store.recover(0).await.unwrap();
+        assert!(
+            ctx.store
+                .read(|r| r.waiting_deliveries(10))
+                .await
+                .unwrap()
+                .is_empty(),
+            "a crash during the one replay cannot schedule a third attempt"
         );
     }
 

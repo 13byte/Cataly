@@ -245,6 +245,8 @@ pub(crate) enum Delivery {
     Sent,
     Failed,
     Uncertain,
+    /// The uncertainty is retained, but its one retry decision is finished.
+    UncertainFinal,
 }
 
 impl Delivery {
@@ -253,9 +255,17 @@ impl Delivery {
             Self::Attempting => "attempting",
             Self::Sent => "sent",
             Self::Failed => "failed",
-            Self::Uncertain => "uncertain",
+            Self::Uncertain | Self::UncertainFinal => "uncertain",
         }
     }
+}
+
+pub(crate) struct DeliveryAttempt {
+    pub(crate) event_id: i64,
+    pub(crate) destination: String,
+    pub(crate) uncertain: bool,
+    pub(crate) retry_done: bool,
+    pub(crate) attempted_ms: Option<i64>,
 }
 
 /// What start-up recovery found.

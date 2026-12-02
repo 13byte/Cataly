@@ -48,7 +48,7 @@ pub(crate) fn definition() -> Value {
     again and say what it changed: update.install (message; runs once your reply is posted), hub.restart (message; \
     once your reply is posted, even while lanes work: tell the owner what it interrupts), lead.restart (message; \
     after your reply), config.reload (message), job.enable|job.disable (name, message), pr.follow|pr.unfollow (pr, \
-    name?: the pr job, message), relay.release (room, message), voice.restart (message), voice.reply (voice, text, \
+    name?: the pr job, message), voice.restart (message), voice.reply (voice, text, \
     title?: the subject; the voice request is the owner's word), model.set (model?, fallback?, fallback_on?, \
     message), worker.add (host, name?, host_key?, repo?, lanes?, tailscale?, message), omp.reset (reset?: without it \
     lists the saved resets; with it spends that one, once per owner message, only when the owner named it; message). \
@@ -63,13 +63,12 @@ pub(crate) fn definition() -> Value {
     worktree? {path, branch, base} (the lane works there), worker? (a configured worker from lane.workers, only on \
     evidence: the owner named it or a platform only it has, or the repository is listed for it), \
     expires_hours? (worker-offline wait), message?: owner's word to bypass the session or worker cap), lane.list (all?), lane.board (key?), \
-    lane.pause|resume (key, reason?), lane.park|abandon (key, reason, condition?), lane.submit (key, evidence?), \
+    work.stop (key, message: the owner's request, reason?), lane.submit (key, evidence?), \
     lane.close (key, note?, message?: close on owner's word despite unsent work or failing checks), \
     lane.reopen (key, note?, message?: restart now even while live, keeping the session and work), \
-    lane.send (key, text, id?, steer?), lane.release \
-    (key, note), lane.read (key, count?), lane.answer (key, dialog, answer), \
+    lane.send (key, text, id?, steer?), lane.read (key, count?), lane.answer (key, dialog, answer), \
     lane.drift, lane.spend (key?). Queued launches: lane.queued (key?), lane.start \
-    (key), lane.cancel (key). Ops panel: lane.board-found (destination, message). \
+    (key), lane.cancel (key). \
     Host: lane.admission (worker?), lane.workers (name, OS and arch, state, lanes in use, repos). \
     Onboarding (it only reads the owner's tools; other work runs meanwhile): onboarding (state), onboarding.start \
     (reopen?, message?: only when the owner raised it again), \
@@ -141,6 +140,9 @@ pub(crate) async fn call(hub: &Arc<Hub>, input: &Value) -> Result<String, String
     let op = p::OP.text(input).unwrap_or_default();
     if let Some(reply) = super::onboarding::call(hub, op, input).await {
         return reply;
+    }
+    if op == "work.stop" {
+        return lane(hub, "stop", input).await;
     }
     if let Some(lane_op) = op.strip_prefix("lane.") {
         return lane(hub, lane_op, input).await;

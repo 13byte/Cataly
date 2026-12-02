@@ -35,6 +35,8 @@ pub(crate) const API: &str = "https://discord.com/api/v10";
 const INPUT_MAX: usize = 256 * 1024;
 /// Discord's nonce length limit.
 const NONCE_LEN: usize = 25;
+/// Retry well inside Discord's short nonce deduplication window, never after an old restart.
+pub(crate) const NONCE_RETRY_MS: i64 = 60_000;
 /// Channel types that take no plain post: forum, media.
 const FORUM_TYPES: [u64; 2] = [15, 16];
 /// Channel types cached at most; the cache starts over when full (each lane thread adds one).
@@ -822,6 +824,31 @@ impl Rest {
             )
             .await?;
         list(v, "Discord sent no message list")
+    }
+
+    /// An empty history page alone does not prove absence when history permission is missing.
+    pub(crate) async fn history_readable(&self, channel: Snowflake) -> Result<(), String> {
+        let room = self
+            .channel(channel)
+            .await
+            .map_err(|error| error.to_string())?;
+        let parent = match room.get("type").and_then(Value::as_u64) {
+            Some(1 | 3) => None,
+            Some(10..=12) => Some(
+                room.get("parent_id")
+                    .and_then(Value::as_str)
+                    .and_then(Snowflake::parse)
+                    .ok_or("thread history has no parent")?,
+            ),
+            Some(_) => Some(channel),
+            None => return Err("unrecognized history channel".into()),
+        };
+        if let Some(parent) = parent {
+            self.readable(parent)
+                .await
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(())
     }
 
     /// Whether the bot may view the channel and read its history: one listing of its public

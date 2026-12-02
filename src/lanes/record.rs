@@ -162,7 +162,7 @@ pub(crate) struct Record {
     pub(crate) allow: Vec<String>,
     pub(crate) grants: Vec<Grant>,
     pub(crate) last_block: Option<(String, Vec<usize>)>,
-    /// An in-doubt lead-to-lane delivery fences the lane's inbox (EVR req. 62).
+    /// An uncertain delivery, retained for status and worktree preservation.
     pub(crate) doubt: Option<String>,
     pub(crate) watch: Watch,
     /// Final spend reading of the run: tokens and cost (WS req. 29).

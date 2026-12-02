@@ -631,18 +631,21 @@ fn an_open_card_keeps_the_lead_awake() {
     assert!(hub.stop().success());
 }
 
-/// A delivery in doubt (written, never found in the session file) keeps the lead awake.
+/// An uncertain delivery remains visible but no longer prevents idle sleep.
 #[test]
-fn a_delivery_in_doubt_keeps_the_lead_awake() {
+fn a_delivery_in_doubt_does_not_keep_the_lead_awake() {
     let mut hub = sleepy_hub(&["noentry"], "1s", "", "");
     hub.start();
-    let first = live(&hub, &Value::Null);
+    live(&hub, &Value::Null);
     assert!(hub.cli(&["lead", "send", "LOST-1"]).status.success());
+    // Only the original delivery loses its entry; the later uncertainty notice can confirm.
+    hub.fixture("omp", "noentry", None);
     hub.until(Duration::from_secs(90), || {
         let v = lead_view(&hub);
         (v["in_doubt"].as_u64() > Some(0)).then_some(())
     });
-    stays_awake(&hub, &first["session"]["pid"], 4);
+    let view = asleep(&hub);
+    assert!(view["in_doubt"].as_u64() > Some(0), "{view}");
     assert!(hub.stop().success());
 }
 
@@ -1298,7 +1301,11 @@ fn as_0_2_7_held(hub: &TestHub, file: &str) {
     db.execute_batch(
         "UPDATE lead_anchor SET hold = 'ambiguous lead binding history'; \
          ALTER TABLE outbox_parts DROP COLUMN files; DROP INDEX lanes_handle; \
-         DROP INDEX lanes_session; PRAGMA user_version = 12;",
+         DROP INDEX lanes_session; DROP INDEX event_deliveries_retry; \
+         ALTER TABLE outbox_parts DROP COLUMN retry_done; \
+         ALTER TABLE outbox_parts DROP COLUMN attempted_ms; \
+         ALTER TABLE event_deliveries DROP COLUMN retry_done; \
+         ALTER TABLE event_deliveries DROP COLUMN attempted_ms; PRAGMA user_version = 12;",
     )
     .unwrap();
 }

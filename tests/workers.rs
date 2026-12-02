@@ -1031,9 +1031,8 @@ fn a_dropped_worker_lane_resumes_on_its_session() {
     hub.stop();
 }
 
-/// A message the worker's OMP took but whose entry was not in the session file when the worker
-/// dropped ends in doubt once the lane is back on that file: never written again, the lead and the
-/// owner told, and the lane's messages fenced until the lead releases it (DESIGN 9.3).
+/// An unconfirmed remote write stays uncertain and is never repeated. Later messages still
+/// reach the same conversation without a manual release.
 #[test]
 fn a_delivery_in_flight_at_a_drop_ends_in_doubt() {
     let (mut hub, repo) = lane_hub("");
@@ -1086,28 +1085,26 @@ fn a_delivery_in_flight_at_a_drop_ends_in_doubt() {
         hub.events()
             .into_iter()
             .filter(|e| {
-                e["kind"] == "lane.alert" && e.to_string().contains("닿았는지 확실하지 않아")
+                e["kind"] == "lane.alert"
+                    && e["subject"] == "flight"
+                    && e["text"]
+                        .as_str()
+                        .is_some_and(|text| text.contains("닿았는지 확실하지 않아"))
             })
             .count()
     };
     hub.until(WAIT, || (told() > 0).then_some(()));
-    let fenced = lane(&hub, "send", &json!({ "key": "flight", "text": "next" })).unwrap_err();
-    assert!(fenced.contains("in doubt"), "{fenced}");
-    // The lead releases the fence; the next message goes, and the one in doubt never again.
-    lane(
-        &hub,
-        "release",
-        &json!({ "key": "flight", "note": "not in the session; told the lane myself" }),
-    )
-    .unwrap();
+    // The next message goes without a release; the uncertain one is never sent again.
     lane(
         &hub,
         "send",
-        &json!({ "key": "flight", "text": "after release" }),
+        &json!({ "key": "flight", "text": "after uncertainty" }),
     )
     .unwrap();
     hub.until(WAIT, || {
-        remote_text(&back).contains("after release").then_some(())
+        remote_text(&back)
+            .contains("after uncertainty")
+            .then_some(())
     });
     assert_eq!(written(), 1, "the message in doubt was written again");
     assert!(!remote_text(&back).contains("in flight"));

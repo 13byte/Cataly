@@ -633,10 +633,8 @@ fn slack_redelivery_after_release(state: &str) {
     ready(&hub, &["slack"]);
     assert!(hub.stop().success());
 
-    // Keep a real hand-off's identity and digest, but seed the terminal state and held queue
-    // left by an unsuccessful hand-off. The owner gives it up through the real release command.
-    let seq: i64 = ts.replace('.', "").parse().unwrap();
-    let raw = event.to_string();
+    // Reproduce the terminal hand-off retained after an older version released this room.
+    // New versions no longer expose a manual release command.
     let db = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
     db.execute(
         "UPDATE handoffs SET state = ?1 WHERE relay = 'slack' AND room = ?2 AND message = ?3",
@@ -644,30 +642,11 @@ fn slack_redelivery_after_release(state: &str) {
     )
     .unwrap();
     db.execute(
-        "UPDATE positions SET held = 'test hand-off' WHERE relay = 'slack' AND room = ?1",
+        "UPDATE positions SET held = NULL WHERE relay = 'slack' AND room = ?1",
         [GEN],
     )
     .unwrap();
-    db.execute(
-        "INSERT INTO arrival_queue \
-         (relay, room, message, seq, position_at, raw, bytes, created_ms) \
-         VALUES ('slack', ?1, ?2, ?3, ?3 - 1, ?4, ?5, 0)",
-        rusqlite::params![GEN, ts, seq, raw, i64::try_from(raw.len()).unwrap()],
-    )
-    .unwrap();
     drop(db);
-    hub.start();
-    hub.until(WAIT, || {
-        let s = status(&hub, "slack");
-        (s["health"]["state"] == "connected" && s["counts"]["held"] == 1).then_some(())
-    });
-    assert_eq!(status(&hub, "slack")["counts"]["queued"], 1);
-    assert!(hub.cli(&["slack", "release", GEN]).status.success());
-    // In-doubt hand-offs stay queued until the relay records their notice and finishes them.
-    hub.until(WAIT, || {
-        (status(&hub, "slack")["counts"]["queued"] == 0).then_some(())
-    });
-    assert!(hub.stop().success());
     hub.start();
     ready(&hub, &["slack"]);
 

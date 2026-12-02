@@ -15,14 +15,14 @@ pub(crate) struct Spec {
     pub(crate) summary: &'static str,
 }
 
-pub(crate) const COMMANDS: [Spec; 59] = [
+pub(crate) const COMMANDS: [Spec; 54] = [
     Spec {
         path: &["lane"],
         args: &["op", "key?"],
         flags: &["--json"],
         values: &["--params"],
-        summary: "one lane operation (open, list, board, status [key], pause, resume, park, abandon, submit, close, \
-                  reopen, send, release, read, interrupt, model, answer, grant, drift, spend); --params '<json>'",
+        summary: "one lane operation (open, list, board, status [key], stop, submit, close, \
+                  reopen, send, read, interrupt, model, answer, drift, spend); --params '<json>'",
     },
     Spec {
         path: &["hub"],
@@ -277,20 +277,6 @@ pub(crate) const COMMANDS: [Spec; 59] = [
         summary: "list the lead's waiting, sent and in-doubt messages and notes for the next wake",
     },
     Spec {
-        path: &["lead", "confirm"],
-        args: &["index"],
-        flags: &["--json"],
-        values: &[],
-        summary: "an in-doubt message arrived: record it as delivered",
-    },
-    Spec {
-        path: &["lead", "release"],
-        args: &["index"],
-        flags: &["--json"],
-        values: &[],
-        summary: "an in-doubt message did not arrive: deliver it again",
-    },
-    Spec {
         path: &["lead", "interrupt"],
         args: &[],
         flags: &["--json"],
@@ -333,13 +319,6 @@ pub(crate) const COMMANDS: [Spec; 59] = [
         summary: "show Discord intake: connection, catch-up, queue, held rooms and owed replies",
     },
     Spec {
-        path: &["discord", "release"],
-        args: &["room"],
-        flags: &["--json"],
-        values: &[],
-        summary: "release a held room; a failed hand-off in it counts as handled, never sent again",
-    },
-    Spec {
         path: &["discord", "reset"],
         args: &[],
         flags: &["--json"],
@@ -354,13 +333,6 @@ pub(crate) const COMMANDS: [Spec; 59] = [
         summary: "show Telegram intake: polling, queue, held rooms, owed replies and receive lag",
     },
     Spec {
-        path: &["telegram", "release"],
-        args: &["room"],
-        flags: &["--json"],
-        values: &[],
-        summary: "release a held Telegram room; a failed hand-off in it counts as handled",
-    },
-    Spec {
         path: &["telegram", "reset"],
         args: &[],
         flags: &["--json"],
@@ -373,13 +345,6 @@ pub(crate) const COMMANDS: [Spec; 59] = [
         flags: &["--json"],
         values: &[],
         summary: "show Slack intake: socket, catch-up, queue, held rooms, remembered threads",
-    },
-    Spec {
-        path: &["slack", "release"],
-        args: &["room"],
-        flags: &["--json"],
-        values: &[],
-        summary: "release a held Slack room; a failed hand-off in it counts as handled",
     },
     Spec {
         path: &["slack", "reset"],

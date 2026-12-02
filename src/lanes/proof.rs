@@ -29,6 +29,7 @@ pub(crate) struct ProofReceipt {
 
 pub(crate) struct ProofCard {
     pub(crate) key: String,
+    pub(crate) run: String,
     pub(crate) id: String,
     pub(crate) thread: Option<String>,
     pub(crate) body: String,
@@ -427,13 +428,11 @@ impl<R: Runtime> Lanes<R> {
                     && rec.state == State::Claimed
                     && rec.intent.is_none()
                     && s.phase == Phase::Owner;
-                let finished = current
-                    && s.phase == Phase::Ready
-                    && rec.state == State::Closed
-                    && rec.outcome.as_deref() == Some("completed");
+                let finished = current && rec.state == State::Closed;
                 let closing = current && s.phase == Phase::Ready && rec.open();
                 cards.push(ProofCard {
                     key: rec.key.clone(),
+                    run: s.run.clone(),
                     id: s.id.clone(),
                     thread: rec.thread.clone(),
                     body: s.body(),

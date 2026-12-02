@@ -125,7 +125,7 @@ fn a_fenced_reopen_ends_its_episode_and_a_later_exit_recovers() {
     start(&mut hub);
     open(&hub, "fenced", &json!({}));
     let before = record(&hub, "fenced");
-    lane(&hub, "park", &json!({"key":"fenced","reason":"later"})).unwrap();
+    lane(&hub, "stop", &json!({"key":"fenced","reason":"later"})).unwrap();
     hub.fixture("omp", "model", Some("fake/other"));
     let _ = lane(&hub, "reopen", &json!({"key":"fenced"}));
     let fenced = hub.until(WAIT, || {
@@ -148,12 +148,20 @@ fn a_fenced_reopen_ends_its_episode_and_a_later_exit_recovers() {
             )
             .unwrap()
     };
-    let (state, began) = episode(&hub);
+    let (state, _) = episode(&hub);
     assert_eq!(state, "bound", "the fenced startup ended its episode");
     hub.fixture("omp", "model", None);
-    lane(&hub, "resume", &json!({"key":"fenced"})).unwrap();
+    lane(
+        &hub,
+        "stop",
+        &json!({"key":"fenced","reason":"retry corrected model"}),
+    )
+    .unwrap();
+    lane(&hub, "reopen", &json!({"key":"fenced"})).unwrap();
+    let (_, began) = episode(&hub);
+    let running = record(&hub, "fenced");
     let status = Command::new("kill")
-        .args(["-KILL", &fenced["pid"].to_string()])
+        .args(["-KILL", &running["pid"].to_string()])
         .status()
         .unwrap();
     assert!(status.success());
@@ -198,7 +206,7 @@ fn held_recovery_keeps_its_first_reason_without_starting_or_alerting_again() {
     stall_resumes(&hub);
     std::fs::write(hub.root.join("bin/omp"),
         "#!/bin/sh\nfor arg do\n case \"$arg\" in --resume=*) exit 1;; esac\ndone\nexec \"$(dirname \"$0\")/omp-real\" \"$@\"\n").unwrap();
-    lane(&hub, "park", &json!({"key":"held", "reason":"test"})).unwrap();
+    lane(&hub, "stop", &json!({"key":"held", "reason":"test"})).unwrap();
     lane(&hub, "reopen", &json!({"key":"held"})).unwrap();
     let before = record(&hub, "held");
     assert_eq!(before["state"], "held");
@@ -227,7 +235,7 @@ fn held_recovery_keeps_its_first_reason_without_starting_or_alerting_again() {
 
 #[test]
 fn refused_reopen_leaves_closed_and_parked_lanes_unchanged() {
-    for op in ["park", "abandon"] {
+    for op in ["stop", "close"] {
         let (mut hub, _) = lane_hub("");
         start(&mut hub);
         open(&hub, "closed", &json!({}));
@@ -256,7 +264,7 @@ fn in_doubt_deliveries_allow_lifecycle_settlement_but_keep_worktrees() {
     let (mut hub, work) = lane_hub("");
     let repo = pushed_repo(&work);
     start(&mut hub);
-    let keys = ["park", "abandon", "close", "settle"];
+    let keys = ["stop", "close", "settle"];
     for key in keys {
         let tree = work.join(key);
         open(
@@ -279,7 +287,7 @@ fn in_doubt_deliveries_allow_lifecycle_settlement_but_keep_worktrees() {
         let tree = work.join(key);
         let status = hub.json(&["lane", "status", key, "--json"]);
         match key {
-            "park" | "abandon" => {
+            "stop" => {
                 lane(&hub, key, &json!({"key":key,"reason":"owner stop"})).unwrap();
             }
             "close" => {

@@ -1,7 +1,7 @@
 // Bridge tests (DESIGN 10.4): a fake OMP extension API and a fake hub connection. Run with
 // `bun test extension/`.
 import { expect, spyOn, test } from "bun:test";
-import { bridge, type Bridge, type Deps, fingerprint, socketPath, type Wire } from "./cataly";
+import { bridge, type Bridge, type Deps, socketPath, type Wire } from "./cataly";
 import { ctxOf, fakePi, laneCtx, laneHub } from "./fakes";
 
 /** A fake hub: answers hello with `role`, tools with an echo, stop with a reminder. */
@@ -460,11 +460,7 @@ test("events are buffered while disconnected, oldest dropped first", () => {
 	expect(b.dropped).toBe(5);
 });
 
-test("fingerprints ignore timing and the socket path follows the hub's rule", () => {
-	const a = fingerprint("bash", { content: [{ type: "text", text: "ok" }], details: { exit: 0, durationMs: 5 } });
-	const b = fingerprint("bash", { content: [{ type: "text", text: "ok" }], details: { exit: 0, durationMs: 9 } });
-	expect(a).toBe(b);
-	expect(fingerprint("read", { content: [{ type: "text", text: "ok" }] })).not.toBe(a);
+test("the socket path follows the hub's rule", () => {
 	expect(socketPath({ env: { XDG_RUNTIME_DIR: "/run/user/1" }, connect: fakeHub("x", [], { n: 0 }), uid: () => 7 })).toBe(
 		"/run/user/1/cataly/hub.sock",
 	);
@@ -946,72 +942,31 @@ test("a session without Tern answers model.resolve and still takes no other comm
 	expect(calls).toEqual([]);
 });
 
-test("a call OMP moved to the background is refused while running and bound to its job's outcome (EVR req. 11, EXT req. 23)", async () => {
+test("background jobs forward one terminal update and tool calls carry no step evidence", async () => {
 	const pi = fakePi();
-	const sent: any[] = [];
+	const sent: { method: string; params: Record<string, unknown> }[] = [];
 	bridge(pi, { env: { CATALY_LAUNCH: "tok", CATALY_SOCKET: "/x.sock" }, connect: fakeHub("lead", sent, { n: 0 }), uid: () => 1 });
 	const ctx = ctxOf(pi);
 	await pi.emit("session_start", {}, ctx);
-	await pi.emit("tool_execution_start", { toolCallId: "b1", toolName: "bash", args: { command: "cargo test" } }, ctx);
-	const details = { async: { state: "running", jobId: "j1", type: "bash" } };
-	await pi.emit("tool_execution_end", { toolCallId: "b1", toolName: "bash", isError: false, result: { content: [{ type: "text", text: "started" }], details } }, ctx);
-	expect(sent.find(m => m.params?.kind === "tool_execution_end").params).toMatchObject({ call: "b1", job: "j1", state: "running" });
-	const facts = async (call: string) => {
-		await pi.tools[0].execute("t1", { op: "done", calls: [call] }, undefined, undefined, ctx);
-		return sent.filter(m => m.method === "bridge.tool").at(-1).params.facts[0];
-	};
-	const running = await facts("b1");
-	expect(running).toMatchObject({ call: "b1", seen: true, running: true });
-	expect(running.fingerprint).toBeUndefined();
-	// OMP reports the settled job as a later update for the same call (19.1.1 tools/bash.ts, onDetachedToolUpdate).
-	const update = (call: string, state: string, text: string) =>
-		pi.emit("tool_execution_update", { toolCallId: call, toolName: "bash", partialResult: { content: [{ type: "text", text }], details: { async: { state, jobId: `j-${call}`, type: "bash" } } } }, ctx);
-	await update("b1", "running", "compiling");
-	expect((await facts("b1")).running).toBe(true);
-	await update("b1", "completed", "test result: ok");
-	const done = await facts("b1");
-	expect(done).toMatchObject({ running: false, error: false });
-	expect(done.fingerprint).toBe(fingerprint("bash", { content: [{ type: "text", text: "test result: ok" }], details: {} }));
-	expect(sent.find(m => m.params?.kind === "tool_job_end").params).toMatchObject({ call: "b1", job: "j-b1", state: "completed" });
-	// A failed job stays refused; an update for a call that never ran in the background changes nothing.
-	await pi.emit("tool_execution_start", { toolCallId: "b2", toolName: "bash", args: { command: "cargo build" } }, ctx);
-	await pi.emit("tool_execution_end", { toolCallId: "b2", toolName: "bash", isError: false, result: { content: [], details: { async: { state: "running", jobId: "j-b2" } } } }, ctx);
-	await update("b2", "failed", "error[E0308]");
-	const failed = await facts("b2");
-	expect(failed).toMatchObject({ running: false, error: true });
-	expect(failed.fingerprint).toBeUndefined();
-	await pi.emit("tool_execution_start", { toolCallId: "b3", toolName: "bash", args: { command: "ls" } }, ctx);
-	await pi.emit("tool_execution_end", { toolCallId: "b3", toolName: "bash", isError: false, result: { content: [{ type: "text", text: "a" }] } }, ctx);
-	const before = (await facts("b3")).fingerprint;
-	await update("b3", "completed", "other");
-	expect((await facts("b3")).fingerprint).toBe(before);
-});
-
-test.each([{}, { exitCode: 0, build: { state: "passed", type: "debug", async: "result data" } }])(
-	"completed background calls share foreground fingerprints without mutating result details (%j)", async details => {
-		const pi = fakePi();
-		const sent: { method: string; params: { facts?: { fingerprint?: string }[] } }[] = [];
-		bridge(pi, { env: { CATALY_LAUNCH: "tok", CATALY_SOCKET: "/x.sock" }, connect: fakeHub("lead", sent, { n: 0 }), uid: () => 1 });
-		const ctx = ctxOf(pi);
-		await pi.emit("session_start", {}, ctx);
-		for (const call of ["foreground", "background"])
-			await pi.emit("tool_execution_start", { toolCallId: call, toolName: "bash", args: { command: "cargo test" } }, ctx);
-		const result = { content: [{ type: "text", text: "test result: ok" }], details };
-		await pi.emit("tool_execution_end", { toolCallId: "foreground", toolName: "bash", isError: false, result }, ctx);
-		const async = { state: "running", jobId: "j1", type: "bash" };
+	const update = (call: string, state: string) =>
+		pi.emit("tool_execution_update", { toolCallId: call, toolName: "bash", partialResult: { details: { async: { state, jobId: `j-${call}` } } } }, ctx);
+	for (const [call, state] of [["b1", "completed"], ["b2", "failed"]] as const) {
+		await pi.emit("tool_execution_start", { toolCallId: call, toolName: "bash", args: { command: "cargo test" } }, ctx);
 		await pi.emit("tool_execution_end", {
-			toolCallId: "background", toolName: "bash", isError: false,
-			result: { content: [{ type: "text", text: "started" }], details: { async } },
+			toolCallId: call, toolName: "bash", isError: false,
+			result: { content: [], details: { async: { state: "running", jobId: `j-${call}` } } },
 		}, ctx);
-		const completed = { ...result, details: { ...details, async: { ...async, state: "completed" } } };
-		await pi.emit("tool_execution_update", { toolCallId: "background", toolName: "bash", partialResult: completed }, ctx);
-		await pi.tools[0].execute("t1", { op: "done", calls: ["foreground", "background"] }, undefined, undefined, ctx);
-		const [foreground, background] = sent.filter(m => m.method === "bridge.tool").at(-1)!.params.facts!;
-		expect(foreground.fingerprint).toBe(fingerprint("bash", result));
-		expect(background).toMatchObject({ running: false, error: false, fingerprint: foreground.fingerprint });
-		expect(completed).toEqual({ ...result, details: { ...details, async: { ...async, state: "completed" } } });
-	},
-);
+		await update(call, "running");
+		await update(call, state);
+		await update(call, state);
+		expect(sent.filter(m => m.params.kind === "tool_job_end" && m.params.call === call))
+			.toMatchObject([{ params: { call, job: `j-${call}`, state } }]);
+	}
+	await update("never-started", "completed");
+	expect(sent.filter(m => m.params.kind === "tool_job_end")).toHaveLength(2);
+	await pi.tools[0].execute("report", { op: "report", text: "done" }, undefined, undefined, ctx);
+	expect(sent.filter(m => m.method === "bridge.tool").at(-1)?.params).not.toHaveProperty("facts");
+});
 
 test("an answer gets the per-op wait the hub serves, so a post after 5 s still reports", async () => {
 	const pi = fakePi();

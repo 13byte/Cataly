@@ -9,7 +9,7 @@ use tokio::sync::{Notify, watch};
 #[derive(Default)]
 pub(super) struct Starts {
     pub(super) stopping: AtomicBool,
-    active: Mutex<HashMap<String, watch::Sender<bool>>>,
+    active: Mutex<HashMap<String, (String, watch::Sender<bool>)>>,
     finished: Notify,
 }
 
@@ -30,7 +30,11 @@ impl Drop for Starting<'_> {
 }
 
 impl Starts {
-    pub(super) fn enter(&self, key: &str) -> Result<(Starting<'_>, watch::Receiver<bool>), String> {
+    pub(super) fn enter(
+        &self,
+        key: &str,
+        run: &str,
+    ) -> Result<(Starting<'_>, watch::Receiver<bool>), String> {
         let mut active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
         if self.stopping.load(Ordering::Acquire) {
             return Err("the hub is stopping; lane startup is held".into());
@@ -39,7 +43,7 @@ impl Starts {
             return Err("another startup still owns this lane".into());
         }
         let (send, receive) = watch::channel(false);
-        active.insert(key.to_string(), send);
+        active.insert(key.to_string(), (run.to_string(), send));
         Ok((
             Starting {
                 starts: self,
@@ -49,12 +53,13 @@ impl Starts {
         ))
     }
 
-    pub(super) fn cancel(&self, key: &str) {
-        if let Some(send) = self
+    pub(super) fn cancel(&self, key: &str, run: Option<&str>) {
+        if let Some((_, send)) = self
             .active
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(key)
+            .filter(|(current, _)| run.is_none_or(|run| run == current))
         {
             send.send_replace(true);
         }
@@ -64,7 +69,7 @@ impl Starts {
         self.stopping.store(true, Ordering::Release);
         {
             let active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
-            for send in active.values() {
+            for (_, send) in active.values() {
                 send.send_replace(true);
             }
         }

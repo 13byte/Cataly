@@ -153,7 +153,8 @@ impl<R: Runtime> Lead<R> {
                     .read(move |r| Ok(r
                         .inbox_open(LEAD)?
                         .iter()
-                        .all(|row| row.state == "pending" && !row.urgent && !row.owner)
+                        .all(|row| row.state == "in_doubt"
+                            || (row.state == "pending" && !row.urgent && !row.owner))
                         && r.questions(true)?.is_empty()
                         && r.lanes(true)?.is_empty()
                         && r.owed_open(since)?

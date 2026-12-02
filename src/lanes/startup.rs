@@ -71,7 +71,7 @@ impl<R: Runtime> Lanes<R> {
         reply: &mut super::replies::Reply,
     ) -> String {
         let began = Instant::now();
-        let (_starting, cancel) = match self.starts.enter(&rec.key) {
+        let (_starting, cancel) = match self.starts.enter(&rec.key, &rec.run_id) {
             Ok(starting) => starting,
             Err(why) => {
                 return self

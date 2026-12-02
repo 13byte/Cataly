@@ -841,6 +841,144 @@ fn the_embed_panel_of_an_older_hub_is_deleted() {
     assert_eq!(panels, 1, "the V2 panel is kept, not posted again");
 }
 
+#[test]
+fn a_panel_created_before_a_crash_is_found_and_edited_without_a_duplicate() {
+    let fake = FakeDiscord::start();
+    let mut hub = hub(&fake, "en");
+    let acknowledgement = fake.hold_create(OPS);
+    hub.start();
+    panel(&fake);
+    let message = panel_message(&fake, OPS);
+    hub.crash();
+    drop(acknowledgement);
+    let history = format!("/channels/{OPS}/messages");
+    fake.fail_reads(&history, 503);
+    hub.start();
+    fake.wait(WAIT, |f| f.calls("GET", &history).pop());
+    assert_eq!(
+        fake.bot_messages(OPS).len(),
+        1,
+        "failed history is not absence"
+    );
+    fake.allow_reads(&history);
+    fake.press(OWNER, OPS, &message, "ops:refresh");
+    fake.wait(WAIT, |f| {
+        f.calls("PATCH", &format!("{history}/{message}")).pop()
+    });
+    assert_eq!(pinned(&fake), message);
+    assert_eq!(
+        fake.creates().iter().filter(|c| c.path == history).count(),
+        1,
+        "recovery edits the original panel"
+    );
+    assert!(hub.stop().success());
+}
+
+#[test]
+fn stopping_from_the_work_list_keeps_the_conversation_and_rejects_old_buttons() {
+    let fake = FakeDiscord::start();
+    let mut hub = model_hub(&fake);
+    let panel = live_model_panel(&hub, &fake);
+    let before = stored_lane(&hub);
+    let stop = format!("ops:stop:{}:{LANE}", before["run_id"].as_str().unwrap());
+    let list = callback(&fake, || fake.press(OWNER, OPS, &panel, "ops:work:0"));
+    assert_eq!(list.body["type"], 5);
+    let token = list.path.rsplit('/').nth(1).unwrap();
+    let page = fake.wait(WAIT, |f| {
+        f.original(token).filter(|v| v.to_string().contains(&stop))
+    });
+    assert_private(&page);
+    let button = &page["components"][0]["components"][0]["accessory"];
+    assert_eq!(button["custom_id"], stop);
+    assert_eq!(button["label"], "Stop");
+    let message = page["id"].as_str().unwrap();
+    let refused = press(&fake, OTHER, message, &stop);
+    assert!(
+        refused["data"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Only Master")
+    );
+    assert_ne!(stored_lane(&hub)["state"], "closed");
+    fake.script_callbacks(&[403]);
+    callback(&fake, || fake.press(OWNER, OPS, message, &stop));
+    assert_ne!(
+        stored_lane(&hub)["state"],
+        "closed",
+        "failed acknowledgement cannot stop"
+    );
+    let accepted = callback(&fake, || fake.press(OWNER, OPS, message, &stop));
+    assert_eq!(accepted.body["type"], 5);
+    hub.until(WAIT, || {
+        (stored_lane(&hub)["state"] == "closed").then_some(())
+    });
+    let stopped = stored_lane(&hub);
+    assert_eq!(stopped["session_file"], before["session_file"]);
+    assert!(std::path::Path::new(before["session_file"].as_str().unwrap()).exists());
+    hub.json(&[
+        "lane",
+        "reopen",
+        "--json",
+        "--params",
+        &json!({"key": LANE}).to_string(),
+    ]);
+    let reopened = stored_lane(&hub);
+    assert_eq!(reopened["session_file"], before["session_file"]);
+    assert_ne!(reopened["run_id"], before["run_id"]);
+    let stale = callback(&fake, || fake.press(OWNER, OPS, message, &stop));
+    let token = stale.path.rsplit('/').nth(1).unwrap();
+    let result = fake.wait(WAIT, |f| {
+        f.original(token).filter(|v| {
+            v["content"]
+                .as_str()
+                .is_some_and(|s| s.contains("earlier run"))
+        })
+    });
+    assert_private(&result);
+    assert_ne!(stored_lane(&hub)["state"], "closed");
+    assert!(hub.stop().success());
+}
+
+#[test]
+fn a_stop_press_rechecks_the_owner_after_its_acknowledgement() {
+    let fake = FakeDiscord::start();
+    let mut hub = model_hub(&fake);
+    let panel = live_model_panel(&hub, &fake);
+    let before = stored_lane(&hub);
+    let stop = format!("ops:stop:{}:{LANE}", before["run_id"].as_str().unwrap());
+    let id = "730000000000000081";
+    let token = "stop-revoked-owner";
+    let acknowledgement = fake.hold("POST", &format!("/interactions/{id}/{token}/callback"));
+    let answer = model_interaction(
+        &fake,
+        (id, token),
+        3,
+        &json!({"id": panel}),
+        &json!({"component_type": 2, "custom_id": stop}),
+    );
+    assert_eq!(answer.body["type"], 5);
+    let config = std::fs::read_to_string(hub.config_path()).unwrap();
+    let changed = config.replace(
+        &format!("owner = \"{OWNER}\""),
+        &format!("owner = \"{OTHER}\""),
+    );
+    assert_ne!(changed, config);
+    hub.write_config(&changed);
+    assert!(hub.cli(&["config", "reload"]).status.success());
+    drop(acknowledgement);
+    let result = fake.wait(WAIT, |f| {
+        f.original(token).filter(|v| {
+            v["content"]
+                .as_str()
+                .is_some_and(|s| s.contains("Only Master"))
+        })
+    });
+    assert_private(&result);
+    assert_eq!(stored_lane(&hub)["run_id"], before["run_id"]);
+    assert_ne!(stored_lane(&hub)["state"], "closed");
+    assert!(hub.stop().success());
+}
+
 /// The first panel already shows the lead, the lanes and every worker when the hub wires them only
 /// once the panel task waits for them, as on a loaded host.
 #[test]
@@ -940,7 +1078,7 @@ fn worker_details_answer_the_owner_only() {
         .iter()
         .map(|o| o["value"].as_str().unwrap())
         .collect();
-    assert_eq!(values, ["w5", "w6"]);
+    assert_eq!(values, ["w1", "w2", "w3", "w4", "w5", "w6"]);
     assert_eq!(heading(&pick(OWNER, &["w6"])), "## 🛰️ w6");
     // The owner's press checked w1: the fake `ssh` was asked to reach it.
     hub.until(WAIT, || {

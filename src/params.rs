@@ -32,8 +32,6 @@ pub(crate) enum Type {
     Flag,
     /// An array of strings.
     Texts,
-    /// Any JSON value: a parameter the hub writes itself, never offered to the model.
-    Any,
     /// Any JSON object: the answer to a dialog, whose shape the dialog fixes.
     Open,
     /// One of these strings.
@@ -79,9 +77,9 @@ impl Param {
         self.about
     }
 
-    /// Whether the tool offers this parameter; `Type::Any` ones are the hub's own.
+    /// Whether the tool offers this parameter.
     pub(crate) fn offered(&self, tool: Tool) -> bool {
-        self.tools.contains(&tool) && !matches!(self.ty, Type::Any)
+        self.tools.contains(&tool)
     }
 
     /// Whether this parameter belongs to the tool's input, offered or not.
@@ -310,7 +308,7 @@ params! {
     /// The thread or room.
     THREAD: "thread", Type::Text, "the thread or room it belongs to; question.ask posts in a discord:<id> thread when room is not given", [Lead], false;
     /// The channel to ask in.
-    ROOM: "room", Type::Text, "question.ask: the Discord channel ID to post in (default the discord:<id> thread, else the request's room, else the room of a lane:<key> source or of the lane events you are handling, else the home channel); relay.release: the held room, <relay>:<id> or its ID; answer: another room to post in", [Lead], false;
+    ROOM: "room", Type::Text, "question.ask: the Discord channel ID to post in (default the discord:<id> thread, else the request's room, else the room of a lane:<key> source or of the lane events you are handling, else the home channel); answer: another room to post in", [Lead], false;
     /// Files posted as Discord attachments.
     ATTACH: "attach", Type::Texts, "files to show as Discord attachments (images inline): at most 10, 24 MiB together; relative to your working directory", [Lead, Lane], false;
     /// A message ID.
@@ -327,8 +325,8 @@ params! {
     SETTLE: "settle", Type::Choice(&["owner", "lead"]), "owner (default) or lead", [Lead], false;
     /// The request-log item a question belongs to.
     REQUEST: "request", Type::Int, "the request-log item the question belongs to", [Lead], false;
-    /// A job or step name.
-    NAME: "name", Type::Text, "a name: the job's, the step's, the integration's or the worker's", [Lead, Lane], false;
+    /// A job, integration or worker name.
+    NAME: "name", Type::Text, "a name: the job's, the integration's or the worker's", [Lead], false;
     /// A job's command.
     ARGV: "argv", Type::Texts, "the command and its arguments, run without a shell", [Lead], false;
     /// A line filter.
@@ -377,14 +375,10 @@ params! {
     EXPIRES_HOURS: "expires_hours", Type::Number, "a queued launch expires after this many hours", [Lead], false;
     /// The request ID.
     REQUEST_ID: "request_id", Type::Text, "a request ID: one open per ID", [Lead], false;
-    /// A board's destination.
-    DESTINATION: "destination", Type::Text, "the thread or channel the message was found in", [Lead], false;
     /// A repository.
     REPO: "repo", Type::Text, "the repository, as owner/name; worker.add: its origins, comma-separated", [Lead], false;
     /// A pull request.
     PR: "pr", Type::Text, "the pull request, as owner/name#N", [Lead], false;
-    /// An objection's condition.
-    CONDITION: "condition", Type::Text, "the condition that lifts the objection", [Lead], false;
     /// A close note.
     NOTE: "note", Type::Text, "a note for the record", [Lead], false;
     /// A lane's revision.
@@ -397,22 +391,12 @@ params! {
     DIALOG: "dialog", Type::Text, "the dialog ID", [Lead], false;
     /// The answer to a dialog.
     ANSWER: "answer", Type::Open, "the answer, in the shape the dialog asks for", [Lead], false;
-    /// A submission's or step's evidence.
+    /// A submission's evidence.
     EVIDENCE: "evidence", Type::Text, "a link or path that shows it", [Lead, Lane], false;
     /// A worktree path.
     PATH: "path", Type::Text, "a worktree path", [Lane], false;
     /// Who the lane needs a reply from.
     NEEDS: "needs", Type::Choice(&["owner", "lead"]), "who needs to respond", [Lane], false;
-    /// Evidence files.
-    FILES: "files", Type::Texts, "files whose content is evidence, relative to the working directory", [Lane], false;
-    /// Evidence tool calls.
-    CALLS: "calls", Type::Texts, "tool call IDs whose results are evidence", [Lane], false;
-    /// A step's result.
-    RESULT: "result", Type::Text, "what the step found", [Lane], false;
-    /// Remote receipts.
-    RECEIPTS: "receipts", Type::Texts, "remote-effect receipts: push commit, merge link, deploy ID", [Lane], false;
-    /// The bridge's facts about the calls a step names.
-    FACTS: "facts", Type::Any, "the bridge's facts about the named calls", [Lane], false;
     /// A voice request ID.
     VOICE: "voice", Type::Text, "voice.reply: the ID in [voice request <id>]", [Lead], false;
     /// The fallback models.
@@ -452,7 +436,6 @@ fn schema(ty: &Type, about: &str) -> Value {
         Type::Number => json!({ "type": "number" }),
         Type::Flag => json!({ "type": "boolean" }),
         Type::Texts => json!({ "type": "array", "items": { "type": "string" } }),
-        Type::Any => json!({}),
         Type::Open => json!({ "type": "object" }),
         Type::Choice(choices) => json!({ "type": "string", "enum": choices }),
         Type::Object(fields) => object(fields),
@@ -984,7 +967,6 @@ mod tests {
             Type::Number => json!(1.5),
             Type::Flag => json!(true),
             Type::Texts => json!(["x"]),
-            Type::Any => json!({"call": "c1", "seen": true}),
             Type::Open => json!({"value": "x"}),
             Type::Choice(list) => json!(list[0]),
             Type::Object(fields) => {
@@ -1098,24 +1080,13 @@ mod tests {
             }
             for ident in &used {
                 let p = by_name(ident);
-                if matches!(p.ty(), Type::Any) {
-                    assert!(
-                        !offered.contains_key(p.name()),
-                        "{tool:?}: `{}` is the hub's own and must not be offered",
-                        p.name()
-                    );
-                    continue;
-                }
                 assert!(
                     offered.contains_key(p.name()),
                     "{tool:?}: `p::{ident}` (`{}`) is read, but the schema does not offer it",
                     p.name()
                 );
             }
-            let offered_used = used
-                .iter()
-                .filter(|n| !matches!(by_name(n).ty(), Type::Any))
-                .count();
+            let offered_used = used.len();
             assert_eq!(
                 offered.len(),
                 offered_used,

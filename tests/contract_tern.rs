@@ -863,11 +863,10 @@ fn tern_lane_lost_and_restored_in_stock_omp() {
     kill(pid);
 }
 
-/// LANE req. 44 in a terminal session with stock OMP, which refuses a goal change while a turn
-/// runs: holding a working tern lane interrupts the turn, waits for it to end, then pauses the goal
-/// and confirms it; continuing resumes it.
+/// An explicit stop interrupts a working terminal session and retains its conversation.
+/// Only reopening that saved session starts another run.
 #[test]
-fn tern_lane_held_while_working_in_stock_omp() {
+fn tern_lane_stops_while_working_and_reopens_its_conversation() {
     if !enabled() {
         return;
     }
@@ -914,37 +913,34 @@ fn tern_lane_held_while_working_in_stock_omp() {
     }
     std::thread::sleep(Duration::from_secs(1));
     assert_eq!(state()["state"], "running");
+    let before = state();
     let asked = Instant::now();
     let out = lane(
-        "pause",
+        "stop",
         json!({ "key": "busy-1", "reason": "owner said wait" }),
     );
     let took = asked.elapsed();
     assert!(out.status.success(), "{out:?}");
     assert!(
-        String::from_utf8_lossy(&out.stdout).contains("held"),
+        String::from_utf8_lossy(&out.stdout).contains("closed parked"),
         "{out:?}"
     );
-    assert!(took < Duration::from_secs(20), "held after {took:?}");
-    let held = state();
-    assert_eq!(held["state"], "held", "{held}");
-    let r = read();
-    assert_eq!(r["goal"]["status"], "paused", "{r}");
-    assert_ne!(r["status"], "working", "{r}");
-    // No goal continuation starts while the lane is held.
-    std::thread::sleep(Duration::from_secs(3));
-    let r = read();
-    assert_eq!(
-        (&r["goal"]["status"], &r["status"]),
-        (&json!("paused"), &json!("idle")),
-        "{r}"
-    );
-    let out = lane("resume", json!({ "key": "busy-1" }));
+    assert!(took < Duration::from_secs(20), "stopped after {took:?}");
+    let stopped = state();
+    assert_eq!(stopped["state"], "closed", "{stopped}");
+    assert_eq!(stopped["live"], false, "{stopped}");
+    assert_eq!(stopped["session_id"], before["session_id"]);
+    assert_eq!(stopped["session_file"], before["session_file"]);
+    let out = lane("reopen", json!({ "key": "busy-1" }));
     assert!(out.status.success(), "{out:?}");
-    assert_eq!(state()["state"], "running");
+    let reopened = state();
+    assert_eq!(reopened["state"], "running");
+    assert_eq!(reopened["session_id"], before["session_id"]);
+    assert_eq!(reopened["session_file"], before["session_file"]);
+    assert_ne!(reopened["run_id"], before["run_id"]);
     assert_eq!(read()["goal"]["status"], "active");
     eprintln!(
-        "MEASURE tern_lane_hold_while_working_s={:.1}",
+        "MEASURE tern_lane_stop_while_working_s={:.1}",
         took.as_secs_f64()
     );
     let pid = state()["pid"].as_u64().unwrap();

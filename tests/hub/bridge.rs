@@ -179,11 +179,11 @@ fn bridge_lane_returns_by_marker_after_an_unrelated_session() {
     let copied = json!({"session_id":lane["session_id"],"session_file":"/copy.jsonl"});
     drop(Bridge::connect(&hub, &copied, "none"));
     let mut returned = Bridge::connect(&hub, &lane, "lane");
-    let steps = returned.call(
+    let report = returned.call(
         "bridge.tool",
-        &json!({"call":"returned-lane", "input":{"op":"steps"}}),
+        &json!({"call":"returned-lane", "input":{"op":"report","text":"Returned to this work session."}}),
     );
-    assert_eq!(steps["ok"]["error"], false, "{steps}");
+    assert_eq!(report["ok"]["error"], false, "{report}");
     drop(returned);
     hub.stop();
 }
@@ -326,11 +326,11 @@ fn bridge_switch_rechecks_lead_and_lane_identity_except_for_new() {
         &json!({"call":"lane-not-lead","input":{"op":"requests"}}),
     );
     assert_eq!(refused["ok"]["error"], true, "{refused}");
-    let steps = bridge.call(
+    let report = bridge.call(
         "bridge.tool",
-        &json!({"call":"lane-steps","input":{"op":"steps"}}),
+        &json!({"call":"lane-report","input":{"op":"report","text":"Reporting from this work session."}}),
     );
-    assert_eq!(steps["ok"]["error"], false, "{steps}");
+    assert_eq!(report["ok"]["error"], false, "{report}");
 
     assert_eq!(bridge.switch(&lead, "resume")["role"], "lead");
     let copied = json!({"session_id":lead["session_id"],"session_file":"/a-copy.jsonl"});

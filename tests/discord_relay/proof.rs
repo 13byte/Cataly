@@ -106,6 +106,9 @@ fn the_same_review_buttons_work_only_for_the_owner_after_restart() {
     let finish = button(&first, 0);
     assert_eq!(first["components"][0]["components"][0]["label"], "정리");
     assert_eq!(first["components"][0]["components"][1]["label"], "계속");
+    let stop = &first["components"][1]["components"][0];
+    assert_eq!(stop["label"], "중지");
+    assert!(stop["custom_id"].as_str().unwrap().starts_with("ops:stop:"));
     let sent = fake
         .creates()
         .into_iter()

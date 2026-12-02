@@ -218,8 +218,8 @@ fn lane_opened_in_home_reopens_on_its_exact_file() {
     });
     assert_eq!(before["cwd"], json!(home));
 
-    // Park verifies the actual header's cwd against the lane record; reopen verifies it again.
-    l.lane("park", &json!({"key": "home-lane", "reason": "later"}))
+    // Stop retains the conversation; reopen verifies its header and exact working directory.
+    l.lane("stop", &json!({"key": "home-lane", "reason": "later"}))
         .unwrap();
     l.lane("reopen", &json!({"key": "home-lane", "note": "continue"}))
         .unwrap();
@@ -264,15 +264,14 @@ fn hub_restart_brings_three_stock_lanes_back() {
         });
     }
     l.lane(
-        "pause",
+        "stop",
         &json!({ "key": "r-3", "reason": "owner said wait" }),
     )
     .unwrap();
-    assert_eq!(l.goal("r-3").as_deref(), Some("paused"));
+    assert_eq!(l.record("r-3")["live"], false);
     assert!(l.hub.stop().success());
     l.start();
-    // Running lanes come back on their exact files; an owner-held lane without a reopen intent
-    // stays down, its record, identity and work kept for an explicit reopen.
+    // Running lanes come back on their exact files; stopped work needs an explicit reopen.
     let after: Vec<Value> = l.hub.until(WAIT, || {
         let r: Vec<Value> = keys.iter().map(|k| l.record(k)).collect();
         r[..2].iter().all(|x| x["live"] == true).then_some(r)
@@ -287,7 +286,7 @@ fn hub_restart_brings_three_stock_lanes_back() {
         });
     }
     assert_eq!(after[2]["live"], false, "{}", after[2]);
-    assert_eq!(after[2]["state"], "held", "{}", after[2]);
+    assert_eq!(after[2]["state"], "closed", "{}", after[2]);
     let recap = l.hub.until(WAIT, || {
         let r: Vec<Value> = l
             .hub
@@ -298,8 +297,7 @@ fn hub_restart_brings_three_stock_lanes_back() {
         (!r.is_empty()).then_some(r)
     });
     let text = recap[0]["text"].as_str().unwrap();
-    assert!(text.contains("r-3: held: "), "{text}");
-    assert!(text.contains("work retained"), "{text}");
+    assert!(!text.contains("r-3:"), "{text}");
     assert!(text.contains("r-1: restarted; goal active"), "{text}");
     assert!(l.model.seen().iter().all(|m| m == "primary"));
     assert!(l.hub.stop().success());
@@ -368,7 +366,7 @@ fn update_resumes_the_lead_and_lanes_with_their_history() {
         });
     }
     l.lane(
-        "pause",
+        "stop",
         &json!({ "key": "u-2", "reason": "owner said wait" }),
     )
     .unwrap();
@@ -404,10 +402,10 @@ fn update_resumes_the_lead_and_lanes_with_their_history() {
         let after = l.record(key);
         assert_eq!(after["session_id"], before["session_id"], "{after}");
         assert_eq!(after["session_file"], before["session_file"], "{after}");
-        // The owner-held lane without a reopen intent stays down, its identity kept.
+        // Stopped work stays down, with its conversation retained.
         assert_eq!(after["live"], key == "u-1", "{after}");
     }
-    assert_eq!(l.record("u-2")["state"], "held");
+    assert_eq!(l.record("u-2")["state"], "closed");
     hub.until(WAIT, || {
         (l.goal("u-1").as_deref() == Some("active")).then_some(())
     });

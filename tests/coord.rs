@@ -358,9 +358,9 @@ fn profile_check_and_revert() {
     assert!(hub.stop().success());
 }
 
-/// The ops panel can still recover an uncertain create after the lane board was removed.
+/// A retired manual repair cannot replace a panel's persisted identity.
 #[test]
-fn board_found_recovers_the_ops_panel_without_recreating_it() {
+fn board_found_is_retired_and_preserves_the_uncertain_panel() {
     let (mut hub, _) = coord_hub("");
     start(&mut hub);
     assert!(hub.stop().success());
@@ -377,11 +377,10 @@ fn board_found_recovers_the_ops_panel_without_recreating_it() {
     .unwrap();
     start(&mut hub);
     let params = json!({"destination": destination, "message": "700000000000000001"});
-    lane(&hub, "board-found", &params).unwrap();
     assert!(
         lane(&hub, "board-found", &params)
             .unwrap_err()
-            .contains("not in doubt")
+            .contains("unknown lane op")
     );
     let saved: String = db
         .query_row(
@@ -391,8 +390,8 @@ fn board_found_recovers_the_ops_panel_without_recreating_it() {
         )
         .unwrap();
     let saved: Value = serde_json::from_str(&saved).unwrap();
-    assert_eq!(saved["message"], params["message"]);
-    assert_eq!(saved["state"], Value::Null);
+    assert_eq!(saved["message"], Value::Null);
+    assert_eq!(saved["state"], "doubt");
     assert_eq!(saved["attempts"], 1);
     assert!(hub.stop().success());
 }

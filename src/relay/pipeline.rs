@@ -1278,8 +1278,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
                 .with("reason", &why),
         );
         let note = format!(
-            "This message was not handed on ({reason}). Nothing more from this room goes to the \
-             lead until you release it with `cataly {} release {room}`.",
+            "This message was not handed on ({reason}). This room is held; check `cataly {} status`.",
             R::NAME
         );
         let nonce = self.relay.nonce(room, message, 9_999);
@@ -2100,7 +2099,11 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
         part: &PartRow,
         target: &mut Target,
     ) -> Result<PartOutcome, String> {
-        if part.uncertain && !R::REPEATABLE {
+        let duplicate_safe = R::REPEATABLE
+            && part.attempted_ms.is_some_and(|at| {
+                (0..crate::relay::discord::NONCE_RETRY_MS).contains(&(now_ms() - at))
+            });
+        if part.uncertain && !crate::sys::retry_once(part.retry_done, duplicate_safe) {
             return Ok(PartOutcome::Uncertain("earlier attempt is in doubt".into()));
         }
         loop {
@@ -2129,12 +2132,10 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
                 uncertain,
             };
             // Commit before the external effect. A crash at any later point keeps this pin.
-            if !part.uncertain || part.destination.as_deref() != Some(room) {
-                self.store
-                    .relay(state(true))
-                    .await
-                    .map_err(|e| e.to_string())?;
-            }
+            self.store
+                .relay(state(true))
+                .await
+                .map_err(|e| e.to_string())?;
             let outcome = self.send(room, reply_to, part).await;
             if !part.uncertain
                 && matches!(
@@ -2249,6 +2250,9 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
                 return Ok(false);
             }
         };
+        let mut unresolved = parts
+            .iter()
+            .any(|p| p.turn == 0 && p.uncertain && p.state == "dropped");
         for part in parts.iter().filter(|p| p.state == "pending") {
             // The hub's stop waits for this try and the store of its outcome.
             let _try = self.tries.read().await;
@@ -2265,7 +2269,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
                         })
                         .await
                         .map_err(|e| e.to_string())?;
-                    if answered(&parts, part.idx) {
+                    if !unresolved && answered(&parts, part.idx) {
                         self.mark_done(&h.room, &h.message);
                     }
                 }
@@ -2285,8 +2289,8 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
                         .map_err(|e| e.to_string())?;
                     return Ok(true);
                 }
-                PartOutcome::Uncertain(why) if !R::REPEATABLE => {
-                    // No enforced nonce: a repeat could post the part twice (MSG req. 8).
+                PartOutcome::Uncertain(why) if part.uncertain || !R::REPEATABLE => {
+                    // No safe replay, or the one durable retry already ended without a receipt.
                     log::warn(
                         "answer part uncertain; not posted again",
                         &[
@@ -2296,23 +2300,11 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
                             ("reason", &why),
                         ],
                     );
-                    // A follow-up has no hand-off to give up: its parts end here instead, so
-                    // neither a round nor the same call posts them again.
-                    let answer = if source == h.message {
-                        "abandoned"
-                    } else {
-                        "dropped"
-                    };
-                    self.store
-                        .relay(RelayWrite::Answer {
-                            relay: R::NAME.into(),
-                            room: h.room.clone(),
-                            message: source.to_string(),
-                            answer: answer.into(),
-                        })
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    return Ok(true);
+                    self.record_uncertain_answer(h, source).await?;
+                    unresolved |= part.turn == 0;
+                    if source != h.message {
+                        return Ok(true);
+                    }
                 }
                 PartOutcome::Rejected(why)
                 | PartOutcome::Closed(why)
@@ -2332,6 +2324,26 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
             }
         }
         Ok(true)
+    }
+
+    /// A follow-up has no hand-off of its own; retain the uncertain answer or end that
+    /// follow-up's parts so neither a handling round nor a repeated call can replay them.
+    async fn record_uncertain_answer(&self, h: &HandoffRow, source: &str) -> Result<(), String> {
+        let answer = if source == h.message {
+            "abandoned"
+        } else {
+            "dropped"
+        };
+        self.store
+            .relay(RelayWrite::Answer {
+                relay: R::NAME.into(),
+                room: h.room.clone(),
+                message: source.to_string(),
+                answer: answer.into(),
+            })
+            .await
+            .map(drop)
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -2413,6 +2425,8 @@ mod tests {
             destination: None,
             state: "pending".into(),
             uncertain: false,
+            retry_done: false,
+            attempted_ms: None,
             turn,
             files: None,
         }

@@ -78,6 +78,8 @@ pub(crate) struct PartRow {
     pub(crate) destination: Option<String>,
     pub(crate) state: String,
     pub(crate) uncertain: bool,
+    pub(crate) retry_done: bool,
+    pub(crate) attempted_ms: Option<i64>,
     /// 0 for the answer; n for the n-th later turn OMP started by itself (DISC-OUT req. 21).
     pub(crate) turn: i64,
     /// The files this part carries (a JSON list of paths; EVR req. 68).
@@ -816,7 +818,10 @@ fn write_replies(
             uncertain,
         } => {
             tx.execute(
-                "UPDATE outbox_parts SET destination = ?5, uncertain = ?6, updated_ms = ?7 \
+                "UPDATE outbox_parts SET destination = ?5, \
+                 retry_done = CASE WHEN ?6 = 0 THEN 0 WHEN uncertain = 1 THEN 1 ELSE retry_done END, \
+                 attempted_ms = CASE WHEN ?6 = 0 THEN NULL ELSE COALESCE(attempted_ms, ?7) END, \
+                 uncertain = ?6, updated_ms = ?7 \
                  WHERE relay = ?1 AND room = ?2 AND source = ?3 AND idx = ?4 AND state = 'pending'",
                 params![relay, room, source, idx, destination, uncertain, now],
             )?;
@@ -836,7 +841,9 @@ fn write_replies(
                 params![relay, room, source, idx, remote, linked, now],
             )?;
             tx.execute(
-                "UPDATE handoffs SET answer = 'posted', updated_ms = ?4 WHERE relay = ?1 AND room = ?2 \
+                "UPDATE handoffs SET answer = CASE WHEN EXISTS (SELECT 1 FROM outbox_parts \
+                 WHERE relay = ?1 AND room = ?2 AND source = ?3 AND uncertain = 1) \
+                 THEN 'abandoned' ELSE 'posted' END, updated_ms = ?4 WHERE relay = ?1 AND room = ?2 \
                  AND message = ?3 AND NOT EXISTS (SELECT 1 FROM outbox_parts WHERE relay = ?1 \
                  AND room = ?2 AND source = ?3 AND state = 'pending')",
                 params![relay, room, source, now],
@@ -859,6 +866,13 @@ fn write_marks(tx: &Transaction<'_>, change: &RelayWrite, now: i64) -> rusqlite:
                 "UPDATE handoffs SET answer = ?4, updated_ms = ?5 WHERE relay = ?1 AND room = ?2 AND message = ?3",
                 params![relay, room, message, answer, now],
             )?;
+            if answer == "abandoned" {
+                tx.execute(
+                    "UPDATE outbox_parts SET state = 'dropped', retry_done = 1, updated_ms = ?4 \
+                     WHERE relay = ?1 AND room = ?2 AND source = ?3 AND state = 'pending' AND uncertain = 1",
+                    params![relay, room, message, now],
+                )?;
+            }
             if answer == "dropped" {
                 tx.execute(
                     "UPDATE outbox_parts SET state = 'dropped', updated_ms = ?4 WHERE relay = ?1 \
@@ -907,7 +921,7 @@ fn write_marks(tx: &Transaction<'_>, change: &RelayWrite, now: i64) -> rusqlite:
         } => {
             let (last_idx, last_turn, open): (Option<i64>, Option<i64>, bool) = tx.query_row(
                 "SELECT MAX(idx), MAX(turn), EXISTS (SELECT 1 FROM handoffs WHERE relay = ?1 \
-                 AND room = ?2 AND message = ?3 AND answer IN ('posting', 'posted')) \
+                 AND room = ?2 AND message = ?3 AND answer IN ('posting', 'posted', 'abandoned')) \
                  FROM outbox_parts WHERE relay = ?1 AND room = ?2 AND source = ?3",
                 params![relay, room, source],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
@@ -933,7 +947,7 @@ fn write_marks(tx: &Transaction<'_>, change: &RelayWrite, now: i64) -> rusqlite:
             }
             tx.execute(
                 "UPDATE handoffs SET answer = 'posting', updated_ms = ?4 WHERE relay = ?1 AND room = ?2 \
-                 AND message = ?3 AND answer = 'posted'",
+                 AND message = ?3 AND answer IN ('posted', 'abandoned')",
                 params![relay, room, source, now],
             )?;
             Ok(RelayDone::Done)
@@ -1165,7 +1179,7 @@ impl Reads {
             .query_row(
                 &format!(
                     "SELECT {HANDOFF_COLUMNS} FROM handoffs WHERE relay = ?1 AND target = ?2 \
-                     AND answer IN ('posting', 'posted') AND state IN ('handed', 'delivered') \
+                     AND answer IN ('posting', 'posted', 'abandoned') AND state IN ('handed', 'delivered') \
                      ORDER BY created_ms DESC, seq DESC LIMIT 1"
                 ),
                 params![relay, target],
@@ -1181,7 +1195,7 @@ impl Reads {
         source: &str,
     ) -> rusqlite::Result<Vec<PartRow>> {
         let mut stmt = self.0.prepare(
-            "SELECT idx, text, nonce, destination, state, uncertain, turn, files FROM outbox_parts \
+            "SELECT idx, text, nonce, destination, state, uncertain, turn, files, retry_done, attempted_ms FROM outbox_parts \
              WHERE relay = ?1 AND room = ?2 AND source = ?3 ORDER BY idx",
         )?;
         stmt.query_map(params![relay, room, source], |r| {
@@ -1194,6 +1208,8 @@ impl Reads {
                 uncertain: r.get(5)?,
                 turn: r.get(6)?,
                 files: r.get(7)?,
+                retry_done: r.get(8)?,
+                attempted_ms: r.get(9)?,
             })
         })?
         .collect()
@@ -1241,7 +1257,7 @@ impl Reads {
              AND EXISTS (SELECT 1 FROM outbox_parts o WHERE o.relay = h.relay AND o.room = h.room \
              AND o.source = h.message AND o.turn = 0 AND o.state = 'confirmed') \
              AND NOT EXISTS (SELECT 1 FROM outbox_parts o WHERE o.relay = h.relay AND o.room = h.room \
-             AND o.source = h.message AND o.turn = 0 AND o.state = 'pending'))) \
+             AND o.source = h.message AND o.turn = 0 AND o.state != 'confirmed'))) \
              AND NOT EXISTS (SELECT 1 FROM read_marks m WHERE m.relay = h.relay \
              AND m.room = h.room AND m.message = h.message || ?3) ORDER BY created_ms, seq"
         ))?;
@@ -1448,6 +1464,43 @@ mod tests {
             r(slack()).await.unwrap(),
             RelayDone::Arrived(Arrived::Handled)
         );
+    }
+
+    #[tokio::test]
+    async fn a_part_records_its_retry_before_the_external_write() {
+        let (store, _writer, _dir) = open_temp("part-retry");
+        store
+            .relay(RelayWrite::Outbox {
+                relay: "discord".into(),
+                room: "c".into(),
+                source: "12".into(),
+                parts: vec![("n0".into(), "answer".into())],
+                to: None,
+                files: None,
+            })
+            .await
+            .unwrap();
+        let state = |uncertain| RelayWrite::PartState {
+            relay: "discord".into(),
+            room: "c".into(),
+            source: "12".into(),
+            idx: 0,
+            destination: "c".into(),
+            uncertain,
+        };
+        store.relay(state(true)).await.unwrap();
+        let first = store.read(|r| r.parts("discord", "c", "12")).await.unwrap();
+        assert!(first[0].uncertain && !first[0].retry_done);
+        assert!(first[0].attempted_ms.is_some());
+        store.relay(state(true)).await.unwrap();
+        let second = store.read(|r| r.parts("discord", "c", "12")).await.unwrap();
+        assert!(second[0].retry_done);
+        assert_eq!(second[0].nonce, first[0].nonce);
+        assert_eq!(second[0].attempted_ms, first[0].attempted_ms);
+        store.relay(state(false)).await.unwrap();
+        let refused = store.read(|r| r.parts("discord", "c", "12")).await.unwrap();
+        assert!(!refused[0].uncertain && !refused[0].retry_done);
+        assert_eq!(refused[0].attempted_ms, None);
     }
 
     /// Settling needs the read mark and a confirmed linked first part (DISC-OUT req. 33).

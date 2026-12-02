@@ -479,9 +479,8 @@ impl<R: Runtime> Lanes<R> {
         self.noted(key, vec![note], false).await;
     }
 
-    /// Acts on what a flush or a delivery of the lane's inbox found. A batch in doubt is never
-    /// resent: it fences the lane's messages until the lead releases it, and the owner and the lead
-    /// hear it once (DESIGN 9.3, EVR req. 62). `locked`: the caller holds the lane's turn.
+    /// Keep an uncertain outcome visible without fencing later messages.
+    /// `locked` means the caller holds this work session's turn.
     async fn noted(&self, key: &str, notes: Vec<Note>, locked: bool) {
         for note in notes {
             let Note::InDoubt {
@@ -556,8 +555,8 @@ impl<R: Runtime> Lanes<R> {
             key,
             "delivery in doubt",
             &format!(
-                "a message to the lane may or may not have reached it ({reason}); it is not \
-                 resent. Read the lane, then lane.release it; lane.send waits until then"
+                "a message may or may not have reached the session ({reason}); \
+                 the uncertain outcome is retained and later messages may continue"
             ),
             true,
         )
@@ -658,30 +657,31 @@ impl<R: Runtime> Lanes<R> {
     ) -> Result<Value, String> {
         let op = p::OP.text(input).unwrap_or_default();
         let key = || p::KEY.some(input);
-        let by = if caller == Caller::Owner {
-            "owner"
-        } else {
-            "lead"
-        };
         let text = |t: String| Ok(json!(t));
         match op {
             "open" => self.open(input).await,
             "list" => self.list(p::ALL.flag(input)).await,
             "board" => self.board(p::KEY.text(input)).await.map(Value::String),
             "history" | "reports" => self.ledger(op, key()?).await,
-            "pause" => text(
-                self.pause(
-                    key()?,
-                    by,
-                    p::REASON.text(input).unwrap_or("explicit instruction"),
-                )
-                .await?,
-            ),
-            "resume" => text(self.resume(key()?).await?),
-            "park" | "abandon" => text(
-                self.park(key()?, op, p::REASON.some(input)?, p::CONDITION.text(input))
+            "stop" => {
+                let key = key()?;
+                if caller != Caller::Owner {
+                    let word = self
+                        .owner_word(input)
+                        .await?
+                        .ok_or("stopping work requires the owner's message")?;
+                    crate::hub::owner::once(&self.env.store, &word, &format!("work.stop:{key}"))
+                        .await?;
+                }
+                text(
+                    self.stop(
+                        key,
+                        None,
+                        p::REASON.text(input).unwrap_or("owner requested stop"),
+                    )
                     .await?,
-            ),
+                )
+            }
             "submit" => text(self.submit(key()?, None, p::EVIDENCE.text(input)).await?),
             "close" => text(
                 self.close(
@@ -705,7 +705,6 @@ impl<R: Runtime> Lanes<R> {
                 )
                 .await?,
             ),
-            "release" => text(self.release(key()?, p::NOTE.some(input)?).await?),
             "read" => self.read(key()?, p::COUNT.uint(input)),
             "interrupt" => {
                 let key = key()?;
@@ -748,7 +747,6 @@ impl<R: Runtime> Lanes<R> {
             "queued" => self.queued(input).await,
             "start" => self.start_queued(key()?).await,
             "cancel" => text(self.cancel_queued(key()?).await?),
-            "board-found" => self.board_found(input).await,
             "admission" => Ok(
                 match self
                     .admission(&self.cfg(), p::WORKER.text(input), false)
@@ -765,9 +763,9 @@ impl<R: Runtime> Lanes<R> {
                 self.notes_op(op, input)
             }
             other => Err(format!(
-                "unknown lane op '{other}'; ops: open, list, board, history, reports, pause, resume, park, \
-                 abandon, submit, close, reopen, send, release, read, interrupt, model, answer, \
-                 drift, spend, queued, start, cancel, board-found, admission, \
+                "unknown lane op '{other}'; ops: open, list, board, history, reports, stop, \
+                 submit, close, reopen, send, read, interrupt, model, answer, \
+                 drift, spend, queued, start, cancel, admission, \
                  profile-create, profile-show, profile-check, \
                  profile-revert, profile-list (owner)"
             )),
@@ -837,18 +835,6 @@ impl<R: Runtime> Lanes<R> {
                 }
                 self.report(&rec, input).await.map(Value::String)
             }
-            // A step is kept even when the run cannot be established (EVR req. 32).
-            "step" => self.step(&rec, run, input).await.map(Value::String),
-            "steps" => {
-                let k = key.clone();
-                let steps = self
-                    .env
-                    .store
-                    .read(move |r| r.steps(&k))
-                    .await
-                    .map_err(|e| e.to_string())?;
-                Ok(json!(steps))
-            }
             "submit" => {
                 if !current {
                     return Err(crate::store::lanes::MOVED_ON.into());
@@ -884,7 +870,7 @@ impl<R: Runtime> Lanes<R> {
                 Ok(json!(receipt))
             }
             other => Err(format!(
-                "unknown op '{other}'; ops: report, step, steps, claim, worktree"
+                "unknown op '{other}'; ops: report, submit, worktree"
             )),
         }
     }
@@ -1535,12 +1521,7 @@ impl<R: Runtime> Lanes<R> {
             return Err("the lane is closed or closing".into());
         }
         if rec.state == State::Held {
-            return Err("the lane is held; resume it first".into());
-        }
-        if let Some(d) = &rec.doubt {
-            return Err(format!(
-                "an earlier delivery to this lane is in doubt ({d}); release it first"
-            ));
+            return Err("the work session is held; stop and reopen it to continue".into());
         }
         if revision.is_some_and(|r| r != revision_text(rev)) {
             return Err(crate::store::lanes::MOVED_ON.into());
@@ -1650,23 +1631,6 @@ impl<R: Runtime> Lanes<R> {
             }
         }
         Ok(format!("{out:?}"))
-    }
-
-    /// Lifts the in-doubt fence; never resends, never decides what happened (EVR req. 62).
-    async fn release(&self, key: &str, note: &str) -> Result<String, String> {
-        let _turn = self.turn(key).await?;
-        let (mut rec, rev) = self.load(key).await?;
-        let was = rec
-            .doubt
-            .take()
-            .ok_or("no delivery to this lane is in doubt")?;
-        self.save(
-            &rec,
-            Some(rev),
-            Some(format!("in-doubt delivery released: {note} ({was})")),
-        )
-        .await?;
-        Ok("released; nothing was resent".into())
     }
 
     /// The last transcript entries of the lane's session (LANE req. 33).

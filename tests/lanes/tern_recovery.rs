@@ -62,7 +62,7 @@ fn bridge_block(hub: &TestHub, file: &Path, number: usize) -> std::thread::JoinH
                         .unwrap();
                     assert!(killed.status.success(), "{killed:?}");
                 }
-                "state" | "model.resolve" => {}
+                "state" | "model.resolve" | "interrupt" => {}
                 other => panic!("unexpected command {other}: {cmd}"),
             }
             sequence += 1;
@@ -179,7 +179,7 @@ fn tern_lane_reconciles_its_exit_journal_after_block_shutdown() {
 }
 
 #[test]
-fn terminal_owner_pause_needs_an_explicit_resume_before_delivering_an_answer() {
+fn terminal_pause_keeps_the_answer_until_stop_and_explicit_reopen() {
     let (mut hub, file, bridge) = open_terminal_lane(true);
     hub.until(WAIT, || {
         let status = hub.json(&["lane", "status", "tern-lane", "--json"]);
@@ -209,11 +209,25 @@ fn terminal_owner_pause_needs_an_explicit_resume_before_delivering_an_answer() {
     assert!(detail.contains("terminal"), "{alert} {detail}");
     lane(
         &hub,
-        "pause",
-        &json!({"key":"tern-lane","reason":"confirm terminal pause"}),
+        "stop",
+        &json!({"key":"tern-lane","reason":"owner stopped waiting"}),
     )
     .unwrap();
-    lane(&hub, "resume", &json!({"key":"tern-lane"})).unwrap();
+    bridge.join().unwrap();
+    assert_eq!(record(&hub, "tern-lane")["live"], false);
+    let mut reopening = hub
+        .command(&[
+            "lane",
+            "reopen",
+            "--json",
+            "--params",
+            r#"{"key":"tern-lane"}"#,
+        ])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let resumed = bridge_block(&hub, &file, 1);
+    assert!(reopening.wait().unwrap().success());
     hub.until(WAIT, || {
         std::fs::read_to_string(&file)
             .unwrap()
@@ -221,5 +235,5 @@ fn terminal_owner_pause_needs_an_explicit_resume_before_delivering_an_answer() {
             .then_some(())
     });
     hub.stop();
-    bridge.join().unwrap();
+    resumed.join().unwrap();
 }

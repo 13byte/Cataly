@@ -38,7 +38,7 @@ fn interrupted_reopen_finishes_one_run_goal_and_note_on_the_same_episode() {
     let (mut hub, _) = lane_hub("");
     start(&mut hub);
     open(&hub, "reopen-stop", &json!({}));
-    lane(&hub, "park", &json!({"key":"reopen-stop","reason":"later"})).unwrap();
+    lane(&hub, "stop", &json!({"key":"reopen-stop","reason":"later"})).unwrap();
     let before = record(&hub, "reopen-stop");
     stall_resumes(&hub);
     let mut request = reopen_in_background(&hub, "reopen-stop", "DURABLE-REOPEN-NOTE");
@@ -96,7 +96,7 @@ fn an_in_doubt_reopen_note_is_never_resent_after_hub_stop() {
     open(&hub, "uncertain-note", &json!({}));
     lane(
         &hub,
-        "park",
+        "stop",
         &json!({"key":"uncertain-note","reason":"later"}),
     )
     .unwrap();
@@ -142,18 +142,16 @@ fn an_in_doubt_reopen_note_is_never_resent_after_hub_stop() {
 }
 
 #[test]
-fn an_owner_paused_lane_stays_down_after_restart() {
+fn a_legacy_owner_paused_lane_stays_down_after_restart() {
     let (mut hub, _) = lane_hub("");
     start(&mut hub);
     open(&hub, "paused", &json!({}));
-    lane(
-        &hub,
-        "pause",
-        &json!({"key":"paused","reason":"owner said wait"}),
-    )
-    .unwrap();
     let before = record(&hub, "paused");
     hub.stop();
+    db(&hub).execute(
+        "UPDATE lanes SET state='held', record=json_set(record, '$.state', 'held', '$.held_by', 'owner', '$.hold_reason', 'legacy owner pause') WHERE key='paused'",
+        [],
+    ).unwrap();
     let launches = std::fs::read(data(&hub).join("launch")).unwrap();
     start(&mut hub);
     hub.until(WAIT, || {
@@ -162,7 +160,7 @@ fn an_owner_paused_lane_stays_down_after_restart() {
     let after = record(&hub, "paused");
     assert_eq!(after["live"], false);
     assert_eq!(after["state"], "held");
-    assert_eq!(after["reason"], before["reason"]);
+    assert_eq!(after["reason"], "legacy owner pause");
     assert_eq!(after["run_id"], before["run_id"]);
     assert_eq!(std::fs::read(data(&hub).join("launch")).unwrap(), launches);
     hub.stop();

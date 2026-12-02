@@ -22,6 +22,7 @@ struct View {
     attachment: Option<String>,
     choices: Vec<String>,
     render: ProofRender,
+    stop: Option<Value>,
 }
 
 impl View {
@@ -80,11 +81,17 @@ impl View {
             attachment,
             choices,
             render,
+            stop: (interactive && (proof.actionable || proof.closing))
+                .then(|| crate::jobs::ops::render::work::stop(&proof.key, &proof.run, language)),
         }
     }
 
     fn payload(&self) -> Value {
-        json!({"content": self.body, "attachments": [], "components": buttons(&self.stamp, &self.choices, None, false, "")})
+        let mut components = buttons(&self.stamp, &self.choices, None, false, "");
+        if let (Value::Array(rows), Some(stop)) = (&mut components, &self.stop) {
+            rows.push(json!({"type": 1, "components": [stop]}));
+        }
+        json!({"content": self.body, "attachments": [], "components": components})
     }
 
     fn upload(&self) -> Option<Upload<'_>> {
@@ -290,30 +297,7 @@ impl<T: Runtime> Intake<T> {
             }
         }
         if page.is_empty() {
-            // Discord can return no messages rather than an HTTP error when history is forbidden.
-            // A thread inherits Read Message History from its parent; DMs have no guild permissions.
-            let room = self
-                .rest
-                .channel(channel)
-                .await
-                .map_err(|e| e.to_string())?;
-            let readable = match room.get("type").and_then(Value::as_u64) {
-                Some(1 | 3) => None,
-                Some(10..=12) => Some(
-                    room.get("parent_id")
-                        .and_then(Value::as_str)
-                        .and_then(Snowflake::parse)
-                        .ok_or("proof thread has no parent")?,
-                ),
-                Some(_) => Some(channel),
-                None => return Err("unrecognized proof channel".into()),
-            };
-            if let Some(parent) = readable {
-                self.rest
-                    .readable(parent)
-                    .await
-                    .map_err(|e| e.to_string())?;
-            }
+            self.rest.history_readable(channel).await?;
         }
         if page.len() < usize::from(PAGE) {
             return Ok(Search::Absent);

@@ -78,12 +78,10 @@ fn lane_tool() -> Value {
     json!({
         "name": crate::omp::tools::LANE_BRIDGE.name,
         "label": "Cataly lane",
-        // A step can hash evidence files.
         "timeout_ms": 10_000,
         "description": "Report to Cataly as this lane. op report: text, needs? (owner or lead), attach? (up to 10 files \
-    from your working directory shown in your Discord thread with the post, images inline). op step: name, result, \
-    evidence (a link or path), receipts? (push commit, merge link, deploy ID), files?, calls?. op steps: list recorded \
-    steps. op submit: run the agreed proof, with optional shareable evidence. op worktree: path (a worktree you created).",
+    from your working directory shown in your Discord thread with the post, images inline). \
+    op submit: run the agreed proof, with optional shareable evidence. op worktree: path (a worktree you created).",
         "parameters": crate::params::parameters(crate::params::Tool::Lane),
     })
 }
@@ -779,16 +777,9 @@ async fn tool(hub: &Arc<Hub>, lane: Option<(&str, &str)>, params: &Value) -> Val
     {
         return json!({ "text": text });
     }
-    let mut input = params.get("input").cloned().unwrap_or(Value::Null);
+    let input = params.get("input").cloned().unwrap_or(Value::Null);
     let result = match lane {
         Some((handle, session)) => {
-            // The bridge's facts about the named calls travel with the input (EXT req. 22). They go
-            // under the hub's own key, so they never take a parameter's place.
-            if crate::params::OP.text(&input) == Some("step")
-                && let Some(facts) = params.get("facts")
-            {
-                crate::params::FACTS.set(&mut input, facts.clone());
-            }
             hub.lanes
                 .lane_call(handle, session, &input)
                 .await

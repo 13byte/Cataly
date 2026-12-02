@@ -80,6 +80,11 @@ pub(crate) fn now_ms() -> i64 {
     jiff::Timestamp::now().as_millisecond()
 }
 
+/// A second attempt is allowed only when the receiver can rule out a duplicate effect.
+pub(crate) fn retry_once(retry_done: bool, duplicate_safe: bool) -> bool {
+    !retry_done && duplicate_safe
+}
+
 /// A random fraction in [0, 1) from the system generator, for jitter.
 pub(crate) fn random_fraction() -> f64 {
     use ring::rand::SecureRandom as _;

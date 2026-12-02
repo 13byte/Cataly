@@ -725,22 +725,6 @@ impl Link {
         finished_of(&reply)
     }
 
-    /// A file under the worker root, at most `max` bytes.
-    pub(crate) async fn read(&self, path: &str, max: u64) -> Result<Vec<u8>, String> {
-        let reply = self
-            .call(
-                method::READ,
-                json!({ "path": path, "max": max }),
-                Duration::from_secs(30),
-            )
-            .await?;
-        reply
-            .get("data")
-            .and_then(Value::as_str)
-            .and_then(crate::sys::base64::decode)
-            .ok_or_else(|| "read answer without data".into())
-    }
-
     /// Writes a file under the worker root.
     pub(crate) async fn write(&self, path: &str, bytes: &[u8]) -> Result<(), String> {
         self.call(

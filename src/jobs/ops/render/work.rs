@@ -1,0 +1,114 @@
+//! Work-session rows and their owner-only stop controls.
+
+use serde_json::{Value, json};
+
+use super::{Language, button, cut, plain, t, text_display};
+use crate::lanes::ThreadStatus;
+
+pub(crate) const STOP: &str = "ops:stop:";
+pub(crate) const LIST: &str = "ops:work:";
+const SHOWN: usize = 2;
+const PAGE: usize = 5;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Line {
+    pub(crate) key: String,
+    pub(crate) run: String,
+    pub(crate) title: String,
+    pub(crate) status: ThreadStatus,
+}
+
+pub(crate) fn stop(key: &str, run: &str, lang: Language) -> Value {
+    button(
+        t(lang, "중지", "Stop"),
+        "⏹",
+        &format!("{STOP}{run}:{key}"),
+        4,
+    )
+}
+
+fn row(line: &Line, lang: Language) -> (String, Value) {
+    (
+        format!(
+            "{} · {}",
+            plain(&cut(&crate::sys::secrets::mask(&line.title), 100)),
+            line.status.word(lang)
+        ),
+        stop(&line.key, &line.run, lang),
+    )
+}
+
+pub(crate) fn rows(lines: &[Line], error: Option<&str>, lang: Language) -> Vec<(String, Value)> {
+    if error.is_some() {
+        return vec![(
+            t(
+                lang,
+                "작업 세션을 읽지 못했습니다.",
+                "Could not read work sessions.",
+            )
+            .into(),
+            button(t(lang, "다시 읽기", "Reload"), "↻", &format!("{LIST}0"), 2),
+        )];
+    }
+    let mut rows: Vec<_> = lines
+        .iter()
+        .take(SHOWN)
+        .map(|line| row(line, lang))
+        .collect();
+    if lines.len() > SHOWN {
+        rows.push((
+            match lang {
+                Language::Korean => format!("작업 세션 {}개 더", lines.len() - SHOWN),
+                Language::English => format!("{} more work sessions", lines.len() - SHOWN),
+            },
+            button(
+                t(lang, "전체 목록", "All sessions"),
+                "≡",
+                &format!("{LIST}0"),
+                2,
+            ),
+        ));
+    }
+    rows
+}
+
+pub(crate) fn page(lines: &[Line], offset: usize, lang: Language) -> Value {
+    let start = offset.min(lines.len().saturating_sub(1)) / PAGE * PAGE;
+    let mut parts: Vec<Value> = lines
+        .iter()
+        .skip(start)
+        .take(PAGE)
+        .map(|line| {
+            let (text, control) = row(line, lang);
+            json!({"type": 9, "components": [text_display(&text)], "accessory": control})
+        })
+        .collect();
+    if parts.is_empty() {
+        parts.push(text_display(t(
+            lang,
+            "열린 작업 세션이 없습니다.",
+            "No open work sessions.",
+        )));
+    }
+    let mut navigation = Vec::new();
+    if start > 0 {
+        navigation.push(button(
+            t(lang, "이전", "Previous"),
+            "←",
+            &format!("{LIST}{}", start - PAGE),
+            2,
+        ));
+    }
+    if lines.len().saturating_sub(start) > PAGE {
+        navigation.push(button(
+            t(lang, "다음", "Next"),
+            "→",
+            &format!("{LIST}{}", start + PAGE),
+            2,
+        ));
+    }
+    if !navigation.is_empty() {
+        parts.push(json!({"type": 1, "components": navigation}));
+    }
+    json!({"flags": super::COMPONENTS_V2 | 64, "components": [{"type": 17, "components": parts}]})
+}

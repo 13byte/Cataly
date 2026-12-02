@@ -4,6 +4,7 @@
 //! in, a message body goes out, within Discord's component and embed limits.
 
 pub(crate) mod models;
+pub(crate) mod work;
 
 use std::fmt::Write as _;
 
@@ -116,6 +117,8 @@ pub(crate) struct People {
     pub(crate) models: Vec<String>,
     /// Every configured worker (docs/design/workers.md 3).
     pub(crate) workers: Vec<WorkerLine>,
+    pub(crate) work: Vec<work::Line>,
+    pub(crate) work_error: Option<String>,
 }
 
 /// One worker on the panel: what the hub knows of it, and its lanes.
@@ -144,6 +147,8 @@ impl Default for People {
             waiting: 0,
             models: Vec::new(),
             workers: Vec::new(),
+            work: Vec::new(),
+            work_error: None,
         }
     }
 }
@@ -208,8 +213,8 @@ fn worker_line(w: &WorkerLine, lang: Language) -> String {
 
 /// The panel's worker lines with their details buttons: one per shown worker, then `🛰️ 외 3대`
 /// for the rest.
-fn worker_rows(workers: &[WorkerLine], lang: Language) -> Vec<(String, String)> {
-    let shown = workers.get(..WORKERS_SHOWN).unwrap_or(workers);
+fn worker_rows(workers: &[WorkerLine], lang: Language, limit: usize) -> Vec<(String, String)> {
+    let shown = workers.get(..limit).unwrap_or(workers);
     let mut rows: Vec<(String, String)> = shown
         .iter()
         .map(|w| (worker_line(w, lang), format!("{WORKER}{}", w.view.name)))
@@ -742,7 +747,9 @@ pub(crate) fn panel(p: &Panel, lang: Language, version: &str) -> Value {
         .map(|v| section(t(lang, "🎙️ 음성", "🎙️ Voice"), plain(&v.text(lang))));
     let mut last = footer(p.pin_refused, lang, version);
     // Each shown worker's line beside its details button; the rest share one.
-    let mut workers = worker_rows(&p.people.workers, lang);
+    let mut work = work::rows(&p.people.work, p.people.work_error.as_deref(), lang);
+    let worker_limit = if work.is_empty() { WORKERS_SHOWN } else { 1 };
+    let mut workers = worker_rows(&p.people.workers, lang, worker_limit);
     let mut all = vec![
         &mut header,
         &mut host,
@@ -755,6 +762,7 @@ pub(crate) fn panel(p: &Panel, lang: Language, version: &str) -> Value {
     ];
     all.extend(voice.as_mut());
     all.extend(workers.iter_mut().map(|(text, _)| text));
+    all.extend(work.iter_mut().map(|(text, _)| text));
     fit_texts(&mut all, TEXT_TOTAL_MAX - STAMP_GROWTH);
     let mute = if p.muted_until_ms.is_some() {
         button(
@@ -782,6 +790,9 @@ pub(crate) fn panel(p: &Panel, lang: Language, version: &str) -> Value {
         separator(),
         text_display(&people),
     ];
+    parts.extend(work.into_iter().map(|(text, control)| {
+        json!({ "type": 9, "components": [text_display(&text)], "accessory": control })
+    }));
     parts.extend(workers.iter().map(|(text, id)| {
         json!({ "type": 9, "components": [text_display(text)],
             "accessory": button(details, "🔎", id, SECONDARY) })
@@ -1452,6 +1463,8 @@ pub(crate) mod tests {
                     "anthropic/claude-sonnet-5".into(),
                 ],
                 workers: Vec::new(),
+                work: Vec::new(),
+                work_error: None,
             },
             voice: None,
             jobs: 5,

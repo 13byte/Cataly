@@ -468,21 +468,6 @@ fn intake_restart_recovers_only_recent_lead_work() {
         hub.start();
         ready(&hub);
         assert!(hub.stop().success());
-        // Install the aging rule with the hub stopped: only its own writer changes the hand-off.
-        // The release that restarts intake ages it after the original pipeline observed work.
-        {
-            let db = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
-            db.execute_batch(
-                "CREATE TRIGGER age_restarted_request AFTER UPDATE OF held ON positions
-                 WHEN NEW.relay = 'discord' AND NEW.held IS NULL
-                 BEGIN
-                   UPDATE handoffs SET created_ms = created_ms - 31 * 60 * 1000
-                   WHERE relay = NEW.relay AND room = NEW.room
-                     AND message = '800000000000000023' AND state = 'delivered';
-                 END;",
-            )
-            .unwrap();
-        }
         hub.fixture("omp", "hold", Some("the interrupted wait"));
         hub.fixture("omp", "hold-busy", Some(""));
         hub.start();
@@ -521,7 +506,21 @@ fn intake_restart_recovers_only_recent_lead_work() {
             .set_times(std::fs::FileTimes::new().set_modified(std::time::SystemTime::now() - age))
             .unwrap();
         let connections = fake.connections().len();
-        assert!(hub.cli(&["discord", "release", CH]).status.success());
+        let db = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
+        db.execute(
+            "UPDATE handoffs SET created_ms = created_ms - 31 * 60 * 1000 \
+             WHERE relay = 'discord' AND room = ?1 AND message = ?2 AND state = 'delivered'",
+            [CH, source],
+        )
+        .unwrap();
+        let config = std::fs::read_to_string(hub.config_path()).unwrap();
+        let old = config
+            .lines()
+            .find(|line| line.starts_with("token_file = "))
+            .unwrap();
+        let token = hub.private_file("intake-reload-token", "fake-token");
+        hub.write_config(&config.replace(old, &format!("token_file = \"{}\"", token.display())));
+        assert!(hub.cli(&["config", "reload"]).status.success());
         fake.wait_connections(connections + 1, WAIT);
         ready(&hub);
         if recent {
@@ -709,8 +708,8 @@ fn a_thread_that_refuses_the_post_falls_back_to_the_channel() {
     assert!(hub.stop().success());
 }
 
-/// Once a post in the thread ended uncertain, the answer stays in the thread: a later refusal there
-/// is retried with the same nonce, never moved to the channel, and the part exists once.
+/// An uncertain post stays pinned to its thread. Its one replay can be refused without
+/// moving or repeating the original effect.
 #[test]
 fn an_uncertain_post_in_the_thread_keeps_the_answer_there() {
     let fake = FakeDiscord::start();
@@ -722,9 +721,12 @@ fn an_uncertain_post_in_the_thread_keeps_the_answer_there() {
     // part itself (400, not the thread's).
     fake.script_in(source, &[500, 500, 500, 500, 400]);
     let thread = ask_with_thread(&fake, 800_000_000_000_000_141, "held");
-    settled(&hub);
+    fake.wait_creates(5, WAIT);
+    hub.until(WAIT, || {
+        (answer_state(&hub, source) == "abandoned").then_some(())
+    });
     let creates = fake.creates();
-    assert!(creates.len() >= 6, "{creates:?}");
+    assert_eq!(creates.len(), 5, "{creates:?}");
     assert!(
         creates
             .iter()
@@ -1327,10 +1329,8 @@ fn a_lane_hand_off_is_left_to_the_lane_while_the_lead_works() {
     assert!(hub.stop().success());
 }
 
-/// A thread message to a lane that ends in doubt holds nothing: it is written once more (its
-/// lane's 5 s check finds it in doubt), and in doubt again it is given up, never written a third
-/// time; nothing is posted in the thread, the lead hears it once with the room and message, and
-/// the thread's next message goes to the lane.
+/// An unconfirmed thread delivery is not replayed into an OMP process without deduplication.
+/// It remains recorded, the lead hears once, and the thread's next message goes to the lane.
 #[test]
 fn a_lane_thread_goes_on_after_a_hand_off_in_doubt() {
     let fake = FakeDiscord::start();
@@ -1375,23 +1375,13 @@ fn a_lane_thread_goes_on_after_a_hand_off_in_doubt() {
     let lost = now_id();
     let next = lost + 1;
     hub.until(WAIT, || in_lane("Lane instructions").then_some(()));
-    // The lane's OMP takes the message, and its resend, and never writes their entry.
+    // The lane's OMP takes the message but never writes its entry.
     hub.fixture("omp", "noentry", Some(""));
     fake.say(FakeDiscord::message(source, lost, OWNER, "lost on the way"));
     let envelope = format!("[discord {source}/{lost}] request from the owner");
     hub.until(WAIT, || {
         (prompts_with(&hub, &[&envelope]) == 1).then_some(())
     });
-    // In doubt 30 s on: written once more, under the same ID, while the room stays open.
-    hub.until(Duration::from_secs(70), || {
-        (prompts_with(&hub, &[&envelope]) == 2).then_some(())
-    });
-    assert_eq!(status(&hub)["counts"]["held"], 0);
-    assert_ne!(
-        handoff_state(&hub, &lost.to_string()).as_deref(),
-        Some("in_doubt")
-    );
-    // In doubt 30 s after its resend: given up.
     hub.until(Duration::from_secs(70), || {
         (handoff_state(&hub, &lost.to_string()).as_deref() == Some("in_doubt")).then_some(())
     });
@@ -1400,8 +1390,8 @@ fn a_lane_thread_goes_on_after_a_hand_off_in_doubt() {
     hub.until(WAIT, || in_lane("the next one").then_some(()));
     assert_eq!(status(&hub)["counts"]["held"], 0);
     assert!(!in_lane("lost on the way"));
-    // Resent once only, and nothing posted in the thread about it.
-    assert_eq!(prompts_with(&hub, &[&envelope]), 2);
+    // The uncertain write is not repeated, and nothing is posted in the thread about it.
+    assert_eq!(prompts_with(&hub, &[&envelope]), 1);
     assert!(
         !fake
             .creates()
@@ -1976,10 +1966,8 @@ fn crash_at_each_wake_point_delivers_once() {
     }
 }
 
-/// Check 4: the prompt was written but never confirmed; with the OMP process gone the message is
-/// resent once into the resumed session. With it alive past 30 s it is in doubt and written once
-/// more under the same ID; in doubt again 30 s on, it is given up, never written a third time: the
-/// lead told once, nothing posted in the room, and the room's next message goes to the lead.
+/// Proven absence after the process exits permits one replay into the same conversation.
+/// An uncertain write to a still-live process is not repeated; later messages continue.
 #[test]
 fn unconfirmed_hand_offs_resend_once_or_go_on_in_doubt() {
     let fake = FakeDiscord::start();
@@ -2007,7 +1995,7 @@ fn unconfirmed_hand_offs_resend_once_or_go_on_in_doubt() {
     );
     assert_eq!(requests(&hub).len(), 1, "resent once");
 
-    // The process stays alive and never writes the entry: in doubt after 30 s, written once more.
+    // The live process never writes the entry: retain uncertainty without replaying it.
     hub.fixture("omp", "noentry", Some(""));
     fake.say(FakeDiscord::message(
         CH,
@@ -2016,14 +2004,6 @@ fn unconfirmed_hand_offs_resend_once_or_go_on_in_doubt() {
         "lost in transit",
     ));
     let envelope = format!("[discord {CH}/800000000000000042] request from the owner");
-    hub.until(Duration::from_secs(70), || {
-        (prompts_with(&hub, &[&envelope]) == 2).then_some(())
-    });
-    // While the resend waits for its entry the room is not held and the message stays queued.
-    let s = status(&hub);
-    assert_eq!(s["counts"]["held"], 0, "{s}");
-    assert_eq!(queued(&hub, 800_000_000_000_000_042), 1);
-    // In doubt 30 s after its resend: given up, the room still not held, the message left the queue.
     hub.until(Duration::from_secs(70), || {
         (handoff_state(&hub, "800000000000000042").as_deref() == Some("in_doubt")).then_some(())
     });
@@ -2059,8 +2039,8 @@ fn unconfirmed_hand_offs_resend_once_or_go_on_in_doubt() {
         "nothing posted for the message in doubt"
     );
     assert!(!hub.event_kinds().iter().any(|k| k == "relay.held"));
-    // Resent once only: the owner's envelope went to OMP twice, never a third time.
-    assert_eq!(prompts_with(&hub, &[&envelope]), 2);
+    // OMP cannot deduplicate the envelope, so an uncertain write is never repeated.
+    assert_eq!(prompts_with(&hub, &[&envelope]), 1);
     // The lead was told once, by the in-doubt notice naming the room and message.
     assert_eq!(
         prompts_with(&hub, &["[in-doubt delivery]", "800000000000000042"]),
@@ -4500,8 +4480,8 @@ fn review_an_uncertain_part_is_not_moved_when_its_thread_closes() {
     assert_eq!(fake.bot_messages(source).len(), 2);
     assert_eq!(
         answer_state(&hub, source),
-        "posting",
-        "the answer stays in doubt"
+        "abandoned",
+        "uncertainty is retained without another automatic attempt"
     );
 }
 
@@ -4823,25 +4803,30 @@ fn a_background_result_follows_the_answer_into_its_thread() {
     assert!(hub.stop().success());
 }
 
-/// A first part in doubt in the thread stays there through a refusal, and the later turn's text
-/// waits behind it: each exists once, in the thread, and nothing moves to the channel.
+/// A later turn continues in the same thread after an uncertain answer exhausts its replay.
+/// Neither the original uncertain part nor the later output appears twice.
 #[test]
-fn a_background_result_waits_behind_an_uncertain_answer() {
+fn a_background_result_continues_after_an_uncertain_answer() {
     let fake = FakeDiscord::start();
     let mut hub = background_hub(&fake, "the real answer", Some("the backup finished"));
     hub.start();
     ready(&hub);
     let source = "800000000000000404";
-    // One call's four attempts end uncertain (the part may exist), then the thread refuses twice.
+    // Four transport attempts share a nonce; the one application replay is refused.
     let mut thread = vec![500; 4];
-    thread.extend([403; 2]);
+    thread.push(403);
     fake.script_in(source, &thread);
     ask_with_thread(&fake, 800_000_000_000_000_404, "uncertain first part");
-    settled(&hub);
-    hub.until(WAIT, || {
-        (answer_state(&hub, source) == "posted").then_some(())
+    fake.wait(WAIT, |f| {
+        (contents(f, source) == ["the real answer", "the backup finished"]).then_some(())
     });
-    std::thread::sleep(Duration::from_secs(2));
+    hub.until(WAIT, || {
+        (answer_state(&hub, source) == "abandoned").then_some(())
+    });
+    assert!(
+        part_pin(&hub, source, 0).1,
+        "the original receipt remains uncertain"
+    );
     assert_eq!(
         contents(&fake, source),
         ["the real answer", "the backup finished"],
@@ -5256,9 +5241,9 @@ fn an_answer_in_another_room_keeps_its_room_across_a_restart() {
     ready(&hub);
     let source = ask_tool_lead(&hub, &fake, 800_000_000_000_000_331, "answer elsewhere");
     let message = format!("discord:{CH}/{source}");
-    // The first part goes out, the second ends uncertain until the restart.
+    // A definite refusal keeps the unposted second part pending until the restart.
     let mut script = vec![0];
-    script.extend([500; 64]);
+    script.extend([400; 64]);
     fake.script_in(ROOM, &script);
     let (mut lead, _) = LeadBridge::connect(&hub);
     let long = "word ".repeat(600);
@@ -5537,9 +5522,8 @@ fn onboarding_holds_no_answer_back() {
     assert!(hub.stop().success());
 }
 
-/// An answer sent to another room whose first part was in doubt at a restart stays pinned to that
-/// room: a refusal there afterwards does not send it to the channel, and once the room takes posts
-/// again the part goes there.
+/// A restarted uncertain part keeps its destination. A refused replay is final, but a later
+/// explicit follow-up can use that room without resending the uncertain part.
 #[test]
 fn an_answer_in_another_room_in_doubt_at_a_restart_stays_there() {
     const ROOM: &str = "600000000000000079";
@@ -5550,36 +5534,60 @@ fn an_answer_in_another_room_in_doubt_at_a_restart_stays_there() {
     ready(&hub);
     let source = ask_tool_lead(&hub, &fake, 800_000_000_000_000_371, "in doubt at restart");
     let message = format!("discord:{CH}/{source}");
-    // Every attempt before the restart ends uncertain without reaching Discord.
-    fake.script_in(ROOM, &[502; 64]);
-    let (mut lead, _) = LeadBridge::connect(&hub);
-    let (said, error) =
-        lead.tool(&json!({ "op": "answer", "message": message, "text": "x", "room": ROOM }));
-    assert!(!error && said.contains("retried by itself"), "{said}");
+    // Crash after the actual create, with its acknowledgement still on the wire.
+    let acknowledgement = fake.hold_create(ROOM);
+    let mut lead = ToolBridge::connect(&hub);
+    let request = json!({"v": 1, "id": lead.next, "method": "bridge.tool", "params": {
+        "call": "cut-answer", "tool": "cataly_lead", "session": lead.session,
+        "input": {"op": "answer", "message": message, "text": "x", "room": ROOM}
+    }});
+    lead.writer
+        .write_all(format!("{request}\n").as_bytes())
+        .unwrap();
+    fake.wait_creates(1, WAIT);
+    hub.crash();
     drop(lead);
-    assert!(hub.stop().success());
-    // After the restart the room refuses the part for its own sake for a while.
-    fake.unscript_in(ROOM);
-    fake.script_in(ROOM, &[400; 3]);
+    drop(acknowledgement);
+    // After the restart the one application replay is refused.
+    fake.script_in(ROOM, &[400]);
     let in_room = || {
         fake.calls("POST", &format!("/channels/{ROOM}/messages"))
             .len()
     };
     let before = in_room();
     hub.start();
-    fake.wait(WAIT, |_| (in_room() >= before + 3).then_some(()));
+    hub.until(WAIT, || {
+        (answer_state(&hub, &source) == "abandoned").then_some(())
+    });
+    assert_eq!(in_room(), before + 1, "only one replay after restart");
     assert!(
         fake.bot_messages(CH).is_empty(),
         "a refusal does not move a part in doubt"
     );
-    assert_eq!(answer_state(&hub, &source), "posting");
-    let posted = fake.wait(WAIT, |f| {
-        let posted = f.bot_messages(ROOM);
-        (!posted.is_empty()).then_some(posted)
-    });
-    assert_eq!(posted.len(), 1, "{posted:?}");
+    assert_eq!(
+        fake.bot_messages(ROOM).len(),
+        1,
+        "the first effect happened once"
+    );
+    assert!(part_pin(&hub, &source, 0).1);
+    let (mut lead, _) = LeadBridge::connect(&hub);
+    let (said, error) = lead.tool(&json!({
+        "op": "answer", "message": message, "text": "x", "room": ROOM
+    }));
+    assert!(error && said.contains("uncertain"), "{said}");
+    assert_eq!(
+        in_room(),
+        before + 1,
+        "repeating the tool cannot replay the uncertain effect"
+    );
+    let (said, error) = lead.tool(&json!({
+        "op": "answer", "message": message, "text": "a later message"
+    }));
+    assert!(!error && said.contains("follow-up"), "{said}");
+    let posted = fake.bot_messages(ROOM);
+    assert_eq!(posted.len(), 2, "{posted:?}");
     assert_eq!(posted[0]["content"], "x");
-    settled(&hub);
+    assert_eq!(posted[1]["content"], "a later message");
     assert!(fake.bot_messages(CH).is_empty(), "nothing in the channel");
     assert!(hub.stop().success());
 }
@@ -5597,18 +5605,22 @@ fn an_answer_moved_from_its_named_room_resumes_in_the_channel_after_a_restart() 
     ready(&hub);
     let source = ask_tool_lead(&hub, &fake, 800_000_000_000_000_381, "moved then restarted");
     let message = format!("discord:{CH}/{source}");
-    // The named room refuses the first part for its own sake; in the channel every attempt
-    // before the restart ends uncertain.
+    // The named room refuses the first part; the channel creates it but its reply is lost.
     fake.script_in(ROOM, &[400; 64]);
-    fake.script_in(CH, &[502; 64]);
+    let acknowledgement = fake.hold_create(CH);
     let text = "word ".repeat(600);
-    let (mut lead, _) = LeadBridge::connect(&hub);
-    let (said, error) =
-        lead.tool(&json!({ "op": "answer", "message": message, "text": text, "room": ROOM }));
-    assert!(!error && said.contains("retried by itself"), "{said}");
+    let mut lead = ToolBridge::connect(&hub);
+    let request = json!({"v": 1, "id": lead.next, "method": "bridge.tool", "params": {
+        "call": "cut-moved-answer", "tool": "cataly_lead", "session": lead.session,
+        "input": {"op": "answer", "message": message, "text": text, "room": ROOM}
+    }});
+    lead.writer
+        .write_all(format!("{request}\n").as_bytes())
+        .unwrap();
+    fake.wait(WAIT, |f| f.bot_messages(CH).first().cloned());
+    hub.crash();
     drop(lead);
-    assert!(hub.stop().success());
-    fake.unscript_in(CH);
+    drop(acknowledgement);
     hub.start();
     let posted = fake.wait(WAIT, |f| {
         let posted = f.bot_messages(CH);

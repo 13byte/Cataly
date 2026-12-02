@@ -41,21 +41,16 @@ pub(crate) mod method {
     pub(crate) const LEAD_SEND: &str = "lead.send";
     pub(crate) const LEAD_RECEIPT: &str = "lead.receipt";
     pub(crate) const LEAD_INBOX: &str = "lead.inbox";
-    pub(crate) const LEAD_CONFIRM: &str = "lead.confirm";
-    pub(crate) const LEAD_RELEASE: &str = "lead.release";
     pub(crate) const LEAD_INTERRUPT: &str = "lead.interrupt";
     pub(crate) const LEAD_MODEL: &str = "lead.model";
     pub(crate) const LEAD_ACCEPT_MODEL: &str = "lead.accept_model";
     pub(crate) const LEAD_ANSWER: &str = "lead.answer";
     pub(crate) const LEAD_EVENTS: &str = "lead.events";
     pub(crate) const DISCORD_STATUS: &str = "discord.status";
-    pub(crate) const DISCORD_RELEASE: &str = "discord.release";
     pub(crate) const DISCORD_RESET: &str = "discord.reset";
     pub(crate) const TELEGRAM_STATUS: &str = "telegram.status";
-    pub(crate) const TELEGRAM_RELEASE: &str = "telegram.release";
     pub(crate) const TELEGRAM_RESET: &str = "telegram.reset";
     pub(crate) const SLACK_STATUS: &str = "slack.status";
-    pub(crate) const SLACK_RELEASE: &str = "slack.release";
     pub(crate) const SLACK_RESET: &str = "slack.reset";
     pub(crate) const SLACK_UPLOAD: &str = "slack.upload";
     /// The orderly stop the restart option of `cataly update` asks for.
@@ -411,7 +406,6 @@ pub(crate) struct LeadParams {
     pub(crate) request_id: Option<String>,
     /// A quiet note: it waits for the next wake.
     pub(crate) quiet: bool,
-    pub(crate) index: Option<usize>,
     pub(crate) model: Option<String>,
     pub(crate) dialog: Option<String>,
     pub(crate) answer: Option<Value>,

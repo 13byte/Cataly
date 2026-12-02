@@ -12,6 +12,7 @@
 //! alerts while the panel keeps updating. Owner-only buttons refresh the panel, show the usage
 //! table and mute.
 
+mod recovery;
 pub(crate) mod render;
 pub(crate) mod voice;
 
@@ -408,6 +409,13 @@ impl PinTrack {
 struct NoPin<'a, B: Board + ?Sized>(&'a B);
 
 impl<B: Board + ?Sized> Board for NoPin<'_, B> {
+    fn board_find<'a>(
+        &'a self,
+        channel: &'a str,
+        before: Option<&'a str>,
+    ) -> BoxFut<'a, Result<crate::lanes::board::Found, String>> {
+        self.0.board_find(channel, before)
+    }
     fn board_create<'a>(
         &'a self,
         channel: &'a str,
@@ -607,6 +615,13 @@ fn channel_id(text: &str) -> Result<Snowflake, String> {
 }
 
 impl Board for Messages {
+    fn board_find<'a>(
+        &'a self,
+        channel: &'a str,
+        before: Option<&'a str>,
+    ) -> BoxFut<'a, Result<crate::lanes::board::Found, String>> {
+        Box::pin(self.find_panel(channel, before))
+    }
     fn board_create<'a>(
         &'a self,
         channel: &'a str,
@@ -1005,7 +1020,7 @@ impl Jobs {
             render::WATCH => render::watch_picker(&config.discord.channels, lang),
             render::WORKERS => {
                 let workers = self.workers().await;
-                render::worker_picker(workers.get(render::WORKERS_SHOWN..).unwrap_or(&[]), lang)
+                render::worker_picker(&workers, lang)
             }
             render::WORKER_PICK => match values.first() {
                 Some(name) => self.worker_details(name).await,

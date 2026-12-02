@@ -45,7 +45,7 @@ const CHILD_WAIT: Duration = Duration::from_mins(3);
 const CHILD_OUTPUT: u64 = 8 * 1024;
 
 /// The owner-bound ops besides `update.install` (`hub::updater`), each the owner's CLI verb.
-pub(crate) const OPS: [&str; 13] = [
+pub(crate) const OPS: [&str; 12] = [
     "hub.restart",
     "lead.restart",
     "config.reload",
@@ -53,7 +53,6 @@ pub(crate) const OPS: [&str; 13] = [
     "job.disable",
     "pr.follow",
     "pr.unfollow",
-    "relay.release",
     "voice.restart",
     "voice.reply",
     "model.set",
@@ -168,14 +167,6 @@ pub(crate) async fn act(hub: &Arc<Hub>, op: &str, input: &Value) -> Result<Strin
             let params =
                 json!({ "target": p::PR.need(input, 200, true)?, "job": p::NAME.text(input) });
             call(hub, verb, params).await?
-        }
-        "relay.release" => {
-            let named = p::ROOM.need(input, 200, true)?;
-            let (relay, room) = match named.split_once(':') {
-                Some((relay @ ("discord" | "telegram" | "slack"), room)) => (relay, room),
-                _ => (word.relay.as_str(), named),
-            };
-            call(hub, &format!("{relay}.release"), json!({ "room": room })).await?
         }
         "voice.restart" => call(hub, method::VOICE_RESTART, json!({})).await?,
         "model.set" => model(hub, input).await?,
