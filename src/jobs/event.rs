@@ -63,10 +63,9 @@ pub(crate) enum EventKind {
     HealthProblem,
     HealthCleared,
     ItemNew,
-    PressureAlert,
-    PressureClear,
-    PressureReady,
-    PressureBusy,
+    /// The health job: free memory or disk on this host is low (the pressure job measures it).
+    HostLow,
+    HostCleared,
     LeadStarted,
     LeadNotStarted,
     /// The lead's start passed the 15 s notice; told to the owner directly, never only the lead.
@@ -131,7 +130,7 @@ type KindRow = (
     &'static str,
 );
 
-const KINDS: [KindRow; 71] = [
+const KINDS: [KindRow; 69] = [
     (
         EventKind::HubStarted,
         "hub.started",
@@ -324,28 +323,16 @@ const KINDS: [KindRow; 71] = [
         "{job}: {title}",
     ),
     (
-        EventKind::PressureAlert,
-        "pressure.alert",
-        &["reasons", "cause"],
-        "host under pressure: {reasons}",
+        EventKind::HostLow,
+        "host.low",
+        &["cause", "detail"],
+        "host low: {detail}",
     ),
     (
-        EventKind::PressureClear,
-        "pressure.clear",
+        EventKind::HostCleared,
+        "host.cleared",
         &[],
-        "host pressure cleared",
-    ),
-    (
-        EventKind::PressureReady,
-        "pressure.ready",
-        &["load"],
-        "host ready for heavy compute (load {load}%)",
-    ),
-    (
-        EventKind::PressureBusy,
-        "pressure.busy",
-        &["load"],
-        "host busy again (load {load}%)",
+        "host has enough free memory and disk again",
     ),
     (
         EventKind::LeadStarted,

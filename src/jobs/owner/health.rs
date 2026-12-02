@@ -1,6 +1,7 @@
 //! Health (OJ-16, OJ-18, WS-34): one list of checks, each OK, INFO or WARN with a next step, shown by
 //! `cataly health`, and the `health` job that reports a WARN only after the configured number of
-//! consecutive bad ticks (two by default) and its clearing once.
+//! consecutive bad ticks (two by default) and its clearing once. The `host` check reads what the
+//! pressure job measured: a low host is reported as `host.low` and its end as `host.cleared`.
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -8,10 +9,14 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use super::{TICK, Tick};
-use crate::config::owner::{FileAge, Health};
+use crate::config::owner::{FileAge, Health, Pressure};
 use crate::config::{Config, Destination, Owner, Work};
 use crate::jobs::event::{Emit, EventKind, Severity};
+use crate::jobs::owner::pressure::Low;
 use crate::jobs::{Ctx, JobsError, duration_ms};
+
+/// The check of free memory and disk on this host.
+pub(crate) const HOST: &str = "host";
 
 /// One check's result.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -251,6 +256,9 @@ pub(crate) async fn checks(ctx: &Ctx) -> Result<Vec<Check>, JobsError> {
             check(&label, "ok", "ticking", None)
         });
     }
+    if let Some((low, p)) = host_low(ctx, &config).await? {
+        out.push(host_check(low, &p));
+    }
     for job in config.jobs.values() {
         if let Work::Owner(Owner::Health(h)) = &job.work {
             for f in &h.files {
@@ -259,6 +267,46 @@ pub(crate) async fn checks(ctx: &Ctx) -> Result<Vec<Check>, JobsError> {
         }
     }
     Ok(out)
+}
+
+/// What the enabled pressure job last found low, with its settings; `None` without such a job.
+async fn host_low(ctx: &Ctx, config: &Config) -> Result<Option<(Low, Pressure)>, JobsError> {
+    let Some((name, p)) = config
+        .jobs
+        .values()
+        .filter(|j| j.enabled)
+        .find_map(|j| match &j.work {
+            Work::Owner(Owner::Pressure(p)) => Some((j.name.clone(), p.clone())),
+            _ => None,
+        })
+    else {
+        return Ok(None);
+    };
+    let memory = ctx.store.read(move |r| r.memory(&name, false)).await?;
+    let low = memory
+        .iter()
+        .find(|(s, c, _)| s == "host" && c == "low")
+        .map_or_default(|(_, _, v)| Low::parse(v));
+    Ok(Some((low, p)))
+}
+
+fn host_check(low: Low, p: &Pressure) -> Check {
+    if !low.any() {
+        return check(HOST, "ok", "enough free memory and disk", None);
+    }
+    let mut short = Vec::new();
+    if low.disk {
+        short.push(format!("free disk below {} GB", p.min_free_disk_gb));
+    }
+    if low.memory {
+        short.push(format!("free memory below {}%", p.min_free_memory));
+    }
+    check(
+        HOST,
+        "warn",
+        short.join("; "),
+        Some("free some memory or disk; the ops panel shows the numbers"),
+    )
 }
 
 fn file_age(f: &FileAge, now: i64) -> Check {
@@ -306,19 +354,28 @@ pub(super) async fn tick(t: &mut Tick<'_>, h: &Health) -> Result<(), String> {
                 .transition(&c.name, "strikes", &strikes.min(99).to_string());
             if strikes >= h.strikes && t.memory.get(&c.name, "reported").is_none() {
                 t.memory.transition(&c.name, "reported", &c.detail);
-                t.emit(
+                let emit = if c.name == HOST {
+                    let low = host_low(t.ctx, &t.ctx.config())
+                        .await
+                        .map_err(|e| e.to_string())?
+                        .map_or_default(|(low, _)| low);
+                    Emit::new(EventKind::HostLow, Severity::Warning, true, &c.name)
+                        .with("cause", low.name())
+                } else {
                     Emit::new(EventKind::HealthProblem, Severity::Warning, true, &c.name)
                         .with("check", &c.name)
-                        .with("detail", &c.detail),
-                );
+                };
+                t.emit(emit.with("detail", &c.detail));
             }
         } else {
             t.memory.clear(&c.name, "strikes");
             if t.memory.clear(&c.name, "reported").is_some() {
-                t.emit(
+                t.emit(if c.name == HOST {
+                    Emit::new(EventKind::HostCleared, Severity::Info, false, &c.name)
+                } else {
                     Emit::new(EventKind::HealthCleared, Severity::Info, false, &c.name)
-                        .with("check", &c.name),
-                );
+                        .with("check", &c.name)
+                });
             }
         }
     }
@@ -336,6 +393,40 @@ pub(super) async fn tick(t: &mut Tick<'_>, h: &Health) -> Result<(), String> {
 mod tests {
     use crate::jobs::owner::tests::live_tick;
     use crate::jobs::tests::ctx_with;
+
+    /// What the pressure job keeps as low is told once as `host.low`, with its cause and the
+    /// floors, and its end once as `host.cleared`; nothing is said while it stays low.
+    #[tokio::test]
+    async fn a_low_host_is_told_once_and_cleared_once() {
+        let cfg = "[jobs.h]\nkind = \"health\"\n[jobs.p]\nkind = \"pressure\"\n\
+                   min_free_memory = 7\nmin_free_disk_gb = 9\n[health]\nignore = [\"omp\", \"bridge\"]\n";
+        let (ctx, _stop, _dir) = ctx_with(cfg, "health-host");
+        let low = |value: Option<&str>| crate::store::Apply {
+            memory: vec![crate::store::MemoryWrite {
+                job: "p".into(),
+                subject: "host".into(),
+                condition: "low".into(),
+                dry: false,
+                value: value.map(str::to_string),
+            }],
+            ..Default::default()
+        };
+        assert!(live_tick(&ctx, "h").await.is_empty(), "not low");
+        ctx.store.apply(low(Some("disk,memory"))).await.unwrap();
+        assert!(live_tick(&ctx, "h").await.is_empty(), "first low tick");
+        assert_eq!(live_tick(&ctx, "h").await, ["host.low"]);
+        assert!(live_tick(&ctx, "h").await.is_empty(), "told once");
+        let events = ctx.store.read(|r| r.events_after(0, 10)).await.unwrap();
+        assert_eq!(
+            events[0].text,
+            "host low: free disk below 9 GB; free memory below 7%"
+        );
+        let fields = events[0].fields.as_deref().unwrap_or_default();
+        assert!(fields.contains(r#""cause":"disk,memory""#), "{fields}");
+        ctx.store.apply(low(None)).await.unwrap();
+        assert_eq!(live_tick(&ctx, "h").await, ["host.cleared"]);
+        assert!(live_tick(&ctx, "h").await.is_empty(), "cleared once");
+    }
 
     #[tokio::test]
     async fn a_problem_counts_after_two_bad_ticks_and_clears_once() {

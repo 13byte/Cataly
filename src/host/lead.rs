@@ -851,10 +851,8 @@ impl<R: Runtime> Lead<R> {
             })
             .unwrap_or_default();
         let sample = crate::jobs::owner::pressure::sample(&self.env.state_dir).await;
-        // Only the memory part of the rule applies to a session start (HOST req. 90); the cap above
-        // counts sessions.
+        // Only the memory part of the rule applies to the lead's start (HOST req. 90).
         let sample = crate::jobs::owner::pressure::Sample {
-            sessions: Some(0),
             disk_free_gb: Some(f64::INFINITY),
             ..sample
         };

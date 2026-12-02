@@ -34,7 +34,7 @@ use crate::sys::install::Layout;
 use crate::sys::paths::Paths;
 
 /// The settings setup writes straight from their flags: (section, key, flag).
-const MANAGED: [(&str, &str, &str); 14] = [
+const MANAGED: [(&str, &str, &str); 13] = [
     ("hub", "log_level", "--log-level"),
     ("omp", "path", "--omp"),
     ("discord", "token_file", "--discord-token-file"),
@@ -43,7 +43,6 @@ const MANAGED: [(&str, &str, &str); 14] = [
     ("telegram", "group", "--telegram-group"),
     ("telegram", "topic", "--telegram-topic"),
     ("slack", "token_file", "--slack-token-file"),
-    ("slack", "role", "--slack-role"),
     ("slack", "owner", "--slack-owner"),
     ("fallback", "on", "--fallback-on"),
     ("fallback.chains", "default", "--fallback-chain"),
@@ -120,7 +119,6 @@ fn invalid(section: &str, key: &str, v: &str) -> Option<&'static str> {
         ("telegram", "group") => int.is_some_and(|n| n < 0),
         ("telegram", "topic") => int.is_some_and(|n| n > 0),
         ("slack", "owner") => v.starts_with(['U', 'W']) && crate::config::relays::slack_id(v),
-        ("slack", "role") => matches!(v, "app" | "member"),
         ("fallback", _) => config::session::FALLBACK_ON.contains(&v),
         ("fallback.chains", _) => {
             !comma_list(v).is_empty() && comma_list(v).iter().all(|m| model_selector(m))
@@ -310,17 +308,6 @@ fn relay_value(
                 note,
             )
         }
-        ("slack", "role") => (
-            match config.slack.role {
-                crate::config::relays::SlackRole::App => "app".to_string(),
-                crate::config::relays::SlackRole::Member => "member".to_string(),
-            },
-            Some(
-                "app: the bot user sees only conversations it is in; member: the app's user \
-                     token works with that member's own access and needs a paid seat"
-                    .to_string(),
-            ),
-        ),
         _ => (
             config
                 .slack

@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncBufRead, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::unix::OwnedWriteHalf;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Semaphore, broadcast};
@@ -16,7 +16,6 @@ use tokio::sync::{Semaphore, broadcast};
 use super::Hub;
 use super::dispatch::{self, Authority};
 use crate::host::Role;
-use crate::lanes::slots::{Place, Slots};
 use crate::log;
 use crate::proto::{self, EventsParams, MAX_LINE, Response, code, method};
 use crate::store::EventRecord;
@@ -27,125 +26,6 @@ const IDLE: Duration = Duration::from_secs(60);
 /// A follower that does not take a line within this time is dropped.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const FOLLOW_PAGE: u32 = 256;
-
-/// `cataly slot`: one request held for the life of the connection (LANE req. 21, COORD req. 42-46).
-/// Items report the place in the queue and the grant; after the grant the client sends `{"pid": n}`
-/// once its command started. The end of the connection withdraws a waiter, and frees a grant once
-/// its command has exited too.
-async fn slot(
-    hub: &Arc<Hub>,
-    id: u64,
-    params: &serde_json::Value,
-    reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
-    writer: &mut OwnedWriteHalf,
-) {
-    let refuse = |m: String| Response::err(id, code::REFUSED, m);
-    let name = params
-        .get("name")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    if !crate::config::coord::slot_name_ok(&name) {
-        let _ = send(writer, &refuse("a slot name is a letter or digit, then letters, digits, '_', '.' or '-', 64 at most".into())).await;
-        return;
-    }
-    let lane = params
-        .get("lane")
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_string);
-    if let Some(e) = lane.as_deref().and_then(crate::lanes::record::key_error) {
-        let _ = send(writer, &refuse(e)).await;
-        return;
-    }
-    let priority = match params.get("priority").and_then(serde_json::Value::as_u64) {
-        Some(p @ 1..=9) => u8::try_from(p).unwrap_or(5),
-        Some(_) => {
-            let _ = send(writer, &refuse("priority must be 1 to 9".into())).await;
-            return;
-        }
-        None => match &lane {
-            Some(k) => hub.lanes.priority_of(k).await.unwrap_or(5),
-            None => 5,
-        },
-    };
-    let label = lane.unwrap_or_else(|| "local".into());
-    let slots = Arc::clone(&hub.lanes.slots);
-    let pid = params
-        .get("pid")
-        .and_then(serde_json::Value::as_u64)
-        .and_then(|p| u32::try_from(p).ok());
-    let token = match pid {
-        Some(p) => slots.hold(&name, &label, p),
-        None => slots.request(&name, &label, priority),
-    };
-    if !await_grant(&slots, &name, token, id, reader, writer).await {
-        return;
-    }
-    loop {
-        match read_line(reader).await {
-            Line::Text(text) => {
-                let pid = serde_json::from_str::<serde_json::Value>(&text)
-                    .ok()
-                    .and_then(|v| v.get("pid").and_then(serde_json::Value::as_u64))
-                    .and_then(|p| u32::try_from(p).ok());
-                if let Some(pid) = pid {
-                    slots.started(&name, token, pid);
-                }
-            }
-            Line::TooLong | Line::Closed => {
-                slots.client_gone(&name, token);
-                return;
-            }
-        }
-    }
-}
-
-/// Reports a request's place until it is granted (true) or withdrawn (false, the request is gone).
-/// Changes are marked seen before the place is read, so a grant made while an item is being written
-/// still wakes the next look: a granted request has left the queue and is not announced again.
-async fn await_grant<R, W>(
-    slots: &Slots,
-    name: &str,
-    token: u64,
-    id: u64,
-    reader: &mut R,
-    writer: &mut W,
-) -> bool
-where
-    R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
-{
-    let mut changes = slots.changes();
-    let mut last = None;
-    let mut probe = [0u8; 1];
-    loop {
-        changes.borrow_and_update();
-        let place = slots.place(name, token);
-        if last != Some(place) {
-            let item = match place {
-                Place::Waiting(n) => serde_json::json!({ "state": "waiting", "place": n }),
-                Place::Granted => serde_json::json!({ "state": "granted" }),
-                Place::Gone => serde_json::json!({ "state": "gone" }),
-            };
-            if !send(writer, &Response::item(id, item)).await || place == Place::Gone {
-                slots.client_gone(name, token);
-                return false;
-            }
-            last = Some(place);
-        }
-        if place == Place::Granted {
-            return true;
-        }
-        tokio::select! {
-            _ = changes.changed() => {}
-            // Input before the grant, or the end of input, withdraws the request.
-            _ = tokio::io::AsyncReadExt::read(reader, &mut probe) => {
-                slots.client_gone(name, token);
-                return false;
-            }
-        }
-    }
-}
 
 /// Binding failed.
 #[derive(Debug)]
@@ -304,10 +184,6 @@ async fn connection(hub: &Arc<Hub>, stream: UnixStream, pid: Option<i32>) {
         };
         if request.method == method::EVENTS_FOLLOW {
             follow(hub, request.id, request.params, &mut reader, &mut writer).await;
-            return;
-        }
-        if request.method == method::SLOT {
-            slot(hub, request.id, &request.params, &mut reader, &mut writer).await;
             return;
         }
         if request.method == super::bridge::HELLO {
@@ -533,44 +409,5 @@ mod tests {
         let mut began = false;
         assert!(answer(&mut writer, &refused, Some(|| began = true)).await);
         assert!(!began);
-    }
-
-    /// A grant made while the hub still writes the waiting place (an empty slot: the request's own
-    /// change wakes the slots task at once) reaches the client. 0.2.7 marked that grant seen after
-    /// the write, and the client waited until some other slot change: a granted request is not
-    /// announced again.
-    #[tokio::test(start_paused = true)]
-    async fn a_grant_made_while_the_place_is_written_reaches_the_client() {
-        use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _};
-        let config = tokio::sync::watch::channel(Arc::new(crate::config::Config::default())).1;
-        let started = Instant::now()
-            .checked_sub(crate::lanes::slots::GRACE * 2)
-            .unwrap();
-        let slots = Slots::since_start(started, config);
-        let token = slots.request("build", "local", 5);
-        // A pipe shorter than one item: the hub's write of the place waits for the client to read.
-        let (client, mut hub_out) = tokio::io::duplex(8);
-        let (_input, mut hub_in) = tokio::io::duplex(8);
-        let hub = await_grant(&slots, "build", token, 1, &mut hub_in, &mut hub_out);
-        let client = async {
-            let mut client = BufReader::new(client);
-            let mut first = [0u8; 1];
-            client.read_exact(&mut first).await.unwrap();
-            // The hub has read the place and is writing it: the slots task grants now.
-            assert!(slots.evaluate(true));
-            let mut waiting = String::from(char::from(first[0]));
-            client.read_line(&mut waiting).await.unwrap();
-            let mut granted = String::new();
-            client.read_line(&mut granted).await.unwrap();
-            (waiting, granted)
-        };
-        let (held, (waiting, granted)) = tokio::time::timeout(Duration::from_secs(3600), async {
-            tokio::join!(hub, client)
-        })
-        .await
-        .expect("the grant reaches the client");
-        assert!(held);
-        assert!(waiting.contains(r#""state":"waiting""#), "{waiting}");
-        assert!(granted.contains(r#""state":"granted""#), "{granted}");
     }
 }

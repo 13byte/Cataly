@@ -4,7 +4,7 @@
 //!
 //! Checks 1 (settings, ledger), 2 (owner-only receive, resubscribe, plaintext window), 3 (wake,
 //! pacing, barge-in), 4 and 8 (pass-to-lead outcomes, transports agree), 5 (reply proof) and 6
-//! (holds); check 7 is in `tests/transcribe.rs`.
+//! (holds).
 
 #![cfg(feature = "voice")]
 #![allow(

@@ -25,7 +25,6 @@ mod recovery;
 mod remote;
 mod reopen;
 mod replies;
-pub(crate) mod slots;
 mod starts;
 mod startup;
 mod status;
@@ -159,8 +158,6 @@ pub(crate) struct Lanes<R: Runtime> {
     pub(crate) approvals: Notify,
     /// Spawn to kickoff confirmed (plan milestone 3a measure).
     pub(crate) start_latency: Latency,
-    /// Named slots for heavy commands (LANE-10).
-    pub(crate) slots: Arc<slots::Slots>,
     /// The lanes live once start-up recovery finished, by name (DESIGN decision 9); unset before.
     pub(crate) resumed: OnceLock<Vec<String>>,
     /// Set at hub stop: no lane is reattached or started by itself any more.
@@ -191,7 +188,6 @@ pub(crate) fn revision_text(r: Revision) -> String {
 
 impl<R: Runtime> Lanes<R> {
     pub(crate) fn new(env: Env<R>) -> Arc<Self> {
-        let slots = Arc::new(slots::Slots::new(env.config.clone()));
         Arc::new(Self {
             env,
             live: Mutex::new(HashMap::new()),
@@ -205,7 +201,6 @@ impl<R: Runtime> Lanes<R> {
             nudge: Notify::new(),
             approvals: Notify::new(),
             start_latency: Latency::default(),
-            slots,
             resumed: OnceLock::new(),
             starts: starts::Starts::default(),
         })
@@ -589,11 +584,6 @@ impl<R: Runtime> Lanes<R> {
             })
             .unwrap_or_default();
         let sample = crate::jobs::owner::pressure::sample(cwd).await;
-        // `max_sessions` counts every live session, the lead's included (C14).
-        let sample = crate::jobs::owner::pressure::Sample {
-            sessions: u32::try_from(sessions).ok(),
-            ..sample
-        };
         let held = crate::jobs::owner::pressure::admission(&sample, &pressure);
         if !held.is_empty() {
             return Err(format!("admission holds the start: {}", held.join(", ")));
@@ -756,7 +746,6 @@ impl<R: Runtime> Lanes<R> {
                     },
                 )
             }
-            "slots" => Ok(json!({ "slots": self.slots.view(), "lines": self.slots.lines() })),
             "profile-create" | "profile-show" | "profile-check" | "profile-revert"
             | "profile-list"
                 if *caller == Caller::Owner =>
@@ -766,7 +755,7 @@ impl<R: Runtime> Lanes<R> {
             other => Err(format!(
                 "unknown lane op '{other}'; ops: open, list, board, history, reports, pause, resume, park, \
                  abandon, claim, object, close, reopen, ceiling, send, release, read, interrupt, model, answer, \
-                 drift, spend, priority, queued, start, cancel, board-found, admission, slots, \
+                 drift, spend, priority, queued, start, cancel, board-found, admission, \
                  profile-create, profile-show, profile-check, \
                  profile-revert, profile-list (owner)"
             )),
@@ -788,11 +777,6 @@ impl<R: Runtime> Lanes<R> {
         rec.priority = priority;
         self.save(&rec, Some(rev), None).await?;
         Ok(format!("lane {key} has priority {priority}"))
-    }
-
-    /// A lane's recorded priority, for slot waiters (COORD req. 43).
-    pub(crate) async fn priority_of(&self, key: &str) -> Option<u8> {
-        self.load(key).await.ok().map(|(rec, _)| rec.priority)
     }
 
     /// The owner's notes commands (COORD req. 47-52).

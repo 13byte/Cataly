@@ -211,8 +211,9 @@ fn config_check_reads_a_given_file() {
 }
 
 /// The owner's 0.2.6 config, copied with identities, paths and names replaced (it holds no secret:
-/// tokens and keys live in their own files), still passes `config check` with exit 0 and the same
-/// warnings: none with voice built in, voice off without it (plan §5 release rules).
+/// tokens and keys live in their own files), still passes `config check` with exit 0. It warns about
+/// the pressure job's load and session settings, which are ignored now, and, without voice built
+/// in, that voice stays off (plan §5 release rules).
 #[test]
 fn a_real_0_2_6_config_still_passes_config_check() {
     let hub = TestHub::new(include_str!("support/config-0.2.6.toml"));
@@ -227,16 +228,17 @@ fn a_real_0_2_6_config_still_passes_config_check() {
         .iter()
         .map(|w| w.as_str().unwrap())
         .collect();
-    if cfg!(feature = "voice") {
-        assert_eq!(warnings, Vec::<&str>::new());
-    } else {
-        assert_eq!(
-            warnings,
-            [
-                "voice stays off: voice.enabled: this build has no voice support (build with the `voice` feature)"
-            ]
+    let mut want = vec![
+        "jobs.pressure.alert_load belongs to a removed feature: it is ignored and can be deleted",
+        "jobs.pressure.ready_load belongs to a removed feature: it is ignored and can be deleted",
+        "jobs.pressure.max_sessions belongs to a removed feature: it is ignored and can be deleted",
+    ];
+    if !cfg!(feature = "voice") {
+        want.push(
+            "voice stays off: voice.enabled: this build has no voice support (build with the `voice` feature)",
         );
     }
+    assert_eq!(warnings, want);
 }
 
 #[test]

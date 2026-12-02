@@ -6,8 +6,8 @@
 //! and at most once a quarter hour when only its moving numbers did, never recreated after an
 //! uncertain create). A panel an older Cataly posted as an embed is deleted once this one is up.
 //! Alerts are separate small embeds for what is worth a ping:
-//! the host over the alert level for five minutes, a usage level reached, a job failing twice in a
-//! row, a refused backup, GitHub news and new mail. An alert whose condition clears is edited to
+//! the host low on memory or disk, a usage level reached, a job failing twice in a row, a refused
+//! backup, GitHub news and new mail. An alert whose condition clears is edited to
 //! show it resolved. Each alert kind posts at most once an hour; the owner's mute silences new
 //! alerts while the panel keeps updating. Owner-only buttons refresh the panel, show the usage
 //! table and mute.
@@ -24,12 +24,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 
-use self::render::{Host, HostState, Issue, Level, Limit, Panel, People, Recent};
+use self::render::{Host, Issue, Level, Limit, Panel, People, Recent};
 use super::{Ctx, Jobs, JobsError};
 use crate::config::ops::{AlertKind, OpsSettings};
 use crate::config::{Config, Destination, DiscordSettings, Language, Owner, Work, file};
 use crate::host::{Runtime, lead::Lead};
-use crate::jobs::owner::pressure::{self, ALERT_AFTER_MS};
+use crate::jobs::owner::pressure;
 use crate::lanes::BoxFut;
 use crate::lanes::board::{self, Board, EVERY_MS, Post};
 use crate::lanes::docs::{self, BOARD};
@@ -163,8 +163,8 @@ enum Act {
 fn act(e: &EventRecord) -> Act {
     let key = |what: &str| format!("{what}:{}", e.job);
     match e.kind.as_str() {
-        "pressure.alert" => Act::Open("pressure".into(), AlertKind::Pressure),
-        "pressure.clear" => Act::Close("pressure".into()),
+        "host.low" => Act::Open("host".into(), AlertKind::Pressure),
+        "host.cleared" => Act::Close("host".into()),
         "quota.level" => Act::Once(AlertKind::Quota),
         "backup.refused" => Act::Open(key("backup"), AlertKind::Backup),
         "backup.clean" => Act::Close(key("backup")),
@@ -178,10 +178,8 @@ fn act(e: &EventRecord) -> Act {
 
 /// Events the recent list leaves out: the panel shows them already, or they are routine.
 fn routine(e: &EventRecord) -> bool {
-    matches!(
-        e.kind.as_str(),
-        "pressure.ready" | "pressure.busy" | "pr.baseline" | "pr.pushed" | "run.skipped"
-    ) || (e.kind == "run.done" && e.severity == "info")
+    matches!(e.kind.as_str(), "pr.baseline" | "pr.pushed" | "run.skipped")
+        || (e.kind == "run.done" && e.severity == "info")
 }
 
 fn recent_of(e: &EventRecord) -> Recent {
@@ -192,13 +190,6 @@ fn recent_of(e: &EventRecord) -> Recent {
         fields: e.fields.clone(),
         text: e.text.clone(),
     }
-}
-
-/// Facts an alert's words need besides its event.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct Extra {
-    /// The host line for a pressure alert.
-    pub(crate) host: String,
 }
 
 /// One pass of the ops room for one destination, with time and messenger supplied.
@@ -224,7 +215,6 @@ impl<B: Board + ?Sized> Turn<'_, B> {
         mut panel: Panel,
         events: Vec<EventRecord>,
         jobs: &[JobView],
-        extra: &Extra,
         force: bool,
     ) -> Option<i64> {
         let mut state = match docs::get::<State>(self.store, STATE, self.dest).await {
@@ -243,13 +233,13 @@ impl<B: Board + ?Sized> Turn<'_, B> {
             }
             match act(e) {
                 Act::Open(key, kind) => {
-                    let (title, detail) = self.words(&recent, extra);
+                    let (title, detail) = self.words(&recent);
                     self.open(&mut state, &key, kind, &title, &detail, muted)
                         .await;
                 }
                 Act::Close(key) => self.close(&mut state, &key).await,
                 Act::Once(kind) => {
-                    let (title, detail) = self.words(&recent, extra);
+                    let (title, detail) = self.words(&recent);
                     self.post(
                         &mut state,
                         kind,
@@ -448,13 +438,8 @@ fn panel_key(channel: impl std::fmt::Display) -> String {
 }
 
 impl<B: Board + ?Sized> Turn<'_, B> {
-    fn words(&self, r: &Recent, extra: &Extra) -> (String, String) {
-        let title = render::line(r, self.lang);
-        let detail = match r.kind.as_str() {
-            "pressure.alert" => extra.host.clone(),
-            _ => render::detail(r, self.lang),
-        };
-        (title, detail)
+    fn words(&self, r: &Recent) -> (String, String) {
+        (render::line(r, self.lang), render::detail(r, self.lang))
     }
 
     /// Opens an alert unless one is open under `key`; it is posted when allowed.
@@ -474,21 +459,15 @@ impl<B: Board + ?Sized> Turn<'_, B> {
         {
             return;
         }
-        let opened = if kind == AlertKind::Pressure {
-            // The host has been over the line for the five minutes before the alert.
-            self.now - ALERT_AFTER_MS
-        } else {
-            self.now
-        };
         let message = self
-            .post(state, kind, title, detail, opened, Level::Act, muted)
+            .post(state, kind, title, detail, self.now, Level::Act, muted)
             .await;
         state.alerts.insert(
             key.to_string(),
             Alert {
                 title: title.to_string(),
                 detail: detail.to_string(),
-                opened_ms: opened,
+                opened_ms: self.now,
                 message,
                 resolved_ms: None,
             },
@@ -786,7 +765,7 @@ async fn pass(ctx: &Arc<Ctx>, people: &PeopleFn) {
             Vec::new()
         }
     };
-    let (panel, extra) = gather(ctx, &config, &jobs, people).await;
+    let panel = gather(ctx, &config, &jobs, people).await;
     let board = Messages { rest, now };
     let channel = channel.to_string();
     let turn = Turn {
@@ -801,60 +780,31 @@ async fn pass(ctx: &Arc<Ctx>, people: &PeopleFn) {
         pin: &ctx.ops.pin,
     };
     let force = ctx.ops.refresh.swap(false, Ordering::SeqCst);
-    turn.run(panel, events, &jobs, &extra, force).await;
+    turn.run(panel, events, &jobs, force).await;
 }
 
-/// The panel's facts: the host, usage, people, and jobs.
-async fn gather(ctx: &Ctx, config: &Config, jobs: &[JobView], people: &PeopleFn) -> (Panel, Extra) {
-    let job = config.jobs.values().find_map(|j| match &j.work {
-        Work::Owner(Owner::Pressure(p)) => Some((j.name.clone(), p.clone())),
-        _ => None,
-    });
-    let limits = job.as_ref().map_or_default(|(_, p)| p.clone());
+/// The panel's facts: the host, usage, people, and jobs. The host is numbers only: the health job
+/// tells when it is low.
+async fn gather(ctx: &Ctx, config: &Config, jobs: &[JobView], people: &PeopleFn) -> Panel {
+    let limits = config
+        .jobs
+        .values()
+        .find_map(|j| match &j.work {
+            Work::Owner(Owner::Pressure(p)) => Some(p.clone()),
+            _ => None,
+        })
+        .unwrap_or_default();
     let sample = pressure::sample(&pressure::disk_path(&limits)).await;
     let people = people().await;
     let voice = match ctx.ops.voice.get() {
         Some(f) => f().await,
         None => None,
     };
-    let state = match &job {
-        Some((name, _)) => {
-            let name = name.clone();
-            let memory = ctx
-                .store
-                .read(move |r| r.memory(&name, false))
-                .await
-                .unwrap_or_default();
-            let get = |c: &str| {
-                memory
-                    .iter()
-                    .find(|(s, k, _)| s == "host" && k == c)
-                    .map(|(_, _, v)| v.as_str())
-            };
-            host_state(
-                get("alert") == Some("1"),
-                get("ready") == Some("1"),
-                get("cause"),
-                &sample,
-                &limits,
-            )
-        }
-        None => match sample.load_percent {
-            Some(l) if l > f64::from(limits.alert_load) => HostState::Alert(pressure::Causes {
-                load: true,
-                ..Default::default()
-            }),
-            Some(l) if l < f64::from(limits.ready_load) => HostState::Ready,
-            _ => HostState::Busy,
-        },
-    };
     let host = Host {
         load: sample.load_percent,
         memory_free: sample.memory_free_percent,
         disk_free_gb: sample.disk_free_gb,
         sessions: people.models.len(),
-        max_sessions: limits.max_sessions,
-        state,
     };
     let read = ctx
         .omp
@@ -871,10 +821,7 @@ async fn gather(ctx: &Ctx, config: &Config, jobs: &[JobView], people: &PeopleFn)
             needs_ack: j.needs_ack,
         })
         .collect();
-    let extra = Extra {
-        host: render::host_line(&host, config.hub.language),
-    };
-    let panel = Panel {
+    Panel {
         host,
         limits,
         people,
@@ -885,40 +832,6 @@ async fn gather(ctx: &Ctx, config: &Config, jobs: &[JobView], people: &PeopleFn)
         muted_until_ms: None,
         mute_minutes: config.ops.mute.as_secs() / 60,
         pin_refused: false,
-    };
-    (panel, extra)
-}
-
-/// The host as the pressure job last left it (`alert`, `ready` and `cause` in its memory), checked
-/// against the panel's own `sample`: an alert names only the causes the sample still shows, and one
-/// whose causes have all passed is recovering until the job's next tick clears it.
-pub(crate) fn host_state(
-    alert: bool,
-    ready: bool,
-    cause: Option<&str>,
-    sample: &pressure::Sample,
-    limits: &crate::config::owner::Pressure,
-) -> HostState {
-    if !alert {
-        return if ready {
-            HostState::Ready
-        } else {
-            HostState::Busy
-        };
-    }
-    // The job's load margin applies: the load counts as over until it falls below the line less it.
-    let line = f64::from(limits.alert_load) - pressure::HYSTERESIS;
-    let load = sample.load_percent.is_none_or(|l| l > line);
-    let now = pressure::Causes::of(sample, limits, load);
-    let still = match cause.map(pressure::Causes::parse) {
-        Some(c) if c.any() => c.and(now),
-        // An alert recorded before its cause was kept.
-        _ => now,
-    };
-    if still.any() {
-        HostState::Alert(still)
-    } else {
-        HostState::Recovering
     }
 }
 

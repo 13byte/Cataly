@@ -69,7 +69,6 @@ pub(crate) struct Config {
     pub(crate) destinations: BTreeMap<String, Destination>,
     pub(crate) jobs: BTreeMap<String, Arc<Job>>,
     pub(crate) voice: voice::VoiceConfig,
-    pub(crate) transcribe: voice::TranscribeSettings,
     /// `[workers.<name>]`: machines that run lanes for this hub.
     pub(crate) workers: BTreeMap<String, workers::WorkerSettings>,
     /// Settings of removed features still in the file, by path: accepted and ignored.
@@ -106,7 +105,6 @@ impl Default for Config {
             destinations: BTreeMap::new(),
             jobs: BTreeMap::new(),
             voice: voice::VoiceConfig::default(),
-            transcribe: voice::TranscribeSettings::default(),
             retired: Vec::new(),
             workers: BTreeMap::new(),
         }
@@ -519,7 +517,14 @@ pub(crate) fn parse(text: &str) -> Result<Config, Vec<ConfigError>> {
     if let Some(mut jobs) = root.table(&mut errors, "jobs") {
         for (name, value) in jobs.entries() {
             let path = jobs.child(name);
-            if let Some(j) = job(&mut errors, &path, name, value, &config.destinations) {
+            if let Some(j) = job(
+                &mut errors,
+                &path,
+                name,
+                value,
+                &config.destinations,
+                &mut config.retired,
+            ) {
                 config.jobs.insert(name.clone(), Arc::new(j));
             }
         }
@@ -724,10 +729,11 @@ fn sections(errors: &mut Vec<ConfigError>, root: &mut Section<'_>, config: &mut 
         &mut config.telegram,
         &mut config.slack,
         &mut config.context,
+        &mut config.retired,
     );
     release::parse(errors, root, &mut config.update);
     config.voice = voice::parse(errors, root, &config.discord);
-    voice::parse_transcribe(errors, root, &mut config.transcribe);
+    root.retired("transcribe", &mut config.retired);
     workers::parse(errors, root, &mut config.workers);
 }
 
@@ -737,6 +743,7 @@ fn job(
     name: &str,
     value: &Value,
     destinations: &BTreeMap<String, Destination>,
+    retired: &mut Vec<String>,
 ) -> Option<Job> {
     if !valid_name(name) {
         errors.push(ConfigError {
@@ -771,7 +778,7 @@ fn job(
             let work = argv.zip(cwd).map(|(argv, cwd)| Work::Command { argv, cwd });
             (trigger, work, DEFAULT_TIMEOUT)
         }
-        Some(other) => match owner::parse(other, errors, &mut s) {
+        Some(other) => match owner::parse(other, errors, &mut s, retired) {
             Some(parsed) => (
                 Some(Trigger::Every {
                     every: parsed.every,
@@ -1104,6 +1111,16 @@ impl<'a> Section<'a> {
     fn retired(&mut self, key: &str, out: &mut Vec<String>) {
         if self.get(key).is_some() {
             out.push(self.child(key));
+        }
+    }
+
+    /// Every key not read so far, as settings of a removed feature.
+    fn retired_rest(&mut self, out: &mut Vec<String>) {
+        let table = self.table;
+        for key in table.keys() {
+            if !self.used.contains(&key.as_str()) {
+                self.retired(key, out);
+            }
         }
     }
 

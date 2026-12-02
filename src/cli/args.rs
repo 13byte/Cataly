@@ -15,14 +15,7 @@ pub(crate) struct Spec {
     pub(crate) summary: &'static str,
 }
 
-pub(crate) const COMMANDS: [Spec; 60] = [
-    Spec {
-        path: &["slot"],
-        args: &["name"],
-        flags: &[],
-        values: &["--lane", "--priority", "--timeout"],
-        summary: "wait for the named slot, then run the command after '--' and end with its exit status",
-    },
+pub(crate) const COMMANDS: [Spec; 59] = [
     Spec {
         path: &["lane"],
         args: &["op", "key?"],
@@ -194,7 +187,6 @@ pub(crate) const COMMANDS: [Spec; 60] = [
             "--telegram-group",
             "--telegram-topic",
             "--slack-token-file",
-            "--slack-role",
             "--slack-owner",
             "--fallback-on",
             "--fallback-chain",

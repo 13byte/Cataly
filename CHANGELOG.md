@@ -13,6 +13,17 @@
   (where OMP's `browser` and `computer` helpers run), and every eval run waits for your
   approval; nothing runs eval without it. Set `eval = "deny"` under `[lead]` or `[lanes]` to turn
   it off again. The setting takes effect when the hub restarts.
+- The ops panel shows this computer's load, memory and disk as numbers only; they no longer turn
+  the panel amber or red. You get one alert when the computer is low on free memory or disk and
+  one when it has room again, both from the `health` job (`host.low`, `host.cleared`, under
+  `[ops] alerts.pressure`). The "ready for heavy work" and "busy again" notices and the high-load
+  alert are gone. The `pressure` job only measures now; its `alert_load`, `ready_load` and
+  `max_sessions` are ignored (`cataly config check` names them; delete the lines).
+- `cataly slot` is gone; run heavy commands directly. `[coord.slots]` is ignored.
+- `cataly transcribe` is gone; `[transcribe]` is ignored.
+- Slack works only as the app's bot user. `[slack] role` is ignored, and the Slack token file
+  needs `api=xoxb-…` (a member's `api=xoxp-…` token is refused). `cataly setup --slack-role` is
+  gone.
 
 ### Models
 
@@ -113,6 +124,19 @@
   where they are: setup moves nothing, and makes no category when there is no channel to create.
 - The npm packages name [cataly.dev](https://cataly.dev/) as their homepage, and every README links
   to it.
+
+### Removed
+
+- Named slots: `cataly slot`, its queue, the `lane.slots` op and `[coord.slots]` (accepted and
+  ignored with a warning).
+- `cataly transcribe` and `[transcribe]` (accepted and ignored with a warning).
+- The Slack member role and `--slack-role`; `[slack] role` is accepted and ignored with a warning.
+- The pressure job's load alert, ready and busy notices and session maximum: `pressure.alert`,
+  `pressure.clear`, `pressure.ready` and `pressure.busy` are no longer emitted, and `alert_load`,
+  `ready_load` and `max_sessions` are accepted and ignored with a warning. A low host is told by the
+  `health` job's `host` check as `host.low` and `host.cleared`.
+- Any key under `[coord.planner]` other than `notes_hour` and `queue_expiry` is accepted and
+  ignored with a warning, whatever its name.
 
 ## 0.2.10 (2026-11-30)
 

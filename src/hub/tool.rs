@@ -71,7 +71,7 @@ pub(crate) fn definition() -> Value {
     (key, note), lane.read (key, count?), lane.answer (key, dialog, answer), \
     lane.drift, lane.spend (key?), lane.priority (key, priority). Queued launches: lane.queued (key?), lane.start \
     (key), lane.cancel (key). Ops panel: lane.board-found (destination, message). \
-    Host: lane.admission (cwd?, worker?), lane.slots, lane.workers (name, OS and arch, state, lanes in use, repos). \
+    Host: lane.admission (cwd?, worker?), lane.workers (name, OS and arch, state, lanes in use, repos). \
     Onboarding (it only reads the owner's tools; other work runs meanwhile): onboarding (state), onboarding.start \
     (reopen?, message?: only when the owner raised it again), \
     onboarding.consent (reply yes|no, message), onboarding.tool (name, reply allowed|declined, reads, message), \

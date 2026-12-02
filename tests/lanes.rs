@@ -2822,10 +2822,7 @@ fn onboarding_consent_is_stored_and_other_work_runs() {
             .contains("Call cataly_lead directly as a tool call"),
         "{own}"
     );
-    assert_eq!(
-        shell(&mut b, "cataly slot build -- cargo test")["allow"],
-        true
-    );
+    assert_eq!(shell(&mut b, "cataly job run nightly")["allow"], true);
     assert_eq!(shell(&mut b, "ls ~/.config")["allow"], true);
     // A "no" is stored and ends onboarding; it is not asked again.
     let no = json!({ "op": "onboarding.consent", "reply": "no", "message": "owner-msg-1" });

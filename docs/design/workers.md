@@ -236,8 +236,7 @@ changes, because tools come from the hub.
 - **Not synced:** uncommitted edits and untracked files of the hub checkout. The open reply carries a
   warning when the hub checkout is dirty, and the thread shows the commit used.
 - A remote lane counts toward `[lanes] max` (the lead's span) and the worker's `lanes`, not toward
-  `[sessions] cap` (this machine's processes). The config key is `lanes`, not `slots`, because Slot
-  already means a named heavy-command right.
+  `[sessions] cap` (this machine's processes).
 
 ### 2.7 Done checks
 
@@ -310,8 +309,7 @@ there reads as missing, as `stat` does not tell the reason.
 - Other users on the worker: the 0700 socket directory and peer-credential check, as on the hub. Other
   hosts: nothing Cataly listens on; sshd is the only entry, optionally bound to the tailnet address,
   with `from=` limiting the hub key to the hub's tailnet IPs.
-- A lane's `cataly` CLI on a worker finds no hub; lanes use their `cataly_lane` tool. `cataly slot` on
-  a worker comes in phase 4.
+- A lane's `cataly` CLI on a worker finds no hub; lanes use their `cataly_lane` tool.
 
 ### 2.10 Rejected options
 
@@ -459,8 +457,8 @@ Sizes are product Rust lines plus test lines **[est.]**.
 3. **Survive drops, ~400 + 400.** Automatic reattach through `recover_one`, `serve.lock` takeover,
    host-key and incompatibility states, events, Linux container job, benchmarks recorded in
 4. **Worker capacity and accounts, ~500 + 300.** Per-worker quota (`omp usage --json` over `exec`, the
-   gate held per worker), admission from worker memory and disk, `cataly slot` on workers. `cataly
-   worker update` is built (2.8).
+   gate held per worker), admission from worker memory and disk. `cataly worker update` is built
+   (2.8).
 
 ## 7. Open questions for the owner
 
