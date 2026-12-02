@@ -5709,9 +5709,8 @@ fn a_recorded_question_goes_to_the_room_of_its_subject() {
     assert!(hub.stop().success());
 }
 
-/// OMP's question or approval in a run that lane events woke, with no owner message, goes to the
-/// lane's thread instead of the home channel. The lane runs on a model named ASK or APPROVE, so
-/// its start event in the lead's batch opens the fake lead's dialog; the lane never sees the word.
+/// A dialog triggered by a submitted proof belongs in the submitting lane's thread, even when
+/// no owner message woke the lead.
 #[test]
 fn a_dialog_of_a_run_lane_events_woke_goes_to_the_lanes_thread() {
     for (fixture, word, said) in [
@@ -5719,16 +5718,11 @@ fn a_dialog_of_a_run_lane_events_woke_goes_to_the_lanes_thread() {
         ("approve", "APPROVE", "Waiting on the machine"),
     ] {
         let fake = FakeDiscord::start();
-        let (mut hub, work) = lane_hub(&fake, &[fixture], &format!("fake/{word}"));
+        let (mut hub, work) = lane_hub(&fake, &[fixture], "fake/primary");
         recap_delivered(&hub);
         let lane = lane_in_thread(&hub, &fake, 800_000_000_000_000_511, &work);
-        // The lane's close wakes the lead with its start note.
-        let out = hub.cli(&[
-            "lane",
-            "abandon",
-            "--params",
-            r#"{"key":"w-1","reason":"not needed"}"#,
-        ]);
+        let params = json!({"key": "w-1", "evidence": word});
+        let out = hub.cli(&["lane", "submit", "--params", &params.to_string()]);
         assert!(
             out.status.success(),
             "{}",

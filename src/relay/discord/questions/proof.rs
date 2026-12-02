@@ -251,7 +251,7 @@ impl<T: Runtime> Intake<T> {
             .map_err(|e| e.to_string())?;
         let message = message_id(&posted).ok_or("invalid proof message ID")?;
         // Enforced nonces may return a message from a previous create with an earlier render state.
-        if posted["content"].as_str() != Some(view.body.as_str()) {
+        if posted.get("content").and_then(Value::as_str) != Some(view.body.as_str()) {
             view.edit(&self.rest, channel, message).await?;
         }
         Ok(Some((channel, message)))
@@ -297,11 +297,11 @@ impl<T: Runtime> Intake<T> {
                 .channel(channel)
                 .await
                 .map_err(|e| e.to_string())?;
-            let readable = match room["type"].as_u64() {
+            let readable = match room.get("type").and_then(Value::as_u64) {
                 Some(1 | 3) => None,
                 Some(10..=12) => Some(
-                    room["parent_id"]
-                        .as_str()
+                    room.get("parent_id")
+                        .and_then(Value::as_str)
                         .and_then(Snowflake::parse)
                         .ok_or("proof thread has no parent")?,
                 ),

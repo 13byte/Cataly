@@ -42,7 +42,7 @@ use serde_json::{Value, json};
 use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedMutexGuard, RwLock, watch};
 
 use crate::config::{Config, Language};
-use crate::host::inbox::{HUB_SENDER, LEAD, Mailbox, Message, Note, Receipt, ReceiptState};
+use crate::host::inbox::{HUB_SENDER, Mailbox, Message, Note, Receipt, ReceiptState};
 use crate::host::lead::{Events, Factory};
 use crate::host::{Control, Runtime, Status};
 use crate::jobs::event::{Emit, EventKind, Severity};
@@ -1520,41 +1520,6 @@ impl<R: Runtime> Lanes<R> {
         }
     }
 
-    /// Puts a note or wake in the lane's inbox and flushes it now when the lane can read.
-    /// `locked`: the caller holds the lane's turn.
-    async fn tell(
-        &self,
-        key: &str,
-        text: String,
-        identity: Option<String>,
-        urgent: bool,
-        locked: bool,
-    ) {
-        let mailbox = self.mailbox(key);
-        let session = self.session(key);
-        let message = Message {
-            sender: LEAD.into(),
-            text,
-            urgent,
-            owner: false,
-            identity,
-            request_id: None,
-        };
-        if let Some(s) = &session
-            && life::is_answer(LEAD, urgent, false, message.identity.as_deref())
-        {
-            self.resume_for_answer(key, s, true, locked).await;
-        }
-        match self
-            .inboxes
-            .deliver(&mailbox, &message, session.as_deref())
-            .await
-        {
-            Ok((_, _, notes)) => self.noted(key, notes, locked).await,
-            Err(e) => log::warn("lane notice not stored", &[("lane", &key), ("error", &e)]),
-        }
-    }
-
     /// Lead-to-lane message (EVR req. 59-63, LANE req. 33).
     async fn send(
         &self,
@@ -2262,7 +2227,7 @@ mod tests {
 
         let writes = |fake: &Fake| fake.seen("prompt").len() + fake.seen("follow_up").len();
         let message = Message {
-            sender: LEAD.into(),
+            sender: crate::host::inbox::LEAD.into(),
             text: "one".into(),
             urgent: true,
             owner: false,

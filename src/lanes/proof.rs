@@ -186,8 +186,9 @@ impl<R: Runtime> Lanes<R> {
     }
 
     pub(super) async fn proof_results(&self, rec: &Record) -> Vec<Outcome> {
+        let unsent = self.unsent_items(rec).await;
         let mut results = self.read_checks(rec).await;
-        results.extend(self.unsent_items(rec).await);
+        results.extend(unsent);
         results
     }
 
@@ -305,34 +306,47 @@ impl<R: Runtime> Lanes<R> {
                 .await?;
         }
         if rec.submission()?.phase == Phase::Return {
-            let s = rec.submission()?;
-            let text = format!(
-                "[proof] Continue this work before submitting again:\n{}",
-                s.body()
-            );
-            let id = format!("proof:{}", s.id);
-            let message = crate::host::inbox::Message {
-                sender: crate::host::inbox::LEAD.into(),
-                text,
-                urgent: true,
-                owner: false,
-                identity: Some(id.clone()),
-                request_id: Some(id),
-            };
-            let session = self.session(key);
-            let (_, _, notes) = self
-                .inboxes
-                .deliver(&self.mailbox(key), &message, session.as_deref())
-                .await?;
-            rec.state = State::Rejected;
-            rec.submission()?.phase = Phase::Returned;
-            self.save(&rec, Some(rev), Some("returned to work".into()))
-                .await?;
-            self.noted(key, notes, true).await;
-            self.status_word(&rec).await;
-            self.approvals.notify_one();
+            self.return_submission(key, rec, rev).await?;
         }
         drop(turn);
+        Ok(())
+    }
+
+    async fn return_submission(
+        &self,
+        key: &str,
+        mut rec: Record,
+        rev: super::Revision,
+    ) -> Result<(), String> {
+        let s = rec.submission()?;
+        let text = format!(
+            "[proof] Continue this work before submitting again:\n{}",
+            s.body()
+        );
+        let id = format!("proof:{}", s.id);
+        let message = crate::host::inbox::Message {
+            sender: crate::host::inbox::LEAD.into(),
+            text,
+            urgent: true,
+            owner: false,
+            identity: None,
+            request_id: Some(id),
+        };
+        let session = self.session(key);
+        if let Some(session) = session.as_deref() {
+            self.resume_for_answer(key, session, true, true).await;
+        }
+        let (_, _, notes) = self
+            .inboxes
+            .deliver(&self.mailbox(key), &message, session.as_deref())
+            .await?;
+        rec.state = State::Rejected;
+        rec.submission()?.phase = Phase::Returned;
+        self.save(&rec, Some(rev), Some("returned to work".into()))
+            .await?;
+        self.noted(key, notes, true).await;
+        self.status_word(&rec).await;
+        self.approvals.notify_one();
         Ok(())
     }
 

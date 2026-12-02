@@ -53,7 +53,7 @@ pub(crate) async fn of_request(store: &Store, id: i64) -> Option<Snowflake> {
 enum About {
     /// No event: a recap or a reminder.
     Note,
-    /// A `lane.*` event about this lane: its `lane` field, else its subject.
+    /// A work event about this lane: its `lane` field, else its subject.
     Lane(String),
     /// An event of another kind.
     Other,
@@ -84,7 +84,7 @@ fn about(r: &Reads, identity: Option<&str>) -> rusqlite::Result<About> {
         },
         _ => return Ok(About::Note),
     };
-    Ok(if kind.starts_with("lane.") {
+    Ok(if kind.starts_with("work.") || kind.starts_with("lane.") {
         About::Lane(key)
     } else {
         About::Other
