@@ -66,8 +66,9 @@ const VOICE_NEEDS: [(u64, &str); 3] = [
 /// The lead's channel and the job notices' channel (also the name of the destination for it).
 pub(super) const LEAD: &str = "cataly";
 pub(super) const OPS: &str = "cataly-ops";
-/// The category `#cataly` and `#cataly-ops` are created in (issue #278). One fixed name.
-pub(super) const CATEGORY: &str = "Cataly";
+/// The category `#cataly` and `#cataly-ops` are created in (issue #278). One fixed name; a category
+/// the owner renamed is kept by the channels still in it.
+const CATEGORY: &str = "Cataly";
 /// How often the server list is read while waiting for the bot to join.
 const POLL: Duration = Duration::from_secs(3);
 /// How long a run at a terminal waits for the bot to join, unless `--wait` says otherwise.
@@ -171,7 +172,8 @@ pub(super) struct Discord {
     pub(super) ops: Option<Snowflake>,
     /// Setup sets the `cataly-ops` destination: the config names none, or its channel is gone.
     pub(super) ops_set: bool,
-    /// The `Cataly` category; `None` until it exists.
+    /// The category new channels go in, when it exists: the one a kept channel sits in, else the
+    /// `Cataly` one.
     category: Option<Snowflake>,
     pub(super) owner: Snowflake,
     pub(super) owner_source: &'static str,
@@ -250,7 +252,7 @@ struct Channels {
     ops: Option<Snowflake>,
     /// Whether setup sets the `cataly-ops` destination.
     ops_set: bool,
-    /// The `Cataly` category, when it exists.
+    /// The category new channels go in, when it exists.
     category: Option<Snowflake>,
 }
 
@@ -556,14 +558,16 @@ impl Flow<'_> {
     /// their names now, else the text channels with those names; `None` for one to create. A
     /// configured channel counts as gone only when Discord says so (unknown channel); any other
     /// failure stops the run, so no channel is made on a guess. The flag says whether setup sets
-    /// the `cataly-ops` destination. Also the category named `Cataly`, where channels to create
-    /// go; existing channels stay where they are.
+    /// the `cataly-ops` destination. Also the category channels to create go in: the one a channel
+    /// the config names still sits in, whatever the owner renamed it to, else the category named
+    /// `Cataly`; existing channels stay where they are.
     async fn channels(&mut self, rest: &Rest, guild: Snowflake) -> Result<Channels, String> {
         let all = rest
             .guild_channels(guild)
             .await
             .map_err(|e| self.stop("channels", format!("reading the server's channels: {e}")))?;
         let mut ids = Vec::new();
+        let mut kept = Vec::new();
         let mut ops_set = true;
         for name in [LEAD, OPS] {
             let mut gone = None;
@@ -583,6 +587,7 @@ impl Flow<'_> {
                             json!({ "name": name, "id": id.to_string(), "state": "configured" }),
                         );
                         ids.push(Some(id));
+                        kept.push(id);
                         if name == OPS {
                             ops_set = false;
                         }
@@ -633,7 +638,15 @@ impl Flow<'_> {
         }
         let lead = ids.first().copied().flatten();
         let ops = ids.get(1).copied().flatten();
-        let category = self.category_of(&all, lead.is_none() || (ops.is_none() && ops_set))?;
+        let to_make = lead.is_none() || (ops.is_none() && ops_set);
+        let category = match beside(&all, &kept).filter(|_| to_make) {
+            Some((id, name)) => {
+                self.found.category =
+                    Some(json!({ "name": name, "id": id.to_string(), "state": "existing" }));
+                Some(id)
+            }
+            None => self.category_of(&all, to_make)?,
+        };
         Ok(Channels {
             lead,
             ops,
@@ -762,10 +775,29 @@ impl Flow<'_> {
     }
 }
 
+/// The category one of the `kept` channels sits in, with its name now: a channel made again goes
+/// beside the Cataly channel still there, so a category the owner renamed is not doubled by a
+/// new `Cataly` one. `None` when every kept channel is outside a category or in no server list.
+fn beside(all: &[Value], kept: &[Snowflake]) -> Option<(Snowflake, String)> {
+    let by_id = |id: &str| {
+        all.iter()
+            .find(|c| c.get("id").and_then(Value::as_str) == Some(id))
+    };
+    kept.iter().find_map(|k| {
+        let parent = by_id(&k.to_string())?.get("parent_id")?.as_str()?;
+        let category = by_id(parent)?;
+        Some((
+            Snowflake::parse(parent)?,
+            category.get("name")?.as_str()?.to_string(),
+        ))
+    })
+}
+
 impl Discord {
-    /// Creates the channels that are missing, inside the `Cataly` category (made first when it is
-    /// missing), after the owner's yes; `#cataly-ops` only when setup sets the `cataly-ops`
-    /// destination. An existing channel is never moved, and no other channel is changed.
+    /// Creates the channels that are missing, inside the category found for them (the `Cataly`
+    /// one, made first when it is missing), after the owner's yes; `#cataly-ops` only when setup
+    /// sets the `cataly-ops` destination. An existing channel is never moved, and no other channel
+    /// is changed.
     pub(super) async fn create_missing(
         &mut self,
     ) -> Result<(Snowflake, Option<Snowflake>), String> {
@@ -783,8 +815,18 @@ impl Discord {
             .ok_or_else(|| "the channels could not be settled".into())
     }
 
-    /// The `Cataly` category: the one found, else made now. Never made twice: after an uncertain
-    /// answer the next run finds it by name.
+    /// The name of the category new channels go in: the one a kept channel sits in, as the owner
+    /// named it, else `Cataly`.
+    pub(super) fn category_name(&self) -> &str {
+        self.found
+            .category
+            .as_ref()
+            .and_then(|c| c["name"].as_str())
+            .unwrap_or(CATEGORY)
+    }
+
+    /// The category new channels go in: the one found, else the `Cataly` category made now. Never
+    /// made twice: after an uncertain answer the next run finds it by name.
     async fn settle_category(&mut self) -> Result<Snowflake, String> {
         if let Some(id) = self.category {
             return Ok(id);

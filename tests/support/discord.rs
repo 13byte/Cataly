@@ -548,6 +548,15 @@ impl FakeDiscord {
         );
     }
 
+    /// Deletes channel `id`, as the owner does in Discord: it leaves the server's list and
+    /// reading it answers unknown channel.
+    pub fn delete_channel(&self, id: &str) {
+        let mut s = self.state.lock().unwrap();
+        s.channels.remove(id);
+        s.failing_reads
+            .insert(format!("/channels/{id}"), (404, None));
+    }
+
     /// The `@everyone` permissions of every server.
     pub fn everyone_permissions(&self, bits: u64) {
         self.state.lock().unwrap().everyone = Some(bits);

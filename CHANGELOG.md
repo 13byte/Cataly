@@ -110,7 +110,9 @@
 
 - `cataly setup` now creates `#cataly` and `#cataly-ops` inside a `Cataly` category (#278). The
   category is made once and found by its name on every later run. Channels that already exist stay
-  where they are: setup moves nothing, and makes no category when there is no channel to create.
+  where they are: setup moves nothing, renames nothing, and makes no category when there is no
+  channel to create. A channel you deleted is made again in the category its partner channel sits
+  in, so a category you renamed is kept and not doubled by a new `Cataly`.
 - The npm packages name [cataly.dev](https://cataly.dev/) as their homepage, and every README links
   to it.
 

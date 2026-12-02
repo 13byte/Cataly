@@ -603,7 +603,7 @@ fn decide(
                     format!("the configured {} destination", discord::OPS)
                 },
                 if makes {
-                    format!("; new ones go in the {} category", discord::CATEGORY)
+                    format!("; new ones go in the {} category", d.category_name())
                 } else {
                     String::new()
                 }

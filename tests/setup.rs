@@ -931,3 +931,55 @@ fn a_missing_channel_goes_in_the_category_and_the_existing_one_stays() {
     );
     assert!(fake.calls("PATCH", "/channels/").is_empty());
 }
+
+/// The owner renamed the category and deleted one of its channels: setup makes that channel again
+/// beside the one still there, in the renamed category, and neither adds a `Cataly` category nor
+/// renames his.
+#[test]
+fn a_channel_made_again_goes_in_the_category_the_owner_renamed() {
+    let (hub, fake, flags) = scripted();
+    let (ok, first, stderr) = run_with(&hub, &flags, &[]);
+    assert!(ok, "{stderr}");
+    let category = first["discord"]["category"]["id"].as_str().unwrap();
+    let ops = first["discord"]["channels"][1]["id"].as_str().unwrap();
+    fake.named(category, "Team", 4, GUILD);
+    fake.delete_channel(ops);
+    let before = fake.calls("POST", "/guilds/").len();
+    let (ok, done, stderr) = run_with(&hub, &flags, &[]);
+    assert!(ok, "{stderr}");
+    let posts = fake.calls("POST", "/guilds/").split_off(before);
+    assert_eq!(posts.len(), 1, "only #cataly-ops, no category: {posts:?}");
+    assert_eq!(posts[0].body["name"], "cataly-ops");
+    assert_eq!(posts[0].body["parent_id"], category);
+    assert_eq!(done["discord"]["category"]["name"], "Team", "{done}");
+    assert_eq!(done["discord"]["category"]["state"], "existing", "{done}");
+    let said = item(&done, "channels")["value"].as_str().unwrap();
+    assert!(said.contains("new ones go in the Team category"), "{said}");
+    assert!(fake.calls("PATCH", "/channels/").is_empty());
+    let made = done["discord"]["channels"][1]["id"].as_str().unwrap();
+    let text = read(&hub.config_path());
+    assert!(text.contains(&format!("channel = \"{made}\"")), "{text}");
+}
+
+/// The channel still there sits outside any category: the one made again goes in the category
+/// named `Cataly`, as on a first run, not in another category of the server.
+#[test]
+fn a_kept_channel_outside_a_category_leaves_the_choice_to_the_name() {
+    let (hub, fake) = sandbox(false);
+    let token = hub.private_file("discord-token", TOKEN);
+    with_channels(&hub, &fake, LEAD, OPS);
+    fake.named(LEAD, "cataly", 0, GUILD);
+    fake.named(CATEGORY_ID, "cataly", 4, GUILD);
+    fake.named("500000000000000021", "Team", 4, GUILD);
+    fake.delete_channel(OPS);
+    let (ok, done, stderr) = run_with(&hub, &apply_flags(&token), &[]);
+    assert!(ok, "{stderr}");
+    assert_eq!(creates(&fake), ["cataly-ops"]);
+    assert!(categories(&fake).is_empty(), "no second category");
+    assert_eq!(
+        fake.calls("POST", "/guilds/")[0].body["parent_id"],
+        CATEGORY_ID
+    );
+    assert_eq!(done["discord"]["category"]["id"], CATEGORY_ID, "{done}");
+    assert!(fake.calls("PATCH", "/channels/").is_empty());
+}
