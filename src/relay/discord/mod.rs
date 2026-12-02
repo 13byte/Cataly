@@ -665,19 +665,39 @@ impl Rest {
         list(v, "Discord sent no channel list")
     }
 
-    /// Creates one text channel. Never repeated after an uncertain outcome: a second run finds the
-    /// channel by name instead.
+    /// Creates one text channel inside the category `parent`. Never repeated after an uncertain
+    /// outcome: a second run finds the channel by name instead.
     pub(crate) async fn create_text_channel(
         &self,
         guild: Snowflake,
         name: &str,
         topic: &str,
+        parent: Snowflake,
     ) -> Result<Value, RestError> {
         self.call(
             "POST guilds/channels",
             Method::POST,
             &format!("/guilds/{guild}/channels"),
-            Some(json!({ "name": name, "type": 0, "topic": topic })),
+            Some(
+                json!({ "name": name, "type": 0, "topic": topic, "parent_id": parent.to_string() }),
+            ),
+            Kind::Once,
+        )
+        .await
+    }
+
+    /// Creates one category (channel type 4), under the same never-repeated rule as a channel: a
+    /// second run finds the category by name.
+    pub(crate) async fn create_category(
+        &self,
+        guild: Snowflake,
+        name: &str,
+    ) -> Result<Value, RestError> {
+        self.call(
+            "POST guilds/channels",
+            Method::POST,
+            &format!("/guilds/{guild}/channels"),
+            Some(json!({ "name": name, "type": 4 })),
             Kind::Once,
         )
         .await

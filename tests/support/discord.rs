@@ -836,8 +836,11 @@ fn setup_route(
         ("POST", ["guilds", guild, "channels"]) => {
             s.next_id += 1;
             let id = s.next_id.to_string();
-            let channel = json!({ "id": id, "type": body["type"], "name": body["name"],
+            let mut channel = json!({ "id": id, "type": body["type"], "name": body["name"],
                 "topic": body["topic"], "guild_id": guild });
+            if let Some(parent) = body.get("parent_id") {
+                channel["parent_id"] = parent.clone();
+            }
             s.channels.insert(id, channel.clone());
             reply(201, &channel)
         }

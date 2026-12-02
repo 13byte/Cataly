@@ -89,6 +89,12 @@
 - A worker whose connection ends while nothing runs on it stays idle instead of turning offline; a
   worker is offline only when its connection or check failed, or its connection dropped under a lane.
 
+### Setup
+
+- `cataly setup` now creates `#cataly` and `#cataly-ops` inside a `Cataly` category (#278). The
+  category is made once and found by its name on every later run. Channels that already exist stay
+  where they are: setup moves nothing, and makes no category when there is no channel to create.
+
 ## 0.2.10 (2026-11-30)
 
 ### Upgrade notes
