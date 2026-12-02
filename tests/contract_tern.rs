@@ -784,7 +784,7 @@ fn tern_lane_lost_and_restored_in_stock_omp() {
         return;
     }
     let model = FakeModel::start();
-    let mut hub = sandbox(&model, "tern", "", &|_| String::new());
+    let mut hub = sandbox(&model, "tern", "", &|_| "[hub]\nlanguage = \"en\"\n".into());
     hub.start();
     settled(&hub);
     let params = json!({ "key": "far-1", "title": "Work far-1", "brief": "Do the work.",
@@ -831,8 +831,9 @@ fn tern_lane_lost_and_restored_in_stock_omp() {
             .iter()
             .any(|e| {
                 e["kind"] == "lane.alert"
-                    && e.to_string().contains("connection lost")
-                    && e.to_string().contains("far-1")
+                    && e["subject"] == "far-1"
+                    && e["text"]
+                        == "far-1: Its connection is not responding. Its process may still be running."
             })
             .then_some(())
     });
