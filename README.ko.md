@@ -19,7 +19,7 @@
   <a href="https://github.com/vntrevx/Cataly/releases/latest"><img alt="최신 릴리스" src="https://img.shields.io/github/v/release/vntrevx/Cataly?label=release&labelColor=2b2d33&color=c8102e"></a>
   <a href="https://www.npmjs.com/package/cataly"><img alt="npm" src="https://img.shields.io/npm/v/cataly?label=npm&labelColor=2b2d33&color=8b9099"></a>
   <a href="https://omp.sh"><img alt="OMP 19.1.1 이상" src="https://img.shields.io/badge/omp-%E2%89%A519.1.1-8b9099?labelColor=2b2d33"></a>
-  <a href="LICENSE"><img alt="라이선스: AGPL-3.0" src="https://img.shields.io/badge/license-AGPL--3.0-8b9099?labelColor=2b2d33"></a>
+  <a href="LICENSE"><img alt="라이선스: MIT" src="https://img.shields.io/badge/license-MIT-8b9099?labelColor=2b2d33"></a>
 </p>
 
 <p align="center">
@@ -179,7 +179,7 @@ list`와 `cataly worker doctor`로 봅니다. 그곳의 레인은 그 사용자�
 
 ## 라이선스
 
-Cataly는 [GNU AGPL 3.0](LICENSE) 오픈소스이며, 소스는 이 저장소에 있습니다. AGPL 의무 없이
-쓰고 싶다면 [vntrevx](https://github.com/vntrevx)에게 상용 라이선스를 문의해주세요.
+Cataly는 [MIT 라이선스](LICENSE) 오픈소스이며, 소스는 이 저장소에 있습니다. 0.2.10까지의 릴리스는
+GNU AGPL 3.0으로 배포됐습니다.
 Cataly는 별도로 설치하는 [oh-my-pi (OMP)](https://github.com/can1357/oh-my-pi) 위에서
 돌아갑니다. 서드파티 라이선스는 모든 릴리스의 `THIRD-PARTY-NOTICES-<target>.txt`에 들어 있습니다.

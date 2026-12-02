@@ -12,4 +12,5 @@
 
 ## Licence
 
-- [ ] I accept the CLA in CLA.md
+Your contribution is licensed under the MIT License, as Cataly is (`LICENSE`). Bring in only
+code you wrote or may license under MIT.

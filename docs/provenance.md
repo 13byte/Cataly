@@ -1,8 +1,8 @@
 # Provenance
 
-Cataly is licensed under AGPL-3.0-only, and vntrevx also offers it under commercial licences
-(`NOTICE`). Offering both is possible only when the copyright holder holds the rights to all of
-the code. This page records where the code comes from.
+Cataly is licensed under the MIT License (`LICENSE`); releases up to 0.2.10 were published under
+AGPL-3.0-only. Every contributor's code comes in under the same MIT licence, so the code must be
+theirs to license. This page records where the code comes from.
 
 ## Where the code comes from
 
@@ -62,16 +62,11 @@ For everyone who contributes:
    software Cataly talks to (OMP, Discord, Telegram, Slack, crates, operating systems). Names,
    structure, messages and prompts are written here, for Cataly.
 2. **Bring in no code from projects with incompatible licences.** Code, text or data from another
-   project may enter only if its licence allows both AGPL-3.0 and commercial distribution, and
-   only as a declared dependency or with its licence kept. If you are unsure where something
-   comes from, say so in your pull request.
+   project may enter only if its licence is compatible with MIT, and only as a declared
+   dependency or with its licence kept. If you are unsure where something comes from, say so in
+   your pull request.
 3. **Declare dependencies.** Every dependency is recorded in `docs/third-party.md` with its
    version, licence and source; `cargo deny check licenses` checks it against `deny.toml`.
-4. **Sign the CLA.** Every contribution comes under the [Contributor Licence Agreement](../CLA.md),
-   so that the commercial licence stays possible.
-5. **Pass the provenance check.** `scripts/provenance-check.sh` runs on every pull request and
+4. **Pass the provenance check.** `scripts/provenance-check.sh` runs on every pull request and
    every push to `main` (the `provenance` workflow). It refuses a branch grown from another
-   project's history, an added line that names a project Cataly takes nothing from, and a pull
-   request whose author has not accepted the CLA. Commits by someone else in the owner's pull
-   request need a `CLA accepted: <their commit e-mail>` line in its text, added only once that
-   person has accepted the CLA.
+   project's history and an added line that names a project Cataly takes nothing from.

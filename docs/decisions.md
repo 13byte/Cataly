@@ -6,7 +6,7 @@ concern the project's origin, which `docs/provenance.md` covers.
 
 | # | Topic | Decision |
 | --- | --- | --- |
-| 1 | Licence | AGPL-3.0-only with a commercial licence offered by vntrevx. Cataly carries only code its copyright holder holds the rights to (`docs/provenance.md`). |
+| 1 | Licence | MIT (before 0.2.11: AGPL-3.0-only with a commercial licence). Contributions come in under the same licence. Cataly carries only code its authors can license under MIT (`docs/provenance.md`). |
 | 2 | Name | The product, its binary, bridge, socket and paths are all named `cataly`. |
 | 3 | Relays | Discord, Telegram, Slack and voice, and the terminal runtime (tern). |
 | 4 | Windows | No Windows build is planned; Telegram intake does not run on Windows. |

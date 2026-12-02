@@ -1,13 +1,12 @@
 name: provenance
 
 # Keeps what enters Cataly within docs/provenance.md ("How new code stays clean"): no history from
-# another project, no names or record keys of a project Cataly takes nothing from, and the CLA for
-# every contribution. The logic is scripts/provenance-check.sh. A pull request runs it again when
-# its text changes, so ticking the CLA box clears the check.
+# another project and no names or record keys of a project Cataly takes nothing from. The logic is
+# scripts/provenance-check.sh.
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, edited]
+    types: [opened, synchronize, reopened]
   push:
     branches: [main]
 
@@ -29,10 +28,8 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - name: History, names and CLA
+      - name: History and names
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-          CATALY_PR_AUTHOR: ${{ github.event.pull_request.user.login }}
-          CATALY_PR_BODY: ${{ github.event.pull_request.body }}
         run: sh scripts/provenance-check.sh "$BASE" "$HEAD_SHA"

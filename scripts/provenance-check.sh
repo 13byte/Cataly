@@ -10,18 +10,12 @@
 #   - a line that <head> adds carries a name or a record key of a project Cataly takes nothing
 #     from. The names are kept here only as SHA-256 prefixes, so this file does not carry them
 #     either; each added word, and each part of it split at `-`, `.` and `_`, is hashed and looked
-#     up;
-#   - in a pull request (CATALY_PR_AUTHOR and CATALY_PR_BODY set): an author other than the owner
-#     has not accepted CLA.md in the pull request text, or the owner's pull request carries commits
-#     by someone else without a line `CLA accepted: <their commit e-mail>` for each of them, which
-#     the owner adds only once that person has accepted CLA.md. Bot accounts are not asked.
+#     up.
 #
 # Needs git, sha256sum, grep, sort and tr.
 set -eu
 export LC_ALL=C
 
-OWNER=vntrevx
-OWNER_EMAILS='20063774+vntrevx@users.noreply.github.com diskalqkka@gmail.com'
 # SHA-256 prefixes (16 hex digits) of the lowercased marks.
 MARKS='447f75a8ebdbdb79
 7714e166518e5a8d
@@ -95,25 +89,6 @@ if [ -n "$added" ]; then
 				/^\+/ && index(tolower($0), w) { print "  " file ": " substr($0, 2) }' | head -20 >&2
 		fi
 	done
-fi
-
-author=${CATALY_PR_AUTHOR:-}
-if [ -n "$author" ]; then
-	body=${CATALY_PR_BODY:-}
-	case $author in
-	*'[bot]') ;;
-	"$OWNER")
-		for email in $(git log --format='%aE' "$base..$head" | tr '[:upper:]' '[:lower:]' | sort -u); do
-			case " $OWNER_EMAILS " in *" $email "*) continue ;; esac
-			printf '%s\n' "$body" | tr '[:upper:]' '[:lower:]' | grep -q -F "cla accepted: $email" ||
-				fail "commits by $email need that person's acceptance of CLA.md; once you have it, add the line \"CLA accepted: $email\" to the pull request text."
-		done
-		;;
-	*)
-		printf '%s\n' "$body" | grep -q -i -E '\[x\][[:space:]]*I accept the CLA in CLA\.md|I have read CLA\.md and agree to its terms' ||
-			fail "@$author has not accepted CLA.md. Tick \"I accept the CLA in CLA.md\" in the pull request text, or write the sentence from CLA.md there."
-		;;
-	esac
 fi
 
 [ "$failed" -eq 0 ] || exit 1
