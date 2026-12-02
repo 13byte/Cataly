@@ -458,7 +458,7 @@ pub(crate) async fn serve<R, W>(
         let form = terminal(port.as_ref(), &request);
         let method = request.method.clone();
         match method.as_str() {
-            "bridge.reply" if port.is_none() => hub.links.answer(&request.params),
+            "bridge.reply" if port.is_none() => hub.links.answer(&handle, &key, &request.params),
             "bridge.ping" | "bridge.reply" => {}
             "bridge.event" => {
                 if let Some(current) = request.params.get("session").and_then(Value::as_str) {

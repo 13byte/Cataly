@@ -2156,7 +2156,8 @@ impl<R: Runtime> Lead<R> {
         Ok(())
     }
 
-    fn live(&self) -> Result<Arc<R::Session>, String> {
+    /// The running lead process, if there is one.
+    pub(crate) fn live(&self) -> Result<Arc<R::Session>, String> {
         self.current()
             .filter(|s| s.alive())
             .ok_or_else(|| "no lead session is running".to_string())
@@ -2168,6 +2169,25 @@ impl<R: Runtime> Lead<R> {
 
     pub(crate) async fn set_model(&self, selector: &str) -> Result<String, String> {
         self.live()?.set_model(selector).await.map(|r| r.model())
+    }
+
+    /// Changes the live conversation selected on the ops panel and returns OMP's proof.
+    pub(crate) async fn set_panel_model(
+        &self,
+        handle: &str,
+        session_id: &str,
+        selector: &str,
+        authorized: &(dyn Fn() -> bool + Sync),
+    ) -> Result<super::model::Resolution, String> {
+        let session = self.live()?;
+        if session.snapshot().handle != handle {
+            return Err("the lead session changed".into());
+        }
+        let target = super::model::ChangeTarget {
+            session_id,
+            authorized,
+        };
+        session.set_model_for(selector, Some(target)).await
     }
 
     pub(crate) async fn accept_model(&self) -> Result<(), String> {

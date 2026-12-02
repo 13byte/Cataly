@@ -299,6 +299,12 @@ pub(crate) struct Snapshot {
     pub(crate) session_file: Option<String>,
     pub(crate) goal: Option<Goal>,
     pub(crate) model: Option<String>,
+    /// The single upstream OMP reports for a routed model.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) upstream: Option<String>,
+    /// The latest thinking level reported by OMP for this conversation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) thinking: Option<String>,
     pub(crate) requested_model: String,
     pub(crate) turn_started_ms: Option<i64>,
     /// When the last turn was seen over. Delivery confirmation times a follow-up, which waited
@@ -351,6 +357,15 @@ pub(crate) fn fallback_cause(reason: &str) -> &str {
 }
 
 impl Snapshot {
+    pub(crate) fn routed_model(&self) -> Option<String> {
+        model::ModelState {
+            model: self.model.as_deref(),
+            upstream: self.upstream.as_deref(),
+            ..Default::default()
+        }
+        .routed_model()
+    }
+
     /// Why this session may not be stopped now: a running turn or an open dialog (IR req. 33).
     pub(crate) fn busy(&self) -> Option<Busy> {
         if !self.dialogs.is_empty() {
@@ -428,14 +443,32 @@ pub(crate) trait Control: Send + Sync + 'static {
     fn events_after(&self, after: u64, limit: usize) -> EventPage;
     /// Whether the child is still running.
     fn alive(&self) -> bool;
+    /// Where this running OMP reads its own settings. Tern sessions are local.
+    fn place(&self) -> crate::worker::Place {
+        crate::worker::Place::Local
+    }
     /// Reads the state back (HOST req. 5); a caller may overlap it with its own work.
     fn refresh(&self) -> impl Future<Output = Result<(), String>> + Send;
     fn deliver(&self, delivery: Delivery) -> impl Future<Output = DeliverOutcome> + Send;
     fn interrupt(&self) -> impl Future<Output = Result<String, String>> + Send;
+    /// Resolves a selector against this session's OMP without changing its model or saved pin.
+    fn resolve_model(
+        &self,
+        selector: &str,
+        thinking: Option<&str>,
+    ) -> impl Future<Output = Result<model::Resolution, String>> + Send;
     /// Moves the session to what OMP resolves `selector` to; `Ok` is that resolution, confirmed.
     fn set_model(
         &self,
         selector: &str,
+    ) -> impl Future<Output = Result<model::Resolution, String>> + Send {
+        self.set_model_for(selector, None)
+    }
+    /// Checks a panel's selected conversation and authority at the live mutation boundary.
+    fn set_model_for(
+        &self,
+        selector: &str,
+        target: Option<model::ChangeTarget<'_>>,
     ) -> impl Future<Output = Result<model::Resolution, String>> + Send;
     /// One OMP goal operation (`create`, `pause`, `resume`, `drop`, `get`) followed by a fresh
     /// readback; returns the goal the readback shows (HOST-19).

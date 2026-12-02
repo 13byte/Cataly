@@ -1,5 +1,4 @@
-//! Line-preserving edits of the config file, shared by `cataly setup` and the hub: one setting's
-//! line is replaced or added and everything else (comments, unknown keys, order) is kept. A write
+//! Text-preserving edits of the config file, shared by the hub and `cataly setup`. A write
 //! snapshots the file (identity and bytes), validates the result as `cataly config check` does,
 //! re-checks the snapshot just before an atomic replace (or a create that never overwrites), and
 //! reads the file back, so a hand edit made meanwhile is never clobbered.
@@ -10,6 +9,10 @@ use std::path::Path;
 
 use super::{FILE_MAX, describe, parse, sha256_hex};
 use crate::sys::fs::{create_atomic, read_private, write_atomic};
+
+mod lead_model;
+
+pub(crate) use lead_model::set_lead_model;
 
 /// Device, inode, mode, owner, group, size and the modification and change times.
 type Identity = (u64, u64, u32, u32, u32, u64, i64, i64, i64, i64);
@@ -29,6 +32,13 @@ impl Snapshot {
     }
 }
 
+fn check_size(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > FILE_MAX {
+        return Err(format!("{} is larger than 1 MiB", path.display()));
+    }
+    Ok(())
+}
+
 pub(crate) fn snapshot(path: &Path) -> Result<Snapshot, String> {
     let meta = match std::fs::symlink_metadata(path) {
         Ok(m) => m,
@@ -44,9 +54,7 @@ pub(crate) fn snapshot(path: &Path) -> Result<Snapshot, String> {
     crate::sys::fs::check_private_file(path, &meta)
         .map_err(|e| format!("{e}; nothing is written to it"))?;
     let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > FILE_MAX {
-        return Err(format!("{} is larger than 1 MiB", path.display()));
-    }
+    check_size(path, &bytes)?;
     Ok(Snapshot {
         identity: Some((
             meta.dev(),
@@ -162,6 +170,7 @@ pub(crate) fn edit(
 /// Re-checks the snapshot, writes atomically (never overwriting a file that appeared meanwhile), and
 /// reads the result back.
 pub(crate) fn publish(path: &Path, before: &Snapshot, bytes: &[u8]) -> Result<(), String> {
+    check_size(path, bytes)?;
     if let Some(dir) = path.parent() {
         crate::sys::fs::ensure_private_dir(dir).map_err(|e| e.to_string())?;
     }
@@ -241,6 +250,30 @@ mod tests {
         let refused = publish(&path, &stale, old.as_bytes()).unwrap_err();
         assert!(refused.contains("changed meanwhile"), "{refused}");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), changed);
+    }
+
+    #[test]
+    fn an_oversized_model_edit_preserves_the_last_readable_config() {
+        let dir = crate::sys::fs::tests::scratch("config-size-limit");
+        let path = dir.join("config.toml");
+        let mut text = String::from("[lead]\nmodel = \"fake/a\"\n#");
+        let limit = usize::try_from(FILE_MAX).unwrap();
+        text.extend(std::iter::repeat_n('x', limit - text.len()));
+        publish(&path, &snapshot(&path).unwrap(), text.as_bytes()).unwrap();
+        let before = snapshot(&path).unwrap();
+
+        let result = edit(&path, "", |current| {
+            set_lead_model(current, "fake/ab", None)
+        });
+
+        assert!(
+            result.is_err(),
+            "the new config exceeds the startup size limit"
+        );
+        assert!(
+            snapshot(&path).is_ok_and(|after| after == before),
+            "the old config was replaced"
+        );
     }
 
     #[test]

@@ -79,7 +79,7 @@ Then the defaults, each applied only where the config says nothing yet:
 | What | Default | Flag |
 |---|---|---|
 | Owner | the application's owner (the team's owner for a team application) | `--owner <id>` |
-| Channels | the text channels `#cataly` (your talks with the lead) and `#cataly-ops` (the [status panel and alerts](#ops)) are reused, missing ones created; no other channel is touched. The lead's channel the file already names (`[discord] home`, or its one watched channel) and a `cataly-ops` destination already in the file are kept by their IDs, even renamed, and then no channel is created for them. Only when Discord says such a channel is gone (unknown channel) does setup say so, create it again and point the file at the new one; when Discord cannot be read, setup stops and changes nothing. A `cataly-ops` destination given by name, or not on Discord, is kept as it is | |
+| Channels | the text channels `#cataly` (your talks with the lead) and `#cataly-ops` (the [status panel and alerts](#ops)) are reused, missing ones created inside a category named `Cataly` (found by that name in any letter case, such as `CATALY`, else made once; an existing channel is never moved, and no category is made when no channel is to be created; a new channel takes the category's permissions); no other channel is touched. The lead's channel the file already names (`[discord] home`, or its one watched channel) and a `cataly-ops` destination already in the file are kept by their IDs, even renamed, and then no channel is created for them. Only when Discord says such a channel is gone (unknown channel) does setup say so, create it again and point the file at the new one; when Discord cannot be read, setup stops and changes nothing. A `cataly-ops` destination given by name, or not on Discord, is kept as it is | |
 | Lead | the model OMP starts with (`omp config get modelRoles`) | `--lead-model provider/id`, `--lead-cwd` |
 | Remote approvals | on: OMP's permission requests get buttons; only your presses count | `--approvals on\|off` |
 | Bot profile | Cataly's avatar and banner on the bot (`PATCH /users/@me`) and the avatar as the application's icon (`PATCH /applications/@me`), each only where there is none or still the one Cataly set; your own images are kept | `--profile` re-applies Cataly's |
@@ -796,7 +796,23 @@ top it shows:
 
 Buttons, for the owner only (anyone else gets a private refusal): 📊 details (a private reply
 with every limit), 🔄 refresh (once a minute at most), 🔕 mute (silences new alerts for `mute`;
-while muted it turns green and unmutes; the panel keeps updating), 📡 watched channels.
+while muted it turns green and unmutes; the panel keeps updating), 📡 watched channels, and Models.
+
+**Models** opens a private list of the running lead and lanes. Select a session to see its current
+model and suggestions from the hub configuration and that session's OMP host. You can also enter
+an exact `provider/id` with an optional thinking level such as `:high` or `:auto`. Cataly verifies
+the idle session before saving and sends the result privately. A Tern session can switch to an
+upstream such as `openrouter/provider/model@vendor` when OMP confirms the route. Headless OMP
+can keep the active upstream or switch to the upstream configured on a catalog model.
+
+The lead reads `[lead]` on its next start. A lane reads its saved model. An explicit thinking level
+also applies on restart. A bare model clears Cataly's saved thinking override. OMP uses its default
+for a new conversation and restores the recorded level when it resumes an existing one. Reopen
+Models if the process restarts or the selected conversation changes.
+
+The lead's model changes three ways: Models changes the running lead and saves `[lead]`;
+`cataly lead model` changes only the running lead; the owner's `model.set` only saves
+`[lead] model` for the next start.
 
 **📡 Watched channels** opens a private channel picker (text and forum channels, up to 25) with
 the watched channels already chosen. On submit the hub first asks Discord, once per newly picked

@@ -375,7 +375,7 @@ fn ids(text: &str) -> Vec<usize> {
 }
 
 impl<T: Runtime> Intake<T> {
-    async fn reply(&self, press: &Press, body: Value) -> bool {
+    pub(super) async fn reply(&self, press: &Press, body: Value) -> bool {
         match self.rest.callback(&press.id, &press.token, body).await {
             Ok(()) => true,
             Err(e) => {

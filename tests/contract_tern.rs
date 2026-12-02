@@ -25,6 +25,7 @@ use support::model::{FakeModel, models_yml};
 const WAIT: Duration = Duration::from_secs(120);
 const OWNER: &str = "400000000000000001";
 const CH: &str = "600000000000000001";
+const OPS: &str = "600000000000000002";
 const FLAGS: &str = "extra_flags = [\"--no-skills\", \"--no-rules\", \"--no-context-files\"]\n";
 
 fn enabled() -> bool {
@@ -46,39 +47,41 @@ fn installed_omp() -> PathBuf {
         .expect("omp on PATH")
 }
 
-/// A hub whose sessions run stock OMP on the fake model in an isolated agent directory, on
-/// `runtime`, with the Tern stand-in; `omp_settings` is OMP's own `config.yml`, `extra` more config
-/// given the path of an owner-only token file.
-fn sandbox(
-    model: &FakeModel,
-    runtime: &str,
-    omp_settings: &str,
-    extra: &dyn Fn(&Path) -> String,
-) -> TestHub {
+/// Isolated stock OMP profile and launcher settings shared by both runtimes.
+fn session_profile(catalog: &str, runtime: &str, omp_settings: &str) -> (TestHub, String) {
     let mut hub = TestHub::new("");
     let (agent, work) = (hub.root.join("agent"), hub.root.join("work"));
     std::fs::create_dir_all(&agent).unwrap();
     std::fs::create_dir_all(&work).unwrap();
-    std::fs::write(
-        agent.join("models.yml"),
-        models_yml(model.port, &["primary"]),
-    )
-    .unwrap();
+    std::fs::write(agent.join("models.yml"), catalog).unwrap();
     // An owner's OMP has finished its first-run setup; the sandbox's would show the wizard over the
     // TUI's own dialogs.
     let settings = format!("startup:\n  setupWizard: false\n{omp_settings}");
     std::fs::write(agent.join("config.yml"), settings).unwrap();
     let tern = hub.install_fake("tern");
     hub.env.push(("PI_CODING_AGENT_DIR".into(), agent));
+    let base = format!(
+        "[omp]\npath = \"{}\"\n[sessions]\nruntime = \"{runtime}\"\ntern = \"{}\"\n{FLAGS}",
+        installed_omp().display(),
+        tern.display()
+    );
+    (hub, base)
+}
+
+/// The shared lead and lane profile, with extra settings for the caller's transport.
+fn sandbox(
+    model: &FakeModel,
+    runtime: &str,
+    omp_settings: &str,
+    extra: &dyn Fn(&Path) -> String,
+) -> TestHub {
+    let (hub, base) = session_profile(&models_yml(model.port, &["primary"]), runtime, omp_settings);
+    let work = hub.root.join("work");
     let extra = extra(&hub.private_file("token", "fake-token"));
     hub.write_config(&format!(
-        "[omp]\npath = \"{}\"\n[sessions]\nruntime = \"{runtime}\"\ntern = \"{}\"\n{FLAGS}\
-         [lead]\nmodel = \"fake/primary\"\ncwd = \"{}\"\n\
-         [lanes]\nmodel = \"fake/primary\"\ncwd = \"{}\"\n{extra}",
-        installed_omp().display(),
-        tern.display(),
-        work.display(),
-        work.display()
+        "{base}[lead]\nmodel = \"fake/primary\"\ncwd = \"{cwd}\"\n\
+         [lanes]\nmodel = \"fake/primary\"\ncwd = \"{cwd}\"\n{extra}",
+        cwd = work.display()
     ));
     hub
 }
@@ -229,6 +232,250 @@ fn screen(hub: &TestHub) -> String {
 
 fn kill(pid: u64) {
     let _ = Command::new("kill").arg(pid.to_string()).status();
+}
+
+/// The operator can change OMP's model at the terminal while the Discord target picker is open.
+/// Selecting the session afterwards must show the new model without a conversational turn.
+#[test]
+fn model_picker_reads_a_terminal_side_change_in_stock_omp() {
+    use support::panel_models::{ModelPanel, target_binding};
+    const ROUTED: &str = "openrouter/cataly-contract/panel-routed@cerebras";
+
+    if !enabled() {
+        return;
+    }
+    let fake = FakeDiscord::start();
+    let model = FakeModel::start();
+    fake.channel(CH, 0, None);
+    fake.channel(OPS, 0, None);
+    let settings = "enabledModels: [fake/primary, openrouter/cataly-contract/panel-routed]\n\
+                    modelRoles:\n  default: fake/primary\n  smol: openrouter/cataly-contract/panel-routed\n";
+    let mut hub = sandbox(&model, "tern", settings, &|token| {
+        format!(
+            "{}guild = \"{}\"\n[hub]\nlanguage = \"en\"\n[destinations.cataly-ops]\nkind = \"discord\"\nchannel = \"{OPS}\"\n",
+            fake.config(token, OWNER, &[CH]),
+            support::discord::GUILD
+        )
+    });
+    let models = format!(
+        "{}  openrouter:\n    baseUrl: http://127.0.0.1:{}/v1\n    api: openai-completions\n    auth: none\n\
+         \x20   models:\n      - id: cataly-contract/panel-routed\n        name: Panel route\n        contextWindow: 32768\n        maxTokens: 1024\n\
+         \x20       compat:\n          openRouterRouting:\n            only: [cerebras]\n",
+        models_yml(model.port, &["primary"]),
+        model.port
+    );
+    std::fs::write(hub.root.join("agent/models.yml"), models).unwrap();
+    let input = typing(&hub);
+    hub.start();
+    let first = settled(&hub);
+    assert_eq!(first["session"]["model"], "fake/primary");
+    let path = Path::new(first["session"]["session_file"].as_str().unwrap());
+    // OMP creates the durable journal on the first real turn.
+    assert!(
+        hub.cli(&["lead", "send", "initial panel check"])
+            .status
+            .success()
+    );
+    hub.until(WAIT, || {
+        model.seen().contains(&"primary".into()).then_some(())
+    });
+    settled(&hub);
+    let panel_id = fake.wait(WAIT, |f| {
+        f.bot_messages(OPS)
+            .into_iter()
+            .find(|m| m["flags"] == 1 << 15)
+            .and_then(|m| m["id"].as_str().map(str::to_owned))
+    });
+    let panel = ModelPanel::new(&fake, OPS, OWNER);
+    let menu = panel.targets(&panel_id);
+    let binding = target_binding(&menu, "Lead");
+    let mut input = input.join().unwrap();
+    input.write_all(b"\x10").unwrap(); // OMP's cycle-model key, Ctrl+P.
+    input.flush().unwrap();
+    hub.until(WAIT, || {
+        std::fs::read_to_string(path)
+            .ok()?
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .any(|entry| entry["type"] == "model_change" && entry["model"] == ROUTED)
+            .then_some(())
+    });
+    let choices = panel.choices(&menu, binding);
+    assert!(
+        choices["content"].as_str().unwrap().contains(ROUTED),
+        "{choices}"
+    );
+    assert!(hub.stop().success());
+}
+
+/// A Tern sandbox whose one fake model takes the efforts medium and high.
+fn effort_sandbox(model: &FakeModel) -> TestHub {
+    let models = format!(
+        "{}        reasoning: true\n        thinking:\n          mode: effort\n          efforts: [medium, high]\n",
+        models_yml(model.port, &["primary"])
+    );
+    let (hub, base) = session_profile(&models, "tern", "");
+    let cwd = hub.root.join("work");
+    hub.write_config(&format!(
+        "{base}[lanes]\nmodel = \"fake/primary\"\ncwd = \"{}\"\n",
+        cwd.display()
+    ));
+    hub
+}
+
+/// One lane operation through the CLI, as the lead runs it.
+fn lane_op(hub: &TestHub, op: &str, params: &Value) -> Value {
+    hub.json(&["lane", op, "--json", "--params", &params.to_string()])
+}
+
+/// The lane's row in the list of all lanes.
+fn lane_row(hub: &TestHub, key: &str) -> Value {
+    lane_op(hub, "list", &json!({ "all": true }))
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["key"] == key)
+        .cloned()
+        .unwrap()
+}
+
+/// The entries of an OMP session journal written so far.
+fn journal(file: &Path) -> Vec<Value> {
+    std::fs::read_to_string(file)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect()
+}
+
+/// The newest thinking change in an OMP session journal.
+fn last_thinking(file: &Path) -> Option<Value> {
+    journal(file)
+        .into_iter()
+        .rfind(|e| e["type"] == "thinking_level_change")
+}
+
+/// The structured reason the lead receives when this lane's model barrier holds a turn.
+fn model_hold(db: &rusqlite::Connection, key: &str, after: i64) -> Option<String> {
+    use rusqlite::OptionalExtension as _;
+
+    db.query_row(
+        "SELECT json_extract(fields, '$.detail') FROM events WHERE subject = ?1 AND id > ?2 \
+         AND kind = 'lane.alert' AND json_extract(fields, '$.what') = 'model hold' ORDER BY id LIMIT 1",
+        rusqlite::params![key, after],
+        |row| row.get(0),
+    ).optional().unwrap()
+}
+
+/// Stock Shift+Tab cycles the selectors of [`effort_sandbox`]'s model high → off → auto → medium.
+fn select_medium(input: &mut std::fs::File) {
+    input.write_all(b"\x1b[Z\x1b[Z\x1b[Z").unwrap();
+    input.flush().unwrap();
+}
+
+/// One prompt typed at the block's terminal.
+fn type_prompt(input: &mut std::fs::File, text: &str) {
+    input.write_all(format!("{text}\r").as_bytes()).unwrap();
+    input.flush().unwrap();
+}
+
+/// A Tern lane reopened on its exact file keeps an older terminal thinking choice in the journal,
+/// while the relaunch starts at the lane's pinned `--thinking`. The startup proof and the model
+/// barrier follow what OMP runs, until the terminal changes it again.
+#[test]
+fn tern_lane_resume_checks_live_thinking_in_stock_omp() {
+    const KEY: &str = "resume-effort";
+    if !enabled() {
+        return;
+    }
+    let model = FakeModel::start();
+    let mut hub = effort_sandbox(&model);
+    hub.start();
+    hub.until(WAIT, || {
+        (hub.json(&["status", "--json"])["omp"]["meets_minimum"] == true).then_some(())
+    });
+    let seen = |text: &str| model.bodies().iter().any(|b| b.to_string().contains(text));
+    let input = typing(&hub);
+    let open = json!({ "key": KEY, "title": "Check resumed thinking", "brief": "Wait for instructions.",
+        "model": "fake/primary:high", "checks": [{ "kind": "command", "argv": ["true"] }] });
+    lane_op(&hub, "open", &open);
+    let (before, file) = hub.until(WAIT, || {
+        let row = lane_row(&hub, KEY);
+        let file = PathBuf::from(row["session_file"].as_str()?);
+        // OMP writes the journal once the kickoff has its answer.
+        journal(&file)
+            .iter()
+            .any(|e| e["type"] == "message" && e["message"]["role"] == "assistant")
+            .then_some((row, file))
+    });
+    let mut input = input.join().unwrap();
+    select_medium(&mut input);
+    let historical = hub.until(WAIT, || {
+        last_thinking(&file).filter(|e| e["configured"] == "medium")
+    });
+    // Restart the hub while the lane is open, exactly as during an orderly upgrade.
+    assert!(hub.stop().success());
+    drop(input);
+
+    let input = typing(&hub);
+    hub.start();
+    let back = hub.until(WAIT, || {
+        let r = lane_row(&hub, KEY);
+        (r["live"] == true && r["pid"].is_u64() && r["pid"] != before["pid"]).then_some(r)
+    });
+    assert_eq!(back["state"], "running", "{back}");
+    assert_eq!(
+        (&back["session_id"], &back["session_file"]),
+        (&before["session_id"], &before["session_file"])
+    );
+    // OMP journals no launch override on resume: the newest entry is still the terminal's choice.
+    assert_eq!(last_thinking(&file).as_ref(), Some(&historical));
+    let calls = std::fs::read_to_string(hub.root.join("bin/tern-data/calls.log")).unwrap();
+    let resume = format!("--resume={}", file.display());
+    assert!(
+        calls
+            .lines()
+            .any(|l| l.contains("--thinking=high") && l.contains(&resume)),
+        "{calls}"
+    );
+
+    let db = rusqlite::Connection::open_with_flags(
+        hub.state().join("cataly.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let after = hub.events().last().and_then(|e| e["id"].as_i64()).unwrap();
+    let mut input = input.join().unwrap();
+    type_prompt(&mut input, "run at the resumed pin");
+    hub.until(WAIT, || {
+        (seen("run at the resumed pin") || model_hold(&db, KEY, after).is_some()).then_some(())
+    });
+    hub.until(WAIT, || {
+        (lane_op(&hub, "read", &json!({ "key": KEY }))["status"] == "idle").then_some(())
+    });
+    assert_eq!(model_hold(&db, KEY, after), None);
+    assert!(seen("run at the resumed pin"));
+
+    select_medium(&mut input);
+    hub.until(WAIT, || {
+        last_thinking(&file).filter(|e| e["configured"] == "medium" && e["id"] != historical["id"])
+    });
+    type_prompt(&mut input, "run after the terminal change");
+    let held = hub.until(WAIT, || model_hold(&db, KEY, after));
+    assert!(
+        held.contains("pinned fake/primary:high") && held.contains("at thinking medium"),
+        "{held}"
+    );
+    assert!(!seen("run after the terminal change"));
+    drop(input);
+    // The hub publishes its recap when the background goal restoration has finished.
+    hub.until(WAIT, || {
+        hub.event_kinds()
+            .iter()
+            .any(|kind| kind == "lane.recap")
+            .then_some(())
+    });
+    assert!(hub.stop().success());
 }
 
 /// Checks 1 and 2 with stock OMP's TUI, the tern wake by stage, and the bridge's own cost: the same

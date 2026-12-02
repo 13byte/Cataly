@@ -22,6 +22,7 @@ use serde_json::{Value, json};
 pub mod discord;
 pub mod github;
 pub mod model;
+pub mod panel_models;
 pub mod release;
 pub mod slack;
 pub mod telegram;

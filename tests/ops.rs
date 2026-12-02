@@ -11,16 +11,27 @@
 
 mod support;
 
-use std::time::Duration;
+use std::os::unix::fs::PermissionsExt as _;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use support::TestHub;
-use support::discord::{BOT, FakeDiscord, Seen};
+use support::discord::{APP, BOT, FakeDiscord, GUILD, Gw, Seen, dm_channel};
+use support::panel_models::{
+    ModelPanel, apply_manual, assert_private, callback, choice_result, component, original_path,
+    submission_result, target_binding, target_selection, working_reply,
+};
 
 const OWNER: &str = "400000000000000001";
 const OTHER: &str = "400000000000000002";
 const CH: &str = "600000000000000001";
 const OPS: &str = "600000000000000002";
+const OTHER_GUILD: &str = "500000000000000098";
+const LANE: &str = "model-lane";
+const PRIMARY: &str = "fake/primary";
+const RECOMMENDED: &str = "fake/second:high";
+const LITERAL: &str = "ollama/qwen:14b";
+const LEAD_IDLE: &str = r#"'idle_sleep' = "0s" # Keep the lead running."#;
 const WAIT: Duration = Duration::from_secs(30);
 /// The message flag of a Components V2 message.
 const COMPONENTS_V2: u64 = 1 << 15;
@@ -37,7 +48,7 @@ fn hub(fake: &FakeDiscord, language: &str) -> TestHub {
         "destinations = [\"cataly-ops\"]\n",
     );
     hub.write_config(&format!(
-        "[hub]\nlanguage = \"{language}\"\n[omp]\npath = \"{}\"\n{}\n\
+        "[hub]\nlanguage = \"{language}\"\n[omp]\npath = \"{}\"\n{}guild = \"{GUILD}\"\n\
          [destinations.cataly-ops]\nkind = \"discord\"\nchannel = \"{OPS}\"\n\n{probe}",
         omp.display(),
         fake.config(&token, OWNER, &[CH])
@@ -106,9 +117,7 @@ fn answers(fake: &FakeDiscord) -> Vec<Value> {
 }
 
 fn press(fake: &FakeDiscord, user: &str, message: &str, id: &str) -> Value {
-    let before = answers(fake).len();
-    fake.press(user, OPS, message, id);
-    fake.wait(WAIT, |f| answers(f).get(before).cloned())
+    callback(fake, || fake.press(user, OPS, message, id)).body
 }
 
 #[test]
@@ -229,9 +238,532 @@ fn the_panel_speaks_english_when_asked() {
         [
             ("Refresh", "ops:refresh"),
             ("Mute 1 hour", "ops:mute"),
-            ("Watched channels", "ops:watch")
+            ("Watched channels", "ops:watch"),
+            ("Models", "ops:model")
         ]
     );
+    assert!(hub.stop().success());
+}
+
+fn model_hub(fake: &FakeDiscord) -> TestHub {
+    let mut hub = hub(fake, "en");
+    for fixture in ["rpc", "turns"] {
+        hub.fixture("omp", fixture, Some(""));
+    }
+    hub.fixture("omp", "literal", Some(LITERAL));
+    let roles = json!({"key": "modelRoles", "value": {"default": RECOMMENDED, "smol": LITERAL}});
+    hub.fixture("omp", "model-roles.json", Some(&roles.to_string()));
+    let work = hub.root.join("work");
+    std::fs::create_dir(&work).unwrap();
+    let config = std::fs::read_to_string(hub.config_path()).unwrap();
+    let cwd = work.display();
+    hub.write_config(&format!(
+        "{config}\n[lead]\n\"model\" = \"{PRIMARY}\"\n'thinking' = \"low\"\ncwd = \"{cwd}\"\n{LEAD_IDLE}\n\
+         [lanes]\nmodel = \"{PRIMARY}\"\ncwd = \"{cwd}\"\n"
+    ));
+    std::fs::set_permissions(
+        hub.config_path().parent().unwrap(),
+        std::fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    hub.start();
+    hub.until(WAIT, || {
+        (hub.json(&["lead", "status", "--json"])["phase"] == "live").then_some(())
+    });
+    let params = json!({
+        "key": LANE, "title": "Model controls", "brief": "Do the work.",
+        "checks": [{"kind": "command", "argv": ["true"]}]
+    });
+    hub.json(&["lane", "open", "--json", "--params", &params.to_string()]);
+    hub
+}
+
+fn live_model_panel(hub: &TestHub, fake: &FakeDiscord) -> String {
+    hub.until(WAIT, || {
+        let lead = hub.json(&["lead", "status", "--json"]);
+        let lanes = hub.json(&["lane", "list", "--json"]);
+        let discord = hub.json(&["discord", "status", "--json"]);
+        (lead["phase"] == "live"
+            && discord["healthy"] == true
+            && lanes.as_array().unwrap().iter().any(|lane| {
+                lane["key"] == LANE && lane["live"] == true && lane["session_id"].is_string()
+            }))
+        .then_some(())
+    });
+    panel_message(fake, OPS)
+}
+
+fn panel_message(fake: &FakeDiscord, channel: &str) -> String {
+    fake.wait(WAIT, |f| {
+        f.bot_messages(channel)
+            .into_iter()
+            .find(|message| message["flags"] == COMPONENTS_V2)
+            .and_then(|message| message["id"].as_str().map(str::to_owned))
+    })
+}
+
+fn stored_lane(hub: &TestHub) -> Value {
+    let db = rusqlite::Connection::open_with_flags(
+        hub.state().join("cataly.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let record: String = db
+        .query_row("SELECT record FROM lanes WHERE key = ?1", [LANE], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    serde_json::from_str(&record).unwrap()
+}
+
+fn applied(fake: &FakeDiscord, picker: &Value, answer: &Seen, model: &str) -> Value {
+    let result = submission_result(fake, picker, answer);
+    assert_applied(&result, model);
+    result
+}
+
+fn assert_applied(result: &Value, model: &str) {
+    let text = result["content"].as_str().unwrap();
+    assert!(text.contains(&format!("now uses {model}.")), "{result}");
+}
+
+fn lead_session(hub: &TestHub) -> Value {
+    hub.json(&["lead", "status", "--json"])["session"].clone()
+}
+
+fn assert_same_session(before: &Value, after: &Value) {
+    for field in ["handle", "session_id"] {
+        assert!(before[field].is_string(), "missing {field} in {before}");
+        assert_eq!(after[field], before[field], "{field} changed");
+    }
+}
+
+fn select_suggested_model(picker: &Value, selector: &str) -> Value {
+    let option = picker["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|option| option["value"] == selector)
+        .unwrap_or_else(|| panic!("configured OMP role {selector} missing: {picker}"));
+    json!({"component_type": 3, "custom_id": picker["custom_id"], "values": [option["value"]]})
+}
+
+fn assert_bare_lead_settings(before: &str, saved: &str, model: &str) {
+    let mut expected: toml::Value = toml::from_str(before).unwrap();
+    let lead = expected.get_mut("lead").unwrap().as_table_mut().unwrap();
+    assert_eq!(lead.remove("thinking").unwrap().as_str(), Some("low"));
+    lead.insert("model".into(), toml::Value::String(model.into()));
+    assert!(
+        saved.contains(&format!(r#""model" = "{model}""#)),
+        "{saved}"
+    );
+    assert!(saved.contains(LEAD_IDLE), "{saved}");
+    assert_eq!(toml::from_str::<toml::Value>(saved).unwrap(), expected);
+}
+
+#[test]
+fn models_picker_changes_only_the_lead_and_persists_the_selection() {
+    let fake = FakeDiscord::start();
+    let mut hub = model_hub(&fake);
+    let panel = live_model_panel(&hub, &fake);
+    let models = ModelPanel::new(&fake, OPS, OWNER);
+    let targets = models.targets(&panel);
+    let lead = target_binding(&targets, "Lead");
+    assert_ne!(lead, target_binding(&targets, &format!("Lane {LANE}")));
+    let original_lead = lead_session(&hub);
+    let original_lane = stored_lane(&hub);
+
+    let choices = models.choices(&targets, lead);
+    let picker = component(&choices, &format!("ops:model:pick:{lead}"));
+    assert_eq!(picker["type"], 3);
+    assert_eq!(picker["max_values"], 1);
+    let data = select_suggested_model(picker, LITERAL);
+    let message = choices["id"].as_str().unwrap();
+    let before = std::fs::read_to_string(hub.config_path()).unwrap();
+    let pick =
+        |id: &str, token: &str, (user, application, room, guild): (&str, &str, &str, &str)| {
+            callback(&fake, || {
+                fake.gw(Gw::Dispatch(
+                    "INTERACTION_CREATE",
+                    json!({
+                        "id": id, "token": token, "application_id": application, "channel_id": room,
+                        "guild_id": guild, "type": 3, "data": data, "message": {"id": message},
+                        "member": {"user": {"id": user}}
+                    }),
+                ));
+            })
+        };
+    let owner_refusal = "Only Master";
+    let room_refusal = "currently configured ops channel";
+    for (n, (guard, expected, actor)) in [
+        ("owner", owner_refusal, (OTHER, APP, OPS, GUILD)),
+        (
+            "application",
+            owner_refusal,
+            (OWNER, "500000000000000099", OPS, GUILD),
+        ),
+        ("room", room_refusal, (OWNER, APP, CH, GUILD)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let refused = pick(
+            &format!("73000000000000000{n}"),
+            &format!("denied-{n}"),
+            actor,
+        );
+        assert_eq!(refused.body["type"], 4, "{guard}: {refused:?}");
+        assert_private(&refused.body["data"]);
+        let text = refused.body["data"]["content"].as_str().unwrap();
+        assert!(text.contains(expected), "{guard}: {refused:?}");
+    }
+
+    let id = "730000000000000004";
+    let token = "apply-lead";
+    let ack = fake.hold("POST", &format!("/interactions/{id}/{token}/callback"));
+    let answer = pick(id, token, (OWNER, APP, OPS, GUILD));
+    working_reply(&answer);
+    let working = fake.original(token).unwrap();
+    assert_ne!(working["id"], choices["id"]);
+    assert_eq!(fake.interaction_message(message).as_ref(), Some(&choices));
+    assert_eq!(std::fs::read_to_string(hub.config_path()).unwrap(), before);
+    assert_eq!(lead_session(&hub)["model"], PRIMARY);
+    drop(ack);
+    let first = applied(&fake, &choices, &answer, LITERAL);
+    assert_eq!(first["id"], working["id"]);
+    let changed = lead_session(&hub);
+    assert_same_session(&original_lead, &changed);
+    assert_eq!(changed["model"], LITERAL);
+
+    let saved = std::fs::read_to_string(hub.config_path()).unwrap();
+    assert_bare_lead_settings(&before, &saved, LITERAL);
+
+    // The same picker can submit a second model without replacing the first reply.
+    let explicit = select_suggested_model(picker, RECOMMENDED);
+    let answer = callback(&fake, || fake.interact(OWNER, OPS, message, 3, &explicit));
+    let second = applied(&fake, &choices, &answer, RECOMMENDED);
+    assert_ne!(second["id"], first["id"]);
+    assert_eq!(fake.original(token), Some(first));
+    let changed = lead_session(&hub);
+    assert_same_session(&original_lead, &changed);
+    assert_eq!(changed["model"], "fake/second");
+    let saved = std::fs::read_to_string(hub.config_path()).unwrap();
+    let saved: toml::Value = toml::from_str(&saved).unwrap();
+    assert_eq!(saved["lead"]["model"].as_str(), Some("fake/second"));
+    assert_eq!(saved["lead"]["thinking"].as_str(), Some("high"));
+    let lane = stored_lane(&hub);
+    assert_same_session(&original_lane, &lane);
+    assert_eq!(lane["model"], PRIMARY);
+    assert!(hub.stop().success());
+}
+
+#[test]
+fn models_modal_pins_the_lane_and_refuses_a_pre_restart_submission() {
+    let fake = FakeDiscord::start();
+    let mut hub = model_hub(&fake);
+    let panel = live_model_panel(&hub, &fake);
+    let label = format!("Lane {LANE}");
+    let models = ModelPanel::new(&fake, OPS, OWNER);
+    let original_lane = stored_lane(&hub);
+    let original_lead = lead_session(&hub);
+    assert_eq!(original_lane["model"], PRIMARY);
+    let result = apply_manual(&fake, OPS, OWNER, &panel, &label, LITERAL);
+    assert_applied(&result, LITERAL);
+    let pinned = stored_lane(&hub);
+    assert_eq!(pinned["model"], LITERAL);
+    assert!(
+        pinned["thinking"].is_null(),
+        "a literal colon remains part of the model ID"
+    );
+    assert_same_session(&original_lane, &pinned);
+    let lead = lead_session(&hub);
+    assert_same_session(&original_lead, &lead);
+    assert_eq!(lead["model"], PRIMARY);
+
+    // Leave a fresh modal open while the hub restarts and restores the lane on its existing file.
+    let menu = models.targets(&panel);
+    let old_binding = target_binding(&menu, &label);
+    let chosen = models.choices(&menu, old_binding);
+    assert!(
+        chosen["content"].as_str().unwrap().contains(LITERAL),
+        "{chosen}"
+    );
+    let stale = models.manual_model(&chosen, old_binding, RECOMMENDED);
+    let stale_message = chosen["id"].as_str().unwrap();
+    assert!(hub.stop().success());
+    hub.start();
+    let panel = live_model_panel(&hub, &fake);
+    let menu = models.targets(&panel);
+    let replacement = target_binding(&menu, &label);
+    assert_ne!(replacement, old_binding);
+    let resumed = hub.until(WAIT, || {
+        let record = stored_lane(&hub);
+        (record["handle"].is_string() && record["handle"] != pinned["handle"]).then_some(record)
+    });
+    assert_eq!(resumed["session_file"], pinned["session_file"]);
+    assert_eq!(resumed["session_id"], pinned["session_id"]);
+
+    let refused = callback(&fake, || {
+        fake.interact(OWNER, OPS, stale_message, 5, &stale);
+    });
+    assert_eq!(refused.body["type"], 4, "{refused:?}");
+    assert_private(&refused.body["data"]);
+    let refusal = refused.body["data"]["content"].as_str().unwrap();
+    assert!(refusal.contains("restarted"), "{refused:?}");
+    let readback = models.choices(&menu, replacement);
+    assert!(
+        readback["content"].as_str().unwrap().contains(LITERAL),
+        "{readback}"
+    );
+    assert_eq!(stored_lane(&hub)["model"], LITERAL);
+    assert_eq!(lead_session(&hub)["model"], PRIMARY);
+    assert!(hub.stop().success());
+}
+
+fn model_interaction(
+    fake: &FakeDiscord,
+    (id, token): (&str, &str),
+    kind: u64,
+    picker: &Value,
+    data: &Value,
+) -> Seen {
+    callback(fake, || {
+        fake.gw(Gw::Dispatch(
+            "INTERACTION_CREATE",
+            json!({
+                "id": id, "token": token, "application_id": APP, "channel_id": OPS,
+                "guild_id": GUILD, "type": kind, "data": data, "message": {"id": picker["id"]},
+                "member": {"user": {"id": OWNER}}
+            }),
+        ));
+    })
+}
+
+#[test]
+fn models_apply_marks_a_lost_acknowledgement_without_mutating() {
+    let fake = FakeDiscord::start();
+    let mut hub = model_hub(&fake);
+    let panel = live_model_panel(&hub, &fake);
+    let models = ModelPanel::new(&fake, OPS, OWNER);
+    let menu = models.targets(&panel);
+    let binding = target_binding(&menu, "Lead");
+    let picker = models.choices(&menu, binding);
+    let data = models.manual_model(&picker, binding, LITERAL);
+    let config = std::fs::read_to_string(hub.config_path()).unwrap();
+    let id = "730000000000000007";
+    let token = "ack-lost";
+    let hold = fake.hold("POST", &format!("/interactions/{id}/{token}/callback"));
+    let answer = model_interaction(&fake, (id, token), 5, &picker, &data);
+    // Keep the acknowledgement response on the wire until the hub reconciles the private reply.
+    let result = submission_result(&fake, &picker, &answer);
+    assert!(
+        result["content"]
+            .as_str()
+            .unwrap()
+            .contains("was not attempted"),
+        "{result}"
+    );
+    assert_eq!(lead_session(&hub)["model"], PRIMARY);
+    assert_eq!(std::fs::read_to_string(hub.config_path()).unwrap(), config);
+    drop(hold);
+    assert!(hub.stop().success());
+}
+
+#[test]
+fn models_apply_refuses_an_owner_revoked_during_acknowledgement() {
+    let fake = FakeDiscord::start();
+    let mut hub = model_hub(&fake);
+    let panel = live_model_panel(&hub, &fake);
+    let models = ModelPanel::new(&fake, OPS, OWNER);
+    let menu = models.targets(&panel);
+    let binding = target_binding(&menu, "Lead");
+    let picker = models.choices(&menu, binding);
+    let data = models.manual_model(&picker, binding, LITERAL);
+    let before = lead_session(&hub);
+    let config = std::fs::read_to_string(hub.config_path()).unwrap();
+    let changed_owner = config.replace(
+        &format!("owner = \"{OWNER}\""),
+        &format!("owner = \"{OTHER}\""),
+    );
+    assert_ne!(changed_owner, config);
+
+    let id = "730000000000000005";
+    let token = "revoked-owner";
+    let ack = fake.hold("POST", &format!("/interactions/{id}/{token}/callback"));
+    let answer = model_interaction(&fake, (id, token), 5, &picker, &data);
+    working_reply(&answer);
+    // Discord has created the reply. The hub receives that acknowledgement after the reload.
+    let working = fake.original(token).unwrap();
+    hub.write_config(&changed_owner);
+    let reload = hub.cli(&["config", "reload"]);
+    assert!(reload.status.success(), "{reload:?}");
+    drop(ack);
+
+    let result = submission_result(&fake, &picker, &answer);
+    assert_eq!(result["id"], working["id"]);
+    let text = result["content"].as_str().unwrap();
+    assert!(text.contains("Only Master"), "{result}");
+    let after = lead_session(&hub);
+    assert_same_session(&before, &after);
+    assert_eq!(after["model"], PRIMARY);
+    let saved = std::fs::read_to_string(hub.config_path()).unwrap();
+    assert_eq!(saved, changed_owner);
+    assert!(hub.stop().success());
+}
+
+#[test]
+fn models_accept_numeric_ops_channels_outside_the_configured_guild() {
+    let fake = FakeDiscord::start();
+    let mut hub = hub(&fake, "en");
+    let dm = dm_channel(OWNER);
+    fake.channel(&dm, 1, None);
+    fake.named(OPS, "ops", 0, OTHER_GUILD);
+    let config = std::fs::read_to_string(hub.config_path()).unwrap();
+    hub.write_config(&config.replace(
+        &format!("channel = \"{OPS}\""),
+        &format!("channel = \"{dm}\""),
+    ));
+    hub.start();
+    let dm_panel = panel_message(&fake, &dm);
+    hub.until(WAIT, || {
+        (hub.json(&["discord", "status", "--json"])["healthy"] == true).then_some(())
+    });
+    let models_button = json!({"component_type": 2, "custom_id": "ops:model"});
+    let in_dm = || {
+        callback(&fake, || {
+            fake.interact_dm(OWNER, &dm, &dm_panel, 3, &models_button);
+        })
+    };
+    assert_private_text(&in_dm().body, "No sessions are running.");
+
+    hub.write_config(&config);
+    let reload = hub.cli(&["config", "reload"]);
+    assert!(reload.status.success(), "{reload:?}");
+    let guild_panel = panel_message(&fake, OPS);
+    let opened = callback(&fake, || {
+        fake.interact_in(OTHER_GUILD, OWNER, OPS, &guild_panel, 3, &models_button);
+    });
+    assert_private_text(&opened.body, "No sessions are running.");
+    assert_private_text(
+        &in_dm().body,
+        "Open Models in the currently configured ops channel.",
+    );
+    assert!(hub.stop().success());
+}
+
+#[test]
+fn models_distinguish_named_ops_channel_lookup_failure_from_a_wrong_guild() {
+    let fake = FakeDiscord::start();
+    let mut hub = hub(&fake, "en");
+    fake.named(OPS, "ops-room", 0, GUILD);
+    fake.named(CH, "ops-room", 0, OTHER_GUILD);
+    let config = std::fs::read_to_string(hub.config_path()).unwrap();
+    let (config, _) = config.split_once("[jobs.ping]").unwrap();
+    hub.write_config(&config.replace(&format!("channel = \"{OPS}\""), "channel = \"ops-room\""));
+    hub.start();
+    let panel = panel_message(&fake, OPS);
+    hub.until(WAIT, || {
+        (hub.json(&["discord", "status", "--json"])["healthy"] == true).then_some(())
+    });
+
+    let lookup = format!("/guilds/{GUILD}/channels");
+    fake.fail_reads(&lookup, 403);
+    let wrong_guild = callback(&fake, || {
+        let data = json!({"component_type": 2, "custom_id": "ops:model"});
+        fake.interact_in(OTHER_GUILD, OWNER, CH, &panel, 3, &data);
+    });
+    assert_private_text(
+        &wrong_guild.body,
+        "Open Models in the currently configured ops channel.",
+    );
+    let retry_message =
+        "Could not verify the configured ops channel. Try Models again in a moment.";
+    let failed = press(&fake, OWNER, &panel, "ops:model");
+    assert_private_text(&failed, retry_message);
+
+    fake.allow_reads(&lookup);
+    let held = fake.hold("GET", &lookup);
+    let sent = Instant::now();
+    let delayed = callback(&fake, || fake.press(OWNER, OPS, &panel, "ops:model"));
+    assert!(delayed.received_at.duration_since(sent) < Duration::from_secs(3));
+    assert_private_text(&delayed.body, retry_message);
+    drop(held);
+    assert_private_text(
+        &press(&fake, OWNER, &panel, "ops:model"),
+        "No sessions are running.",
+    );
+    assert!(hub.stop().success());
+}
+
+fn assert_private_text(body: &Value, text: &str) {
+    assert_eq!(body["type"], 4, "{body}");
+    assert_private(&body["data"]);
+    assert_eq!(body["data"]["content"], text, "{body}");
+}
+
+#[test]
+fn models_overlapping_target_choices_keep_their_own_private_messages() {
+    let fake = FakeDiscord::start();
+    let mut hub = model_hub(&fake);
+    let panel = live_model_panel(&hub, &fake);
+    let models = ModelPanel::new(&fake, OPS, OWNER);
+    let menu = models.targets(&panel);
+    let lead = target_binding(&menu, "Lead");
+    let lane = target_binding(&menu, &format!("Lane {LANE}"));
+
+    let token = "choose-lead-slow";
+    let path = original_path(token);
+    fake.limit_original_edit(token, Duration::ZERO);
+    // The first Lead edit has no effect. Let it retry only after the lane's choices are ready.
+    let held = fake.hold("PATCH", &path);
+    let lead_ack = model_interaction(
+        &fake,
+        ("730000000000000008", token),
+        3,
+        &menu,
+        &target_selection(lead),
+    );
+    fake.wait(WAIT, |f| f.calls("PATCH", &path).into_iter().next());
+    let lane_choices = models.choices(&menu, lane);
+    drop(held);
+    let lead_choices = choice_result(&fake, &menu, lead, &lead_ack);
+    assert_ne!(lead_choices["id"], lane_choices["id"]);
+    assert_eq!(
+        fake.interaction_message(lane_choices["id"].as_str().unwrap()),
+        Some(lane_choices)
+    );
+    assert!(hub.stop().success());
+}
+
+#[test]
+fn models_apply_retries_the_same_private_result_after_discords_delay() {
+    let fake = FakeDiscord::start();
+    let mut hub = model_hub(&fake);
+    let panel = live_model_panel(&hub, &fake);
+    let models = ModelPanel::new(&fake, OPS, OWNER);
+    let menu = models.targets(&panel);
+    let binding = target_binding(&menu, "Lead");
+    let picker = models.choices(&menu, binding);
+    let data = models.manual_model(&picker, binding, LITERAL);
+
+    let token = "final-reply-rate-limited";
+    let retry_after = Duration::from_secs(6);
+    fake.limit_original_edit(token, retry_after);
+    let answer = model_interaction(&fake, ("730000000000000009", token), 5, &picker, &data);
+    let reply = fake.original(token).unwrap();
+    let path = original_path(token);
+    let edits = fake.wait(Duration::from_secs(10), |f| {
+        let edits = f.calls("PATCH", &path);
+        (edits.len() >= 2).then_some(edits)
+    });
+    let [first, retry] = edits.as_slice() else {
+        panic!("expected two edits: {edits:?}")
+    };
+    assert!(retry.received_at.duration_since(first.received_at) >= retry_after);
+    assert_eq!(retry.body, first.body);
+    let result = applied(&fake, &picker, &answer, LITERAL);
+    assert_eq!(result["id"], reply["id"]);
+    assert_eq!(lead_session(&hub)["model"], LITERAL);
     assert!(hub.stop().success());
 }
 

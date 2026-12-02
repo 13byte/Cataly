@@ -2132,10 +2132,9 @@ fn a_wake_resumes_the_target_it_chose_without_a_second_lookup() {
     assert!(hub.stop().success());
 }
 
-/// A lead on the fake OMP whose messages containing FALLBACK fail with `reason` and move to
-/// `fake/backup` (`omp-data/fallback`), live and idle after one such message.
-fn fallen_back(reason: &str) -> (TestHub, Value) {
-    let mut hub = TestHub::new("");
+/// A fake OMP lead whose messages containing FALLBACK fail with reason and move to fake/backup.
+fn fallback_hub(reason: &str, model_settings: &str) -> TestHub {
+    let hub = TestHub::new("");
     let omp = hub.install_fake("omp");
     for f in ["rpc", "turns"] {
         hub.fixture("omp", f, Some(""));
@@ -2144,10 +2143,15 @@ fn fallen_back(reason: &str) -> (TestHub, Value) {
     let work = hub.root.join("work");
     std::fs::create_dir_all(&work).unwrap();
     hub.write_config(&format!(
-        "[omp]\npath = \"{}\"\n[lead]\nmodel = \"fake/primary\"\ncwd = \"{}\"\n",
+        "[omp]\npath = \"{}\"\n[lead]\n{model_settings}cwd = \"{}\"\n",
         omp.display(),
         work.display()
     ));
+    hub
+}
+
+fn fallen_back(reason: &str) -> (TestHub, Value) {
+    let mut hub = fallback_hub(reason, "model = \"fake/primary\"\n");
     hub.start();
     live(&hub, &Value::Null);
     assert!(
@@ -2247,6 +2251,62 @@ fn a_refusal_fallback_ends_at_the_next_turn() {
     assert_eq!(restored.len(), 1, "{restored:?}");
     assert_eq!(restored[0]["text"], "lead session is back on fake/primary");
     assert!(hub.stop().success());
+}
+
+#[test]
+fn refusal_fallback_after_resume_restores_the_saved_thinking_override() {
+    const PRIMARY: &str = "fake/primary:q4:high";
+    for (configured, effective) in [("xhigh", "xhigh"), ("auto", "medium")] {
+        // This is how the panel saves a literal model ID and an independent effort selection.
+        let mut hub = fallback_hub(
+            "Refusal (cyber)",
+            &format!("model = \"{PRIMARY}\"\nthinking = \"{configured}\"\n"),
+        );
+        hub.fixture("omp", "literal", Some(PRIMARY));
+        hub.fixture("omp", "fallback-thinking", Some("low"));
+
+        hub.start();
+        let first = live(&hub, &Value::Null);
+        assert!(hub.cli(&["lead", "stop"]).status.success());
+        assert!(hub.cli(&["lead", "start"]).status.success());
+        let resumed = live(&hub, &first["session"]["pid"]);
+        assert_eq!(
+            resumed["session"]["session_id"],
+            first["session"]["session_id"]
+        );
+        assert_eq!(resumed["session"]["thinking"], effective, "{resumed}");
+        assert_eq!(resumed["session"]["input_blocked"], false, "{resumed}");
+
+        assert!(
+            hub.cli(&["lead", "send", "FALLBACK please"])
+                .status
+                .success()
+        );
+        let fallen = settled(&hub, |v| v["session"]["fallback"].is_object());
+        assert_eq!(fallen["session"]["thinking"], "low", "{fallen}");
+        assert!(hub.cli(&["lead", "send", "RESTORED-TURN"]).status.success());
+        let back = settled(&hub, |v| {
+            !answered_by(&v["session"]["session_file"], "RESTORED-TURN").is_empty()
+        });
+        let session = &back["session"];
+        assert_eq!(session["model"], PRIMARY, "{session}");
+        assert_eq!(session["thinking"], effective, "{session}");
+        assert!(session["fallback"].is_null(), "{session}");
+        assert_eq!(
+            answered_by(&session["session_file"], "RESTORED-TURN"),
+            [PRIMARY]
+        );
+
+        let log = std::fs::read_to_string(session["session_file"].as_str().unwrap()).unwrap();
+        let effort = log
+            .lines()
+            .rev()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .find(|entry| entry["type"] == "thinking_level_change")
+            .unwrap();
+        assert_eq!(effort["configured"], configured, "{effort}");
+        assert!(hub.stop().success());
+    }
 }
 
 /// A rate limit makes the configured model unavailable: the fallback stays for the next turn, as

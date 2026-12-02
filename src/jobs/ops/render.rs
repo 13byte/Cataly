@@ -3,6 +3,8 @@
 //! usage table, and the short lines of the recent list. Everything here is pure: the facts come
 //! in, a message body goes out, within Discord's component and embed limits.
 
+pub(crate) mod models;
+
 use std::fmt::Write as _;
 
 use serde_json::{Value, json};
@@ -882,6 +884,7 @@ pub(crate) fn panel(p: &Panel, lang: Language, version: &str) -> Value {
             button(t(lang, "새로고침", "Refresh"), "🔄", REFRESH, PRIMARY),
             mute,
             button(t(lang, "감시 채널", "Watched channels"), "📡", WATCH, SECONDARY),
+            button(t(lang, "모델", "Models"), "🎛️", models::OPEN, SECONDARY),
         ]}),
         text_display(&last),
     ]);
@@ -1971,6 +1974,7 @@ pub(crate) mod tests {
                 ("새로고침", REFRESH, 1),
                 ("1시간 조용히", MUTE, 2),
                 ("감시 채널", WATCH, 2),
+                ("모델", models::OPEN, 2),
             ]
         );
         let en = panel(&sample(), Language::English, "0.1.1");
@@ -1989,8 +1993,18 @@ pub(crate) mod tests {
         let labels: Vec<&str> = buttons(&en).into_iter().map(|b| b.0).collect();
         assert_eq!(
             labels,
-            ["Details", "Refresh", "Mute 1 hour", "Watched channels"]
+            [
+                "Details",
+                "Refresh",
+                "Mute 1 hour",
+                "Watched channels",
+                "Models"
+            ]
         );
+    }
+
+    #[test]
+    fn panel_reflects_host_activity_lead_sleep_and_muted_alerts() {
         let mut calm = sample();
         calm.limits = Some(Vec::new());
         assert_eq!(

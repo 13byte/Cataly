@@ -1,17 +1,17 @@
 //! A fake Discord on loopback only (DISC-OUT-27): the REST calls Cataly makes (bot and application
 //! identity, the Gateway URL, channels, history, single messages, active threads, message create and
-//! edit, reactions, typing, interaction callbacks; for setup the bot account with its avatar and
-//! banner, the intent flags, the bot's servers, a server's channels and channel create) and a
-//! Gateway WebSocket server. It records
+//! edit, reactions, typing, interaction callbacks and edits of their originals, and the bot account
+//! with its avatar and banner, intent flags, guilds and channel creation for setup) and a Gateway
+//! WebSocket server. It records
 //! every request, deduplicates creates by their enforced nonce as Discord does, keeps a history per
 //! channel, answers a reply with message type 19 and its reference, and lets a test script the next
 //! create statuses, fail every read of a path, start a thread from a message, hold the reply to a
 //! thread start, a history read or a message create, push dispatches, and send op 7, op 9 or a
-//! close code. With a token set, any other token gets 401.
+//! close code. With a bot token set, bot-authenticated routes check it.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt as _, StreamExt as _};
 use http_body_util::{BodyExt, Full};
@@ -38,6 +38,7 @@ pub fn dm_channel(user: &str) -> String {
 /// One request as the server saw it.
 #[derive(Debug, Clone)]
 pub struct Seen {
+    pub received_at: Instant,
     pub method: String,
     pub path: String,
     pub query: String,
@@ -57,6 +58,16 @@ pub enum Gw {
     Close(u16),
 }
 
+struct Interaction {
+    id: String,
+    application: String,
+    channel: String,
+    /// The message the component or modal was opened from.
+    source: String,
+    /// The new reply for type 4 or 5, or the source message for type 6 or 7.
+    original: Option<String>,
+}
+
 #[derive(Default)]
 struct State {
     seen: Vec<Seen>,
@@ -64,6 +75,12 @@ struct State {
     /// Channel -> statuses for its next message creates, used before `scripted`.
     scripted_in: HashMap<String, VecDeque<u16>>,
     callbacks: VecDeque<u16>,
+    /// Interaction token -> the retry delay for its next original-message edit.
+    limited_edits: HashMap<String, Duration>,
+    /// Interaction token -> acknowledgement and the message it may edit.
+    interactions: HashMap<String, Interaction>,
+    /// Interaction responses have their own messages, outside normal channel history.
+    interaction_messages: HashMap<String, Value>,
     /// Path -> the status a GET of it gets, and for how many GETs more (`None`: every one).
     failing_reads: HashMap<String, (u16, Option<usize>)>,
     nonces: HashMap<(String, String), u64>,
@@ -195,6 +212,15 @@ impl FakeDiscord {
         self.state.lock().unwrap().callbacks.extend(statuses);
     }
 
+    /// The next edit of this private reply gets a 429 and leaves the message untouched.
+    pub fn limit_original_edit(&self, token: &str, delay: Duration) {
+        self.state
+            .lock()
+            .unwrap()
+            .limited_edits
+            .insert(token.into(), delay);
+    }
+
     /// Drops the statuses still scripted for one channel.
     pub fn unscript_in(&self, channel: &str) {
         self.state.lock().unwrap().scripted_in.remove(channel);
@@ -276,9 +302,12 @@ impl FakeDiscord {
         }
     }
 
-    /// Declares a channel (type 0 in the guild unless given).
+    /// Declares a channel in the fake guild or a direct message.
     pub fn channel(&self, id: &str, kind: u64, parent: Option<&str>) {
-        let mut v = json!({"id": id, "type": kind, "guild_id": GUILD});
+        let mut v = json!({"id": id, "type": kind});
+        if !matches!(kind, 1 | 3) {
+            v["guild_id"] = json!(GUILD);
+        }
         if let Some(p) = parent {
             v["parent_id"] = json!(p);
         }
@@ -375,7 +404,9 @@ impl FakeDiscord {
         self.hold("POST", &format!("/channels/{channel}/messages"))
     }
 
-    fn hold(&self, method: &str, path: &str) -> oneshot::Sender<()> {
+    /// Holds the next HTTP response for this route after applying the request. Sending or dropping
+    /// the sender lets the client receive the response.
+    pub fn hold(&self, method: &str, path: &str) -> oneshot::Sender<()> {
         let (tx, rx) = oneshot::channel();
         self.state
             .lock()
@@ -407,10 +438,29 @@ impl FakeDiscord {
     }
 
     pub fn gw(&self, cmd: Gw) {
-        let tx = self.state.lock().unwrap().gateway.clone();
+        let tx = {
+            let mut state = self.state.lock().unwrap();
+            if let Gw::Dispatch("INTERACTION_CREATE", raw) = &cmd {
+                remember_interaction(&mut state, raw);
+            }
+            state.gateway.clone()
+        };
         if let Some(tx) = tx {
             let _ = tx.send(cmd);
         }
+    }
+
+    /// The message this interaction token can edit as `@original`, including its private flags.
+    pub fn original(&self, token: &str) -> Option<Value> {
+        let state = self.state.lock().unwrap();
+        let id = state.interactions.get(token)?.original.as_ref()?;
+        state.interaction_messages.get(id).cloned()
+    }
+
+    /// Looks up an interaction message by ID, independently of any later submissions from it.
+    pub fn interaction_message(&self, id: &str) -> Option<Value> {
+        let state = self.state.lock().unwrap();
+        state.interaction_messages.get(id).cloned()
     }
 
     /// "identify" or "resume" for each Gateway connection so far.
@@ -786,8 +836,11 @@ fn setup_route(
         ("POST", ["guilds", guild, "channels"]) => {
             s.next_id += 1;
             let id = s.next_id.to_string();
-            let channel = json!({ "id": id, "type": body["type"], "name": body["name"],
+            let mut channel = json!({ "id": id, "type": body["type"], "name": body["name"],
                 "topic": body["topic"], "guild_id": guild });
+            if let Some(parent) = body.get("parent_id") {
+                channel["parent_id"] = parent.clone();
+            }
             s.channels.insert(id, channel.clone());
             reply(201, &channel)
         }
@@ -869,6 +922,7 @@ fn respond(
         .as_ref()
         .is_some_and(|t| authorization.as_deref() != Some(format!("Bot {t}").as_str()));
     s.seen.push(Seen {
+        received_at: Instant::now(),
         method: method.to_string(),
         path: path.to_string(),
         query: query.to_string(),
@@ -877,6 +931,15 @@ fn respond(
         files,
     });
     let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
+    if let ("PATCH", ["webhooks", application, token, "messages", "@original"]) =
+        (method, parts.as_slice())
+    {
+        if let Some(delay) = s.limited_edits.remove(*token) {
+            let body = json!({"message": "Rate limited", "retry_after": delay.as_secs_f64()});
+            return (reply(429, &body), false);
+        }
+        return (edit_original(&mut s, application, token, body), false);
+    }
     if refused {
         let why = json!({ "message": "401: Unauthorized", "code": 0 });
         return (reply(401, &why), false);
@@ -947,9 +1010,7 @@ fn respond(
         )
         | ("DELETE", ["channels", _, "messages", _, "reactions", _, "@me"])
         | ("POST", ["channels", _, "typing"]) => reply(204, &Value::Null),
-        ("POST", ["interactions", _, _, "callback"]) => {
-            reply(s.callbacks.pop_front().unwrap_or(204), &Value::Null)
-        }
+        ("POST", ["interactions", id, token, "callback"]) => callback(&mut s, id, token, body),
         _ => reply(404, &json!({ "message": "Unknown", "code": 0 })),
     };
     (response, held)
@@ -1082,20 +1143,108 @@ fn edit_message(s: &mut State, id: &str, mid: &str, body: &Value) -> Response<Fu
         .get_mut(id)
         .and_then(|l| l.iter_mut().find(|m| m["id"] == mid))
     {
-        let mut next = m.clone();
-        for key in ["content", "components", "embeds", "attachments"] {
-            if let Some(c) = body.get(key) {
-                next[key] = c.clone();
-            }
-        }
-        let flags = next["flags"].as_u64().unwrap_or(0) | body["flags"].as_u64().unwrap_or(0);
-        next["flags"] = json!(flags);
+        let next = patched_message(m, body);
         if v2_invalid(&next) {
             return reply(400, &json!({"message": "Invalid Form Body", "code": 50035}));
         }
         *m = next;
     }
     reply(200, &json!({ "id": mid, "channel_id": id }))
+}
+
+fn patched_message(message: &Value, body: &Value) -> Value {
+    let mut next = message.clone();
+    for key in ["content", "components", "embeds", "attachments"] {
+        if let Some(value) = body.get(key) {
+            next[key] = value.clone();
+        }
+    }
+    let flags = next["flags"].as_u64().unwrap_or(0) | body["flags"].as_u64().unwrap_or(0);
+    next["flags"] = json!(flags);
+    next
+}
+
+fn remember_interaction(s: &mut State, raw: &Value) {
+    if let (Some(token), Some(id), Some(application), Some(channel), Some(source)) = (
+        raw["token"].as_str(),
+        raw["id"].as_str(),
+        raw["application_id"].as_str(),
+        raw["channel_id"].as_str(),
+        raw["message"]["id"].as_str(),
+    ) {
+        s.interactions.insert(
+            token.into(),
+            Interaction {
+                id: id.into(),
+                application: application.into(),
+                channel: channel.into(),
+                source: source.into(),
+                original: None,
+            },
+        );
+    }
+}
+
+fn callback(s: &mut State, id: &str, token: &str, body: &Value) -> Response<Full<Bytes>> {
+    let status = s.callbacks.pop_front().unwrap_or(204);
+    if (200..300).contains(&status)
+        && let Some(interaction) = s.interactions.get_mut(token).filter(|i| i.id == id)
+    {
+        let data = &body["data"];
+        match body["type"].as_u64() {
+            Some(4 | 5) => {
+                s.next_id += 1;
+                let id = s.next_id.to_string();
+                let message = json!({"id": id, "channel_id": interaction.channel,
+                    "type": 0, "author": {"id": BOT, "bot": true}});
+                s.interaction_messages
+                    .insert(id.clone(), patched_message(&message, data));
+                interaction.original = Some(id);
+            }
+            Some(6 | 7) => {
+                if let Some(message) = s.interaction_messages.get_mut(&interaction.source) {
+                    if body["type"] == 7 {
+                        let next = patched_message(message, data);
+                        if v2_invalid(&next) {
+                            return scripted_failure(400);
+                        }
+                        *message = next;
+                    }
+                    interaction.original = Some(interaction.source.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+    reply(status, &Value::Null)
+}
+
+fn edit_original(
+    s: &mut State,
+    application: &str,
+    token: &str,
+    body: &Value,
+) -> Response<Full<Bytes>> {
+    let Some(interaction) = s
+        .interactions
+        .get(token)
+        .filter(|i| i.application == application)
+    else {
+        return reply(404, &json!({"message": "Unknown Webhook", "code": 10015}));
+    };
+    let Some(message) = interaction
+        .original
+        .as_ref()
+        .and_then(|id| s.interaction_messages.get_mut(id))
+    else {
+        return reply(404, &json!({"message": "Unknown Message", "code": 10008}));
+    };
+    let next = patched_message(message, body);
+    if v2_invalid(&next) {
+        return scripted_failure(400);
+    }
+    *message = next;
+    reply(200, message)
 }
 
 /// A message create: deduplicated by enforced nonce (a repeat gets the stored message back), a
@@ -1254,11 +1403,34 @@ impl FakeDiscord {
         kind: u64,
         data: &Value,
     ) {
+        self.interact_at(Some(guild), user, channel, message, kind, data);
+    }
+
+    /// An interaction in a DM has the user directly and no guild or member.
+    pub fn interact_dm(&self, user: &str, channel: &str, message: &str, kind: u64, data: &Value) {
+        self.interact_at(None, user, channel, message, kind, data);
+    }
+
+    fn interact_at(
+        &self,
+        guild: Option<&str>,
+        user: &str,
+        channel: &str,
+        message: &str,
+        kind: u64,
+        data: &Value,
+    ) {
         static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let raw = json!({"id": (710_000_000_000_000_000u64 + n).to_string(), "token": format!("tik{n}"),
-            "application_id": APP, "channel_id": channel, "guild_id": guild, "type": kind, "data": data,
-            "message": {"id": message}, "member": {"user": {"id": user}}});
+        let mut raw = json!({"id": (710_000_000_000_000_000u64 + n).to_string(), "token": format!("tik{n}"),
+            "application_id": APP, "channel_id": channel, "type": kind, "data": data,
+            "message": {"id": message}});
+        if let Some(guild) = guild {
+            raw["guild_id"] = json!(guild);
+            raw["member"] = json!({"user": {"id": user}});
+        } else {
+            raw["user"] = json!({"id": user});
+        }
         self.gw(Gw::Dispatch("INTERACTION_CREATE", raw));
     }
 }

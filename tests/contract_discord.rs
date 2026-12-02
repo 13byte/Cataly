@@ -23,6 +23,7 @@ use support::model::{FakeModel, models_yml};
 const OWNER: &str = "400000000000000001";
 const OTHER: &str = "400000000000000002";
 const CH: &str = "600000000000000001";
+const OPS: &str = "600000000000000002";
 const WAIT: Duration = Duration::from_secs(120);
 
 fn enabled() -> bool {
@@ -176,6 +177,101 @@ fn discord_requests_against_stock_omp() {
     assert!(
         stats["discord_wake_latency"]["count"].as_u64().unwrap() >= u64::try_from(wakes).unwrap()
     );
+    assert!(hub.stop().success());
+}
+
+/// A missing literal tag must not fall back to a different catalog entry. Check what OMP actually
+/// sends to the provider after each panel submission, including a valid tag on the same model.
+#[test]
+fn model_picker_requires_an_exact_catalog_id_in_stock_omp() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    if !enabled() {
+        return;
+    }
+    let fake = FakeDiscord::start();
+    let model = FakeModel::start();
+    fake.channel(OPS, 0, None);
+    let extra = format!(
+        "guild = \"{}\"\n[hub]\nlanguage = \"en\"\n[destinations.cataly-ops]\nkind = \"discord\"\nchannel = \"{OPS}\"\n",
+        support::discord::GUILD
+    );
+    let mut hub = hub(&fake, &model, &extra);
+    std::fs::write(
+        hub.root.join("agent/models.yml"),
+        models_yml(
+            model.port,
+            &["primary", "secondary", "secondary:7b", "Secondary:7b"],
+        ),
+    )
+    .unwrap();
+    let path = hub.config_path();
+    std::fs::set_permissions(
+        path.parent().unwrap(),
+        std::fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    hub.start();
+    settled(&hub);
+    let panel_id = fake.wait(WAIT, |f| {
+        f.bot_messages(OPS)
+            .into_iter()
+            .find(|m| m["flags"] == 1 << 15)
+            .and_then(|m| m["id"].as_str().map(str::to_owned))
+    });
+    let submit = |selector: &str| {
+        support::panel_models::apply_manual(&fake, OPS, OWNER, &panel_id, "Lead", selector)
+    };
+    let next_request_model = |source: u64, text: &str| {
+        fake.say(FakeDiscord::message(CH, source, OWNER, text));
+        let id = source.to_string();
+        fake.wait(WAIT, |f| {
+            f.creates()
+                .into_iter()
+                .find(|c| reference(c).as_deref() == Some(id.as_str()))
+        });
+        settled(&hub);
+        model.seen().pop().expect("the provider answered this turn")
+    };
+
+    let invalid = hub.cli(&["lead", "model", "fake/secondary:missing:high", "--json"]);
+    assert!(!invalid.status.success(), "{invalid:?}");
+    assert_eq!(
+        next_request_model(800_000_000_000_000_250, "after invalid CLI selection"),
+        "primary"
+    );
+
+    let original = std::fs::read_to_string(&path).unwrap();
+    let refusal = submit("fake/secondary:14b");
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        original,
+        "{refusal}"
+    );
+    assert_eq!(
+        next_request_model(800_000_000_000_000_251, "after missing tag"),
+        "primary",
+        "{refusal}"
+    );
+
+    for (source, model_id) in [
+        (800_000_000_000_000_252, "secondary:7b"),
+        (800_000_000_000_000_253, "Secondary:7b"),
+    ] {
+        let selector = format!("fake/{model_id}");
+        let accepted = submit(&selector);
+        let saved: toml::Value = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            saved["lead"]["model"].as_str(),
+            Some(selector.as_str()),
+            "{accepted}"
+        );
+        assert_eq!(
+            next_request_model(source, &selector),
+            model_id,
+            "{accepted}"
+        );
+    }
     assert!(hub.stop().success());
 }
 

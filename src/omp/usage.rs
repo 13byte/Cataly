@@ -15,8 +15,9 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::sys::command::{self, KILL_GRACE, Output, Spec};
+use crate::sys::command::{KILL_GRACE, Output, Spec};
 use crate::sys::now_ms;
+use crate::worker::Place;
 
 /// `omp usage --json`: 15 s, 1 MiB (DESIGN 9.4).
 const USAGE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -226,24 +227,37 @@ pub(crate) fn parse_lease(bytes: &[u8]) -> Result<Lease, String> {
 
 /// Runs one bounded OMP read command and returns its stdout.
 async fn read_command(omp: &Path, words: &[&str], limit: Duration) -> Result<Vec<u8>, String> {
+    read_command_on(omp, &Place::Local, None, words, limit).await
+}
+
+async fn read_command_on(
+    omp: &Path,
+    place: &Place,
+    cwd: Option<&Path>,
+    words: &[&str],
+    limit: Duration,
+) -> Result<Vec<u8>, String> {
     let mut argv = vec![omp.display().to_string()];
     argv.extend(words.iter().map(|a| (*a).to_string()));
-    let env = super::child_env();
+    let env = match place {
+        Place::Local => super::child_env(),
+        Place::Worker(_) => Vec::new(),
+    };
     let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
     let spec = Spec {
         argv: &argv,
-        cwd: None,
+        cwd,
         env: &env,
         timeout: limit,
         kill_grace: KILL_GRACE,
         output_cap: OUTPUT_CAP,
         output: Output::Capture,
     };
-    let done = command::run(&spec).await.map_err(|e| e.to_string())?;
+    let done = place.run(&spec).await?;
     if done.timed_out {
         return Err(format!("omp {} timed out", words.join(" ")));
     }
-    if done.truncated {
+    if done.truncated || done.stdout_bytes > OUTPUT_CAP {
         return Err(format!("omp {} wrote more than 1 MiB", words.join(" ")));
     }
     if !done.success() {
@@ -277,6 +291,60 @@ pub(crate) async fn default_model(omp: &Path) -> Option<String> {
     let words = ["config", "get", "modelRoles", "--json"];
     let bytes = read_command(omp, &words, CONFIG_TIMEOUT).await.ok()?;
     parse_default_model(&bytes)
+}
+
+/// Configured chat selectors from OMP on the chosen session's host, in its working directory.
+/// A missing or unreadable OMP setting still permits direct input.
+pub(crate) async fn model_suggestions(omp: &Path, place: &Place, cwd: &Path) -> Vec<String> {
+    async fn setting(
+        omp: &Path,
+        place: &Place,
+        cwd: &Path,
+        key: &str,
+    ) -> Result<Vec<String>, String> {
+        let args = ["config", "get", key, "--json"];
+        let bytes = read_command_on(omp, place, Some(cwd), &args, Duration::from_secs(2)).await?;
+        let parsed: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        let roles = parsed
+            .get("value")
+            .and_then(Value::as_object)
+            .ok_or_else(|| format!("{key} is not a role map"))?;
+        let mut models = Vec::new();
+        for value in roles.get("default").into_iter().chain(
+            roles
+                .iter()
+                .filter(|(role, _)| !matches!(role.as_str(), "default" | "judge"))
+                .map(|(_, value)| value),
+        ) {
+            for list in value.as_str().into_iter().chain(
+                value
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str),
+            ) {
+                models.extend(
+                    list.split(',')
+                        .map(str::trim)
+                        .filter(|s| super::transcript::model_selector(s))
+                        .map(str::to_owned),
+                );
+            }
+        }
+        Ok(models)
+    }
+    let (roles, chains) = tokio::join!(
+        setting(omp, place, cwd, "modelRoles"),
+        setting(omp, place, cwd, "retry.fallbackChains")
+    );
+    let mut suggestions = Vec::new();
+    for result in [roles, chains] {
+        match result {
+            Ok(names) => suggestions.extend(names),
+            Err(why) => crate::log::debug("model suggestions unavailable", &[("reason", &why)]),
+        }
+    }
+    suggestions
 }
 
 /// A usage answer with its age.
