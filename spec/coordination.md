@@ -151,14 +151,16 @@ client) plus the lead's OMP session, and every record has one writer.
     owner-notes refresh (date).
 20. In doubt: if the request to OMP may have reached the session but no answer came (connection lost, timeout after
     30 s), every message in the batch becomes in doubt. In-doubt messages are never resent automatically and are
-    skipped by later deliveries. The lead is told once, naming the target, the count, each sender and queue time,
-    the reason, and how to confirm or release. If the in-doubt batch was itself such a notice, no further notice is
-    sent, so this cannot loop.
+    skipped by later deliveries. The lead's own inbox has one shared, bounded notice. It wakes the lead at most
+    once per 15 minutes, and a failed delivery containing the notice cannot create another notice. Every
+    underlying delivery retains its evidence and can be listed even when no new alert was raised.
 21. Listing a mailbox shows each entry with a 1-based index, its state, sender, queue time (UTC) and the first 60
     characters of the text in escaped form, with an ellipsis when longer.
-22. The lead or owner may confirm an in-doubt entry (it arrived: remove it, record it as delivered) or release it
-    (it did not: make it pending, delivered on the next turn end). Only in-doubt entries; others are refused with
-    the reason. A wrong index is refused with the entry count.
+22. The owner may confirm or release via the local CLI. The lead uses its own `inbox` tool to inspect the entries
+    and `inbox.confirm` to settle an in-doubt batch only when its delivery marker is found in the bound file.
+    The lead cannot put an unconfirmed batch back in the queue. `relay.recover` reopens a named room only
+    when its hold is a legacy uncertain handoff or a failed transcript search, without replaying the handoff.
+    Releasing other holds remains an explicit owner action.
 23. Terminal runtime only: when text was typed but the submit keystroke failed, the entry is typed. Only the submit
     is retried, and only into the same agent (same process group and identity). If another agent or no agent is
     now in front, the typed entries become in doubt (rule 20). Messages queued after a typed batch wait.

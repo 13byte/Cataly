@@ -322,6 +322,8 @@ pub(crate) enum LeadStart {
     First,
     /// Fresh: the owner asked for a fresh lead.
     Asked,
+    /// Fresh: a verified lead transcript reached the rollover threshold.
+    RolledOver,
     /// Fresh: the earlier session's transcript is gone.
     Gone,
     /// Fresh: the earlier transcript did not pass the resume check.

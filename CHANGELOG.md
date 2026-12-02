@@ -4,6 +4,10 @@
 
 ### Upgrade notes
 
+- Managed hubs from `install.sh` now run from a fixed executable, `~/.local/share/cataly/runtime/cataly`
+  by default. The next service refresh moves an earlier install to that path. macOS may ask for
+  privacy permissions once after the move, and on every upgrade if the release does not carry the
+  same Apple Developer ID signing identity.
 - Cataly is now licensed under the MIT License. Releases up to 0.2.10 stay available under
   AGPL-3.0-only. Contributions are licensed under MIT as well; the contributor licence agreement
   (`CLA.md`) and its pull request check are gone.
@@ -41,6 +45,17 @@
 
 ### Fixes
 
+- An unpinned lead changes conversations at 56 MiB, once its current turn finishes. It saves a
+  handoff of open work, keeps the original transcript, and takes new messages in the new
+  conversation without replaying old input. This also brings back a lead whose transcript was
+  already over 64 MiB. A finished automatic reply can still be read from the old transcript.
+- Starting and stopping stream watches now reserve and return slots in the same order as their
+  saved records. Exhausted watches stay listed without occupying one of the 16 active slots.
+- Short acknowledgements such as `ㅇㅋ` and follow-ups such as `?` still reach the lead, but
+  no longer create new open request-log items. Existing items are kept.
+- Repeated uncertain deliveries to the lead share one notice. A failed notice cannot raise
+  another one, and the lead can review and verify deliveries through its own tool instead of
+  using commands its shell cannot run.
 - `cataly setup --lead-model`, the owner's `model.set` and the ops panel's Models now change
   `[lead] model` through one writer. Setup and `model.set` keep the file's comments and spelling
   and an existing `[lead] thinking`, and they work on a lead written as an inline table or with

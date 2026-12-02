@@ -5,14 +5,25 @@
 //! ```text
 //! <root>/versions/<v>/{cataly, cataly.ts}   read-only after verification
 //! <root>/current -> versions/<v>
+//! <root>/runtime/cataly                    the runtime: a verified copy of current's binary
 //! <root>/records/<v>.json                    version, commit, target, hashes, source, time, role
 //! <root>/lock, <root>/staging/, <root>/silenced, <root>/service
 //! ```
 //!
+//! The hub runs from the runtime, a regular file at one path for every version: a link through
+//! `current` would have the kernel run `versions/<v>/cataly`, a path of its own per version, and
+//! macOS keys a command-line tool's privacy grants (TCC) to the path it runs from as well as to its
+//! code signature. A switch renames a new copy over the runtime, never writes into it, so a hub
+//! running the old copy keeps its file. The copy has the asset's bytes (hash-checked against the
+//! record), so whatever code signature the release carries is kept; a grant outlives an upgrade
+//! only when that signature's designated requirement does too, which an ad-hoc or linker signature
+//! (a hash of these very bytes) does not.
+//!
 //! A Cataly installed by npm or Bun has no version folders; the package manager owns its files
-//! (`sys::package`). The root then holds only the lock, the silenced version and the service
-//! marker.
+//! (`sys::package`), and its binary's path already stays the same across versions. The root then
+//! holds only the lock, the silenced version and the service marker.
 
+use std::ffi::OsStr;
 use std::fs::{self, DirBuilder, Permissions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -31,6 +42,11 @@ use super::tree::make_writable_and_remove;
 pub(crate) const BINARY: &str = "cataly";
 pub(crate) const EXTENSION: &str = "cataly.ts";
 
+/// The folder of the runtime, under the program folder.
+const RUNTIME_DIR: &str = "runtime";
+/// How Linux names the executable of a process whose file was replaced or removed.
+const REPLACED: &str = " (deleted)";
+
 /// Where everything lives.
 #[derive(Debug, Clone)]
 pub(crate) struct Layout {
@@ -48,12 +64,49 @@ pub(crate) struct Layout {
 /// `cataly worker update` runs its `update`.
 pub(crate) fn command_path() -> Result<PathBuf, String> {
     if let Ok(layout) = Layout::of_running() {
-        let command = layout.service_command();
+        let command = layout.installed_command();
         if command.exists() {
             return Ok(command);
         }
     }
     std::env::current_exe().map_err(|e| format!("this binary's path: {e}"))
+}
+
+/// This binary's path, to run it again. Linux names the file of a running process
+/// `<path> (deleted)` once something is renamed over it; when `<path>` is a runtime, a switch put
+/// the active version there, and that path is given.
+pub(crate) fn running_exe() -> Result<PathBuf, String> {
+    std::env::current_exe()
+        .map(live)
+        .map_err(|e| format!("this binary's path: {e}"))
+}
+
+fn live(exe: PathBuf) -> PathBuf {
+    if exe.exists() {
+        return exe;
+    }
+    match exe
+        .to_str()
+        .and_then(|s| s.strip_suffix(REPLACED))
+        .map(Path::new)
+    {
+        Some(path) if runtime_root(path).is_some() => path.to_path_buf(),
+        _ => exe,
+    }
+}
+
+/// The program folder of `exe` when it is that folder's runtime (`<root>/runtime/cataly` beside a
+/// `current` link into `versions`).
+fn runtime_root(exe: &Path) -> Option<PathBuf> {
+    let dir = exe.parent()?;
+    if exe.file_name()? != BINARY || dir.file_name()? != RUNTIME_DIR {
+        return None;
+    }
+    let root = dir.parent()?;
+    fs::read_link(root.join("current"))
+        .ok()?
+        .starts_with("versions")
+        .then(|| root.to_path_buf())
 }
 
 impl Layout {
@@ -80,20 +133,22 @@ impl Layout {
         })
     }
 
-    /// The layout of the running binary when it runs from a version folder (so an installed
-    /// binary acts on its own program folder whatever the environment says), else the default,
-    /// with the package the binary runs from when an npm or Bun install put it there.
+    /// The layout of the running binary when it runs from a version folder or a runtime (so an
+    /// installed binary acts on its own program folder whatever the environment says), else the
+    /// default, with the package the binary runs from when an npm or Bun install put it there.
     /// The binary's folder is found through its real path; when that is the default folder under
     /// another spelling (on macOS `/tmp` and `/var/folders` sit behind a symlink into `/private`),
     /// the default spelling is kept, since the links were written with it.
     pub(crate) fn of_running() -> Result<Self, String> {
-        let exe = std::env::current_exe()
-            .and_then(fs::canonicalize)
+        let exe = running_exe()
             .ok()
+            .and_then(|exe| fs::canonicalize(exe).ok())
             .and_then(|exe| {
                 let versions = exe.parent()?.parent()?;
-                (versions.file_name()? == "versions")
-                    .then(|| versions.parent().map(Path::to_path_buf))?
+                if versions.file_name()? == "versions" {
+                    return versions.parent().map(Path::to_path_buf);
+                }
+                runtime_root(&exe)
             });
         let default = Self::from_env(None)?;
         match exe {
@@ -113,19 +168,36 @@ impl Layout {
         self.package.is_some() || self.current_version().is_some()
     }
 
-    /// What the user service runs: the command link, or the package's binary, whose path an
-    /// upgrade through the package manager keeps.
-    pub(crate) fn service_command(&self) -> PathBuf {
+    /// What another program runs as `cataly`: the command link, or the package's binary, whose
+    /// path an upgrade through the package manager keeps.
+    pub(crate) fn installed_command(&self) -> PathBuf {
         self.package
             .as_ref()
             .map_or_else(|| self.command.clone(), Package::binary)
     }
 
-    /// The binary of `version` that starts the hub.
+    /// What runs the hub (the user service, a detached start): the runtime, or the package's
+    /// binary. Either keeps its path across versions.
+    pub(crate) fn hub_command(&self) -> PathBuf {
+        self.package
+            .as_ref()
+            .map_or_else(|| self.runtime(), Package::binary)
+    }
+
+    /// The binary of `version`, which answers for that version (its report, its service
+    /// definition).
     pub(crate) fn binary_of(&self, version: &str) -> PathBuf {
         self.package
             .as_ref()
             .map_or_else(|| self.version_dir(version).join(BINARY), Package::binary)
+    }
+
+    /// The copy of the active version's binary the hub runs from.
+    pub(crate) fn runtime(&self) -> PathBuf {
+        self.root.join(RUNTIME_DIR).join(BINARY)
+    }
+    fn runtime_dir(&self) -> PathBuf {
+        self.root.join(RUNTIME_DIR)
     }
 
     pub(crate) fn versions(&self) -> PathBuf {
@@ -501,19 +573,159 @@ pub(crate) fn place(layout: &Layout, staged: Staged) -> Result<Record, String> {
 }
 
 /// The activation (IR req. 27): a new link with a temporary name renamed over `current`, then the
-/// program folder flushed.
+/// program folder flushed, then the runtime replaced by the version's binary. That copy is made and
+/// checked against the record before the link moves, so a version that cannot become the runtime
+/// is refused with nothing changed; once the link has moved, the runtime follows it even when the
+/// flush fails. A crash between the two renames leaves the runtime behind `current`: a hub started
+/// from it catches up first ([`runtime_behind`]), and `status --install` repairs it.
 pub(crate) fn switch(layout: &Layout, version: &str) -> Result<(), String> {
+    let runtime = stage_runtime(layout, version)?;
+    let drop_runtime = || {
+        if let Some(folder) = &runtime {
+            let _ = make_writable_and_remove(folder);
+        }
+    };
     let tmp = layout
         .root
         .join(format!("current.{}.tmp", std::process::id()));
     let _ = fs::remove_file(&tmp);
-    std::os::unix::fs::symlink(Path::new("versions").join(version), &tmp)
-        .map_err(|e| format!("{}: {e}", tmp.display()))?;
+    std::os::unix::fs::symlink(Path::new("versions").join(version), &tmp).map_err(|e| {
+        drop_runtime();
+        format!("{}: {e}", tmp.display())
+    })?;
     fs::rename(&tmp, layout.current()).map_err(|e| {
         let _ = fs::remove_file(&tmp);
+        drop_runtime();
         format!("{}: {e}", layout.current().display())
     })?;
-    sync_dir(&layout.root).map_err(|e| e.to_string())
+    let flushed = sync_dir(&layout.root).map_err(|e| e.to_string());
+    let placed = runtime.map_or(Ok(()), |folder| place_runtime(layout, &folder));
+    flushed.and(placed)
+}
+
+/// Set on the hub a stale runtime handed over to, naming the version it was brought to.
+pub(crate) const RUNTIME_SYNCED: &str = "CATALY_RUNTIME_SYNCED";
+
+/// What a hub started from a runtime that is behind `current` runs instead.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Behind {
+    /// The verified executable at the stable runtime path.
+    pub(crate) run: PathBuf,
+    pub(crate) version: String,
+}
+
+/// Checked where the hub starts: when this binary is a runtime whose version is not the one
+/// `current` names (a switch cut short between its two renames, or made by a Cataly from before
+/// the runtime), the runtime is brought to it and returned to run in place of this image, so a hub
+/// never runs behind the command and extension `current` serves. A hand-over refused by a
+/// concurrent installer or a damaged version must not start an inconsistent hub.
+pub(crate) fn runtime_behind() -> Result<Option<Behind>, String> {
+    let Some(exe) = running_exe().ok().and_then(|e| fs::canonicalize(e).ok()) else {
+        return Ok(None);
+    };
+    if runtime_root(&exe).is_none() {
+        return Ok(None);
+    }
+    let layout = Layout::of_running()?;
+    behind(
+        &layout,
+        release::VERSION,
+        std::env::var_os(RUNTIME_SYNCED).as_deref(),
+    )
+}
+
+/// [`runtime_behind`] for the runtime of `layout` running version `own`.
+fn behind(layout: &Layout, own: &str, synced: Option<&OsStr>) -> Result<Option<Behind>, String> {
+    let Some(version) = layout.current_version() else {
+        return Ok(None);
+    };
+    if version == own {
+        return Ok(None);
+    }
+    // The normal start after an update does not need this lock: the updater can hold it
+    // while waiting for the new hub to answer. Only the exceptional repair needs it.
+    let _installing = match super::lock::acquire(&layout.lock()).map_err(|e| e.to_string())? {
+        super::lock::LockOutcome::Acquired(lock) => lock,
+        super::lock::LockOutcome::Held { .. } => {
+            return Err("an install or update is switching the hub executable".into());
+        }
+    };
+    let version = layout.current_version().ok_or("no version is active")?;
+    if version == own {
+        return Ok(None);
+    }
+    if synced == Some(OsStr::new(&version)) {
+        return Err(format!(
+            "the runtime was brought to {version} and still runs {own}; see `cataly status --install`"
+        ));
+    }
+    sync_runtime(layout).map_err(|error| {
+        format!("the runtime stays behind {version} ({error}); see `cataly status --install`")
+    })?;
+    Ok(Some(Behind {
+        run: layout.runtime(),
+        version,
+    }))
+}
+
+/// Makes the runtime the active version's binary when it is not (a switch made by a Cataly from
+/// before the runtime, a damaged copy). Returns whether it changed. A package install has none.
+pub(crate) fn sync_runtime(layout: &Layout) -> Result<bool, String> {
+    if layout.package.is_some() {
+        return Ok(false);
+    }
+    let version = layout.current_version().ok_or("no version is active")?;
+    match stage_runtime(layout, &version)? {
+        Some(folder) => place_runtime(layout, &folder).map(|()| true),
+        None => Ok(false),
+    }
+}
+
+/// A staging folder holding a read-only copy of `version`'s binary, checked against its record
+/// while written; `None` when the runtime already holds that binary. A copy a crash left behind
+/// goes with the staging folder.
+fn stage_runtime(layout: &Layout, version: &str) -> Result<Option<PathBuf>, String> {
+    let record = layout
+        .record(version)
+        .ok_or_else(|| format!("version {version} has no record"))?;
+    let runtime = layout.runtime();
+    // A link would have the kernel run its target's path, not the runtime's.
+    if fs::symlink_metadata(&runtime).is_ok_and(|m| m.is_file())
+        && release::sha256_file(&runtime, BINARY_MAX).is_ok_and(|h| h == record.binary_sha256)
+    {
+        return Ok(None);
+    }
+    let dir = layout.runtime_dir();
+    ensure_dir(&dir, 0o700)?;
+    check_root(&dir)?;
+    let folder = fresh_staging(layout, "runtime")?;
+    let copy = folder.join(BINARY);
+    let source = layout.version_dir(version).join(BINARY);
+    let made = copy_hashed(&source, &copy, BINARY_MAX).and_then(|got| {
+        if got != record.binary_sha256 {
+            return Err(format!("{} does not match its record", source.display()));
+        }
+        fs::set_permissions(&copy, Permissions::from_mode(0o555))
+            .map_err(|e| format!("{}: {e}", copy.display()))
+    });
+    match made {
+        Ok(()) => Ok(Some(folder)),
+        Err(e) => {
+            let _ = make_writable_and_remove(&folder);
+            Err(e)
+        }
+    }
+}
+
+/// Renames the staged copy over the runtime: a process running the old file keeps it.
+fn place_runtime(layout: &Layout, folder: &Path) -> Result<(), String> {
+    let dir = layout.runtime_dir();
+    let runtime = layout.runtime();
+    let placed = fs::rename(folder.join(BINARY), &runtime)
+        .map_err(|e| format!("{}: {e}", runtime.display()));
+    let _ = make_writable_and_remove(folder);
+    placed?;
+    sync_dir(&dir).map_err(|e| e.to_string())
 }
 
 /// Sets the roles from the `current` link, the single source of truth (IR req. 28): the link's
@@ -596,7 +808,8 @@ pub(crate) struct Problem {
     pub(crate) repair: String,
 }
 
-/// Checks the links and the current version's files; only the records are repaired.
+/// Checks the links and the current version's files; only the records and the runtime (a copy of
+/// the current binary, made once that binary checks) are repaired.
 pub(crate) fn inspect(layout: &Layout) -> (Vec<String>, Vec<Problem>) {
     let mut problems = Vec::new();
     let mut repaired = Vec::new();
@@ -622,8 +835,8 @@ pub(crate) fn inspect(layout: &Layout) -> (Vec<String>, Vec<Problem>) {
             what: format!("version {current} has no record"),
             repair: "reinstall through install.sh".into(),
         }),
-        Some(r) => {
-            if let Err(e) = verify_files(layout, &r) {
+        Some(r) => match verify_files(layout, &r) {
+            Err(e) => {
                 let repair = if role(layout, "previous").is_some() {
                     "`cataly rollback`, then `cataly update`"
                 } else {
@@ -635,7 +848,16 @@ pub(crate) fn inspect(layout: &Layout) -> (Vec<String>, Vec<Problem>) {
                     repair: repair.into(),
                 });
             }
-        }
+            Ok(()) => match sync_runtime(layout) {
+                Ok(true) => repaired.push(format!("{} -> {current}", layout.runtime().display())),
+                Ok(false) => {}
+                Err(e) => problems.push(Problem {
+                    path: layout.runtime().display().to_string(),
+                    what: e,
+                    repair: "check the folder's permissions".into(),
+                }),
+            },
+        },
     }
     for (link, target) in [
         (&layout.command, layout.command_target()),
@@ -768,6 +990,26 @@ mod tests {
     }
 
     #[test]
+    fn a_prefix_over_the_command_parent_keeps_the_command_link_and_old_runtime() {
+        let dir = scratch("runtime-prefix");
+        let mut l = layout(&dir);
+        l.root = dir.join("home/.local");
+        prepare_root(&l).unwrap();
+        fake_version(&l, "1.0.0");
+        switch(&l, "1.0.0").unwrap();
+        create_links(&l).unwrap();
+        assert_eq!(fs::read_link(&l.command).unwrap(), l.command_target());
+        assert_eq!(fs::read_to_string(l.runtime()).unwrap(), "bin 1.0.0");
+
+        fake_version(&l, "2.0.0");
+        fs::write(l.version_dir("2.0.0").join(BINARY), "different bytes").unwrap();
+        assert!(switch(&l, "2.0.0").unwrap_err().contains("does not match"));
+        assert_eq!(l.current_version().as_deref(), Some("1.0.0"));
+        assert_eq!(fs::read_to_string(l.runtime()).unwrap(), "bin 1.0.0");
+        assert_eq!(fs::read_link(&l.command).unwrap(), l.command_target());
+    }
+
+    #[test]
     fn switch_settle_retain_and_repair() {
         let dir = scratch("install-layout");
         let l = layout(&dir);
@@ -799,6 +1041,28 @@ mod tests {
         assert_eq!(role(&l, "current").unwrap().version, "1.0.0");
         assert_eq!(role(&l, "previous").unwrap().version, "1.1.0");
 
+        // The runtime followed every switch, and a link put there is replaced by a copy again.
+        assert_eq!(fs::read(l.runtime()).unwrap(), b"bin 1.0.0");
+        fs::remove_file(l.runtime()).unwrap();
+        std::os::unix::fs::symlink(l.version_dir("1.0.0").join(BINARY), l.runtime()).unwrap();
+        let (fixed, problems) = inspect(&l);
+        assert_eq!(
+            fixed,
+            [format!("{} -> 1.0.0", l.runtime().display())],
+            "{problems:?}"
+        );
+        assert!(fs::symlink_metadata(l.runtime()).unwrap().is_file());
+        // A version whose binary no longer matches its record never becomes current or runtime.
+        fs::write(l.version_dir("1.1.0").join(BINARY), "evil").unwrap();
+        assert!(switch(&l, "1.1.0").unwrap_err().contains("does not match"));
+        assert_eq!(l.current_version().as_deref(), Some("1.0.0"));
+        assert_eq!(fs::read(l.runtime()).unwrap(), b"bin 1.0.0");
+        assert_eq!(
+            fs::read_dir(l.runtime_dir()).unwrap().count(),
+            1,
+            "no copy left"
+        );
+
         // Tampered file and a foreign link are reported with a repair command.
         fs::write(l.version_dir("1.0.0").join(BINARY), "evil").unwrap();
         fs::remove_file(&l.command).unwrap();
@@ -809,6 +1073,195 @@ mod tests {
         remove_all(&l).unwrap();
         assert!(!l.root.exists());
         assert!(l.command.exists(), "a file Cataly did not create stays");
+    }
+
+    /// An executable from PATH that runs whatever its file is named.
+    fn tool(name: &str) -> PathBuf {
+        std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|d| d.join(name))
+            .find(|p| p.is_file())
+            .unwrap_or_else(|| panic!("{name} is not on PATH"))
+    }
+
+    /// A version whose binary is a copy of `program`.
+    fn real_version(l: &Layout, v: &str, program: &Path) {
+        let bytes = fs::read(program).unwrap();
+        let dir = l.version_dir(v);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(BINARY), &bytes).unwrap();
+        fs::set_permissions(dir.join(BINARY), Permissions::from_mode(0o555)).unwrap();
+        fs::write(dir.join(EXTENSION), "ext").unwrap();
+        l.write_record(&Record {
+            version: v.into(),
+            commit: "c".into(),
+            target: TARGET.into(),
+            binary_sha256: release::sha256(&bytes),
+            extension_sha256: release::sha256(b"ext"),
+            source: "test".into(),
+            installed_ms: 0,
+            role: "kept".into(),
+        })
+        .unwrap();
+    }
+
+    /// Starts `program` with stdin held open; a file another test's fork briefly holds open for
+    /// writing is tried again.
+    fn start(program: &Path, args: &[&str]) -> std::process::Child {
+        for _ in 0..100 {
+            match std::process::Command::new(program)
+                .args(args)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .spawn()
+            {
+                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                started => return started.unwrap(),
+            }
+        }
+        panic!("{} stayed busy", program.display());
+    }
+
+    /// The file the kernel runs for `pid`, as the OS reports it (on macOS, the path privacy
+    /// grants are checked against).
+    fn image(pid: u32) -> PathBuf {
+        if cfg!(target_os = "linux") {
+            return fs::read_link(format!("/proc/{pid}/exe")).unwrap();
+        }
+        let out = std::process::Command::new("lsof")
+            .args(["-a", "-p", &pid.to_string(), "-d", "txt", "-Fn"])
+            .output()
+            .unwrap();
+        let text = String::from_utf8(out.stdout).unwrap();
+        PathBuf::from(text.lines().find_map(|l| l.strip_prefix('n')).unwrap())
+    }
+
+    /// Update and rollback with real executables: every start runs the one runtime path, a running
+    /// process keeps its file through each switch, and the runtime holds the version's exact bytes
+    /// (so its code signature, whatever it is).
+    #[test]
+    fn the_hub_runs_from_one_path_across_update_and_rollback() {
+        let dir = scratch("install-runtime");
+        let l = layout(&dir);
+        prepare_root(&l).unwrap();
+        real_version(&l, "1.0.0", &tool("sleep"));
+        real_version(&l, "1.1.0", &tool("cat"));
+        let bytes = |v: &str| fs::read(l.version_dir(v).join(BINARY)).unwrap();
+        switch(&l, "1.0.0").unwrap();
+        settle_records(&l, None).unwrap();
+        let runtime = l.runtime();
+        assert!(fs::symlink_metadata(&runtime).unwrap().is_file());
+        assert_eq!(fs::metadata(&runtime).unwrap().mode() & 0o7777, 0o555);
+        assert_eq!(fs::read(&runtime).unwrap(), bytes("1.0.0"));
+        assert_eq!(runtime_root(&runtime), Some(l.root.clone()));
+        assert_eq!(runtime_root(&l.version_dir("1.0.0").join(BINARY)), None);
+        let real = fs::canonicalize(&runtime).unwrap();
+        let mut first = start(&runtime, &["60"]);
+        assert_eq!(image(first.id()), real);
+
+        // Update: the running process keeps its file; the next start runs 1.1.0 at the same path.
+        switch(&l, "1.1.0").unwrap();
+        settle_records(&l, Some("1.0.0")).unwrap();
+        assert!(
+            first.try_wait().unwrap().is_none(),
+            "the old process still runs"
+        );
+        assert_eq!(fs::read(&runtime).unwrap(), bytes("1.1.0"));
+        if cfg!(target_os = "linux") {
+            let replaced = image(first.id());
+            assert_eq!(
+                replaced,
+                PathBuf::from(format!("{}{REPLACED}", real.display()))
+            );
+            assert_eq!(live(replaced), real, "a restart in place runs the runtime");
+        }
+        let mut second = start(&runtime, &[]);
+        assert_eq!(image(second.id()), real);
+
+        // Rollback: the same path again, with 1.0.0's bytes; nothing running was touched.
+        switch(&l, "1.0.0").unwrap();
+        settle_records(&l, Some("1.1.0")).unwrap();
+        assert_eq!(fs::read(&runtime).unwrap(), bytes("1.0.0"));
+        let mut third = start(&runtime, &["60"]);
+        assert_eq!(image(third.id()), real);
+        for child in [&mut first, &mut second] {
+            assert!(child.try_wait().unwrap().is_none());
+        }
+        for child in [&mut first, &mut second, &mut third] {
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+        assert_eq!(
+            fs::read_dir(l.runtime_dir()).unwrap().count(),
+            1,
+            "no copy left"
+        );
+    }
+
+    /// After an interrupted switch the old image yields to the verified stable executable.
+    /// A concurrent install or a failed repair must not start the old image or use a different path.
+    #[test]
+    fn a_runtime_behind_current_hands_the_hub_over() {
+        let dir = scratch("install-behind");
+        let l = layout(&dir);
+        prepare_root(&l).unwrap();
+        for v in ["1.0.0", "1.1.0"] {
+            fake_version(&l, v);
+        }
+        switch(&l, "1.0.0").unwrap();
+        let interrupted = l.root.join("current.tmp");
+        std::os::unix::fs::symlink("versions/1.1.0", &interrupted).unwrap();
+        fs::rename(&interrupted, l.current()).unwrap();
+
+        assert_eq!(
+            behind(&l, "1.1.0", None),
+            Ok(None),
+            "the current version runs"
+        );
+        let super::super::lock::LockOutcome::Acquired(owner) =
+            super::super::lock::acquire(&l.lock()).unwrap()
+        else {
+            panic!("fixture should hold install lock");
+        };
+        assert!(
+            behind(&l, "1.0.0", None)
+                .unwrap_err()
+                .contains("is switching")
+        );
+        assert_eq!(fs::read(l.runtime()).unwrap(), b"bin 1.0.0");
+        drop(owner);
+        assert_eq!(
+            behind(&l, "1.0.0", None),
+            Ok(Some(Behind {
+                run: l.runtime(),
+                version: "1.1.0".into(),
+            }))
+        );
+        assert_eq!(fs::read(l.runtime()).unwrap(), b"bin 1.1.0");
+        assert!(
+            behind(&l, "1.0.0", Some(OsStr::new("1.1.0")))
+                .unwrap_err()
+                .contains("still runs 1.0.0")
+        );
+
+        // The runtime is behind again and cannot be replaced. Do not run from another path.
+        let back = l.root.join("current.tmp");
+        std::os::unix::fs::symlink("versions/1.0.0", &back).unwrap();
+        fs::rename(&back, l.current()).unwrap();
+        fs::remove_file(l.runtime()).unwrap();
+        fs::create_dir(l.runtime()).unwrap();
+        assert!(
+            behind(&l, "1.1.0", None)
+                .unwrap_err()
+                .contains("runtime stays behind")
+        );
+        fs::write(l.version_dir("1.0.0").join(BINARY), "evil").unwrap();
+        assert!(
+            behind(&l, "1.1.0", None)
+                .unwrap_err()
+                .contains("does not match")
+        );
     }
 
     #[test]

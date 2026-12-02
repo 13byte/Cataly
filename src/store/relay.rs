@@ -187,9 +187,10 @@ pub(crate) enum RelayWrite {
         room: String,
         reason: Option<String>,
     },
-    /// Releases, in every relay, the rooms earlier versions held for a hand-off in doubt; their
-    /// messages stay queued. The rooms released come back.
-    ReleaseDoubts,
+    /// Releases the rooms earlier versions held for a hand-off in doubt, or because the lead's
+    /// transcript could not be searched; their messages stay queued. `only` limits it to one exact
+    /// `(relay, room)`, every relay without it. The rooms released come back.
+    ReleaseDoubts { only: Option<(String, String)> },
     Flag {
         relay: String,
         flag: String,
@@ -526,7 +527,7 @@ pub(super) fn write(
         RelayWrite::Finish { .. }
         | RelayWrite::Doubt { .. }
         | RelayWrite::Hold { .. }
-        | RelayWrite::ReleaseDoubts
+        | RelayWrite::ReleaseDoubts { .. }
         | RelayWrite::Flag { .. } => write_queue(tx, change, now),
         RelayWrite::ReadMark { .. }
         | RelayWrite::Outbox { .. }
@@ -701,7 +702,7 @@ fn write_queue(tx: &Transaction<'_>, change: &RelayWrite, now: i64) -> rusqlite:
             }
             Ok(RelayDone::Done)
         }
-        RelayWrite::ReleaseDoubts => release_doubts(tx, now),
+        RelayWrite::ReleaseDoubts { only } => release_doubts(tx, only.as_ref(), now),
         RelayWrite::Flag { relay, flag, on } => {
             if *on {
                 tx.execute(
@@ -724,10 +725,15 @@ fn write_queue(tx: &Transaction<'_>, change: &RelayWrite, now: i64) -> rusqlite:
 /// its message), or because the lead's transcript could not be searched, loses its hold. Its
 /// message stays queued for the relay: one in doubt is told to the lead and finished, never handed
 /// again; one with no hand-off yet is decided by the transcript first.
-fn release_doubts(tx: &Transaction<'_>, now: i64) -> rusqlite::Result<RelayDone> {
+fn release_doubts(
+    tx: &Transaction<'_>,
+    only: Option<&(String, String)>,
+    now: i64,
+) -> rusqlite::Result<RelayDone> {
     let held: Vec<(String, String)> = {
         let mut stmt = tx.prepare(
-            "SELECT p.relay, p.room FROM positions p WHERE p.held IS NOT NULL AND ( \
+            "SELECT p.relay, p.room FROM positions p WHERE p.held IS NOT NULL \
+             AND (?1 IS NULL OR (p.relay = ?1 AND p.room = ?2)) AND ( \
              p.held LIKE 'message %: the lead''s transcript could not be searched%' OR EXISTS ( \
              SELECT 1 FROM arrival_queue q JOIN handoffs h ON h.relay = q.relay \
              AND h.room = q.room AND h.message = q.message \
@@ -735,7 +741,8 @@ fn release_doubts(tx: &Transaction<'_>, now: i64) -> rusqlite::Result<RelayDone>
              AND p.held LIKE 'message ' || q.message || ':%')) \
              ORDER BY p.relay, p.room",
         )?;
-        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        let (relay, room) = only.map(|(relay, room)| (relay, room)).unzip();
+        stmt.query_map(params![relay, room], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?
     };
     for (relay, room) in &held {
@@ -1172,6 +1179,29 @@ impl Reads {
                 handoff_from_row,
             )
             .optional()
+    }
+
+    /// Original transcripts of recently delivered requests, restricted to proven retired leads.
+    pub(crate) fn retired_answer_files(
+        &self,
+        relay: &str,
+        since: i64,
+    ) -> rusqlite::Result<std::collections::HashMap<String, String>> {
+        let mut stmt = self.0.prepare(
+            "SELECT h.request_id, d.session_file FROM handoffs h \
+             JOIN receipts r ON (r.target, r.request_id) = (h.target, h.request_id) \
+             JOIN inbox i ON i.id = r.inbox_id \
+             JOIN deliveries d ON d.id = i.delivery_id AND d.target = h.target \
+             WHERE h.relay = ?1 AND h.target = ?2 AND h.created_ms >= ?3 \
+               AND h.answer IN ('waiting', 'posting', 'posted') \
+               AND h.state IN ('handed', 'delivered') \
+               AND EXISTS (SELECT 1 FROM sessions s WHERE s.session_file = d.session_file \
+                           AND s.role = 'lead' AND s.stop_how = 'rolled_over')",
+        )?;
+        stmt.query_map(params![relay, inbox::LEAD, since], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?
+        .collect()
     }
 
     pub(crate) fn parts(
@@ -1691,8 +1721,9 @@ mod tests {
     }
 
     /// Rooms an earlier version held for a hand-off in doubt, or because the transcript could not
-    /// be searched, are released at start with their messages left queued for the relay. A room
-    /// held for a failed hand-off, or fenced for another reason, stays held for the owner.
+    /// be searched, are released at start with their messages left queued for the relay; one such
+    /// room can be released alone. A room held for a failed hand-off, or fenced for another reason,
+    /// stays held for the owner, also when it is the one selected.
     #[tokio::test]
     async fn rooms_held_for_a_hand_off_in_doubt_are_released() {
         let (store, _w, _dir) = open_temp("relay-release-doubts");
@@ -1713,9 +1744,30 @@ mod tests {
             let rooms = rooms.iter().map(|r| ("discord".into(), (*r).into()));
             RelayDone::Released(rooms.collect())
         };
+        let only = |relay: &str, room: &str| RelayWrite::ReleaseDoubts {
+            only: Some((relay.into(), room.into())),
+        };
+        for (relay, room) in [
+            ("discord", "f"),
+            ("discord", "x"),
+            ("discord", "o"),
+            ("slack", "d"),
+        ] {
+            assert_eq!(store.relay(only(relay, room)).await.unwrap(), released(&[]));
+        }
         assert_eq!(
-            store.relay(RelayWrite::ReleaseDoubts).await.unwrap(),
-            released(&["d", "t", "u"])
+            store.relay(only("discord", "d")).await.unwrap(),
+            released(&["d"])
+        );
+        for room in ["t", "u", "f", "x", "o"] {
+            assert!(held(&store, room).await.is_some(), "{room}");
+        }
+        assert_eq!(
+            store
+                .relay(RelayWrite::ReleaseDoubts { only: None })
+                .await
+                .unwrap(),
+            released(&["t", "u"])
         );
         for room in ["d", "t", "u"] {
             assert_eq!(held(&store, room).await, None, "{room}");
@@ -1731,7 +1783,10 @@ mod tests {
         }
         // Nothing is left to release.
         assert_eq!(
-            store.relay(RelayWrite::ReleaseDoubts).await.unwrap(),
+            store
+                .relay(RelayWrite::ReleaseDoubts { only: None })
+                .await
+                .unwrap(),
             released(&[])
         );
     }

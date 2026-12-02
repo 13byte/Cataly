@@ -260,8 +260,9 @@ Verdict count: KEEP 67, SIMPLIFY 21, DROP 5.
     directly or seen at least twice. Owner decisions are never silently lost: a changed decision keeps the old text
     as a replaced note; an unresolved conflict keeps both sides. Size is capped (16 KiB); the oldest overflow moves
     to an archive. Each run can be undone. The profile grants nothing. Routine updates are not announced.
-56. Each owner request gets a request-log entry on admission with its source. The lead keeps its next step current
-    and closes it with a result. After restart, open entries are worked from their next step, unless paused.
+56. Each substantive owner request gets a request-log entry on admission with its source. Acknowledgements
+    and punctuation-only follow-ups still reach the lead but do not open new work. The lead keeps the existing
+    item's next step current and closes it with a result. After restart, open entries continue unless paused.
 57. After restart or compaction the daemon puts a startup summary (open requests, open questions, lanes, vanished
     sessions, holds) in front of the lead before any other wake. A vanished session keeps its record and workspace;
     the lead investigates before relaunching.

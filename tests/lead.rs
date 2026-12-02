@@ -1014,6 +1014,129 @@ fn session_files(file: &Value) -> usize {
     transcripts(file).len()
 }
 
+/// Extends the recorded transcript without an expensive generated conversation. The original
+/// header (the previous binding's identity evidence) is left intact.
+fn grow_transcript(lead: &Value, len: u64) {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(lead["session"]["session_file"].as_str().unwrap())
+        .unwrap()
+        .set_len(len)
+        .unwrap();
+}
+
+#[test]
+fn transcript_rollover_keeps_new_input_and_the_old_conversation() {
+    let mut w = wrapped("", None);
+    let first = original(&mut w);
+    let old = &first["session"]["session_file"];
+    let len = 56 * 1024 * 1024;
+    grow_transcript(&first, len);
+
+    assert!(
+        w.hub
+            .cli(&["lead", "send", "AFTER-ROLLOVER"])
+            .status
+            .success()
+    );
+    let next = live(&w.hub, &first["session"]["pid"]);
+    assert_ne!(
+        next["session"]["session_id"],
+        first["session"]["session_id"]
+    );
+    let file = &next["session"]["session_file"];
+    w.hub.until(Duration::from_secs(20), || {
+        (user_entries(file, "AFTER-ROLLOVER") == 1).then_some(())
+    });
+    assert_eq!(
+        user_entries(file, old.as_str().unwrap()),
+        1,
+        "missing handoff to successor"
+    );
+    assert_eq!(user_entries(file, "ORIGINAL"), 0, "old input was replayed");
+    assert_eq!(std::fs::metadata(old.as_str().unwrap()).unwrap().len(), len);
+    assert!(w.hub.stop().success());
+}
+
+#[test]
+fn transcript_rollover_waits_for_the_active_turn_and_queues_the_next() {
+    let mut w = wrapped("", None);
+    w.hub.fixture("omp", "hold", Some("LONG TURN"));
+    w.hub.fixture("omp", "hold-busy", Some(""));
+    w.hub.start();
+    let lead = live(&w.hub, &Value::Null);
+    assert!(w.hub.cli(&["lead", "send", "LONG TURN"]).status.success());
+    w.hub.until(Duration::from_secs(20), || {
+        (lead_view(&w.hub)["session"]["status"] == "working").then_some(())
+    });
+    grow_transcript(&lead, 56 * 1024 * 1024);
+
+    let receipt = w.hub.json(&["lead", "send", "NEXT TURN", "--json"]);
+    assert_eq!(receipt["state"], "waiting", "{receipt}");
+    assert_eq!(lead_view(&w.hub)["session"]["pid"], lead["session"]["pid"]);
+    w.hub.fixture("omp", "release", Some(""));
+    let next = live(&w.hub, &lead["session"]["pid"]);
+    w.hub.until(Duration::from_secs(20), || {
+        (user_entries(&next["session"]["session_file"], "NEXT TURN") == 1).then_some(())
+    });
+    let text = std::fs::read_to_string(next["session"]["session_file"].as_str().unwrap()).unwrap();
+    assert!(
+        text.split_once("[lead handoff]")
+            .is_some_and(|(_, rest)| rest.contains("NEXT TURN")),
+        "{text}"
+    );
+    assert!(w.hub.stop().success());
+}
+
+#[test]
+fn transcript_rollover_recovers_an_already_oversized_transcript_at_boot() {
+    let mut w = wrapped("", None);
+    let first = original(&mut w);
+    assert!(w.hub.stop().success());
+    grow_transcript(&first, 64 * 1024 * 1024 + 1);
+
+    w.hub.start();
+    let next = live(&w.hub, &first["session"]["pid"]);
+    assert_ne!(
+        next["session"]["session_id"],
+        first["session"]["session_id"]
+    );
+    assert!(w.hub.cli(&["lead", "send", "AFTER-BOOT"]).status.success());
+    let file = &next["session"]["session_file"];
+    w.hub.until(Duration::from_secs(20), || {
+        (user_entries(file, "AFTER-BOOT") == 1).then_some(())
+    });
+    let old = &first["session"]["session_file"];
+    assert_eq!(
+        user_entries(file, old.as_str().unwrap()),
+        1,
+        "missing handoff to successor"
+    );
+    assert_eq!(user_entries(file, "ORIGINAL"), 0, "old input was replayed");
+    assert!(w.hub.stop().success());
+}
+
+#[test]
+fn transcript_rollover_never_replaces_a_pinned_conversation() {
+    let mut w = wrapped("", None);
+    let first = original(&mut w);
+    assert!(w.hub.stop().success());
+    grow_transcript(&first, 64 * 1024 * 1024 + 1);
+    let mut config = std::fs::read_to_string(w.hub.config_path()).unwrap();
+    let id = first["session"]["session_id"].as_str().unwrap();
+    config = config.replace("[lead]\n", &format!("[lead]\nsession_id = \"{id}\"\n"));
+    w.hub.write_config(&config);
+
+    w.hub.start();
+    let view = held(&w.hub, 20);
+    assert_eq!(
+        view["anchor"]["session_id"], first["session"]["session_id"],
+        "{view}"
+    );
+    assert_eq!(session_files(&first["session"]["session_file"]), 1);
+    assert!(w.hub.stop().success());
+}
+
 /// A resume that never becomes ready fails that attempt only. The owner's message waits; after the
 /// attempt and a hub restart without the fault the lead is on session A, never a fresh B, and the
 /// message reaches A exactly once.

@@ -153,14 +153,92 @@ pub(crate) enum LeadDone {
     Count(usize),
 }
 
+/// Recognize complete acknowledgements, not individual words that might form a request or choice.
+/// Bare punctuation or emoji is a continuation. An empty body can still carry a file or forward.
+fn conversational(text: &str) -> bool {
+    const ACKS: &[&str] = &[
+        "ok",
+        "okay",
+        "k",
+        "kk",
+        "yes",
+        "yeah",
+        "yep",
+        "sure",
+        "lgtm",
+        "got it",
+        "sounds good",
+        "understood",
+        "noted",
+        "thanks",
+        "thank you",
+        "thx",
+        "ty",
+        "ok thanks",
+        "okay thanks",
+        "ok thank you",
+        "got it thank you so much",
+        "네",
+        "넵",
+        "넹",
+        "예",
+        "응",
+        "웅",
+        "ㅇㅇ",
+        "ㅇㅋ",
+        "오케이",
+        "오키",
+        "알겠어",
+        "알겠어요",
+        "알겠습니다",
+        "확인했어요",
+        "확인했습니다",
+        "감사",
+        "감사해요",
+        "감사합니다",
+        "고마워",
+        "고마워요",
+        "고맙습니다",
+        "ㄱㅅ",
+        "ㄳ",
+        "네 감사합니다",
+    ];
+    let mut words = text
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty());
+    let Some(first) = words.next() else {
+        return !text.trim().is_empty();
+    };
+    ACKS.iter().any(|ack| {
+        let mut expected = ack.split(' ');
+        if !expected
+            .next()
+            .is_some_and(|word| first.eq_ignore_ascii_case(word))
+        {
+            return false;
+        }
+        let mut actual = words.clone();
+        expected.all(|word| {
+            actual
+                .next()
+                .is_some_and(|actual| actual.eq_ignore_ascii_case(word))
+        }) && actual.next().is_none()
+    })
+}
+
 /// Opens a request-log entry for an admitted owner request; its title is the first line of the
-/// request, cut to 200 characters (EVR req. 44).
+/// request, cut to 200 characters (EVR req. 44). `text` is the owner's own words: an
+/// acknowledgement or a bare follow-up opens none, as it asks for nothing new; it is still handed
+/// on with its reply owed, and every open entry stays as it is.
 pub(crate) fn open_request(
     tx: &Transaction<'_>,
     text: &str,
     source: &str,
     now: i64,
 ) -> rusqlite::Result<()> {
+    if conversational(text) {
+        return Ok(());
+    }
     let first = text
         .lines()
         .find(|l| !l.trim().is_empty())
@@ -433,6 +511,15 @@ impl Reads {
         stmt.query_map([], request_of)?.collect()
     }
 
+    /// A small, recent projection of open work for the lead's session handoff.
+    pub(crate) fn handoff_requests(&self) -> rusqlite::Result<Vec<(i64, String, Option<String>)>> {
+        let mut stmt = self.0.prepare(
+            "SELECT id, title, next FROM requests WHERE closed_ms IS NULL ORDER BY id DESC LIMIT 12",
+        )?;
+        stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect()
+    }
+
     /// One request-log item.
     pub(crate) fn request(&self, id: i64) -> rusqlite::Result<Option<RequestRow>> {
         self.0
@@ -582,6 +669,67 @@ impl Reads {
 mod tests {
     use super::*;
     use crate::store::tests::open_temp;
+
+    /// An owner message that only acknowledges or follows up carries on the work in hand: it is
+    /// handed to the lead as his word with its reply owed, but opens no request-log item. A short
+    /// request, a refusal or an attachment alone still opens one.
+    #[tokio::test]
+    async fn acknowledgements_open_no_request() {
+        use crate::store::relay::RelayWrite;
+        let (store, _h, _dir) = open_temp("request-acknowledgements");
+        let messages = [
+            "fix the build",
+            "ok, thanks!",
+            "ㅇㅋ",
+            " ? ",
+            "👍",
+            "네 감사합니다",
+            "Got it — thank you so much.",
+            "no",
+            "ok, now ship it",
+            "deploy?",
+            "right",
+            "",
+        ];
+        for (seq, text) in (1_i64..).zip(messages) {
+            let handed = RelayWrite::Handed {
+                relay: "discord".into(),
+                room: "1".into(),
+                message: seq.to_string(),
+                seq,
+                target: crate::host::inbox::LEAD.into(),
+                request_id: format!("discord:1:{seq}"),
+                digest: "d".into(),
+                owed: Some(text.into()),
+            };
+            store.relay(handed).await.unwrap();
+            let words = store
+                .read(move |r| r.owner_word("discord", "1", &seq.to_string(), "lead"))
+                .await
+                .unwrap();
+            assert_eq!(words.map(|(t, _)| t).as_deref(), Some(text), "{text}");
+        }
+        let titles: Vec<String> = store
+            .read(|r| r.requests(true))
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.title)
+            .collect();
+        assert_eq!(
+            titles,
+            [
+                "(no text)",
+                "right",
+                "deploy?",
+                "ok, now ship it",
+                "no",
+                "fix the build"
+            ]
+        );
+        let owed = store.read(|r| r.owed_open(0)).await.unwrap();
+        assert_eq!(owed.len(), messages.len());
+    }
 
     #[tokio::test]
     async fn request_notes_refuse_overflow_without_losing_history() {

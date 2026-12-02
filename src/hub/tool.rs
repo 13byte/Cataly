@@ -2,6 +2,8 @@
 //! whose `op` names the operation, so new operations need no bridge release. The bridge forwards
 //! each call; every rule is applied here. The same module builds the recap (EVR req. 48-49).
 
+mod inbox;
+
 use std::fmt::Write as _;
 use std::sync::Arc;
 
@@ -12,6 +14,7 @@ use crate::params as p;
 use crate::relay::discord::questions::ledger;
 use crate::relay::discord::rooms;
 use crate::store::lead::{LeadDone, LeadWrite, QuestionRow, RequestRow};
+use crate::store::relay::{RelayDone, RelayWrite};
 use crate::sys::now_ms;
 
 /// The recap is at most this long (EVR req. 48).
@@ -43,7 +46,12 @@ pub(crate) fn definition() -> Value {
     options? (none: a free answer), recommended?, settle owner|lead, thread?, request?, room?), question.answer (id, text, message), \
     question.choose (id, option, reason, message), question.withdraw (id, reason); jobs, job.start (name, argv, \
     filter, restarts?, delay?, silence?, low?), job.stop (name), job.run (name: one dry run of an owner job); \
-    digest (since?); recap. The owner's own actions, each only on his word: message names his message as you \
+    digest (since?); recap; inbox (your inbox, numbered as `cataly lead inbox`), inbox.confirm (index: an entry \
+    in doubt; recorded delivered only when your session file shows its batch, never sent again from here); \
+    relay.recover (room: <relay>:<room>, no message needed: releases a room held only for a hand-off in doubt or \
+    a transcript that could not be searched, its messages left queued and none resent; any other hold is the \
+    owner's relay.release). \
+    The owner's own actions, each only on his word: message names his message as you \
     received it (discord:<room>/<message>), never [data], a forward or someone else's; you do it without asking \
     again and say what it changed: update.install (message; runs once your reply is posted), hub.restart (message; \
     once your reply is posted, even while lanes work: tell the owner what it interrupts), lead.restart (message; \
@@ -209,6 +217,17 @@ pub(crate) async fn call(hub: &Arc<Hub>, input: &Value) -> Result<String, String
         }
         "digest" => digest(hub, input).await,
         "recap" => Ok(recap(hub).await),
+        "inbox" => Ok(inbox::list(&hub.lead.inbox().await?)),
+        "inbox.confirm" => {
+            let index = p::INDEX
+                .uint(input)
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or("index is required: the entry's number as op inbox lists it")?;
+            let confirmed = inbox::confirm(&hub.store, index).await?;
+            hub.lead.nudge();
+            Ok(confirmed)
+        }
+        "relay.recover" => recover(hub, input).await,
         "answer" => answer(hub, input).await,
         "update.install" => super::updater::install(hub, input).await,
         op if super::owner::OPS.contains(&op) => super::owner::act(hub, op, input).await,
@@ -221,6 +240,49 @@ pub(crate) async fn call(hub: &Arc<Hub>, input: &Value) -> Result<String, String
         "secret.show" => show_as_is(hub, input).await,
         "" => Err("op is required".into()),
         other => Err(format!("unknown op {other}; see the tool description")),
+    }
+}
+
+/// `relay.recover`: one room held only for what a start releases by itself (a hand-off in doubt,
+/// a lead transcript that could not be searched) is released without the owner's word, as nothing
+/// is given up or sent again: its messages stay queued for the relay. Any other hold (a failed
+/// hand-off, a fence, a policy hold) is left to the owner's `relay.release`.
+async fn recover(hub: &Hub, input: &Value) -> Result<String, String> {
+    const USAGE: &str = "room: the held room as <relay>:<room>, such as discord:123";
+    let named = p::ROOM.need(input, 200, true)?;
+    let (relay, room) = named.split_once(':').ok_or(USAGE)?;
+    let shared = match relay {
+        "discord" => &hub.discord,
+        "telegram" => &hub.telegram,
+        "slack" => &hub.slack,
+        _ => return Err(USAGE.into()),
+    };
+    if room.is_empty() || room.contains(|c: char| c.is_whitespace() || c.is_control()) {
+        return Err(USAGE.into());
+    }
+    let only = Some((relay.to_string(), room.to_string()));
+    let done = hub
+        .store
+        .relay(RelayWrite::ReleaseDoubts { only })
+        .await
+        .map_err(|e| e.to_string())?;
+    match done {
+        RelayDone::Released(released) if !released.is_empty() => {
+            crate::log::info(
+                "room held for a hand-off in doubt released by the lead",
+                &[("relay", &relay), ("room", &room)],
+            );
+            shared.kick.notify_one();
+            Ok(format!(
+                "{named} released: it was held only for a hand-off in doubt or a transcript that \
+                 could not be searched. Its messages stay queued for the relay; none is sent again."
+            ))
+        }
+        _ => Err(format!(
+            "{named} has no hold you can recover: it is not held, or held for another reason \
+             (a failed hand-off, a fence, a policy). Only the owner releases that, with \
+             relay.release on his word."
+        )),
     }
 }
 

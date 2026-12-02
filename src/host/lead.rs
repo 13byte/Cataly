@@ -9,14 +9,15 @@
 //! Resume rule (acceptance check 12): the lead resumes its last session (same ID and file) after a
 //! clean close; after an unclean stop with a free lease it resumes with a note; with a held lease it
 //! is reported and not started. A configured lead session ID must be resumed exactly. When its OMP
-//! exits by itself, the lead is restarted on the same session with bounded backoff. Exhausting
-//! the restart limit keeps a durable hold across hub restarts until an explicit lead start. Startup
+//! exits by itself, the lead resumes with bounded backoff. Reaching the size threshold rolls a
+//! verified, unpinned conversation over with a durable handoff ([`rollover`]). Exhausting the
+//! restart limit keeps a durable hold across hub restarts until an explicit lead start. Startup
 //! timeouts require verified cleanup and a free lease, with five retries inside one durable
-//! 300-second episode. A lead idle for `[lead] idle_sleep` is woken on the same session
-//! when a message needs it ([`sleep`]).
+//! 300-second episode. A lead idle for `[lead] idle_sleep` wakes for messages ([`sleep`]).
 
 pub(crate) mod notice;
 pub(crate) mod ownership;
+mod rollover;
 mod sleep;
 
 use std::collections::VecDeque;
@@ -265,6 +266,7 @@ pub(crate) enum Plan {
     /// A fresh session, why (for the owner), and the reason in full (for the log).
     Fresh(LeadStart, String),
     Resume {
+        handle: String,
         id: String,
         file: PathBuf,
         note: Option<String>,
@@ -353,6 +355,7 @@ pub(crate) fn plan(
     };
     match lease {
         Lease::Free => Plan::Resume {
+            handle: row.handle.clone(),
             id: id.clone(),
             file: PathBuf::from(file),
             note: unclean(row),
@@ -395,7 +398,10 @@ fn lead_spec(
 /// Canonical binding path, including OMP's not-yet-created fresh transcript.
 fn binding_file(file: &Path, how: LeadStart) -> Result<PathBuf, String> {
     // A fresh transcript may not exist before its first write; a resume must already exist.
-    let canonical = if matches!(how, LeadStart::First | LeadStart::Asked) {
+    let canonical = if matches!(
+        how,
+        LeadStart::First | LeadStart::Asked | LeadStart::RolledOver
+    ) {
         crate::sys::fs::canonical_file(file)
     } else {
         std::fs::canonicalize(file)
@@ -702,6 +708,7 @@ impl<R: Runtime> Lead<R> {
                         }
                     }
                 }
+                self.rollover_if_idle().await;
                 let _ = self.flush(None).await;
             }
             self.sleep_if_idle().await;
@@ -744,8 +751,8 @@ impl<R: Runtime> Lead<R> {
             .borrow()
             .lead
             .as_ref()
-            .is_some_and(|l| l.autostart);
-        configured && self.current().is_none() && matches!(self.phase().0, Phase::NotStarted)
+            .is_some_and(|l| l.autostart || self.current().is_some());
+        configured && self.phase().0 == Phase::NotStarted
     }
 
     /// Start-up recovery (HOST req. 85-88): records left starting or live get their lease checked.
@@ -937,7 +944,7 @@ impl<R: Runtime> Lead<R> {
         self: &Arc<Self>,
         fresh: bool,
         owner: bool,
-        again: Option<(String, PathBuf)>,
+        again: Option<(&str, &Path)>,
     ) -> Result<View, String> {
         let _ended = Launched(&self.launched);
         self.startup_cancel.send_replace(false);
@@ -966,10 +973,7 @@ impl<R: Runtime> Lead<R> {
             cwd,
             how,
             runtime,
-        } = match again {
-            Some((id, file)) => self.again(id, file, default).await?,
-            None => self.target(&settings, fresh, owner, default).await?,
-        };
+        } = self.target(&settings, fresh, owner, default, again).await?;
         self.overlay(&config)?;
         // Last before the attempt: a refusal above never spends the recovery episode.
         if let Some(id) = &expected
@@ -1084,6 +1088,7 @@ impl<R: Runtime> Lead<R> {
         fresh: bool,
         owner: bool,
         default: PathBuf,
+        again: Option<(&str, &Path)>,
     ) -> Result<Chosen, String> {
         let selected = self.resolve(settings.session_id.clone()).await?;
         if !fresh
@@ -1106,6 +1111,14 @@ impl<R: Runtime> Lead<R> {
             return Err(reason);
         }
         let last = selected.row;
+        if let Some((id, file)) = again
+            && !last.as_ref().is_some_and(|row| {
+                row.session_id.as_deref() == Some(id)
+                    && row.session_file.as_deref().map(Path::new) == Some(file)
+            })
+        {
+            return Err("lead anchor changed during recovery; held".into());
+        }
         let lease = match last.as_ref().and_then(|r| r.session_id.as_deref()) {
             Some(id) => self.lease(id).await,
             None => Lease::Unknown,
@@ -1130,23 +1143,23 @@ impl<R: Runtime> Lead<R> {
                 Ok(Chosen::fresh(dir, default, how))
             }
             Plan::Resume {
+                handle,
                 id,
                 file,
                 note,
                 runtime,
             } => {
-                let verified = transcript::verify_exact(
-                    file.clone(),
-                    dir.clone(),
-                    id.clone(),
-                    Folder::Recorded(
-                        last.as_ref()
-                            .map_or(default.clone(), |row| PathBuf::from(&row.cwd)),
-                    ),
-                )
-                .await;
+                let folder =
+                    Folder::Recorded(last.as_ref().map_or(default, |row| PathBuf::from(&row.cwd)));
+                let verified = if settings.session_id.is_some() {
+                    transcript::verify_exact(file.clone(), dir.clone(), id.clone(), folder)
+                        .await
+                        .map(transcript::LeadTranscript::Resume)
+                } else {
+                    transcript::inspect_lead(file.clone(), dir.clone(), id.clone(), folder).await
+                };
                 let detail = match verified {
-                    Ok(saved) => {
+                    Ok(transcript::LeadTranscript::Resume(saved)) => {
                         return Ok(Chosen {
                             target: Target::Resume(file),
                             expected: Some(id),
@@ -1155,6 +1168,12 @@ impl<R: Runtime> Lead<R> {
                             how: LeadStart::Resumed,
                             runtime: Some(runtime),
                         });
+                    }
+                    Ok(transcript::LeadTranscript::Retire { cwd }) => {
+                        self.save_handoff(&handle, &id, &file).await?;
+                        let mut next = Chosen::fresh(dir, cwd, LeadStart::RolledOver);
+                        next.runtime = Some(runtime);
+                        return Ok(next);
                     }
                     Err(e) => e.to_string(),
                 };
@@ -1358,28 +1377,6 @@ impl<R: Runtime> Lead<R> {
         detail
     }
 
-    /// The target of an automatic restart: exactly the session that exited (HOST req. 81).
-    async fn again(&self, id: String, file: PathBuf, default: PathBuf) -> Result<Chosen, String> {
-        let mut settings = self
-            .env
-            .config
-            .borrow()
-            .lead
-            .clone()
-            .ok_or("no lead configuration")?;
-        if settings.session_id.as_deref().is_some_and(|pin| pin != id) {
-            return Err("lead target changed during recovery; scheduled retry cancelled".into());
-        }
-        settings.session_id = Some(id);
-        let chosen = self.target(&settings, false, false, default).await?;
-        match &chosen.target {
-            Target::Resume(selected) if selected == &file => Ok(chosen),
-            Target::Fresh(_) | Target::Resume(_) => {
-                Err("lead anchor changed during recovery; held".into())
-            }
-        }
-    }
-
     async fn resolve(
         &self,
         pin: Option<String>,
@@ -1503,10 +1500,7 @@ impl<R: Runtime> Lead<R> {
             );
             return;
         }
-        match self
-            .launch(false, false, Some((id.clone(), file.clone())))
-            .await
-        {
+        match self.launch(false, false, Some((&id, &file))).await {
             Ok(_) => log::info("lead restarted", &[("session", &id)]),
             Err(reason) => {
                 log::warn("lead restart failed", &[("reason", &reason)]);
@@ -1780,7 +1774,10 @@ impl<R: Runtime> Lead<R> {
     async fn ended(&self, handle: &str, identity: (String, PathBuf), record: &super::StopRecord) {
         // The exit must not reapply a hold after the owner has explicitly started the lead.
         let _one = self.starting.lock().await;
-        if self.sleeps(handle) || self.current().is_none_or(|s| s.snapshot().handle != handle) {
+        if self.sleeps(handle)
+            || self.rotation_pending()
+            || self.current().is_none_or(|s| s.snapshot().handle != handle)
+        {
             return;
         }
         self.update(SessionUpdate {
@@ -1811,10 +1808,24 @@ impl<R: Runtime> Lead<R> {
         }
     }
 
+    /// A relay recovered the doubt after the lead's flush. Serialize with that flush so
+    /// all producers share one aggregate and one alarm decision.
+    pub(crate) async fn notify_relay_doubt(&self) -> Result<(), String> {
+        let _one = self.flushing.lock().await;
+        let told = self.mailbox.notify_in_doubt(self.tool_answers()).await?;
+        if told != inbox::Told::Covered {
+            self.nudge();
+        }
+        Ok(())
+    }
+
     /// Resolves written batches and sends what may go (one flush at a time).
     async fn flush(&self, called: Option<Instant>) -> Result<(), String> {
         let _one = self.flushing.lock().await;
         let session = self.current();
+        if self.rollover_due(session.as_deref()) {
+            return Ok(());
+        }
         let blocked = session
             .as_ref()
             .is_some_and(|s| s.snapshot().quota_blocked.is_some());
@@ -1851,26 +1862,27 @@ impl<R: Runtime> Lead<R> {
                         "delivery in doubt",
                         &[("delivery", &delivery), ("reason", &reason)],
                     );
+                    // The lead's one notice of what is in doubt, then the event: every delivery in
+                    // doubt is recorded, and it alarms the owner only when it raised the lead's
+                    // alarm, on the notice's cadence. A notice not stored alarms him at once.
+                    let alarm = if notify {
+                        match self.mailbox.notify_in_doubt(self.tool_answers()).await {
+                            Ok(told) => told == inbox::Told::Alarmed,
+                            Err(e) => {
+                                log::warn("in-doubt notice not stored", &[("error", &e)]);
+                                true
+                            }
+                        }
+                    } else {
+                        false
+                    };
                     self.emit(
-                        Emit::new(EventKind::DeliveryInDoubt, Severity::Warning, true, "lead")
+                        Emit::new(EventKind::DeliveryInDoubt, Severity::Warning, alarm, "lead")
                             .with("target", LEAD)
                             .with("count", rows.len())
-                            .with("reason", &reason),
+                            .with("reason", &reason)
+                            .with("delivery", &delivery),
                     );
-                    if notify {
-                        let tool_answers = self.tool_answers();
-                        let _ = self
-                            .mailbox
-                            .admit(&Message {
-                                sender: HUB_SENDER.into(),
-                                text: inbox::in_doubt_notice(LEAD, &rows, &reason, tool_answers),
-                                urgent: true,
-                                owner: false,
-                                identity: Some(inbox::in_doubt_identity(&delivery)),
-                                request_id: None,
-                            })
-                            .await;
-                    }
                 }
                 Note::Failed {
                     delivery,
@@ -1934,11 +1946,16 @@ impl<R: Runtime> Lead<R> {
             let blocked = session
                 .as_ref()
                 .is_some_and(|s| s.snapshot().quota_blocked.is_some());
-            let (receipt, stored, notes) = self
-                .mailbox
-                .deliver_as(&request, session.as_deref(), blocked, live)
-                .await?;
-            self.report(notes, Some(called)).await;
+            let (receipt, stored) = if self.rollover_due(session.as_deref()) {
+                self.mailbox.admit(&request).await?
+            } else {
+                let (receipt, stored, notes) = self
+                    .mailbox
+                    .deliver_as(&request, session.as_deref(), blocked, live)
+                    .await?;
+                self.report(notes, Some(called)).await;
+                (receipt, stored)
+            };
             (receipt, stored)
         };
         let Some(id) = stored else {
@@ -2034,17 +2051,18 @@ impl<R: Runtime> Lead<R> {
             }
         }
         let marker = inbox::marker(&inbox::wake_id(LEAD, request_id));
+        let mut unknown = None;
         for file in files {
             match transcript::search(PathBuf::from(&file), marker.clone()).await {
                 Ok(transcript::Found::Yes) => return Ok(Some(true)),
                 Ok(transcript::Found::Absent | transcript::Found::Missing) => {}
                 Ok(transcript::Found::Unknown(why)) => {
-                    return Err(format!("{file} could not be searched completely: {why}"));
+                    unknown = Some(format!("{file} could not be searched completely: {why}"));
                 }
-                Err(e) => return Err(format!("{file}: {e}")),
+                Err(e) => unknown = Some(format!("{file}: {e}")),
             }
         }
-        Ok(Some(false))
+        unknown.map_or(Ok(Some(false)), Err)
     }
 
     /// Follows the events of whichever lead session runs, across restarts.
@@ -2257,7 +2275,7 @@ impl<R: Runtime> Lead<R> {
                 if self.stop_asleep().await {
                     return Ok(self.view().await);
                 }
-                if self.restarts().due.take().is_none() && !starting {
+                if self.restarts().due.take().is_none() && !starting && !self.rotation_pending() {
                     return Err(e);
                 }
                 self.set_phase(
@@ -2403,6 +2421,7 @@ mod tests {
         let file = dir.join("s.jsonl");
         std::fs::write(&file, "{}\n").unwrap();
         let resume = |note: Option<&str>| Plan::Resume {
+            handle: "h".into(),
             id: "s1".into(),
             file: file.clone(),
             note: note.map(Into::into),

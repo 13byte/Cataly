@@ -26,6 +26,8 @@ const TOKEN: &str = "setup-token-not-real";
 const LEAD: &str = "500000000000000010";
 const OPS: &str = "500000000000000011";
 const MODEL: &str = "anthropic/claude-opus-5-5";
+/// The installed binary of a sandbox that looks installed.
+const INSTALLED: &[u8] = b"#!/bin/sh\n";
 const RUN: Duration = Duration::from_secs(60);
 
 fn mode(path: &Path) -> u32 {
@@ -74,6 +76,21 @@ fn sandbox(installed: bool) -> (TestHub, FakeDiscord) {
     if installed {
         let root = hub.root.join("home/.local/share/cataly");
         std::fs::create_dir_all(root.join("versions/0.1.0")).unwrap();
+        std::fs::write(root.join("versions/0.1.0/cataly"), INSTALLED).unwrap();
+        std::fs::create_dir_all(root.join("records")).unwrap();
+        let record = json!({
+            "version": "0.1.0",
+            "commit": "c",
+            "target": support::release::target(),
+            "binary_sha256": support::release::sha256(INSTALLED),
+            "extension_sha256": support::release::sha256(b""),
+            "source": "test",
+            "installed_ms": 0,
+            "role": "current",
+        });
+        let file = root.join("records/0.1.0.json");
+        std::fs::write(&file, record.to_string()).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
         std::os::unix::fs::symlink("versions/0.1.0", root.join("current")).unwrap();
     }
     let mut path = std::ffi::OsString::from(hub.root.join("bin"));
@@ -224,7 +241,10 @@ fn first_run_at_a_terminal_then_a_second_run_changes_nothing() {
     );
     assert!(hub.state().join(".git").exists());
     let (unit, log) = service(&hub);
-    assert!(unit.contains("cataly"), "{unit}");
+    // The service runs the runtime, the installed binary's copy at a path every version shares.
+    let runtime = hub.root.join("home/.local/share/cataly/runtime/cataly");
+    assert!(unit.contains(&runtime.display().to_string()), "{unit}");
+    assert_eq!(std::fs::read(&runtime).unwrap(), INSTALLED);
     if cfg!(target_os = "macos") {
         assert!(log.contains("bootstrap"), "{log}");
     } else {

@@ -286,11 +286,12 @@ the lead session through Cataly commands, and the Cataly OMP extension running i
 80. On daemon start the lead is started, then duty. Each must bind a session id distinct from every other live
     session; otherwise start stops and nothing already running is replaced.
 81. The lead resumes its resume anchor (103): the last proven binding, whatever attempts failed since. It starts
-    fresh only the first time ever or on the owner's explicit fresh request. A missing, unsafe, oversized or
-    unverified transcript, an ambiguous history or an unproven exit of the earlier process holds the lead with the
-    precise check named; it never starts fresh by itself. A history is ambiguous only when the anchored session id
-    was bound to more than one transcript file; a changed working folder or runtime is not. The owner's plain start
-    lifts that hold by resuming the anchored transcript once it verifies.
+    fresh on its first use, on an explicit fresh request or on automatic rollover of a proven unpinned transcript
+    at 56 MiB. Rollover waits for an idle lead and verified process exit, then saves a durable handoff before
+    launch; it keeps the original transcript, runtime and working folder. A missing, unsafe or unverified
+    transcript, an ambiguous history or unproven ownership still holds the lead with the precise check named.
+    A history is ambiguous only when the anchored session id was bound to more than one transcript file; a changed
+    working folder or runtime is not. The owner's plain start lifts that hold once the anchor verifies.
 82. A deployment may require a specific lead session id. Then the lead must resume exactly that earlier binding, even
     behind newer attempts or conversations, or the daemon holds the lead; a fresh lead is never substituted. A pin
     and a fresh request together are refused.
@@ -382,8 +383,10 @@ the lead session through Cataly commands, and the Cataly OMP extension running i
      with its original delivery id, only when every line of the file was read and parsed without the marker, the
      process that took it is gone, and the same session id and transcript are bound again in a new process. A
      partial last entry, an unparsable line, an entry over 8 MiB, a missing or unreadable file, or a spent search
-     budget proves nothing: the batch is in doubt, and the owner settles it. A batch on a worker whose connection
-     dropped is never written again automatically. No retry resets a batch's resend mark.
+     budget proves nothing: the batch is in doubt, and the owner can settle it. An oversized retired file can
+     prove presence from its bounded 8 MiB tail, never absence. Written input from the retired conversation is
+     never replayed into its successor. A batch on a worker whose connection dropped is never written again
+     automatically. No retry resets a batch's resend mark.
 108. The owner is told directly, in his `[hub] language`, through his home room and never only through the lead:
      once per recovery episode when a start passes 15 s (not a failure yet; the conversation and queued input are
      kept; the attempt and episode limits), and once per hold (the reason, that the conversation and work are kept,

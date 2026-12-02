@@ -1045,6 +1045,103 @@ fn a_restarted_telegram_intake_keeps_one_poller() {
     assert!(hub.stop().success());
 }
 
+#[test]
+fn telegram_rollover_recovers_a_final_reply_from_the_retired_conversation() {
+    use std::io::{Seek as _, SeekFrom, Write as _};
+
+    let tg = FakeTelegram::start();
+    let mut hub = relay_hub(Some(&tg), None, "");
+    let message = "archive this reply";
+    hub.fixture("omp", "hold", Some(message));
+    hub.start();
+    ready(&hub, &["telegram"]);
+    let old = hub.json(&["lead", "status", "--json"]);
+    let file = old["session"]["session_file"].as_str().unwrap();
+    tg.push(
+        "message",
+        FakeTelegram::message(21, FakeTelegram::dm(), 7, message),
+    );
+    let line = hub.until(WAIT, || {
+        std::fs::read_to_string(file)
+            .ok()?
+            .lines()
+            .find(|line| line.contains(message))
+            .map(String::from)
+    });
+    hub.until(WAIT, || {
+        let db = rusqlite::Connection::open(hub.state().join("cataly.db")).ok()?;
+        db.query_row(
+            "SELECT state FROM handoffs WHERE relay = 'telegram' AND message = '21'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .ok()
+        .filter(|state| state == "delivered")
+    });
+    assert!(hub.stop().success());
+    hub.fixture("omp", "hold", None);
+    let bytes = std::fs::read_to_string(file).unwrap();
+    let mut transcript = std::fs::File::create(file).unwrap();
+    writeln!(transcript, "{}", bytes.lines().next().unwrap()).unwrap();
+    transcript
+        .seek(SeekFrom::Start(64 * 1024 * 1024 + 1))
+        .unwrap();
+    writeln!(transcript, "\n{line}").unwrap();
+    writeln!(transcript, "{}", json!({
+        "type": "message",
+        "message": { "role": "assistant", "content": "reply from the retired transcript", "stopReason": "stop" }
+    })).unwrap();
+    drop(transcript);
+
+    hub.start();
+    ready(&hub, &["telegram"]);
+    assert_ne!(
+        hub.json(&["lead", "status", "--json"])["session"]["session_file"],
+        file
+    );
+    let reply = tg.wait(WAIT, |f| tg_replies_to(f, 21).pop());
+    assert_eq!(reply.body["text"], "reply from the retired transcript");
+    tg.push(
+        "message",
+        FakeTelegram::message(22, FakeTelegram::dm(), 7, "after the change"),
+    );
+    let reply = tg.wait(WAIT, |f| tg_replies_to(f, 22).pop());
+    assert_eq!(reply.body["text"], "the answer");
+    assert_eq!(tg_replies_to(&tg, 21).len(), 1);
+    assert!(hub.stop().success());
+}
+
+#[test]
+fn telegram_acknowledgements_reach_the_lead_without_opening_new_work() {
+    let tg = FakeTelegram::start();
+    let mut hub = relay_hub(Some(&tg), None, "");
+    hub.start();
+    ready(&hub, &["telegram"]);
+    for (id, text) in [
+        (21, "track a release"),
+        (22, "ㅇㅋ"),
+        (23, "?"),
+        (24, "deploy?"),
+    ] {
+        tg.push(
+            "message",
+            FakeTelegram::message(id, FakeTelegram::dm(), 7, text),
+        );
+        tg.wait(WAIT, |f| tg_replies_to(f, id).pop());
+    }
+    let db = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
+    let mut stmt = db
+        .prepare("SELECT title FROM requests WHERE closed_ms IS NULL ORDER BY id")
+        .unwrap();
+    let open = stmt
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(open, ["track a release", "deploy?"]);
+    assert!(hub.stop().success());
+}
+
 /// A failed arrival must stop the batch, not acknowledge it or any later update to Telegram.
 fn telegram_retries_unsaved_updates(full: bool) {
     let tg = FakeTelegram::start();

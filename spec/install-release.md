@@ -199,8 +199,9 @@ extension's behaviour once loaded belongs to the omp-extension area (EXT-01).
 ### F. Optional user service (IR-27)
 
 40. An explicit command writes a systemd user unit (Linux) or a launchd agent in `~/Library/LaunchAgents` (macOS)
-    that runs the daemon through the command link, restarting on failure with a 5 s delay, and enables it. A matching
-    command disables and removes it. Install and update never do either. Restarting the service after an update is the
+    that runs the daemon from a stable regular file verified against the active version (or directly from the
+    npm/Bun platform package), restarting on failure with a 5 s delay, and enables it. A matching command
+    disables and removes it. Install and update never enable or disable it. Restarting after an update is the
     owner's choice or the restart option's job.
 
 ### G. Building and publishing a release (IR-30 to IR-35)
@@ -215,6 +216,8 @@ extension's behaviour once loaded belongs to the omp-extension area (EXT-01).
     build paths remapped to a fixed prefix, fixed timestamp, incremental compilation off, single codegen unit.
 44. Each runner builds twice in two separate fresh folders and compares the binaries byte for byte. A difference
     fails the release. The runner also checks the executable format (requirement 23) and runs the version report.
+    When a macOS Developer ID is configured, the runner signs after the comparison, verifies the fixed
+    identifier and team, then measures the executable digest for distribution.
 45. Each build job passes its binary to the publish job together with its SHA-256 as a job output; the publish job
     recomputes the hash and stops on mismatch.
 46. The publish job generates the extension file and the checksum list, then: if no release exists for the tag,

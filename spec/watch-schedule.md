@@ -294,6 +294,8 @@ lead's OMP session. The new model: **one Rust daemon, one job table, one typed e
 74. The extension tool offers start (name, command, filter, restart policy, silence alert, priority), stop, and
     list (state, last exit, restart count, next restart time). Names are unique. The tool exists only in the lead
     session; the extension forwards calls to the daemon and holds no state.
+    At most 16 jobs may run or wait to restart. An exhausted job no longer occupies a running slot,
+    but remains listed until stopped. At most 64 registrations are kept at once.
 75. Stream jobs belong to the daemon and survive restarts of the lead's OMP process. They end when stopped, when
     their linked lane closes (10), or when the owner removes them.
 

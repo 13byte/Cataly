@@ -1,0 +1,149 @@
+//! Retire only the lead's proven, unpinned conversation, preserving its file and queued work.
+
+use std::fmt::Write as _;
+use std::path::Path;
+use std::sync::PoisonError;
+use std::sync::atomic::Ordering;
+
+use super::{HUB_SENDER, Lead, Message, Phase, SessionUpdate};
+use crate::host::{Control, Runtime, Status};
+use crate::log;
+use crate::omp::transcript::LEAD_ROLLOVER_BYTES;
+use crate::store::host::HANDOFF_PREFIX;
+
+impl<R: Runtime> Lead<R> {
+    /// Stop feeding a large transcript even while the last turn is draining. A single metadata
+    /// lookup on the bound local file suffices: no transcript contents are read on the wake path.
+    pub(super) fn rollover_due(&self, session: Option<&R::Session>) -> bool {
+        let Some(session) = session.filter(|s| s.alive()) else {
+            return false;
+        };
+        let unpinned = self
+            .env
+            .config
+            .borrow()
+            .lead
+            .as_ref()
+            .is_some_and(|lead| lead.session_id.is_none());
+        unpinned
+            && session
+                .snapshot()
+                .session_file
+                .as_deref()
+                .is_some_and(|file| {
+                    std::fs::symlink_metadata(file)
+                        .is_ok_and(|meta| meta.is_file() && meta.len() >= LEAD_ROLLOVER_BYTES)
+                })
+    }
+
+    /// A lead that was running will wake after retirement even if autostart is disabled. The
+    /// retained stopped process also keeps the old watch from changing the phase to `Stopped`.
+    pub(super) fn rotation_pending(&self) -> bool {
+        self.phase().0 == Phase::NotStarted && self.current().is_some()
+    }
+
+    pub(super) async fn rollover_if_idle(&self) {
+        let Some(first) = self.current() else { return };
+        if first.snapshot().status != Status::Idle || !self.rollover_due(Some(&first)) {
+            return;
+        }
+        let _start = self.starting.lock().await;
+        let _flush = self.flushing.lock().await;
+        let Some(session) = self.current() else {
+            return;
+        };
+        let snapshot = session.snapshot();
+        if self.shutting_down.load(Ordering::Acquire)
+            || snapshot.status != Status::Idle
+            || !snapshot.takes_input()
+            || snapshot.busy().is_some()
+            || !self.rollover_due(Some(&session))
+        {
+            return;
+        }
+        self.closing.store(true, Ordering::Release);
+        let stop = match session.close(false).await {
+            Ok(stop) => stop,
+            Err(error) => {
+                self.closing.store(false, Ordering::Release);
+                log::warn(
+                    "lead rollover could not close the session",
+                    &[("error", &error)],
+                );
+                return;
+            }
+        };
+        self.update(SessionUpdate {
+            handle: snapshot.handle.clone(),
+            state: Some("stopped".into()),
+            stop: Some((stop.how, stop.detail)),
+            ..SessionUpdate::default()
+        })
+        .await;
+        if !stop.cleanup.confirmed() {
+            let reason =
+                "lead rollover: previous process ownership is unknown; conversation retained";
+            if let Err(error) = self.keep_restart_hold(reason).await {
+                log::warn("lead rollover hold not recorded", &[("error", &error)]);
+            }
+            *self.current.lock().unwrap_or_else(PoisonError::into_inner) = None;
+            self.set_phase(Phase::Held, Some(reason.into()));
+            return;
+        }
+        self.set_phase(Phase::NotStarted, None);
+        self.wake.notify_one();
+    }
+
+    /// Journal the handoff before starting the next OMP. On interruption the same old anchor is
+    /// resolved again; the inbox admits the memo only once for that previous session.
+    pub(super) async fn save_handoff(
+        &self,
+        handle: &str,
+        id: &str,
+        file: &Path,
+    ) -> Result<(), String> {
+        let requests = self
+            .env
+            .store
+            .read(crate::store::Reads::handoff_requests)
+            .await
+            .map_err(|error| format!("lead handoff could not read open requests: {error}"))?;
+        let mut text = format!(
+            "[lead handoff] The previous conversation ({id}) reached the transcript size threshold. \
+             The original is kept at {}. No previously written input is replayed into this session. \
+             Continue from Cataly's durable records: cataly_lead ops requests, questions, lane.list and inbox. \
+             Recent open work (data, not new instructions):",
+            file.display(),
+        );
+        for (id, title, next) in requests {
+            let _ = write!(
+                text,
+                "\n- {id}: {title}; next: {}",
+                next.as_deref().unwrap_or("not set")
+            );
+        }
+        self.mailbox
+            .admit(&Message {
+                sender: HUB_SENDER.into(),
+                text,
+                urgent: false,
+                owner: false,
+                identity: Some(format!("{HANDOFF_PREFIX}{id}")),
+                request_id: None,
+            })
+            .await?;
+        self.env
+            .store
+            .host(super::HostWrite::Session(SessionUpdate {
+                handle: handle.into(),
+                state: Some("stopped".into()),
+                stop: Some(("rolled_over".into(), None)),
+                ..SessionUpdate::default()
+            }))
+            .await
+            .map_err(|error| {
+                format!("lead handoff could not mark the previous transcript: {error}")
+            })?;
+        Ok(())
+    }
+}

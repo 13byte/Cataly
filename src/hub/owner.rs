@@ -340,7 +340,7 @@ async fn model(hub: &Hub, input: &Value) -> Result<String, String> {
 /// `worker.add`: `cataly worker add` as the owner runs it; its first run prints the line to run on
 /// the worker, the second (with `host_key`) pins and checks it.
 async fn worker_add(input: &Value) -> Result<String, String> {
-    let exe = std::env::current_exe().map_err(|e| format!("this binary's path: {e}"))?;
+    let exe = crate::sys::install::running_exe()?;
     let mut argv = vec![
         exe.display().to_string(),
         "worker".into(),
