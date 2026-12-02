@@ -46,8 +46,8 @@
   ceilings and held messages work as before.
 - Your home folder now shows as `~` everywhere Cataly masks secrets (replies, posts and logs).
   Lane thread posts and claim evidence now mask secrets too.
-- Discord shows Cataly typing while it works on your message. The existing 👀 and ✅ reactions
-  stay, as do the receipt and answer reactions on Telegram and Slack.
+- Discord and Slack now mark your message ⏳ when Cataly receives it and replace that mark with
+  ✅ once the answer is posted. Discord also shows Cataly typing. Telegram keeps 👀 and 👌.
 - The lead no longer gets a reminder a minute after your message is still unanswered; the answer
   posted at the end of its turn, and the reminder when a turn ends without one, stay.
 - Work-session threads no longer carry `[working]`, `[waiting]` or `[done]` in their titles and

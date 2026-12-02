@@ -234,18 +234,18 @@ Totals: KEEP 12, SIMPLIFY 8, MERGE 4, DROP 4.
 
 ### Read receipts and reactions (DISC-OUT-08)
 
-30. When the daemon admits an owner message as a request, it adds the eyes reaction (U+1F440) to that
+30. When the daemon admits an owner message as a request, it adds the hourglass reaction (⏳, U+23F3) to that
     exact message and records the mark. Failure to react is logged and never causes the message to
-    be admitted again. The eyes show while the request is worked on. Once its answer is posted
+    be admitted again. The hourglass stays while the request is worked on. Once its answer is posted
     (every part of it confirmed, wherever it went, a thread included; the parts of a later turn,
     rule 21, are not the answer and never hold the check mark up), the check mark (U+2705)
-    replaces them on that same message: the daemon adds the check mark, then removes its eyes
+    replaces it on that same message: the daemon adds the check mark, then removes its hourglass
     reaction, so the message never shows neither; a 404 on the removal counts as removed. This
     comes after the answer and never holds it or the next answer up. An answer in doubt, abandoned
-    or dropped, a refused or failed post and a hold notice keep the eyes and add no check mark; an
-    answer posted later replaces them then. The replacement is recorded once done or tried, so it
+    or dropped, a refused or failed post and a hold notice keep the hourglass and add no check mark; an
+    answer posted later replaces it then. The replacement is recorded once done or tried, so it
     happens once: a failed step is logged once per run and never retried (a failed check mark
-    leaves the eyes), and after a restart a replacement not recorded for an answer posted within
+    leaves the hourglass), and after a restart a replacement not recorded for an answer posted within
     the last 30 minutes is made then, both steps (adding the check mark again changes nothing).
 31. Sessions may add or remove the bot's own reaction with any emoji on a message in an allowed
     channel; emoji are URL-encoded in the reaction route. Adding a reaction to an owner request

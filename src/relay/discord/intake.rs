@@ -167,7 +167,7 @@ impl Relay for DiscordRelay {
             .map_err(|e| e.to_string())
     }
 
-    /// ✅ first, then the 👀 goes, so the request never shows neither.
+    /// Add ✅ before removing ⏳ so the request always has a mark.
     async fn done(&self, room: &str, message: &str) -> Result<(), String> {
         let (channel, message) = (id(room)?, id(message)?);
         self.rest

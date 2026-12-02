@@ -21,8 +21,8 @@
 //! - Posts (SLACK req. 45-47): a post answers in the request's thread and records that thread; the
 //!   answer must carry the channel and a `digits.digits` timestamp, else it is uncertain. Uploads
 //!   allocate a ticket whose URL must be https on exactly `files.slack.com` under Slack's upload path
-//!   before any byte is sent. The seen mark is the `eyes` reaction, replaced by `white_check_mark`
-//!   once the answer is posted (SLACK req. 48).
+//!   before any byte is sent. The receipt is `hourglass_flowing_sand`, replaced by
+//!   `white_check_mark` once the answer is posted (SLACK req. 48).
 
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -51,6 +51,7 @@ use crate::sys::now_ms;
 
 /// The relay's store key.
 pub(crate) const NAME: &str = "slack";
+const SEEN: &str = "hourglass_flowing_sand";
 /// The real Web API; tests use a loopback base instead.
 pub(crate) const API: &str = "https://slack.com/api";
 /// Answer parts (Slack advises 4,000 characters per message).
@@ -769,14 +770,14 @@ impl Relay for SlackRelay {
     }
 
     async fn seen(&self, room: &str, message: &str) -> Result<(), String> {
-        self.react("reactions.add", room, message, "eyes").await
+        self.react("reactions.add", room, message, SEEN).await
     }
 
-    /// `white_check_mark` first, then the eyes go, so the request never shows neither.
+    /// Add the check mark before removing the hourglass.
     async fn done(&self, room: &str, message: &str) -> Result<(), String> {
         self.react("reactions.add", room, message, "white_check_mark")
             .await?;
-        self.react("reactions.remove", room, message, "eyes")
+        self.react("reactions.remove", room, message, SEEN)
             .await
             .map_err(|e| format!("the seen mark was not removed: {e}"))
     }

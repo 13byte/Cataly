@@ -143,7 +143,7 @@ fn discord_requests_against_stock_omp() {
     }
     let s = settled(&hub);
     assert_eq!(s["counts"]["owed_settled"], wakes, "{s}");
-    assert_eq!(fake.calls("PUT", "/reactions/%F0%9F%91%80/").len(), wakes);
+    assert_eq!(fake.calls("PUT", "/reactions/%E2%8F%B3/").len(), wakes);
     fake.wait(WAIT, |f| {
         (f.calls("PUT", "/reactions/%E2%9C%85/").len() == wakes).then_some(())
     });

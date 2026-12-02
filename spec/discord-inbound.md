@@ -224,9 +224,9 @@ operator who configures the daemon (in practice the same person).
     stopped and waking stopped sessions is enabled, the daemon starts it and then delivers.
 43. A held message keeps the read position where it is; the next handling round retries it. Holds
     are per conversation; other conversations continue.
-44. After a successful hand-off to step (a) or (b), the daemon adds a 👀 reaction to the owner's
+44. After a successful hand-off to step (a) or (b), the daemon adds a ⏳ reaction to the owner's
     message. A failed reaction is logged and never causes a second hand-off. The lead's own read
-    mark, and the ✅ that replaces the 👀 once the answer is posted, are part of the outbound spec
+    mark, and the ✅ that replaces the ⏳ once the answer is posted, are part of the outbound spec
     (DISC-OUT req. 30).
 45. Delivered text over 64 KiB is written to a private file and the session receives a short line
     giving its size and path instead.
