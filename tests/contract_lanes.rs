@@ -129,7 +129,7 @@ impl Lanes {
     }
 
     fn rss(&self) -> u64 {
-        self.hub.json(&["stats", "--json"])["rss_bytes"]
+        self.hub.json(&["status", "stats", "--json"])["rss_bytes"]
             .as_u64()
             .unwrap()
     }
@@ -248,7 +248,7 @@ fn hub_restart_brings_three_stock_lanes_back() {
             .then_some(r)
     });
     let with = l.rss();
-    let stats = l.hub.json(&["stats", "--json"]);
+    let stats = l.hub.json(&["status", "stats", "--json"]);
     eprintln!(
         "MEASURE lane_start={} hub_rss_base={base} hub_rss_three_lanes={with}",
         stats["lane_start_latency"]
