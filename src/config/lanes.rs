@@ -1,12 +1,12 @@
-//! Defaults for opening lanes. Retired keys remain accepted and ignored.
+//! Defaults for opening work sessions. Retired keys remain accepted and ignored.
 
 use std::path::PathBuf;
 
-use super::{ConfigError, Section};
+use super::{ConfigError, Section, WORK_SECTION};
 use crate::omp::tools::Eval;
 use crate::omp::transcript::model_selector;
 
-/// The removed oversight's keys under `[lanes.oversight]`, kept accepted after its removal.
+/// The removed oversight's keys under `[work.oversight]`, kept accepted after its removal.
 const OVERSIGHT_RETIRED: [&str; 8] = [
     "enabled",
     "first_reminder",
@@ -29,8 +29,8 @@ const LANES_RETIRED: [&str; 7] = [
     "objection",
 ];
 
-/// `[lanes]`.
-#[derive(Debug, Clone)]
+/// `[work]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LaneSettings {
     pub(crate) model: Option<String>,
     pub(crate) cwd: Option<PathBuf>,
@@ -64,8 +64,12 @@ pub(super) fn parse(
     root: &mut Section<'_>,
     lanes: &mut LaneSettings,
     retired: &mut Vec<String>,
+    warnings: &mut Vec<String>,
 ) {
-    let Some(mut s) = root.table(errors, "lanes") else {
+    let Some(mut s) = root
+        .aliased_key(errors, warnings, WORK_SECTION)
+        .and_then(|key| root.table(errors, key))
+    else {
         return;
     };
     if let Some(m) = s.string(errors, "model") {

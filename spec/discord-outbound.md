@@ -522,3 +522,9 @@ All of this belongs in one private store owned by the daemon (one writer), writt
    doubt), or drop button approvals entirely?
 4. Owner language for fixed bot strings: one configured language, or follow the question's language?
 5. Should table rendering be always on for posted answers, or stay opt-in?
+
+## Naming correspondence in 0.2.11
+
+The lead is now **Cataly**; a lane is a **work session**. Configure Cataly's answer mode with `[cataly] answers`; for an explicit answer use the `cataly` tool's `answer` op.
+
+See the [0.2.11 naming guide](../docs/config.md#names-in-0211) for current names and compatibility.

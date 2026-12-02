@@ -17,10 +17,10 @@ pub(crate) const VERSION: u32 = 1;
 /// Longest line either side sends.
 pub(crate) const MAX_LINE: usize = 1024 * 1024;
 
-/// Method names.
+/// Version-1 wire names stay stable across a CLI update without a hub restart.
 pub(crate) mod method {
     pub(crate) const STATUS: &str = "status";
-    /// Every lane operation; `params.op` names it (LANE, EVR, COORD of milestone 3a).
+    /// Every work-session operation; `params.op` names it.
     pub(crate) const LANE: &str = "lane";
     pub(crate) const EVENTS_SINCE: &str = "events.since";
     pub(crate) const EVENTS_BODY: &str = "events.body";
@@ -181,7 +181,26 @@ pub(crate) fn decode(line: &str) -> Result<Incoming, Box<Response>> {
             ),
         ));
     }
-    serde_json::from_value(value).map_err(|e| refuse(id, code::BAD_REQUEST, e.to_string()))
+    let mut request: Incoming =
+        serde_json::from_value(value).map_err(|e| refuse(id, code::BAD_REQUEST, e.to_string()))?;
+    let renamed = match request.method.as_str() {
+        "work" => Some(method::LANE),
+        "chat.start" => Some(method::LEAD_START),
+        "chat.stop" => Some(method::LEAD_STOP),
+        "chat.send" => Some(method::LEAD_SEND),
+        "chat.receipt" => Some(method::LEAD_RECEIPT),
+        "chat.inbox" => Some(method::LEAD_INBOX),
+        "chat.interrupt" => Some(method::LEAD_INTERRUPT),
+        "chat.model" => Some(method::LEAD_MODEL),
+        "chat.accept_model" => Some(method::LEAD_ACCEPT_MODEL),
+        "chat.answer" => Some(method::LEAD_ANSWER),
+        "chat.events" => Some(method::LEAD_EVENTS),
+        _ => None,
+    };
+    if let Some(name) = renamed {
+        request.method = name.to_string();
+    }
+    Ok(request)
 }
 
 /// `hub.stop` reply: the stop is accepted. An older hub answers `null`, which says no bound.
@@ -197,7 +216,9 @@ pub(crate) struct Stopping {
 pub(crate) enum StatusArea {
     #[default]
     Hub,
+    #[serde(alias = "chat")]
     Lead,
+    #[serde(alias = "work")]
     Lanes,
     Discord,
     Telegram,
@@ -755,6 +776,51 @@ mod tests {
             code::BAD_REQUEST
         );
         assert_eq!(decode(r#"{"v":1,"id":3}"#).unwrap_err().id, 3);
+    }
+
+    #[test]
+    fn public_control_aliases_decode_to_the_same_version_one_method() {
+        for (old, new) in [
+            ("lane", "work"),
+            ("lead.start", "chat.start"),
+            ("lead.stop", "chat.stop"),
+            ("lead.send", "chat.send"),
+            ("lead.receipt", "chat.receipt"),
+            ("lead.inbox", "chat.inbox"),
+            ("lead.interrupt", "chat.interrupt"),
+            ("lead.model", "chat.model"),
+            ("lead.accept_model", "chat.accept_model"),
+            ("lead.answer", "chat.answer"),
+            ("lead.events", "chat.events"),
+        ] {
+            for name in [old, new] {
+                let wire = serde_json::json!({
+                    "v": 1, "id": 7, "method": name,
+                    "params": { "request_id": "same-effect", "text": "owner's message" }
+                });
+                let request = decode(&wire.to_string()).unwrap();
+                assert_eq!(request.method, old);
+                assert_eq!(request.params, wire["params"]);
+            }
+        }
+    }
+
+    #[test]
+    fn status_aliases_preserve_the_version_one_wire_area() {
+        for (old, new, area) in [
+            ("lead", "chat", StatusArea::Lead),
+            ("lanes", "work", StatusArea::Lanes),
+        ] {
+            for name in [old, new] {
+                let wire = serde_json::json!({
+                    "v": 1, "id": 8, "method": "status", "params": { "area": name }
+                });
+                let request = decode(&wire.to_string()).unwrap();
+                let params: StatusParams = serde_json::from_value(request.params).unwrap();
+                assert_eq!(params.area, area);
+                assert_eq!(serde_json::to_value(params).unwrap()["area"], old);
+            }
+        }
     }
 
     #[test]

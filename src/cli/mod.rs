@@ -188,7 +188,7 @@ fn execute(p: &Parsed, paths: &Paths) -> Result<(), Failure> {
         return done;
     }
     match p.spec.path {
-        ["status"] | ["lead", "status"] => status(p, &mut hub, paths, as_json)?,
+        ["status"] | ["chat", "status"] => status(p, &mut hub, paths, as_json)?,
         ["events"] => events(p, &mut hub, as_json)?,
         ["job", "run"] => {
             let reply = hub.call(
@@ -427,6 +427,7 @@ fn config_check(path: &Path, as_json: bool) -> Result<(), Failure> {
                         .to_string(),
                 );
             }
+            soon.extend(c.alias_warnings);
             if let config::voice::VoiceConfig::Refused(errors) = &c.voice {
                 soon.push(format!("voice stays off: {}", config::describe(errors)));
             }
@@ -507,8 +508,8 @@ fn help(spec: Option<&args::Spec>, language: config::Language) -> String {
 }
 
 fn status(p: &Parsed, hub: &mut Client, paths: &Paths, as_json: bool) -> Result<(), Failure> {
-    let typed = if p.is(&["lead", "status"]) {
-        "lead"
+    let typed = if p.is(&["chat", "status"]) {
+        "chat"
     } else {
         p.args.first().map_or("hub", String::as_str)
     };
@@ -522,7 +523,7 @@ fn status(p: &Parsed, hub: &mut Client, paths: &Paths, as_json: bool) -> Result<
     let dialog = p.value("--dialog").map(str::to_string);
     if (key.is_some() || all || dialog.is_some()) && area != StatusArea::Lanes {
         return Err(Failure::Usage(
-            "only status lanes takes a key, --all or --dialog".into(),
+            "only status work takes a key, --all or --dialog".into(),
         ));
     }
     if p.value("--prefix").is_some() {
@@ -530,7 +531,7 @@ fn status(p: &Parsed, hub: &mut Client, paths: &Paths, as_json: bool) -> Result<
     }
     if dialog.is_some() && (key.is_none() || all) {
         return Err(Failure::Usage(
-            "--dialog requires one lane key, without --all".into(),
+            "--dialog requires one work session key, without --all".into(),
         ));
     }
     let params = StatusParams {
@@ -607,11 +608,11 @@ fn print_status(s: &Status, language: config::Language) {
     if let Some(summary) = &s.summary {
         out::line(summary);
     } else if let Some(lead) = &s.lead {
-        out::line(&format!("lead     {lead}"));
+        out::line(&format!("Cataly   {lead}"));
     }
     if s.lead.is_none() {
         out::line(
-            "lead     no lead configured: messages wait; set one with cataly setup --lead-model provider/id",
+            "Cataly   no chat model configured: messages wait; set one with cataly setup --model provider/id",
         );
     }
     for report in &s.tools {
@@ -635,7 +636,8 @@ fn print_status(s: &Status, language: config::Language) {
 
 fn print_lanes(rows: &[Value]) {
     let now = crate::sys::now_ms();
-    out::line(&format!("{} lane(s)", rows.len()));
+    let suffix = if rows.len() == 1 { "" } else { "s" };
+    out::line(&format!("{} work session{suffix}", rows.len()));
     for row in rows {
         let field = |key| lead::text(row, key);
         let key = field("key");
@@ -672,7 +674,7 @@ fn print_lanes(rows: &[Value]) {
     }
 }
 
-/// The lane controls that remain available if the owner cannot use the lead or a question card.
+/// Work-session controls for when the owner cannot reach Cataly or use a question card.
 fn lane_recovery(hub: &mut Client, p: &Parsed, op: &str, as_json: bool) -> Result<(), Failure> {
     let key = p.args.first();
     let params = if op == "interrupt" {
@@ -801,7 +803,7 @@ fn owner_verbs(p: &Parsed, hub: &mut Client, as_json: bool) -> Option<Result<(),
     }
     let result = match p.spec.path {
         ["health"] => health(hub, as_json),
-        ["lane", op @ ("interrupt" | "answer")] => lane_recovery(hub, p, op, as_json),
+        ["work", op @ ("interrupt" | "answer")] => lane_recovery(hub, p, op, as_json),
         ["voice", "reply"] => voice_reply(hub, p, as_json),
         ["pr", verb @ ("follow" | "unfollow")] => pr_follow(hub, p, verb, as_json),
         ["job", verb @ ("enable" | "disable")] => job_hold(hub, p, *verb == "enable", as_json),
@@ -874,10 +876,11 @@ fn health(hub: &mut Client, as_json: bool) -> Result<(), Failure> {
                 .next
                 .as_deref()
                 .map_or_else(String::new, |n| format!("; next: {n}"));
+            let name = if c.name == "lead" { "Cataly" } else { &c.name };
             out::line(&format!(
                 "{:<5} {:<24} {}{next}{ignored}",
                 c.level.to_uppercase(),
-                c.name,
+                name,
                 c.detail
             ));
         }

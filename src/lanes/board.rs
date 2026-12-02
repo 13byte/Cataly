@@ -364,7 +364,7 @@ impl<R: Runtime> Lanes<R> {
             let _ = writeln!(text, "{line}");
         }
         if rows.is_empty() {
-            text.push_str("no open lanes\n");
+            text.push_str("no open work sessions\n");
         }
         for other in others {
             let _ = writeln!(text, "{other}");

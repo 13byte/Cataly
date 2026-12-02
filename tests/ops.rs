@@ -369,8 +369,11 @@ fn models_picker_changes_only_the_lead_and_persists_the_selection() {
     let panel = live_model_panel(&hub, &fake);
     let models = ModelPanel::new(&fake, OPS, OWNER);
     let targets = models.targets(&panel);
-    let lead = target_binding(&targets, "Lead");
-    assert_ne!(lead, target_binding(&targets, &format!("Lane {LANE}")));
+    let lead = target_binding(&targets, "Cataly");
+    assert_ne!(
+        lead,
+        target_binding(&targets, &format!("Work session {LANE}"))
+    );
     let original_lead = lead_session(&hub);
     let original_lane = stored_lane(&hub);
 
@@ -463,7 +466,7 @@ fn models_modal_pins_the_lane_and_refuses_a_pre_restart_submission() {
     let fake = FakeDiscord::start();
     let mut hub = model_hub(&fake);
     let panel = live_model_panel(&hub, &fake);
-    let label = format!("Lane {LANE}");
+    let label = format!("Work session {LANE}");
     let models = ModelPanel::new(&fake, OPS, OWNER);
     let original_lane = stored_lane(&hub);
     let original_lead = lead_session(&hub);
@@ -547,7 +550,7 @@ fn models_apply_marks_a_lost_acknowledgement_without_mutating() {
     let panel = live_model_panel(&hub, &fake);
     let models = ModelPanel::new(&fake, OPS, OWNER);
     let menu = models.targets(&panel);
-    let binding = target_binding(&menu, "Lead");
+    let binding = target_binding(&menu, "Cataly");
     let picker = models.choices(&menu, binding);
     let data = models.manual_model(&picker, binding, LITERAL);
     let config = std::fs::read_to_string(hub.config_path()).unwrap();
@@ -577,7 +580,7 @@ fn models_apply_refuses_an_owner_revoked_during_acknowledgement() {
     let panel = live_model_panel(&hub, &fake);
     let models = ModelPanel::new(&fake, OPS, OWNER);
     let menu = models.targets(&panel);
-    let binding = target_binding(&menu, "Lead");
+    let binding = target_binding(&menu, "Cataly");
     let picker = models.choices(&menu, binding);
     let data = models.manual_model(&picker, binding, LITERAL);
     let before = lead_session(&hub);
@@ -709,8 +712,8 @@ fn models_overlapping_target_choices_keep_their_own_private_messages() {
     let panel = live_model_panel(&hub, &fake);
     let models = ModelPanel::new(&fake, OPS, OWNER);
     let menu = models.targets(&panel);
-    let lead = target_binding(&menu, "Lead");
-    let lane = target_binding(&menu, &format!("Lane {LANE}"));
+    let lead = target_binding(&menu, "Cataly");
+    let lane = target_binding(&menu, &format!("Work session {LANE}"));
 
     let token = "choose-lead-slow";
     let path = original_path(token);
@@ -743,7 +746,7 @@ fn models_apply_retries_the_same_private_result_after_discords_delay() {
     let panel = live_model_panel(&hub, &fake);
     let models = ModelPanel::new(&fake, OPS, OWNER);
     let menu = models.targets(&panel);
-    let binding = target_binding(&menu, "Lead");
+    let binding = target_binding(&menu, "Cataly");
     let picker = models.choices(&menu, binding);
     let data = models.manual_model(&picker, binding, LITERAL);
 
@@ -998,7 +1001,7 @@ fn the_first_panel_shows_the_people_the_hub_wires_late() {
     assert!(
         texts
             .iter()
-            .any(|t| t.starts_with("### 👥 Lead and lanes\nLead: ")),
+            .any(|t| t.starts_with("### 👥 Cataly and work sessions\nCataly: ")),
         "{texts:?}"
     );
     assert!(hub.stop().success());

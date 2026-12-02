@@ -14,7 +14,9 @@
 
 mod support;
 
+use std::io::{BufRead as _, Write as _};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::time::{Duration, Instant};
@@ -364,6 +366,324 @@ fn update_rollback_and_repair() {
     );
 
     status_repairs_an_interrupted_switch(&hub, &v2);
+}
+
+const ROLLBACK_CANONICAL: &str = "[cataly] # keep this comment\n\
+    model = 'fake/chat'\nautostart = false\nwork_threads = 'cataly' # keep quotes\n\
+    [work]\nmodel = 'fake/work'\n";
+const ROLLBACK_LEGACY: &str = "[lead] # keep this comment\n\
+    model = 'fake/chat'\nautostart = false\nlane_threads = 'lead' # keep quotes\n\
+    [lanes]\nmodel = 'fake/work'\n";
+
+/// Use the real CLI/hub but give the installed previous version a narrower config grammar.
+fn rollback_config_layout(hub: &TestHub, current: &str, previous: &str, accepted: &str) {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    let program = root(hub);
+    let versions = program.join("versions");
+    let records = program.join("records");
+    fs::create_dir_all(&records).unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+    for version in [current, previous] {
+        fs::create_dir_all(versions.join(version)).unwrap();
+        fs::write(versions.join(version).join("cataly.ts"), b"bridge").unwrap();
+    }
+    symlink(BIN, versions.join(current).join("cataly")).unwrap();
+    symlink(Path::new("versions").join(current), program.join("current")).unwrap();
+    let accepted_file = hub.root.join("accepted.toml");
+    fs::write(&accepted_file, format!("{accepted}{ADMISSION}")).unwrap();
+    let candidate = versions.join(previous).join("cataly");
+    let version = serde_json::json!({
+        "version": previous, "target": target(), "commit": "test",
+        "omp_minimum": "", "extension_protocol": 1, "store_reader": 999,
+    });
+    let script = format!(
+        r#"#!/bin/sh
+case "$1" in
+version) printf '%s\n' '{version}';;
+config)
+    if cmp -s "$4" '{accepted}'; then exec '{bin}' "$@"; fi
+    printf '%s\n' '{{"valid":false,"errors":[{{"path":"unsupported-by-previous"}}]}}'
+    exit 1;;
+hub)
+    cmp -s '{active}' '{accepted}' || exit 1
+    exec '{bin}' "$@";;
+esac
+"#,
+        accepted = accepted_file.display(),
+        bin = BIN,
+        active = hub.config_path().display(),
+    );
+    fs::write(&candidate, &script).unwrap();
+    fs::set_permissions(&candidate, fs::Permissions::from_mode(0o700)).unwrap();
+    for (version, role) in [(current, "current"), (previous, "previous")] {
+        let record = serde_json::json!({
+            "version": version, "target": target(), "commit": "test", "source": "test",
+            "binary_sha256": sha256(script.as_bytes()), "extension_sha256": sha256(b"bridge"),
+            "installed_ms": 0, "role": role,
+        });
+        let record_path = records.join(format!("{version}.json"));
+        fs::write(&record_path, record.to_string()).unwrap();
+        fs::set_permissions(record_path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+}
+
+fn rollback_backups(hub: &TestHub) -> Vec<PathBuf> {
+    std::fs::read_dir(hub.config_path().parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("config.toml.before-rollback-")
+        })
+        .collect()
+}
+
+fn assert_rollback_config(hub: &TestHub, original: &[u8]) {
+    assert_eq!(
+        std::fs::read_to_string(hub.config_path()).unwrap(),
+        format!("{ROLLBACK_LEGACY}{ADMISSION}")
+    );
+    let backups = rollback_backups(hub);
+    assert_eq!(backups.len(), 1, "{backups:?}");
+    assert_eq!(mode(&backups[0]), 0o600);
+    assert_eq!(std::fs::read(&backups[0]).unwrap(), original);
+    assert_eq!(
+        std::fs::read_dir(root(hub).join("staging"))
+            .unwrap()
+            .count(),
+        0
+    );
+}
+
+fn rollback_hub_pid(hub: &TestHub) -> Option<u64> {
+    let line = hub.try_request(r#"{"v":1,"id":1,"method":"status"}"#)?;
+    serde_json::from_str::<Value>(&line).ok()?["ok"]["pid"].as_u64()
+}
+
+#[test]
+fn rollback_config_no_restart_publishes_compatible_bytes_and_private_backup() {
+    let mut hub = sandbox(ROLLBACK_CANONICAL);
+    rollback_config_layout(&hub, &bump(V1, 1), V1, ROLLBACK_LEGACY);
+    let original = std::fs::read(hub.config_path()).unwrap();
+    hub.start();
+    let pid = hub.pid();
+
+    let out = hub.cli(&["rollback", "--no-restart"]);
+
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(
+        std::fs::read_link(root(&hub).join("current")).unwrap(),
+        Path::new("versions").join(V1)
+    );
+    assert_eq!(rollback_hub_pid(&hub), Some(u64::from(pid)));
+    assert_rollback_config(&hub, &original);
+}
+
+#[test]
+fn rollback_config_restart_starts_the_previous_hub_on_compatible_bytes() {
+    let mut hub = sandbox(ROLLBACK_CANONICAL);
+    rollback_config_layout(&hub, &bump(V1, 1), V1, ROLLBACK_LEGACY);
+    let original = std::fs::read(hub.config_path()).unwrap();
+    hub.start();
+    let old_pid = u64::from(hub.pid());
+
+    let out = hub.cli(&["rollback"]);
+    let new_pid = rollback_hub_pid(&hub);
+    let new_version = hub_version(&hub);
+    if new_pid.is_some_and(|pid| pid != old_pid) {
+        stop_hub(&hub);
+    }
+
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(new_pid.is_some_and(|pid| pid != old_pid));
+    assert_eq!(new_version.as_deref(), Some(V1));
+    assert_eq!(
+        std::fs::read_link(root(&hub).join("current")).unwrap(),
+        Path::new("versions").join(V1)
+    );
+    assert_rollback_config(&hub, &original);
+}
+
+#[test]
+fn rollback_config_keeps_already_compatible_config_without_replacing_it() {
+    let hub = sandbox(ROLLBACK_LEGACY);
+    rollback_config_layout(&hub, &bump(V1, 1), V1, ROLLBACK_LEGACY);
+    let original = std::fs::metadata(hub.config_path()).unwrap().ino();
+
+    let out = hub.cli(&["rollback", "--no-restart"]);
+
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(
+        std::fs::metadata(hub.config_path()).unwrap().ino(),
+        original
+    );
+    assert_eq!(rollback_backups(&hub), Vec::<PathBuf>::new());
+}
+
+/// A file the previous version accepts stays accepted when its warnings outgrow the captured report.
+#[test]
+fn rollback_config_accepts_a_valid_config_with_more_warnings_than_the_report_keeps() {
+    use std::fmt::Write as _;
+
+    let mut config = ROLLBACK_LEGACY.to_string();
+    for n in 0..400 {
+        write!(
+            config,
+            "[jobs.host{n}]\nkind = 'pressure'\nenabled = false\nalert_load = 80\n\
+             ready_load = 150\nmax_sessions = 20\n"
+        )
+        .unwrap();
+    }
+    let hub = sandbox(&config);
+    rollback_config_layout(&hub, &bump(V1, 1), V1, &config);
+    let check = hub.cli(&["config", "check", "--json"]);
+    assert!(check.status.success(), "{}", text(&check));
+    assert!(check.stdout.len() > 64 * 1024, "{}", check.stdout.len());
+    let original = std::fs::read(hub.config_path()).unwrap();
+
+    let out = hub.cli(&["rollback", "--no-restart"]);
+
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(
+        std::fs::read_link(root(&hub).join("current")).unwrap(),
+        Path::new("versions").join(V1)
+    );
+    assert_eq!(std::fs::read(hub.config_path()).unwrap(), original);
+    assert_eq!(rollback_backups(&hub), Vec::<PathBuf>::new());
+}
+
+#[test]
+fn rollback_config_restores_original_when_switch_preparation_fails() {
+    let hub = sandbox(ROLLBACK_CANONICAL);
+    let current = bump(V1, 1);
+    rollback_config_layout(&hub, &current, V1, ROLLBACK_LEGACY);
+    let original = std::fs::read(hub.config_path()).unwrap();
+    std::fs::create_dir(root(&hub).join("silenced")).unwrap();
+
+    let out = hub.cli(&["rollback", "--no-restart"]);
+
+    assert_eq!(out.status.code(), Some(6), "{}", text(&out));
+    assert_eq!(
+        std::fs::read_link(root(&hub).join("current")).unwrap(),
+        Path::new("versions").join(current)
+    );
+    assert_eq!(std::fs::read(hub.config_path()).unwrap(), original);
+    let backups = rollback_backups(&hub);
+    assert_eq!(backups.len(), 1, "{backups:?}");
+    assert_eq!(std::fs::read(&backups[0]).unwrap(), original);
+}
+
+#[test]
+fn rollback_config_refusal_keeps_the_live_hub_and_install_untouched() {
+    let mut hub = sandbox(ROLLBACK_CANONICAL);
+    rollback_config_layout(
+        &hub,
+        V1,
+        "0.0.0",
+        "# A config the previous binary accepts\n",
+    );
+    let original = std::fs::read(hub.config_path()).unwrap();
+    hub.start();
+    let before = snapshot(&hub);
+
+    let out = hub.cli(&["rollback"]);
+
+    assert_eq!(out.status.code(), Some(6), "{}", text(&out));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("unsupported-by-previous"));
+    assert_eq!(snapshot(&hub), before);
+    assert_eq!(rollback_hub_pid(&hub), Some(u64::from(hub.pid())));
+    assert_eq!(std::fs::read(hub.config_path()).unwrap(), original);
+    assert_eq!(rollback_backups(&hub), Vec::<PathBuf>::new());
+    assert_eq!(
+        std::fs::read_dir(root(&hub).join("staging"))
+            .unwrap()
+            .count(),
+        0
+    );
+}
+
+#[test]
+fn rollback_config_concurrent_edit_during_stop_is_kept_and_current_hub_restarted() {
+    use std::fs;
+
+    let hub = sandbox(ROLLBACK_CANONICAL);
+    rollback_config_layout(&hub, V1, "0.0.0", ROLLBACK_LEGACY);
+    let socket = hub.socket();
+    let dir = socket.parent().unwrap();
+    fs::create_dir(dir).unwrap();
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let listener = UnixListener::bind(&socket).unwrap();
+    let active = hub.config_path();
+    let original = fs::read(&active).unwrap();
+    let edit = format!("# Edited while the hub was stopping\n{ROLLBACK_CANONICAL}{ADMISSION}");
+    let (edit_text, stop_socket) = (edit.clone(), socket.clone());
+    let stopping_hub = std::thread::spawn(move || {
+        let status = serde_json::json!({
+            "version": V1, "protocol": 1, "pid": 1, "started_ms": 0, "uptime_s": 0,
+            "socket": "", "state_dir": "", "config_file": "",
+            "jobs": 0, "jobs_running": 0, "last_event_id": 0,
+        });
+        let mut original_at_stop = None;
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut line = String::new();
+            if std::io::BufReader::new(&stream)
+                .read_line(&mut line)
+                .unwrap()
+                == 0
+            {
+                break;
+            }
+            let request: Value = serde_json::from_str(&line).unwrap();
+            let result = match request["method"].as_str().unwrap() {
+                "whoami" => serde_json::json!({ "role": "owner" }),
+                "status" => status.clone(),
+                "hub.stop" => {
+                    original_at_stop = Some(fs::read(&active).unwrap());
+                    fs::write(&active, &edit_text).unwrap();
+                    fs::remove_file(&stop_socket).unwrap();
+                    Value::Null
+                }
+                other => panic!("unexpected method: {other}"),
+            };
+            let reply = serde_json::json!({ "v":1, "id":request["id"], "ok":result });
+            writeln!(stream, "{reply}").unwrap();
+            if original_at_stop.is_some() {
+                break;
+            }
+        }
+        original_at_stop
+    });
+    let before = snapshot(&hub);
+
+    let out = hub.cli(&["rollback"]);
+    // If the command never sent a stop, unblock the fixture without indefinitely waiting.
+    drop(UnixStream::connect(&socket));
+    let original_at_stop = stopping_hub.join().unwrap();
+    let restarted = original_at_stop.as_ref().and_then(|_| hub_version(&hub));
+    if restarted.is_some() {
+        stop_hub(&hub);
+    }
+
+    assert_eq!(
+        original_at_stop.as_deref(),
+        Some(original.as_slice()),
+        "{}",
+        text(&out)
+    );
+    assert_eq!(out.status.code(), Some(6), "{}", text(&out));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("changed meanwhile"));
+    assert_eq!(restarted.as_deref(), Some(V1));
+    assert_eq!(snapshot(&hub), before);
+    assert_eq!(fs::read_to_string(hub.config_path()).unwrap(), edit);
+    assert_eq!(rollback_backups(&hub), Vec::<PathBuf>::new());
 }
 
 /// `rollback --expect` naming another previous version is refused in the owner's language.

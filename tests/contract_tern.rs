@@ -288,7 +288,7 @@ fn model_picker_reads_a_terminal_side_change_in_stock_omp() {
     });
     let panel = ModelPanel::new(&fake, OPS, OWNER);
     let menu = panel.targets(&panel_id);
-    let binding = target_binding(&menu, "Lead");
+    let binding = target_binding(&menu, "Cataly");
     let mut input = input.join().unwrap();
     input.write_all(b"\x10").unwrap(); // OMP's cycle-model key, Ctrl+P.
     input.flush().unwrap();
@@ -357,7 +357,7 @@ fn model_hold(db: &rusqlite::Connection, key: &str, after: i64) -> Option<String
 
     db.query_row(
         "SELECT json_extract(fields, '$.detail') FROM events WHERE subject = ?1 AND id > ?2 \
-         AND kind = 'lane.alert' AND json_extract(fields, '$.what') = 'model hold' ORDER BY id LIMIT 1",
+         AND kind = 'work.alert' AND json_extract(fields, '$.what') = 'model hold' ORDER BY id LIMIT 1",
         rusqlite::params![key, after],
         |row| row.get(0),
     ).optional().unwrap()
@@ -828,7 +828,7 @@ fn tern_lane_lost_and_restored_in_stock_omp() {
         hub.events()
             .iter()
             .any(|e| {
-                e["kind"] == "lane.alert"
+                e["kind"] == "work.alert"
                     && e["subject"] == "far-1"
                     && e["text"]
                         == "far-1: Its connection is not responding. Its process may still be running."
@@ -872,10 +872,11 @@ fn tern_lane_stops_while_working_and_reopens_its_conversation() {
     let mut hub = sandbox(&model, "tern", "", &|_| String::new());
     hub.start();
     settled(&hub);
-    let brief = "Run this first.\nCALL bash {\"command\":\"sleep 60\"}";
+    let kickoff = "Run this first.";
+    let request = format!("{kickoff}\nCALL bash {{\"command\":\"sleep 60\"}}");
     hub.call(
         "lane",
-        json!({ "op": "open", "key": "busy-1", "title": "Work busy-1", "brief": brief,
+        json!({ "op": "open", "key": "busy-1", "title": "Work busy-1", "request": request,
             "checks": [{ "kind": "command", "argv": ["true"] }] }),
     )
     .unwrap();
@@ -890,7 +891,7 @@ fn tern_lane_stops_while_working_and_reopens_its_conversation() {
         let asked = model
             .bodies()
             .iter()
-            .any(|b| b.to_string().contains("[lane busy-1]"));
+            .any(|b| b.to_string().contains(kickoff));
         let r = read();
         if asked && r["status"] == "working" && r["goal"]["status"] == "active" {
             break;

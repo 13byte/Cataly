@@ -1213,7 +1213,7 @@ pub(crate) const NO_REPLY: &str = " No reply to a relayed owner message in doubt
 /// The same with `[lead] answers = "tool"` (DISC-OUT req. 21): the lead's `answer` call may still
 /// reply to it.
 const TOOL_REPLY: &str = " A relayed owner message in doubt can be answered only with \
-    cataly_lead op answer, message \"<relay>:<room>/<message>\" as in its tag.";
+    cataly op answer, message \"<relay>:<room>/<message>\" as in its tag.";
 
 /// What an in-doubt notice says about a reply, by how the lead answers.
 pub(crate) fn no_reply(tool_answers: bool) -> &'static str {
@@ -1224,8 +1224,8 @@ pub(crate) fn no_reply(tool_answers: bool) -> &'static str {
 /// alert covers any other batch).
 pub(crate) fn lane_in_doubt_notice(lane: &str, rows: &[InboxRow], reason: &str) -> String {
     let mut text = format!(
-        "[in-doubt delivery] {} owner message(s) for lane {lane} may or may not have reached it \
-         ({reason}). They are not resent, and later messages from their rooms still go to the lane:",
+        "[in-doubt delivery] {} owner message(s) for work session {lane} may or may not have reached it \
+         ({reason}). They are not resent, and later messages from their rooms still go to the work session:",
         rows.len()
     );
     for row in rows {

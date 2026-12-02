@@ -387,3 +387,9 @@ which shell commands pass, which model is correct, what the lead owes) is decide
    reopen, or do lanes need to create their own goal from the brief?
 4. Is the restricted second lead-type session (EXT-05) still used? This spec drops it.
 5. Should a lane's model stay pinned for its whole life (this spec), or only until its first goal turn as before?
+
+## Naming correspondence in 0.2.11
+
+The lead is now **Cataly** and a lane is a **work session**. Extensions announcing `renamed_tools` receive `cataly` for the chat session and `cataly_work` for work sessions; older extensions keep `cataly_lead` and `cataly_lane` until upgraded. Each session advertises only its selected tool. Invoke it directly. Role and session identities used by the bridge are unchanged.
+
+See the [0.2.11 naming guide](../docs/config.md#names-in-0211) for current names and compatibility.

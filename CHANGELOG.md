@@ -4,13 +4,24 @@
 
 ### Upgrade notes
 
-- Status is in the ops panel and `cataly status [area]`; choose `lead`, `lanes [key]`, a messenger,
+- Your main conversation is Cataly; separate repository conversations are work sessions.
+  Use `cataly chat ...`, `cataly work ...`, and `cataly status chat|work`, with `[cataly]` and
+  `[work]` settings. Setup uses `--model` and `--cwd`; worker capacity uses `work`.
+  Tools use `cataly`, `cataly_work`, `work.*`, `request` and `request_file`.
+  The old command, operation, argument and setting names still work with warnings for one version.
+  Older extensions keep their executable tool names until restarted with the new extension.
+  The control protocol stays compatible when updating the CLI without restarting the hub.
+  Rollback checks the previous binary's config parser before switching. When it needs old setting
+  names, Cataly keeps a private copy of the original and changes only those spellings.
+  Existing saved sessions, queued work, database fields and recovery paths are kept.
+  New conversation and work-session events use `chat.*` and `work.*`; old event records stay readable.
+- Status is in the ops panel and `cataly status [area]`; choose `chat`, `work [key]`, a messenger,
   `voice`, `jobs`, `workers`, or `stats`. Work-session rows share the panel's renderer.
-  `lane.status` replaces `lane.list` and `lane.board`. Separate status/list commands are now
+  `work.status` replaces `lane.list` and `lane.board`. Separate status/list commands are now
   `cataly status` areas; their 0.2.10 spellings (`lane list`, `discord status`, `job list`,
   `worker list`, `stats` and the others) still run for this version with one warning on stderr,
   as do `pr follow`/`unfollow`, `job enable`/`disable` and `voice restart`; ask Cataly instead.
-  Recovery commands, including `lead status`, `lead accept-model`, and lane interrupt/answer, remain.
+  Recovery commands, including `chat status`, `chat accept-model`, and work interrupt/answer, remain.
 - Events are stored once in SQLite. Use `cataly events --follow` and `cataly events --body <id>`;
   long event messages link to that exact body instead of a copied file. Existing event logs stay
   untouched. Home backups stop tracking `logs/` without deleting local files or old commits.
@@ -21,10 +32,10 @@
   `retry.*` as before; `cataly config check` names the four OMP keys to move it to. Without it,
   hosted sessions use your OMP `retry.*` settings unchanged. Setup's `--fallback-*` flags and
   `model.set` fallback arguments are gone; model checks and spending guards remain.
-- A headless lead or work session no longer stops for its model. When OMP runs another model than
-  the one set, or the model cannot be checked, the session keeps working on what OMP runs, you
-  are told once, and `cataly lead status` or the work session's status shows the check. Terminal
-  (Tern) sessions keep their model hold and `cataly lead accept-model`, unchanged.
+- A headless Cataly chat or work session no longer stops for its model. When OMP runs another
+  model than the one set, or the model cannot be checked, the session keeps working on what OMP
+  runs, you are told once, and `cataly chat status` or the work session's status shows the check.
+  Terminal (Tern) sessions keep their model hold and `cataly chat accept-model`, unchanged.
 - Rust reconnect and restart paths share one capped backoff implementation, with their existing
   delays and reset windows preserved.
 - Questions use OMP's `ask` tool and Cataly's existing form cards. The separate question and
@@ -35,7 +46,7 @@
   `[hub] language`. A recommended choice is no longer used on its own: set
   `[discord] form_default_after` to keep the old timed default (it was 3 minutes).
 - Memory follows your OMP `memory.backend` setting. On the first updated hub start, existing
-  `profile.md` contents are copied once into `[lead] instructions`; the original and archives stay.
+  `profile.md` contents are copied once into `[cataly] instructions`; the original and archives stay.
   If no instructions file was configured, Cataly creates one and records its path automatically.
   Profile tools and daily refresh are gone; `notes_hour` is accepted with a warning and ignored.
 - Restart resumes the same OMP conversation and records only the resumed-work and unanswered-message

@@ -351,3 +351,9 @@ lane lifecycle area consumes the completion checker, the step records and the pu
    Resolved in 0.2.11: dropped; a command check covers it.
 4. Text caps are new (8000 characters per report, 500 per summary, 1 GiB per evidence file). Are they acceptable?
 5. Request log versus OMP's own goals and todos: keep a separate request log for the lead, or rely on OMP's?
+
+## Naming correspondence in 0.2.11
+
+The lead is now **Cataly**; a lane is a **work session**. Use `cataly_work` to report from a work session and `needs: cataly` when Cataly needs to reply. The `work.status` op and `cataly status work` show current work-session status.
+
+See the [0.2.11 naming guide](../docs/config.md#names-in-0211) for current names and compatibility.

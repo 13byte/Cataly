@@ -45,6 +45,38 @@ const PROBE_MIN: Duration = Duration::from_secs(30);
 const DAY: Duration = Duration::from_hours(24);
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
+#[derive(Clone, Copy)]
+struct Alias {
+    canonical: &'static str,
+    legacy: &'static str,
+}
+
+const CATALY_SECTION: Alias = Alias {
+    canonical: "cataly",
+    legacy: "lead",
+};
+const WORK_SECTION: Alias = Alias {
+    canonical: "work",
+    legacy: "lanes",
+};
+const WORK_THREADS: Alias = Alias {
+    canonical: "work_threads",
+    legacy: "lane_threads",
+};
+const WORK_CAPACITY: Alias = WORK_SECTION;
+
+impl Alias {
+    /// Select the spelling already present, defaulting to the canonical name for a new setting.
+    /// Neither spelling wins when both are declared.
+    fn select(self, present: impl Fn(&str) -> bool) -> Option<&'static str> {
+        if present(self.legacy) {
+            (!present(self.canonical)).then_some(self.legacy)
+        } else {
+            Some(self.canonical)
+        }
+    }
+}
+
 /// A validated configuration.
 #[derive(Debug, Clone)]
 pub(crate) struct Config {
@@ -72,6 +104,8 @@ pub(crate) struct Config {
     pub(crate) workers: BTreeMap<String, workers::WorkerSettings>,
     /// Settings of removed features still in the file, by path: accepted and ignored.
     pub(crate) retired: Vec<String>,
+    /// Functional compatibility aliases in the file, distinct from ignored or retired settings.
+    pub(crate) alias_warnings: Vec<String>,
 }
 
 impl Default for Config {
@@ -100,6 +134,7 @@ impl Default for Config {
             jobs: BTreeMap::new(),
             voice: voice::VoiceConfig::default(),
             retired: Vec::new(),
+            alias_warnings: Vec::new(),
             workers: BTreeMap::new(),
         }
     }
@@ -229,14 +264,14 @@ impl Config {
             .collect()
     }
 
-    /// The lead answers with its tool only (`[lead] answers = "tool"`).
+    /// Cataly answers with its tool only (`[cataly] answers = "tool"`).
     pub(crate) fn tool_answers(&self) -> bool {
         self.lead
             .as_ref()
             .is_some_and(|l| l.answers == session::Answers::Tool)
     }
 
-    /// The lead takes the owner's messages in lanes' threads too (`[lead] lane_threads = "lead"`).
+    /// Cataly takes the owner's messages in work threads too (`[cataly] work_threads = "cataly"`).
     pub(crate) fn lead_takes_lane_threads(&self) -> bool {
         self.lead
             .as_ref()
@@ -689,8 +724,20 @@ fn sections(errors: &mut Vec<ConfigError>, root: &mut Section<'_>, config: &mut 
         config.health.ignore = h.strings(errors, "ignore").unwrap_or_default();
         h.finish(errors);
     }
-    session::parse(errors, root, &mut config.sessions, &mut config.lead);
-    lanes::parse(errors, root, &mut config.lanes, &mut config.retired);
+    session::parse(
+        errors,
+        root,
+        &mut config.sessions,
+        &mut config.lead,
+        &mut config.alias_warnings,
+    );
+    lanes::parse(
+        errors,
+        root,
+        &mut config.lanes,
+        &mut config.retired,
+        &mut config.alias_warnings,
+    );
     coord::parse(errors, root, &mut config.coord, &mut config.retired);
     relays::parse(
         errors,
@@ -703,7 +750,12 @@ fn sections(errors: &mut Vec<ConfigError>, root: &mut Section<'_>, config: &mut 
     release::parse(errors, root, &mut config.update);
     config.voice = voice::parse(errors, root, &config.discord);
     root.retired("transcribe", &mut config.retired);
-    workers::parse(errors, root, &mut config.workers);
+    workers::parse(
+        errors,
+        root,
+        &mut config.workers,
+        &mut config.alias_warnings,
+    );
 }
 
 fn job(
@@ -1078,6 +1130,34 @@ impl<'a> Section<'a> {
         Some(v)
     }
 
+    /// Select an active spelling and warn on legacy use, without masking a duplicate declaration.
+    fn aliased_key(
+        &mut self,
+        errors: &mut Vec<ConfigError>,
+        warnings: &mut Vec<String>,
+        alias: Alias,
+    ) -> Option<&'static str> {
+        let Some(key) = alias.select(|key| self.table.contains_key(key)) else {
+            self.used.extend([alias.canonical, alias.legacy]);
+            errors.push(self.error(
+                alias.canonical,
+                &format!(
+                    "cannot be declared together with {}",
+                    self.child(alias.legacy)
+                ),
+            ));
+            return None;
+        };
+        if key == alias.legacy {
+            warnings.push(format!(
+                "{} is deprecated; use {}",
+                self.child(alias.legacy),
+                self.child(alias.canonical),
+            ));
+        }
+        Some(key)
+    }
+
     /// A setting of a removed feature: accepted whatever it holds, ignored, its path noted.
     fn retired(&mut self, key: &str, out: &mut Vec<String>) {
         if self.get(key).is_some() {
@@ -1279,6 +1359,89 @@ dry_run = true
             .into_iter()
             .map(|e| e.to_string())
             .collect()
+    }
+
+    #[test]
+    fn renamed_config_and_legacy_config_have_the_same_effective_settings() {
+        for (work_threads, lane_threads, cataly_takes_threads) in
+            [("work", "lane", false), ("cataly", "lead", true)]
+        {
+            let canonical = parse(&format!(
+                "[cataly]\nmodel = 'fake/chat'\ncwd = '/main'\nautostart = false\neval = 'deny'\n\
+                 answers = 'tool'\nwork_threads = '{work_threads}'\n\
+                 [work]\nmodel = 'fake/work'\ncwd = '/project'\neval = 'deny'\n\
+                 thread_member = false\nowner_alerts = false\n\
+                 [workers.box]\ndestination = 'dev@box'\nwork = 3\n",
+            ))
+            .unwrap();
+            let legacy = parse(&format!(
+                "[lead]\nmodel = 'fake/chat'\ncwd = '/main'\nautostart = false\neval = 'deny'\n\
+                 answers = 'tool'\nlane_threads = '{lane_threads}'\n\
+                 [lanes]\nmodel = 'fake/work'\ncwd = '/project'\neval = 'deny'\n\
+                 thread_member = false\nowner_alerts = false\n\
+                 [workers.box]\ndestination = 'dev@box'\nlanes = 3\n",
+            ))
+            .unwrap();
+            assert_eq!(canonical.lead, legacy.lead);
+            assert_eq!(canonical.lanes, legacy.lanes);
+            assert_eq!(canonical.workers, legacy.workers);
+            assert_eq!(canonical.lead_takes_lane_threads(), cataly_takes_threads);
+            assert_eq!(canonical.lanes.model.as_deref(), Some("fake/work"));
+            assert_eq!(canonical.workers["box"].lanes, 3);
+            assert_eq!(canonical.alias_warnings, Vec::<String>::new());
+            assert_eq!(legacy.retired, Vec::<String>::new());
+        }
+    }
+
+    #[test]
+    fn renamed_config_refuses_duplicate_spellings_and_names_the_invalid_input() {
+        for (text, path, other) in [
+            (
+                "[cataly]\nmodel = 'a/b'\n[lead]\nmodel = 'a/b'\n",
+                "cataly",
+                "lead",
+            ),
+            (
+                "lanes = { cwd = '/tmp' }\n[work]\nmodel = 'a/b'\n",
+                "work",
+                "lanes",
+            ),
+            (
+                "[cataly]\nmodel = 'a/b'\nwork_threads = 'cataly'\nlane_threads = 'lead'\n",
+                "cataly.work_threads",
+                "cataly.lane_threads",
+            ),
+            (
+                "[workers.a]\ndestination = 'dev@a'\nwork = 2\nlanes = 1\n",
+                "workers.a.work",
+                "workers.a.lanes",
+            ),
+        ] {
+            let errors = parse(text).unwrap_err();
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            assert_eq!(errors[0].path, path);
+            assert!(errors[0].message.contains(other), "{errors:?}");
+        }
+        for (text, path) in [
+            ("cataly = false", "cataly"),
+            ("work = []", "work"),
+            (
+                "[cataly]\nmodel = 'a/b'\nwork_threads = 'both'\n",
+                "cataly.work_threads",
+            ),
+            (
+                "[cataly]\nmodel = 'a/b'\nwork_threads = true\n",
+                "cataly.work_threads",
+            ),
+            (
+                "[workers.a]\ndestination = 'dev@a'\nwork = 0\n",
+                "workers.a.work",
+            ),
+        ] {
+            let errors = parse(text).unwrap_err();
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            assert_eq!(errors[0].path, path);
+        }
     }
 
     #[test]

@@ -13,9 +13,9 @@ use serde_json::{Map, Value, json};
 /// The tools the hub registers for an OMP session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Tool {
-    /// The lead's `cataly_lead` tool.
+    /// The `cataly` tool.
     Lead,
-    /// A lane's `cataly_lane` tool.
+    /// The work session's `cataly_work` tool.
     Lane,
 }
 
@@ -182,6 +182,29 @@ impl Param {
             map.remove(self.name);
         }
     }
+
+    /// Moves a legacy key to this parameter before parsing.
+    pub(crate) fn rename_alias(&self, input: &mut Value, legacy: &str) -> Result<bool, String> {
+        let Some(map) = input.as_object_mut() else {
+            return Ok(false);
+        };
+        let Some(value) = map.remove(legacy) else {
+            return Ok(false);
+        };
+        if map.contains_key(self.name) {
+            return Err(format!("give only {}, not {legacy} as well", self.name));
+        }
+        map.insert(self.name.to_string(), value);
+        Ok(true)
+    }
+}
+
+/// Tool compatibility warnings go to the hub log without altering result payloads.
+pub(crate) fn deprecated(old: &str, canonical: &str) {
+    crate::log::warn(
+        "deprecated tool input; supported for one version",
+        &[("old", &old), ("use", &canonical)],
+    );
 }
 
 /// Parses a tool's input into a typed input, dropping the operation name.
@@ -287,7 +310,7 @@ params! {
     /// Include closed, retired and inactive ones.
     ALL: "all", Type::Flag, "include closed and inactive ones", [Lead], false;
     /// A message's idempotency key.
-    ID: "id", Type::Text, "lane.send: a stable message ID", [Lead], false;
+    ID: "id", Type::Text, "work.send: a stable message ID", [Lead], false;
     /// A voice reply's subject.
     TITLE: "title", Type::Text, "voice.reply: the subject", [Lead], false;
     /// The work session's existing thread.
@@ -318,16 +341,16 @@ params! {
     LOW: "low", Type::Flag, "matches wait for the next wake", [Lead], false;
     /// Where the digest starts.
     SINCE: "since", Type::Text, "ISO instant the digest starts at", [Lead], false;
-    /// The lane's key.
-    KEY: "key", Type::Text, "the lane's key", [Lead], false;
-    /// The brief.
-    BRIEF: "brief", Type::Text, "the brief: the request, the evidence and the constraints", [Lead], false;
-    /// A brief file.
-    BRIEF_FILE: "brief_file", Type::Text, "an absolute path to the brief instead", [Lead], false;
+    /// The work session's key.
+    KEY: "key", Type::Text, "the work session's key", [Lead], false;
+    /// The request.
+    REQUEST: "request", Type::Text, "the request, evidence and constraints", [Lead], false;
+    /// A request file.
+    REQUEST_FILE: "request_file", Type::Text, "an absolute path to the request instead", [Lead], false;
     /// The completion signals.
     CHECKS: "checks", Type::Each(&Type::Object(CHECK_FIELDS)), "the completion signals: a non-empty list", [Lead], false;
-    /// Where the lane starts from.
-    THREAD_FROM: "thread_from", Type::Text, "discord:<room>/<message>: the message the lane starts from", [Lead], false;
+    /// Where the work session starts from.
+    THREAD_FROM: "thread_from", Type::Text, "discord:<room>/<message>: the message the work session starts from", [Lead], false;
     /// The first line in a new thread.
     KICKOFF: "kickoff", Type::Text, "one line posted first in the new thread; with thread_from", [Lead], false;
     /// The working directory.
@@ -336,12 +359,12 @@ params! {
     MODEL: "model", Type::Text, "the model, such as provider/name", [Lead], false;
     /// The origin.
     ORIGIN: "origin", Type::Text, "the Discord, Telegram or Slack message it comes from", [Lead], false;
-    /// A read-only lane.
+    /// A read-only work session.
     LOOK_ONLY: "look_only", Type::Flag, "read only: no edits and no pushes", [Lead], false;
     /// A worktree.
-    WORKTREE: "worktree", Type::Object(WORKTREE_FIELDS), "a worktree the lane works in", [Lead], false;
+    WORKTREE: "worktree", Type::Object(WORKTREE_FIELDS), "a worktree the session works in", [Lead], false;
     /// A worker.
-    WORKER: "worker", Type::Text, "a configured worker from lane.workers, only on evidence", [Lead], false;
+    WORKER: "worker", Type::Text, "a configured worker from work.workers, only on evidence", [Lead], false;
     /// How long a queued launch waits.
     EXPIRES_HOURS: "expires_hours", Type::Number, "a queued launch expires after this many hours", [Lead], false;
     /// The request ID.
@@ -352,10 +375,10 @@ params! {
     PR: "pr", Type::Text, "the pull request, as owner/name#N", [Lead], false;
     /// A close note.
     NOTE: "note", Type::Text, "a note for the record", [Lead], false;
-    /// A lane's revision.
+    /// A work session's revision.
     REVISION: "revision", Type::Text, "opened:length, the revision the caller saw", [Lead], false;
     /// Steering a message.
-    STEER: "steer", Type::Flag, "steer the lane now instead of queueing the message", [Lead], false;
+    STEER: "steer", Type::Flag, "steer the work session now instead of queueing the message", [Lead], false;
     /// How many lines to read.
     COUNT: "count", Type::Int, "how many lines to read", [Lead], false;
     /// A dialog.
@@ -366,16 +389,16 @@ params! {
     EVIDENCE: "evidence", Type::Text, "a link or path that shows it", [Lead, Lane], false;
     /// A worktree path.
     PATH: "path", Type::Text, "a worktree path", [Lane], false;
-    /// Who the lane needs a reply from.
-    NEEDS: "needs", Type::Choice(&["owner", "lead"]), "who needs to respond", [Lane], false;
+    /// Who the work session needs a reply from.
+    NEEDS: "needs", Type::Choice(&["owner", "cataly", "lead"]), "who needs to respond: owner or cataly (lead is deprecated)", [Lane], false;
     /// A voice request ID.
     VOICE: "voice", Type::Text, "voice.reply: the ID in [voice request <id>]", [Lead], false;
     /// A worker's address.
     HOST: "host", Type::Text, "worker.add: user@host[:port]", [Lead], false;
     /// A worker's host key.
     HOST_KEY: "host_key", Type::Text, "worker.add: the SHA256:… fingerprint `worker init` printed there", [Lead], false;
-    /// A worker's lane count.
-    LANES: "lanes", Type::Int, "worker.add: lanes it runs at once, 1 to 8", [Lead], false;
+    /// A worker's work-session count.
+    WORK: "work", Type::Int, "worker.add: work sessions it runs at once, 1 to 8", [Lead], false;
     /// Resolve the worker through Tailscale.
     TAILSCALE: "tailscale", Type::Flag, "worker.add: resolve the host with tailscale ip", [Lead], false;
     /// A saved reset.

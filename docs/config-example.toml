@@ -19,8 +19,8 @@ path = "omp"                            # or an absolute path to the OMP executa
 cap = 6                                 # live OMP sessions at most, all roles (1-32)
 credentials = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"]   # passed from the hub's environment to OMP
 
-# The standing lead, on a configured model.
-[lead]
+# Cataly's chat session, on a configured model.
+[cataly]
 model = "anthropic/claude-sonnet-4-5"   # provider/id
 thinking = "medium"
 cwd = "/home/owner/work"
@@ -29,18 +29,17 @@ eval = "ask"                            # browser/computer use; every run waits 
 
 # Retry and fallback use your OMP retry.* settings, not this file.
 
-# Discord intake: your messages in the watched channel reach the lead.
+# Discord intake: your messages in the watched channel reach Cataly.
 [discord]
 guild = "100000000000000001"            # your server
 owner = "100000000000000002"            # your user ID
-channels = ["100000000000000003"]       # watched channels; the only one is also the lead's home
+channels = ["100000000000000003"]       # watched channels; the only one is also Cataly's home
 remote_approvals = false
 
-# Lanes: the worker sessions the lead opens.
-[lanes]
+# Defaults for work sessions.
+[work]
 model = "anthropic/claude-sonnet-4-5"
-max = 4
-eval = "ask"                            # as [lead] eval; the lead can never approve a lane's eval run
+eval = "ask"                            # as [cataly] eval; only you can approve a work session's eval run
 
 # Refuse outgoing text that still holds placeholders.
 [outgoing]

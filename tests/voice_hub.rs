@@ -727,7 +727,7 @@ fn pass_outcomes(t: &str) -> Vec<String> {
     assert!(done[0].contains(r#""delivered":true"#), "{done:?}");
     assert!(done[1].contains("receipt unproven"), "{done:?}");
     assert!(
-        done[2].contains("not delivered: the lead is not running"),
+        done[2].contains("not delivered: Cataly is not running"),
         "{done:?}"
     );
     // Sent at most once: the received request is in the lead's session file exactly once, cleaned.

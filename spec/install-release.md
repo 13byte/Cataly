@@ -335,3 +335,9 @@ extension's behaviour once loaded belongs to the omp-extension area (EXT-01).
    link in OMP's skill folder, installed the same way as the extension.
 8. macOS: is notarisation or a Developer ID signature wanted? Files fetched with `curl` carry no quarantine flag, so
    the install script works without it, but a browser download would be blocked.
+
+## Naming correspondence in 0.2.11
+
+The lead session referred to here is **Cataly's chat session**. For current setup options use `--model` and `--cwd`; the corresponding configuration is `[cataly]`.
+
+See the [0.2.11 naming guide](../docs/config.md#names-in-0211) for current names and compatibility.

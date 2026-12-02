@@ -164,7 +164,7 @@ pub(crate) struct Env<R: Runtime> {
 
 /// The refusal when the lead approves a lane's eval approval: only the owner's answer runs eval.
 const EVAL_OWNERS: &str = "Not answered: an eval approval is the owner's own. He answers it with \
-the buttons on its card in the lane's thread (remote approvals on) or with `cataly lane answer` \
+the buttons on its card in the work session's thread (remote approvals on) or with `cataly work answer` \
 at the machine. You may deny it; otherwise tell him it waits.";
 
 /// Who calls (DESIGN 9.1).
@@ -356,7 +356,7 @@ impl<R: Runtime> Lanes<R> {
         let lock = turn_lock(&self.turns, key);
         tokio::time::timeout(TURN_WAIT, lock.lock_owned())
             .await
-            .map_err(|_| format!("busy: another action on lane {key} holds it"))
+            .map_err(|_| format!("busy: another action on work session {key} holds it"))
     }
 
     /// Entries of the per-lane maps (turn locks, spend readers) kept, for the hub's `stats`.
@@ -387,9 +387,9 @@ impl<R: Runtime> Lanes<R> {
         let row = self
             .row(key)
             .await?
-            .ok_or_else(|| format!("no lane {key}"))?;
+            .ok_or_else(|| format!("no work session {key}"))?;
         let rec: Record = serde_json::from_str(&row.record)
-            .map_err(|e| format!("lane {key} record damaged: {e}"))?;
+            .map_err(|e| format!("work session {key} record damaged: {e}"))?;
         Ok((rec, (row.opened_ms, row.revision)))
     }
 
@@ -686,7 +686,7 @@ impl<R: Runtime> Lanes<R> {
             "close" => text(
                 self.close(
                     key()?,
-                    p::NOTE.text(input).unwrap_or("closed by the lead"),
+                    p::NOTE.text(input).unwrap_or("closed by Cataly"),
                     self.owner_word(input).await?,
                 )
                 .await?,
@@ -752,7 +752,7 @@ impl<R: Runtime> Lanes<R> {
                 },
             ),
             other => Err(format!(
-                "unknown lane op '{other}'; ops: open, status, history, reports, stop, \
+                "unknown work-session op '{other}'; ops: open, status, history, reports, stop, \
                  submit, close, reopen, send, read, interrupt, model, answer, \
                  drift, spend, queued, start, cancel, admission"
             )),
@@ -800,6 +800,9 @@ impl<R: Runtime> Lanes<R> {
                 if !current {
                     return Err(crate::store::lanes::MOVED_ON.into());
                 }
+                if p::NEEDS.raw(input).and_then(Value::as_str) == Some("lead") {
+                    p::deprecated("needs: lead", "needs: cataly");
+                }
                 self.report(&rec, input).await.map(Value::String)
             }
             "submit" => {
@@ -829,7 +832,7 @@ impl<R: Runtime> Lanes<R> {
                 let _worktree_use = self.worktree_use.read().await;
                 let real = std::fs::canonicalize(path).map_err(|e| format!("{path}: {e}"))?;
                 let real = real.display().to_string();
-                let receipt = format!("worktree {real} registered for lane {key}");
+                let receipt = format!("worktree {real} registered for work session {key}");
                 if !rec.worktrees.contains(&real) {
                     rec.worktrees.push(real);
                     self.save(&rec, Some(rev), None).await?;
@@ -868,11 +871,11 @@ impl<R: Runtime> Lanes<R> {
         let key = self
             .key_of(handle)
             .await
-            .ok_or("no lane holds this session")?;
+            .ok_or("no work session holds this session")?;
         let _turn = self.turn(&key).await?;
         let (mut rec, rev) = self.load(&key).await?;
         if !rec.open() || rec.handle.as_deref() != Some(handle) {
-            return Err("no open lane holds this session".into());
+            return Err("no open work session holds this session".into());
         }
         let file = if rec.worker.is_none() {
             crate::sys::fs::canonical_file(std::path::Path::new(file))
@@ -981,7 +984,7 @@ impl<R: Runtime> Lanes<R> {
         (
             false,
             format!(
-                "Cataly held this turn: {detail}. The lead was told; never switch models yourself."
+                "Cataly held this turn: {detail}. Cataly was told; never switch models yourself."
             ),
         )
     }
@@ -1026,7 +1029,7 @@ impl<R: Runtime> Lanes<R> {
             }
             (Some("task"), _) => match self.hello(handle).await {
                 Some(_) => (true, String::new()),
-                None => no("this session belongs to no open lane"),
+                None => no("this session belongs to no open work session"),
             },
             (Some("bash"), Some(command)) => self.shell(handle, command).await,
             _ => no("the call has no command string"),
@@ -1056,7 +1059,7 @@ impl<R: Runtime> Lanes<R> {
         let Some(key) = self.key_of(handle).await else {
             return (
                 false,
-                "Blocked: this session belongs to no open lane. No command ran.".into(),
+                "Blocked: this session belongs to no open work session. No command ran.".into(),
             );
         };
         // Read-only veto: no lane turn is needed, so a concurrent lifecycle operation cannot
@@ -1064,14 +1067,14 @@ impl<R: Runtime> Lanes<R> {
         let Ok((rec, _)) = self.load(&key).await else {
             return (
                 false,
-                "Blocked: the lane record is unreadable. No command ran.".into(),
+                "Blocked: the work session record is unreadable. No command ran.".into(),
             );
         };
         // A closed lane's run holds no shell rights; its handle may outlive it (fail closed).
         if !rec.open() || rec.handle.as_deref() != Some(handle) {
             return (
                 false,
-                "Blocked: this session belongs to no open lane. No command ran.".into(),
+                "Blocked: this session belongs to no open work session. No command ran.".into(),
             );
         }
         if crate::hub::shell_rule::rule_zero(command) {
@@ -1098,12 +1101,21 @@ impl<R: Runtime> Lanes<R> {
             None => None,
             Some(text) => Some(Self::kickoff_line(text, thread_from.is_some())?),
         };
-        // What the record keeps: the input without the three the open handles itself.
+        // Keep the open inputs separate from routing and authorization fields.
         let mut stored = input.clone();
         p::THREAD_FROM.clear(&mut stored);
         p::KICKOFF.clear(&mut stored);
         p::MESSAGE.clear(&mut stored);
-        let open: OpenInput = p::parse::<OpenInput>(&stored).map_err(|e| format!("open: {e}"))?;
+        for (param, old) in [
+            (p::REQUEST, record::LEGACY_REQUEST),
+            (p::REQUEST_FILE, record::LEGACY_REQUEST_FILE),
+        ] {
+            if param.rename_alias(&mut stored, old)? {
+                p::deprecated(old, param.name());
+            }
+        }
+        let open: OpenInput =
+            p::parse::<OpenInput>(&stored).map_err(|e| format!("work.open: {e}"))?;
         let config = self.cfg();
         let mut valid = record::validate(&open, &config.lanes)?;
         valid.owner_word = self.owner_word(input).await?;
@@ -1125,7 +1137,7 @@ impl<R: Runtime> Lanes<R> {
             .is_some_and(|(q, _)| q.reserves())
         {
             return Err(format!(
-                "the key {} is reserved by a queued launch; start it with op start",
+                "the key {} is reserved by a queued launch; start it with work.start",
                 valid.key
             ));
         }
@@ -1237,7 +1249,10 @@ impl<R: Runtime> Lanes<R> {
         kickoff: Option<String>,
     ) -> Result<(String, Option<String>), String> {
         if self.row(&valid.key).await?.is_some() {
-            return Err(format!("the key {} is already used by a lane", valid.key));
+            return Err(format!(
+                "the key {} is already used by a work session",
+                valid.key
+            ));
         }
         let config = self.cfg();
         let exe = self
@@ -1384,7 +1399,7 @@ impl<R: Runtime> Lanes<R> {
             .map_err(|e| e.to_string())?
             && other != source
         {
-            return Err("this lane already has a thread creation".into());
+            return Err("this work session already has a thread creation".into());
         }
         if let Some(j) = earlier {
             return match (j.state.as_str(), j.thread) {
@@ -1468,7 +1483,7 @@ impl<R: Runtime> Lanes<R> {
         self.alert(
             &rec.key,
             "goal not set",
-            &format!("{refused}; the lane runs without a goal"),
+            &format!("{refused}; the work session runs without a goal"),
             false,
         )
         .await;
@@ -1525,7 +1540,7 @@ impl<R: Runtime> Lanes<R> {
         let turn = self.turn(key).await?;
         let (rec, rev) = self.load(key).await?;
         if !rec.open() || rec.intent.is_some() {
-            return Err("the lane is closed or closing".into());
+            return Err("the work session is closed or closing".into());
         }
         if rec.state == State::Held {
             return Err("the work session is held; stop and reopen it to continue".into());
@@ -1535,7 +1550,7 @@ impl<R: Runtime> Lanes<R> {
         }
         let session = self
             .session(key)
-            .ok_or("the lane has no confirmed live session")?;
+            .ok_or("the work session is not confirmed live")?;
         let mailbox = self.mailbox(key);
         if let Some(id) = id
             && let Ok(Some(found)) = {
@@ -1642,7 +1657,7 @@ impl<R: Runtime> Lanes<R> {
 
     /// The last transcript entries of the lane's session (LANE req. 33).
     fn read(&self, key: &str, count: Option<u64>) -> Result<Value, String> {
-        let session = self.session(key).ok_or("the lane has no live session")?;
+        let session = self.session(key).ok_or("the work session is not live")?;
         let n = usize::try_from(count.unwrap_or(READ_DEFAULT as u64))
             .unwrap_or(READ_DEFAULT)
             .min(READ_MAX);
@@ -1670,7 +1685,7 @@ impl<R: Runtime> Lanes<R> {
         if revision.is_some_and(|r| r != revision_text(rev)) || !rec.open() {
             return Err(crate::store::lanes::MOVED_ON.into());
         }
-        let session = self.session(key).ok_or("the lane has no live session")?;
+        let session = self.session(key).ok_or("the work session is not live")?;
         if session.snapshot().session_id != rec.session_id {
             return Err(crate::store::lanes::MOVED_ON.into());
         }
@@ -1686,11 +1701,11 @@ impl<R: Runtime> Lanes<R> {
         answer: &Value,
         caller: &Caller,
     ) -> Result<(), String> {
-        let session = self.session(key).ok_or("the lane has no live session")?;
+        let session = self.session(key).ok_or("the work session is not live")?;
         let (rec, _) = self.load(key).await?;
         let snapshot = session.snapshot();
         if !rec.open() || rec.intent.is_some() || snapshot.session_id != rec.session_id {
-            return Err("the lane is closed, closing or bound to another session".into());
+            return Err("the work session is closed, closing or bound to another session".into());
         }
         let asked = snapshot.dialogs.iter().find(|d| d.id == dialog);
         if !may_answer(caller, asked, answer) {
@@ -1748,7 +1763,7 @@ impl<R: Runtime> Lanes<R> {
             [] => None,
             [one] => Some(Ok(one.clone())),
             _ => Some(Err(format!(
-                "lanes {} all claim this thread",
+                "work sessions {} all claim this thread",
                 owners.join(", ")
             ))),
         }
@@ -1786,14 +1801,14 @@ impl<R: Runtime> Lanes<R> {
     ) -> Result<crate::host::inbox::Receipt, String> {
         let (rec, _) = self.load(key).await?;
         if rec.intent.is_some() || rec.state == State::Closing {
-            return Err("the lane is closing".into());
+            return Err("the work session is closing".into());
         }
         let session = self.session(key);
         if session
             .as_ref()
             .is_some_and(|s| s.snapshot().session_id != rec.session_id)
         {
-            return Err("the lane's session identity cannot be verified".into());
+            return Err("the work session's identity cannot be verified".into());
         }
         if let Some(s) = &session
             && life::is_answer(

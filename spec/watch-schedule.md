@@ -399,3 +399,9 @@ lead's OMP session. The new model: **one Rust daemon, one job table, one typed e
 5. Should account limits raise an urgent notice when a window crosses the warning percentage, or stay display-only?
 6. After a daemon crash a broken-off job stays on hold until acknowledged. Keep that for cron jobs, or let them
    continue at the next occurrence?
+
+## Naming correspondence in 0.2.11
+
+The lead is now **Cataly** and a lane is a **work session**. New chat lifecycle and work-session events use `chat.*` and `work.*`; previously stored event names remain readable.
+
+See the [0.2.11 naming guide](../docs/config.md#names-in-0211) for current names and compatibility.

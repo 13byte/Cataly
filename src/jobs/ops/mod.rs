@@ -901,7 +901,7 @@ impl Jobs {
         let observed = config
             .lead
             .as_ref()
-            .ok_or("the hub has no [lead] settings")?;
+            .ok_or("the hub has no [cataly] settings")?;
         if !authorized() {
             return Err(refusal(config.hub.language).into());
         }
@@ -922,9 +922,9 @@ impl Jobs {
             let on_disk = current
                 .lead
                 .as_ref()
-                .ok_or("[lead] was removed from the config")?;
+                .ok_or("Cataly's settings were removed from the config")?;
             if on_disk != observed || self.ctx.config().lead.as_ref() != Some(observed) {
-                return Err("[lead] settings changed during the model switch".into());
+                return Err("Cataly's settings changed during the model switch".into());
             }
             let thinking = expected
                 .thinking
@@ -933,17 +933,17 @@ impl Jobs {
             file::set_lead_model(text, &expected.model, thinking)
         })
         .map_err(|e| {
-            format!("Live lead model changed to {selected}. Saving [lead] failed ({e}).")
+            format!("Cataly's live model changed to {selected}. Saving its settings failed ({e}).")
         })?;
 
         self.reload().await.map_err(|e| {
             format!(
-                "Live lead model changed to {selected}. [lead] was saved and reload failed ({e})."
+                "Cataly's live model changed to {selected}. Its settings were saved, but reload failed ({e})."
             )
         })?;
         if self.ctx.config().lead.as_ref() != Some(&expected) {
             return Err(format!(
-                "Live lead model changed to {selected}. [lead] settings changed before the update applied."
+                "Cataly's live model changed to {selected}. Its settings changed before the update applied."
             ));
         }
         Ok(selected)

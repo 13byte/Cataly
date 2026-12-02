@@ -311,7 +311,7 @@ pub(super) fn apply(pending: &Pending, d: &Discord, mut text: String) -> Result<
         let home = config
             .discord
             .home()
-            .ok_or("the lead has no home channel for the call's text; run setup again")?;
+            .ok_or("Cataly has no home channel for the call's text; run setup again")?;
         text = set_rendered(
             &text,
             SECTION,

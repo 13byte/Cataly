@@ -242,3 +242,9 @@ paginate for results that do not exist.
    option, eval kernels, todo empty targets, grep completeness) with OMP, or simply drop them?
 3. Which OMP version is the minimum at first release (installed today: 19.1.1), and should a newer untested major be
    allowed with a warning (rule 19) or refused until the contract suite has passed on it?
+
+## Naming correspondence in 0.2.11
+
+A lane is now called a **work session**. Its briefing is the `request` or `request_file` supplied to `work.open`. These names do not change the OMP interfaces described above.
+
+See the [0.2.11 naming guide](../docs/config.md#names-in-0211) for current names and compatibility.

@@ -179,6 +179,41 @@ fn a_queued_launch_with_a_retired_check_is_refused_and_told_once() {
     assert!(hub.stop().success());
 }
 
+#[test]
+fn config_check_warns_once_for_each_supported_alias() {
+    let hub = TestHub::new(
+        "[lead]\nmodel = 'fake/chat'\nlane_threads = 'lead'\n\
+         [lanes]\nmodel = 'fake/work'\n\
+         [workers.box]\ndestination = 'dev@box'\nlanes = 2\n",
+    );
+    let checked = hub.json(&["config", "check", "--json"]);
+    let warnings = checked["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 5, "{warnings:?}");
+    for (alias, replacement) in [
+        ("lead ", "cataly"),
+        ("lanes ", "work"),
+        ("lead.lane_threads ", "lead.work_threads"),
+        ("lead.lane_threads value \"lead\" ", "\"cataly\""),
+        ("workers.box.lanes ", "workers.box.work"),
+    ] {
+        let matches = warnings.iter().filter(|warning| {
+            warning
+                .as_str()
+                .and_then(|text| text.strip_prefix(alias))
+                .is_some_and(|notice| notice.contains("deprecated") && notice.contains(replacement))
+        });
+        assert_eq!(matches.count(), 1, "{alias}: {warnings:?}");
+    }
+
+    hub.write_config(
+        "[cataly]\nmodel = 'fake/chat'\nwork_threads = 'cataly'\n\
+         [work]\nmodel = 'fake/work'\n\
+         [workers.box]\ndestination = 'dev@box'\nwork = 2\n",
+    );
+    let checked = hub.json(&["config", "check", "--json"]);
+    assert_eq!(checked["warnings"], json!([]));
+}
+
 /// Review, merge, event commands, the planner, work items, published files, learned rules, slots,
 /// transcription, the Slack member role, the load notices, lane oversight and retired lane limits
 /// are gone: their ops are unknown, and their settings still pass `config check` with one warning each.
@@ -274,7 +309,10 @@ fn removed_features_settings_are_accepted_and_ignored() {
         let refused = hub
             .call("lane", json!({ "op": op, "pr": "o/r#7" }))
             .unwrap_err();
-        assert!(refused.contains("unknown lane op"), "{refused}");
+        assert!(
+            refused.contains(&format!("unknown work-session op '{op}'")),
+            "{refused}"
+        );
     }
     assert!(hub.stop().success());
 }
@@ -303,7 +341,7 @@ fn board_found_is_retired_and_preserves_the_uncertain_panel() {
     assert!(
         hub.call("lane", params)
             .unwrap_err()
-            .contains("unknown lane op")
+            .contains("unknown work-session op")
     );
     let saved: String = db
         .query_row(

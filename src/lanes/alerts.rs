@@ -111,8 +111,8 @@ fn said(key: &str, what: &str) -> Said {
             "It waits for an answer to a dialog.",
         ),
         "messages undelivered" => (
-            "주인님이나 lead의 메시지를 아직 받지 못하고 있습니다.",
-            "Messages from you or the lead wait undelivered.",
+            "주인님이나 Cataly의 메시지를 아직 받지 못하고 있습니다.",
+            "Messages from you or Cataly wait undelivered.",
         ),
         "delivery in doubt" => (
             "보낸 메시지가 닿았는지 확실하지 않아 다시 보내지 않았습니다.",

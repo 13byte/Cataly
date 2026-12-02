@@ -25,6 +25,7 @@ impl Bridge {
             writer,
             next: 0,
         };
+        // No renamed_tools capability: a worker still running the previous extension.
         let answer = bridge.call(
             "bridge.hello",
             &json!({
@@ -125,7 +126,14 @@ fn bridge_switch_keeps_branch_and_fork_roles() {
             });
             let answer = bridge.switch(&fresh, reason);
             assert_eq!(answer["role"], role, "{role} {branch}: {answer}");
-            assert_eq!(answer["tools"][0]["name"], format!("cataly_{role}"));
+            assert_eq!(
+                answer["tools"][0]["name"],
+                if role == "lead" {
+                    "cataly_lead"
+                } else {
+                    "cataly_lane"
+                }
+            );
         }
     }
     drop(bridge);
@@ -233,7 +241,14 @@ fn bridge_transcript_moves_keep_roles_and_persist_the_new_path() {
         let moved = json!({"session_id":original["session_id"], "session_file":file});
         let answer = bridge.switch(&moved, "session_current");
         assert_eq!(answer["role"], role, "{answer}");
-        assert_eq!(answer["tools"][0]["name"], format!("cataly_{role}"));
+        assert_eq!(
+            answer["tools"][0]["name"],
+            if role == "lead" {
+                "cataly_lead"
+            } else {
+                "cataly_lane"
+            }
+        );
         let recorded = if role == "lead" {
             hub.json(&["lead", "status", "--json"])["anchor"].clone()
         } else {

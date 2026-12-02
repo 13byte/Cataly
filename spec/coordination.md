@@ -312,3 +312,9 @@ client) plus the lead's OMP session, and every record has one writer.
 3. Event commands (COORD-41): still needed now that Discord, Telegram and Slack relays are native, or drop them?
 4. Planner defaults (3 open lanes, 2 starts per run, hourly) and GitHub labels for import: keep or change?
 5. Keep the owner notes feature and its daily refresh, or drop it?
+
+## Naming correspondence in 0.2.11
+
+A **work session** is what this spec calls a lane. Cataly is the assistant formerly called the lead. The work-session briefing is a `request` (or `request_file`); use `work.*` for current work-session operations.
+
+See the [0.2.11 naming guide](../docs/config.md#names-in-0211) for current names and compatibility.

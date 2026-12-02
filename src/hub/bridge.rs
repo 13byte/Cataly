@@ -8,6 +8,7 @@
 //! (docs/design/workers.md 2.5). Such a channel speaks only the bridge, and its hello is accepted
 //! only for a lane that runs on that worker: never the lead, never another worker's lane.
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::Duration;
@@ -22,6 +23,8 @@ use super::{Hub, shell_rule};
 use crate::host::Role;
 use crate::jobs::event::{Emit, EventKind, Severity};
 use crate::log;
+use crate::omp::tools::{LANE_BRIDGE, LANE_BRIDGE_LEGACY, LEAD_BRIDGE, LEAD_BRIDGE_LEGACY};
+use crate::params as p;
 use crate::proto::{Response, code};
 use crate::store::Store;
 use crate::store::lead::{LeadDone, LeadWrite, OwedOpen, REMINDERS_MAX};
@@ -63,6 +66,8 @@ struct Hello {
     session: String,
     agent: String,
     marker: bool,
+    /// Newer extensions can execute the renamed tools; older peers require their original names.
+    renamed_tools: bool,
     /// A separate-realm subagent names its parent session (EXT req. 9).
     parent: String,
 }
@@ -70,12 +75,13 @@ struct Hello {
 /// The guidance appended to a lane's system prompt (EXT req. 36-37, OPC lane part).
 pub(crate) const LANE_GUIDANCE: &str = include_str!("../../assets/lane.md");
 /// The lane's tool (EVR req. 1, 30; LANE req. 53, 61).
-fn lane_tool() -> Value {
+fn lane_tool(name: &str) -> Value {
     json!({
-        "name": crate::omp::tools::LANE_BRIDGE.name,
-        "label": "Cataly lane",
+        "name": name,
+        "legacy_name": LANE_BRIDGE_LEGACY,
+        "label": "Cataly work session",
         "timeout_ms": 10_000,
-        "description": "Report to Cataly as this lane. op report: text, needs? (owner or lead), attach? (up to 10 files \
+        "description": "Report to Cataly from this work session. op report: text, needs? (owner or cataly), attach? (up to 10 files \
     from your working directory shown in your Discord thread with the post, images inline). \
     op submit: run the agreed proof, with optional shareable evidence. op worktree: path (a worktree you created).",
         "parameters": crate::params::parameters(crate::params::Tool::Lane),
@@ -281,8 +287,8 @@ async fn placed(hub: &Hub, handle: &str, role: Role, worker: Option<&str>) -> Re
     match (worker, runs_on.as_deref()) {
         (None, None) => Ok(()),
         (Some(from), Some(on)) if from == on => Ok(()),
-        (Some(from), _) => Err(format!("not a lane that runs on {from}")),
-        (None, Some(on)) => Err(format!("a lane on {on} connects only through {on}")),
+        (Some(from), _) => Err(format!("not a work session that runs on {from}")),
+        (None, Some(on)) => Err(format!("a work session on {on} connects only through {on}")),
     }
 }
 
@@ -346,7 +352,7 @@ pub(crate) async fn serve<R, W>(
     W: AsyncWrite + Unpin + Send + 'static,
 {
     let raw = params.clone();
-    let hello: Hello = serde_json::from_value(params).unwrap_or_default();
+    let mut hello: Hello = serde_json::from_value(params).unwrap_or_default();
     let continuing = matches!(
         raw.get("continuation").and_then(Value::as_str),
         Some("new" | "fork" | "session_branch")
@@ -372,7 +378,7 @@ pub(crate) async fn serve<R, W>(
     // A terminal session is controlled over this connection (DESIGN 4.3): its port takes the hello.
     let decided = match decided {
         Ok((_, Role::Lane, _)) if lane_pin.is_none() => {
-            Err("no open lane holds this session".to_string())
+            Err("no open work session holds this session".to_string())
         }
         Ok((handle, role, fresh)) => match (!sub).then(|| hub.links.port(&handle)).flatten() {
             Some(port) => port
@@ -404,7 +410,7 @@ pub(crate) async fn serve<R, W>(
         hub.links.connect(&handle, role, &key, &hello.session);
     }
     let mut active = true;
-    let mut answer = welcome(&key, sub, lane_pin.as_ref());
+    let mut answer = welcome(&key, &hello, lane_pin.as_ref());
     if let (Some(_), Some(map)) = (&port, answer.as_object_mut()) {
         map.insert("tern".into(), Value::Bool(true));
     }
@@ -420,7 +426,7 @@ pub(crate) async fn serve<R, W>(
         &[("session", &hello.session), ("handle", &handle)],
     );
     let mut session = hello.session.clone();
-    let mut launch_token = if sub { None } else { hello.token };
+    let mut launch_token = if sub { None } else { hello.token.take() };
     if !sub && port.is_none() {
         // The hub's read-only model query goes over this connection; a terminal port owns its own.
         hub.links.open_query(&handle, &key, &raw, tx.clone());
@@ -552,7 +558,7 @@ pub(crate) async fn serve<R, W>(
                     if let Some(port) = &port {
                         port.event(&request.params);
                     }
-                    let mut answer = welcome(&key, sub, pin.as_ref());
+                    let mut answer = welcome(&key, &hello, pin.as_ref());
                     if let Some(map) = answer.as_object_mut() {
                         map.insert("tern".into(), json!(port.is_some()));
                     }
@@ -568,7 +574,7 @@ pub(crate) async fn serve<R, W>(
                 let _ = tx.send(Response::ok(request.id, answer)).await;
             }
             "bridge.shell" | "bridge.model" | "bridge.tool" | "bridge.stop" => {
-                answer_later(hub, &tx, (role, sub), (&handle, &session), request);
+                answer_later(hub, &tx, (role, &hello), (&handle, &session), request);
             }
             other => {
                 let reply = Response::err(
@@ -641,24 +647,41 @@ async fn pump<W: AsyncWrite + Unpin>(mut writer: W, mut rx: mpsc::Receiver<Respo
 
 /// The hello answer: the role with its guidance and tools and, for a lane, its pin and shell rules.
 /// A worker in its own realm gets only the rules, no guidance and no tool.
-fn welcome(key: &str, sub: bool, lane: Option<&(String, String)>) -> Value {
+fn welcome(key: &str, hello: &Hello, lane: Option<&(String, String)>) -> Value {
+    let sub = hello.agent == "sub";
+    let (canonical, legacy) = tool_names(lane.is_some());
+    let name = if hello.renamed_tools {
+        canonical
+    } else {
+        legacy
+    };
+    let guidance = if lane.is_some() {
+        LANE_GUIDANCE
+    } else {
+        LEAD_GUIDANCE
+    };
+    let guidance = if hello.renamed_tools {
+        Cow::Borrowed(guidance)
+    } else {
+        Cow::Owned(guidance.replace(&format!("`{canonical}` tool"), &format!("`{name}` tool")))
+    };
     match lane {
         Some((lane_key, pin)) => json!({
             "role": "lane",
             "key": key,
             "lane": lane_key,
-            "guidance": if sub { "" } else { LANE_GUIDANCE },
-            "tools": if sub { json!([]) } else { json!([lane_tool()]) },
+            "guidance": if sub { "" } else { guidance.as_ref() },
+            "tools": if sub { json!([]) } else { json!([lane_tool(name)]) },
             "pin": pin,
             "shell": true,
             "sub": sub,
-            "status": format!("lane {lane_key}"),
+            "status": format!("work session {lane_key}"),
         }),
         None => json!({
             "role": "lead",
             "key": key,
-            "guidance": if sub { "" } else { LEAD_GUIDANCE },
-            "tools": if sub { json!([]) } else { json!([super::tool::definition()]) },
+            "guidance": if sub { "" } else { guidance.as_ref() },
+            "tools": if sub { json!([]) } else { json!([super::tool::definition(name)]) },
             // The hub judges the lead's shell calls by the built-in rule 0 (DESIGN 9.2).
             "shell": true,
             "sub": sub,
@@ -675,30 +698,32 @@ fn welcome(key: &str, sub: bool, lane: Option<&(String, String)>) -> Value {
 fn answer_later(
     hub: &Arc<Hub>,
     tx: &mpsc::Sender<Response>,
-    (role, sub): (Role, bool),
+    (role, hello): (Role, &Hello),
     (handle, session): (&str, &str),
     request: crate::proto::Incoming,
 ) {
     let (hub, tx) = (Arc::clone(hub), tx.clone());
+    let sub = hello.agent == "sub";
     let lane = (role == Role::Lane).then(|| (handle.to_string(), session.to_string()));
-    let own_tool = match (sub, role) {
-        (true, _) => None,
-        (false, Role::Lane) => Some(crate::omp::tools::LANE_BRIDGE.name),
-        (false, _) => Some(crate::omp::tools::LEAD_BRIDGE.name),
+    let names = tool_names(lane.is_some());
+    let tool_name = if hello.renamed_tools {
+        names.0
+    } else {
+        names.1
     };
     let handle = handle.to_string();
     tokio::spawn(async move {
         let verdict = |(allow, reason): (bool, String)| json!({ "allow": allow, "reason": reason });
         let param = |key: &str| request.params.get(key).and_then(Value::as_str);
-        let tool_line = own_tool.filter(|t| {
-            param("tool") == Some("bash")
-                && param("command").is_some_and(|c| shell_rule::runs_tool(c, t))
-        });
+        let (canonical, legacy) = names;
+        let tool_line = !sub
+            && param("tool") == Some("bash")
+            && param("command").is_some_and(|c| {
+                shell_rule::runs_tool(c, canonical) || shell_rule::runs_tool(c, legacy)
+            });
         let reply = match (request.method.as_str(), &lane) {
             ("bridge.model", None) => verdict((true, String::new())),
-            ("bridge.shell", _) if tool_line.is_some() => {
-                verdict((false, tool_line.map_or_else(String::new, own_tool_in_shell)))
-            }
+            ("bridge.shell", _) if tool_line => verdict((false, own_tool_in_shell(tool_name))),
             ("bridge.shell", None) => {
                 if param("command").is_some_and(shell_rule::rule_zero) {
                     verdict((false, LEAD_RULE_ZERO.to_string()))
@@ -749,8 +774,25 @@ fn event(hub: &Arc<Hub>, handle: &str, params: &Value) {
     hub.links.observe(handle, seq, session, dropped);
 }
 
+/// The names belonging to the authenticated role; names never select the role.
+fn tool_names(lane: bool) -> (&'static str, &'static str) {
+    if lane {
+        (LANE_BRIDGE.name, LANE_BRIDGE_LEGACY)
+    } else {
+        (LEAD_BRIDGE.name, LEAD_BRIDGE_LEGACY)
+    }
+}
+
 /// One tool call, answered once per call ID (EXT req. 18).
 async fn tool(hub: &Arc<Hub>, lane: Option<(&str, &str)>, params: &Value) -> Value {
+    let (canonical, legacy) = tool_names(lane.is_some());
+    if let Some(name) = params.get("tool").and_then(Value::as_str) {
+        if name == legacy {
+            p::deprecated(legacy, canonical);
+        } else if name != canonical {
+            return json!({ "text": format!("this session uses the {canonical} tool"), "error": true });
+        }
+    }
     let call = params
         .get("call")
         .and_then(Value::as_str)
@@ -800,7 +842,7 @@ pub(crate) async fn stop_gate(hub: &Hub, answered: bool) -> Option<String> {
 }
 
 /// The stop gate's notice: owed messages on every relay, each taking one of its reminders.
-/// `tool_answers`: only the lead's `answer` calls post (`[lead] answers = "tool"`).
+/// `tool_answers`: only Cataly's `answer` calls post (`[cataly] answers = "tool"`).
 async fn owed_notice(store: &Store, now: i64, tool_answers: bool) -> Option<String> {
     let since = now - OWED_WINDOW_MS;
     let open = store.read(move |r| r.owed_open(since)).await.ok()?;
@@ -833,7 +875,7 @@ async fn owed_notice(store: &Store, now: i64, tool_answers: bool) -> Option<Stri
         let _ = write!(text, "\nand {more} more");
     }
     text.push_str(if tool_answers {
-        "\nAnswer each with cataly_lead op answer (message: its tag above), or say in one line what happens next the same way."
+        "\nAnswer each with your registered tool, op answer (message: its tag above), or say in one line what happens next the same way."
     } else {
         "\nAnswer each, or say in one line what happens next."
     });
@@ -841,8 +883,8 @@ async fn owed_notice(store: &Store, now: i64, tool_answers: bool) -> Option<Stri
 }
 
 /// One owed message in a reminder. It carries the request's tag, so the answer the reminder brings
-/// is captured and posted as the linked reply to that message (with `[lead] answers = "tool"` the
-/// lead names the tag in its `answer` call).
+/// is captured and posted as the linked reply to that message (with `[cataly] answers = "tool"`,
+/// name the tag in the `answer` call).
 pub(crate) fn owed_line(o: &OwedOpen) -> String {
     let quoted: String = o.text.chars().take(200).collect();
     format!(
@@ -902,7 +944,14 @@ mod tests {
     #[test]
     fn guidance_addresses_the_owner_as_master() {
         let guidance = |lane| {
-            welcome("k", false, lane)["guidance"]
+            welcome(
+                "k",
+                &Hello {
+                    renamed_tools: true,
+                    ..Hello::default()
+                },
+                lane,
+            )["guidance"]
                 .as_str()
                 .map(str::to_string)
         };

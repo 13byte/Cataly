@@ -599,48 +599,48 @@ pub(crate) fn unverified_text(language: Language, reason: &str, held: bool) -> S
     match language {
         Language::Korean => {
             let cause = if silent {
-                "lead 세션의 Cataly 확장이 연결되지 않았어요."
+                "이 세션의 Cataly 확장이 연결되지 않았어요."
             } else {
-                "lead 세션의 Cataly 확장이 허브보다 오래되었어요."
+                "이 세션의 Cataly 확장이 허브보다 오래되었어요."
             };
             let (state, accept) = if held {
                 (
                     "세션은 열려 있지만 더 이상 아무것도 전달하지 않습니다.",
-                    " OMP가 보고하는 모델을 그대로 쓰려면 `cataly lead accept-model`을 실행하세요.",
+                    " OMP가 보고하는 모델을 그대로 쓰려면 `cataly chat accept-model`을 실행하세요.",
                 )
             } else {
                 (
-                    "lead는 OMP가 고른 모델로 계속 일하고, 확인 결과는 `cataly lead status`에 보입니다.",
+                    "Cataly는 OMP가 고른 모델로 계속 일하고, 확인 결과는 `cataly chat status`에 보입니다.",
                     "",
                 )
             };
             format!(
-                "Cataly: OMP가 쓰는 lead 모델을 확인할 수 없습니다. {state}\n\
+                "Cataly: OMP가 이 세션에서 쓰는 모델을 확인할 수 없습니다. {state}\n\
                  원인: {cause}\n\
-                 해결: `cataly update`를 실행하거나 lead를 다시 시작하세요(`cataly lead stop` 후 `cataly lead start`).{accept}"
+                 해결: `cataly update`를 실행하거나 Cataly를 다시 시작하세요(`cataly chat stop` 후 `cataly chat start`).{accept}"
             )
         }
         Language::English => {
             let cause = if silent {
-                "The Cataly extension in the lead's session didn't connect."
+                "The Cataly extension in this session didn't connect."
             } else {
-                "The Cataly extension in the lead's session is older than the hub."
+                "The Cataly extension in this session is older than the hub."
             };
             let (state, accept) = if held {
                 (
                     "The session stays open, but nothing more is delivered to it.",
-                    " To keep the model OMP reports, run `cataly lead accept-model`.",
+                    " To keep the model OMP reports, run `cataly chat accept-model`.",
                 )
             } else {
                 (
-                    "The lead keeps working on the model OMP chose, and `cataly lead status` shows the check.",
+                    "Cataly keeps working on the model OMP chose, and `cataly chat status` shows the check.",
                     "",
                 )
             };
             format!(
-                "Cataly: the model OMP runs for the lead could not be checked. {state}\n\
+                "Cataly: the model OMP runs in this session could not be checked. {state}\n\
                  Reason: {cause}\n\
-                 Fix: run `cataly update`, or restart the lead (`cataly lead stop`, then `cataly lead start`).{accept}"
+                 Fix: run `cataly update`, or restart Cataly (`cataly chat stop`, then `cataly chat start`).{accept}"
             )
         }
     }
@@ -929,14 +929,14 @@ mod tests {
         for language in [Language::English, Language::Korean] {
             for held in [true, false] {
                 let text = unverified_text(language, &reason, held);
-                for needle in ["`cataly update`", "`cataly lead start`"] {
+                for needle in ["`cataly update`", "`cataly chat start`"] {
                     assert!(text.contains(needle), "{needle}: {text}");
                 }
                 // Only a held (terminal) session has a hold to accept; a headless one keeps
                 // working and points at its status (O11).
-                assert_eq!(text.contains("`cataly lead accept-model`"), held, "{text}");
-                assert_eq!(text.contains("`cataly lead status`"), !held, "{text}");
-                // The raw reason is not quoted: it stays in the log and `lead status --json`.
+                assert_eq!(text.contains("`cataly chat accept-model`"), held, "{text}");
+                assert_eq!(text.contains("`cataly chat status`"), !held, "{text}");
+                // The raw reason is not quoted: it stays in the log and `chat status --json`.
                 assert!(
                     !text.contains(UNVERIFIED) && !text.contains("(0.2.6)"),
                     "{text}"
@@ -945,9 +945,7 @@ mod tests {
         }
         let en = unverified_text(Language::English, &reason, true);
         assert!(
-            en.contains(
-                "\nReason: The Cataly extension in the lead's session is older than the hub.\n"
-            ),
+            en.contains("\nReason: The Cataly extension in this session is older than the hub.\n"),
             "{en}"
         );
         let ko = unverified_text(
@@ -956,7 +954,7 @@ mod tests {
             false,
         );
         assert!(
-            ko.contains("\n원인: lead 세션의 Cataly 확장이 연결되지 않았어요.\n"),
+            ko.contains("\n원인: 이 세션의 Cataly 확장이 연결되지 않았어요.\n"),
             "{ko}"
         );
     }

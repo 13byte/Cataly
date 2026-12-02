@@ -1,4 +1,4 @@
-//! `cataly lead ...` (COORD-01, COORD-13, COORD-18; HOST-14, HOST-17, HOST-18).
+//! `cataly chat ...` (COORD-01, COORD-13, COORD-18; HOST-14, HOST-17, HOST-18).
 
 use std::time::Duration;
 
@@ -41,13 +41,13 @@ pub(super) fn print_view(v: &Value) {
         });
     match v.get("asleep").filter(|a| a.is_object()) {
         Some(a) => out::line(&format!(
-            "lead     asleep since {}, session {}; it wakes when a message needs it",
+            "Cataly   asleep since {}, session {}; it wakes when a message needs it",
             a.get("since_ms")
                 .and_then(Value::as_i64)
                 .map_or_else(|| "-".into(), crate::jobs::instant_text),
             text(a, "session_id")
         )),
-        None => out::line(&format!("lead     {}{reason}", text(v, "phase"))),
+        None => out::line(&format!("Cataly   {}{reason}", text(v, "phase"))),
     }
     if let Some(s) = v.get("session").filter(|s| s.is_object()) {
         // On a fallback the configured model leads, then the fallback and its cause.
@@ -116,7 +116,7 @@ pub(super) fn print_view(v: &Value) {
 /// The model check, the startup evidence and, while held, what the owner was told.
 fn print_startup(v: &Value) {
     if let Some(check) = v.get("model_check").and_then(Value::as_str) {
-        out::line(&format!("model    check: {check}; the lead keeps working"));
+        out::line(&format!("model    check: {check}; it keeps working"));
     }
     for line in v
         .get("startup")
@@ -135,7 +135,7 @@ fn print_startup(v: &Value) {
     }
 }
 
-/// The same session inventory line in both `status` and `lead status`.
+/// The same session inventory line in both `status` and `chat status`.
 pub(super) fn print_tools(report: &crate::proto::ToolCapabilities) {
     let names = report.nonstock.join(", ");
     let names = if names.is_empty() { "none" } else { &names };
@@ -260,11 +260,11 @@ pub(super) fn relay_verbs(
     Some(result)
 }
 
-/// `lead` verbs; `None` for anything else.
+/// `chat` verbs; `None` for anything else.
 pub(super) fn verbs(p: &Parsed, hub: &mut Client, as_json: bool) -> Option<Result<(), Failure>> {
     let arg = |n: usize| p.args.get(n).cloned().unwrap_or_default();
     let result = match p.spec.path {
-        ["lead", verb @ ("start" | "stop")] => {
+        ["chat", verb @ ("start" | "stop")] => {
             let (m, params) = if *verb == "start" {
                 (method::LEAD_START, json!({ "fresh": p.flag("--fresh") }))
             } else {
@@ -274,15 +274,15 @@ pub(super) fn verbs(p: &Parsed, hub: &mut Client, as_json: bool) -> Option<Resul
                 .map_err(Failure::from)
                 .and_then(|v| show(v, as_json, |v: Value| print_view(&v)))
         }
-        ["lead", "send"] => send(p, hub, as_json),
-        ["lead", "inbox"] => hub
+        ["chat", "send"] => send(p, hub, as_json),
+        ["chat", "inbox"] => hub
             .call(method::LEAD_INBOX, json!({}), CALL_TIMEOUT)
             .map_err(Failure::from)
             .and_then(|v| {
                 show(v, as_json, |v: Value| {
                     let rows = v.as_array().cloned().unwrap_or_default();
                     if rows.is_empty() {
-                        out::line("the lead's inbox is empty");
+                        out::line("Cataly's inbox is empty");
                     }
                     for r in &rows {
                         let at = r
@@ -302,10 +302,10 @@ pub(super) fn verbs(p: &Parsed, hub: &mut Client, as_json: bool) -> Option<Resul
                     }
                 })
             }),
-        ["lead", "interrupt"] => simple(hub, method::LEAD_INTERRUPT, json!({}), as_json),
-        ["lead", "model"] => simple(hub, method::LEAD_MODEL, json!({ "model": arg(0) }), as_json),
-        ["lead", "accept-model"] => simple(hub, method::LEAD_ACCEPT_MODEL, json!({}), as_json),
-        ["lead", "answer"] => match serde_json::from_str::<Value>(&arg(1)) {
+        ["chat", "interrupt"] => simple(hub, method::LEAD_INTERRUPT, json!({}), as_json),
+        ["chat", "model"] => simple(hub, method::LEAD_MODEL, json!({ "model": arg(0) }), as_json),
+        ["chat", "accept-model"] => simple(hub, method::LEAD_ACCEPT_MODEL, json!({}), as_json),
+        ["chat", "answer"] => match serde_json::from_str::<Value>(&arg(1)) {
             Ok(answer) => simple(
                 hub,
                 method::LEAD_ANSWER,
@@ -314,7 +314,7 @@ pub(super) fn verbs(p: &Parsed, hub: &mut Client, as_json: bool) -> Option<Resul
             ),
             Err(e) => Err(Failure::Usage(format!("the answer is not JSON: {e}"))),
         },
-        ["lead", "events"] => {
+        ["chat", "events"] => {
             let after = p.value("--after").map_or(Ok(0), str::parse::<u64>);
             match after {
                 Ok(after) => hub
@@ -360,9 +360,9 @@ fn send(p: &Parsed, hub: &mut Client, as_json: bool) -> Result<(), Failure> {
         out::json(&receipt);
     } else {
         let line = match state.as_str() {
-            "sent" => "sent to the lead; the transcript entry is not confirmed yet".to_string(),
-            "delivered" => "delivered to the lead".into(),
-            "waiting" => "waiting in the lead's inbox; it goes out when the lead can read".into(),
+            "sent" => "sent to Cataly; the transcript entry is not confirmed yet".to_string(),
+            "delivered" => "delivered to Cataly".into(),
+            "waiting" => "waiting in Cataly's inbox; it goes out when Cataly can read".into(),
             "duplicate" => "an identical message is pending or was delivered".into(),
             other => other.to_string(),
         };

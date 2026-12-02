@@ -466,3 +466,9 @@ flag on turn end. The old tree also pinned OMP 19.0.1 built from source with a l
    the existing product keep serving Windows for now?
 4. After a daemon crash, may the lead resume its last session when the lease shows it free though its stop was not
    clean? And is a default cap of 8 live OMP children right?
+
+## Naming correspondence in 0.2.11
+
+The lead is now **Cataly**, backed by one chat session configured in `[cataly]`; `cataly chat` is its CLI. A lane is a **work session**, with defaults in `[work]`. This does not rename persisted identities or session files.
+
+See the [0.2.11 naming guide](../docs/config.md#names-in-0211) for current names and compatibility.

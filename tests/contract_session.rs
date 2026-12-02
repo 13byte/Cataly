@@ -29,8 +29,8 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use support::TestHub;
 use support::model::{FakeModel, models_yml};
+use support::{LeadBridge, TestHub};
 
 const CASE: Duration = Duration::from_secs(30);
 
@@ -1035,15 +1035,15 @@ fn bridge_in_stock_omp() {
         "an ordinary session connected to the hub socket"
     );
     for body in sandbox.model.bodies() {
-        let text = body.to_string();
-        assert!(
-            !text.contains("Cataly: your role"),
-            "guidance in an ordinary session"
-        );
-        assert!(
-            !text.contains("\"name\":\"cataly_lead\""),
-            "hub tool in an ordinary session"
-        );
+        assert!(!has_chat_guidance(&body), "guidance in an ordinary session");
+        for tool in ["cataly", "cataly_work", "cataly_lead", "cataly_lane"] {
+            assert!(
+                !body["tools"].as_array().is_some_and(|tools| tools
+                    .iter()
+                    .any(|entry| entry["function"]["name"] == tool || entry["name"] == tool)),
+                "hub tool {tool} in an ordinary session"
+            );
+        }
     }
     for entry in std::fs::read_dir(sandbox.root.join("sessions")).unwrap() {
         let text = std::fs::read_to_string(entry.unwrap().path()).unwrap_or_default();
@@ -1108,14 +1108,35 @@ fn startup_medians(
     runs.map(median)
 }
 
-/// The bridge contract case for an accepted lead: it connects, the hub's tool is offered and the
-/// guidance is in the system prompt; the session gets the Cataly marker.
+/// Compare the actual model request with the shipped guidance, independent of its wording.
+fn has_chat_guidance(body: &Value) -> bool {
+    let tool = if std::env::var("CATALY_CONTRACT_LEGACY_BRIDGE").as_deref() == Ok("1") {
+        "cataly_lead"
+    } else {
+        "cataly"
+    };
+    let guidance = include_str!("../assets/lead.md")
+        .trim()
+        .replace("`cataly` tool", &format!("`{tool}` tool"));
+    let encoded = serde_json::to_string(&guidance).unwrap();
+    body["messages"]
+        .to_string()
+        .contains(&encoded[1..encoded.len() - 1])
+}
+
+/// An accepted session gets one executable tool, no advertised alias, and the session marker.
 #[test]
 fn bridge_accepted_lead_in_stock_omp() {
     if !enabled() {
         return;
     }
     let lead_box = Sandbox::new("bridgelead");
+    // The same contract can run against a wrapper loading the previous shipped extension.
+    let tool = if std::env::var("CATALY_CONTRACT_LEGACY_BRIDGE").as_deref() == Ok("1") {
+        "cataly_lead"
+    } else {
+        "cataly"
+    };
     let mut hub = lead_hub(&lead_box, "fake/primary", "");
     hub.start();
     let live = wait_lead(&hub, |v| {
@@ -1125,27 +1146,215 @@ fn bridge_accepted_lead_in_stock_omp() {
         live["bridge"]["session"] == live["session"]["session_id"],
         "{live}"
     );
-    assert!(hub.cli(&["lead", "send", "bridge check"]).status.success());
+    assert!(hub.cli(&["chat", "send", "bridge check"]).status.success());
     let last = hub.until(Duration::from_secs(60), || {
         let bodies = lead_box.model.bodies();
-        let last = bodies.last()?.to_string();
-        last.contains("bridge check").then_some(last)
+        let last = bodies.last()?;
+        last.to_string()
+            .contains("bridge check")
+            .then(|| last.clone())
     });
     wait_lead(&hub, |v| v["sent"] == 0 && v["waiting"] == 0);
-    assert!(last.contains("Cataly: your role"), "no guidance: {last}");
+    assert!(has_chat_guidance(&last), "no guidance in the model request");
     // The bridge registers the tool `essential`, so OMP offers it as a top-level tool even with its
     // default `tools.commands`, never as a command mounted in `bash` (DESIGN 12.2 A13).
-    assert!(
-        last.contains("\"name\":\"cataly_lead\""),
-        "not a top-level tool: {last}"
-    );
+    let tools = last["tools"].as_array().unwrap();
+    let offered = |name: &str| {
+        tools
+            .iter()
+            .filter(|entry| entry["function"]["name"] == name || entry["name"] == name)
+            .count()
+    };
+    assert_eq!(offered(tool), 1, "{last}");
+    for alias in ["cataly", "cataly_lead", "cataly_work", "cataly_lane"]
+        .into_iter()
+        .filter(|name| *name != tool)
+    {
+        assert_eq!(offered(alias), 0, "{last}");
+    }
     let file = live["session"]["session_file"].as_str().unwrap();
     let text = std::fs::read_to_string(file).unwrap();
     assert!(
         text.contains("\"customType\":\"cataly\""),
         "no session marker"
     );
+    let result = lead_calls(&hub, &lead_box.model, tool, &json!({"op": "work.status"}));
+    assert_eq!(result, json!("[]").to_string(), "{result}");
     assert!(hub.stop().success());
+}
+
+/// Saved OMP denials must still protect a tool after its public name changes.
+#[test]
+fn a_saved_legacy_tool_denial_blocks_the_renamed_tool() {
+    if !enabled() {
+        return;
+    }
+    let sandbox = Sandbox::new("legacy-denial");
+    std::fs::write(
+        sandbox.root.join("agent/config.yml"),
+        "tools:\n  approval:\n    cataly_lead: deny\n",
+    )
+    .unwrap();
+    let mut hub = lead_hub(&sandbox, "fake/primary", "");
+    hub.start();
+    wait_lead(&hub, |v| {
+        v["phase"] == "live" && v["bridge"]["connected"] == true
+    });
+    let refused = lead_calls(
+        &hub,
+        &sandbox.model,
+        "cataly",
+        &json!({
+            "op": "work.open", "key": "denied", "title": "Must not start",
+            "request": "This call is denied by the owner's saved policy.",
+            "checks": [{"kind": "owner", "text": "Review"}],
+        }),
+    );
+    assert!(refused.contains("blocked by user policy"), "{refused}");
+    assert_eq!(hub.json(&["status", "work", "--json"]), json!([]));
+    assert!(hub.stop().success());
+}
+
+/// Public renames must neither duplicate work nor broaden an authenticated session's role.
+#[test]
+fn bridge_aliases_share_work_open_and_report_paths() {
+    let mut hub = TestHub::new("");
+    let omp = hub.install_fake("omp");
+    hub.fixture("omp", "rpc", Some(""));
+    hub.fixture("omp", "turns", Some(""));
+    let cwd = hub.root.join("work");
+    std::fs::create_dir(&cwd).unwrap();
+    hub.write_config(&format!(
+        "[omp]\npath = \"{}\"\n[cataly]\nmodel = \"fake/primary\"\ncwd = \"{}\"\n\
+         [work]\nmodel = \"fake/primary\"\ncwd = \"{}\"\n",
+        omp.display(),
+        cwd.display(),
+        cwd.display(),
+    ));
+    let request_file = cwd.join("request.txt");
+    std::fs::write(&request_file, "Review the request from this file.").unwrap();
+    hub.start();
+    let (mut bridge, hello) = LeadBridge::connect(&hub);
+    assert_eq!(hello["role"], "lead");
+    assert_eq!(hello["tools"][0]["name"], "cataly");
+    let call = |bridge: &mut LeadBridge, tool, input| {
+        bridge.call("bridge.tool", &json!({ "tool": tool, "input": input }))
+    };
+    for (key, canonical, legacy, value) in [
+        (
+            "inline-request",
+            "request",
+            "brief",
+            json!("Review this request."),
+        ),
+        (
+            "file-request",
+            "request_file",
+            "brief_file",
+            json!(request_file),
+        ),
+    ] {
+        let mut open = json!({
+            "op": "work.open", "key": key, "request_id": key, "title": "Review",
+            "checks": [{ "kind": "owner", "text": "Review the result" }],
+        });
+        open[canonical] = value.clone();
+        let first = call(&mut bridge, "cataly", open.clone());
+        assert_eq!(first["error"], false, "{first}");
+        let first: Value = serde_json::from_str(first["text"].as_str().unwrap()).unwrap();
+        assert_eq!(first["outcome"], "started", "{first}");
+
+        open[legacy] = value;
+        let ambiguous = call(&mut bridge, "cataly", open.clone());
+        assert_eq!(ambiguous["error"], true, "{ambiguous}");
+        open.as_object_mut().unwrap().remove(canonical);
+        open["op"] = json!("lane.open");
+        let repeat = call(&mut bridge, "cataly_lead", open);
+        assert_eq!(repeat["error"], false, "{repeat}");
+        let repeat: Value = serde_json::from_str(repeat["text"].as_str().unwrap()).unwrap();
+        assert_eq!(repeat["repeat"], true, "{repeat}");
+    }
+    let canonical = call(&mut bridge, "cataly", json!({ "op": "chat.restart" }));
+    let legacy = call(&mut bridge, "cataly_lead", json!({ "op": "lead.restart" }));
+    assert_eq!(canonical["error"], true, "{canonical}");
+    assert_eq!(
+        canonical, legacy,
+        "both names require the same owner authorization"
+    );
+
+    reports_keep_alias_authority(&hub, &mut bridge);
+    alias_warnings(&hub);
+}
+
+fn reports_keep_alias_authority(hub: &TestHub, bridge: &mut LeadBridge) {
+    let status = bridge.call(
+        "bridge.tool",
+        &json!({
+            "tool": "cataly", "input": { "op": "work.status", "key": "file-request" }
+        }),
+    );
+    assert_eq!(status["error"], false, "{status}");
+    let status: Value = serde_json::from_str(status["text"].as_str().unwrap()).unwrap();
+    let session = &status[0];
+    assert_eq!(session["key"], "file-request");
+    let transcript = std::fs::read_to_string(session["session_file"].as_str().unwrap()).unwrap();
+    assert!(transcript.contains("Review the request from this file."));
+    let switched = bridge.call(
+        "bridge.switch",
+        &json!({
+            "session": session["session_id"], "file": session["session_file"], "reason": "resume",
+        }),
+    );
+    assert_eq!(switched["role"], "lane");
+    assert_eq!(switched["tools"][0]["name"], "cataly_work");
+    for (tool, needs, text, allowed) in [
+        ("cataly_work", "cataly", "Canonical report", true),
+        ("cataly_lane", "lead", "Legacy report", true),
+        ("cataly_lead", "lead", "Wrong role's report", false),
+    ] {
+        let report = bridge.call(
+            "bridge.tool",
+            &json!({
+                "tool": tool, "input": { "op": "report", "needs": needs, "text": text }
+            }),
+        );
+        assert_eq!(report["error"], !allowed, "{report}");
+    }
+    let reports = hub
+        .call("lane", json!({ "op": "reports", "key": "file-request" }))
+        .unwrap();
+    let mut texts: Vec<&str> = reports
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|report| report["text"].as_str().unwrap())
+        .collect();
+    texts.sort_unstable();
+    assert_eq!(texts, ["Canonical report", "Legacy report"]);
+}
+
+fn alias_warnings(hub: &TestHub) {
+    let log = std::fs::read_to_string(hub.state().join("logs/hub.log")).unwrap();
+    let warnings: Vec<Value> = log
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    for (old, canonical) in [
+        ("lane.open", "work.open"),
+        ("brief", "request"),
+        ("brief_file", "request_file"),
+        ("lead.restart", "chat.restart"),
+        ("cataly_lead", "cataly"),
+        ("cataly_lane", "cataly_work"),
+        ("needs: lead", "needs: cataly"),
+    ] {
+        assert!(
+            warnings.iter().any(|line| line["level"] == "warn"
+                && line["old"] == old
+                && line["use"] == canonical),
+            "{old} → {canonical}"
+        );
+    }
 }
 
 /// Resident memory of one process in bytes (Linux `/proc`); `None` elsewhere or once it is gone.
@@ -1255,7 +1464,7 @@ fn lead_sleeps_and_wakes_against_stock_omp() {
 }
 
 /// The lead's tool name as the hub registers it.
-const LEAD_TOOL: &str = "cataly_lead";
+const LEAD_TOOL: &str = "cataly";
 
 /// Every tool result the fake model was sent: call ID, tool name and content, in order.
 fn tool_results(model: &FakeModel) -> Vec<(String, String, String)> {
@@ -1370,13 +1579,13 @@ fn lead_follows_the_owners_omp_approval_settings_in_stock_omp() {
     let model = &lead_box.model;
     // The bash form, as the owner's lead wrote it: refused by the hub without a dialog.
     for line in [
-        format!("{LEAD_TOOL} lane.status 2>&1; echo ---; {LEAD_TOOL} jobs 2>&1"),
-        format!("{LEAD_TOOL} lane.open --help 2>&1 | head -30"),
-        format!("{LEAD_TOOL} --help 2>&1 | head -60"),
+        format!("{LEAD_TOOL} work.status 2>&1; echo ---; {LEAD_TOOL} jobs 2>&1"),
+        format!("{LEAD_TOOL} work.open --help 2>&1 | head -30"),
+        "cataly_lead --help 2>&1 | head -60".to_string(),
     ] {
         let shell = lead_calls(&hub, model, "bash", &json!({ "command": line }));
         assert!(
-            shell.contains("cataly_lead is a tool, not a shell command"),
+            shell.contains("cataly is a tool, not a shell command"),
             "{shell}"
         );
     }
@@ -1385,7 +1594,7 @@ fn lead_follows_the_owners_omp_approval_settings_in_stock_omp() {
         model
             .bodies()
             .last()
-            .is_some_and(|b| b.to_string().contains("\"name\":\"cataly_lead\""))
+            .is_some_and(|b| b.to_string().contains("\"name\":\"cataly\""))
     );
     let direct = lead_calls(&hub, model, LEAD_TOOL, &json!({ "op": "jobs" }));
     assert!(direct.contains("no stream jobs"), "{direct}");

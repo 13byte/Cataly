@@ -133,3 +133,32 @@ fn configure_instructions(config_file: &Path, target: &Path) -> Result<Config, S
     file::publish_in_place(config_file, &before, edited.as_bytes())?;
     Ok(parsed)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profile_migration_saves_instructions_in_the_effective_chat_section() {
+        for section in ["cataly", "lead"] {
+            let state = fs::tests::scratch("profile-config-section");
+            let config_file = state.join("config.toml");
+            let original = format!("[{section}]\nmodel = 'fake/chat'\nautostart = false\n");
+            fs::create_atomic(&config_file, original.as_bytes()).unwrap();
+            let profile = state.join("profile.md");
+            let note = "Favorite debug target: integration-sandbox.";
+            fs::create_atomic(&profile, note.as_bytes()).unwrap();
+
+            let loaded = load(&state, &config_file).unwrap();
+            let target = loaded.lead.unwrap().instructions.unwrap();
+            let reread = config::load(&config_file).unwrap().lead.unwrap();
+            assert_eq!(reread.instructions.as_deref(), Some(target.as_path()));
+            assert_eq!(reread.model, "fake/chat");
+            let saved = std::fs::read_to_string(config_file).unwrap();
+            let raw: toml::Table = toml::from_str(&saved).unwrap();
+            assert!(raw.contains_key(section), "{saved}");
+            assert!(std::fs::read_to_string(target).unwrap().contains(note));
+            assert_eq!(std::fs::read_to_string(profile).unwrap(), note);
+        }
+    }
+}

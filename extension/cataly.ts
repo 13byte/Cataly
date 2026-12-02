@@ -142,6 +142,7 @@ export class Bridge {
 	private reportedCapabilities: string | undefined;
 	private helloId: string | undefined; // Private to this bridge, never inherited with the launch token.
 	private registered = new Set<string>();
+	private activeBridgeTools = new Set<string>();
 	private switchTo: Json | undefined;
 	private thinkingStart: string | undefined;
 	private thinkingJournal: { launch?: boolean; saved_auto?: boolean; changed_auto?: boolean } = {};
@@ -235,7 +236,7 @@ export class Bridge {
 		const [cwd, agent, mode] = [this.ctx.cwd ?? "", this.ctx.agent?.kind ?? "main", this.ctx.mode ?? ""].map(String);
 		const ids = { version: VERSION, token: this.token, key: this.key, session: this.session, file: this.file(), parent: this.parent,
 			continuation: continuing(this.switchTo?.reason) ? this.switchTo?.reason : undefined };
-		const caps = { model_resolution_version: MODEL_RESOLUTION, model_change_proof: true, hello_id: this.helloId ??= crypto.randomUUID() };
+		const caps = { model_resolution_version: MODEL_RESOLUTION, model_change_proof: true, renamed_tools: true, hello_id: this.helloId ??= crypto.randomUUID() };
 		const hello = { ext: PROTOCOL, ...ids, ...caps, pid: process.pid, cwd, agent, mode, marker: marked(this.ctx), ...this.facts(this.ctx) };
 		let answer = await this.request("bridge.hello", hello, TOOL_MS, true);
 		if (!answer) return void (this.wire?.close(), (this.connecting = false), this.retry());
@@ -264,13 +265,14 @@ export class Bridge {
 
 	apply(answer: Json | undefined): void {
 		if (!answer) return;
+		const previousRole = this.role;
 		this.role = String(answer.role ?? this.role);
 		if (typeof answer.key === "string") this.key = answer.key;
 		if (typeof answer.guidance === "string") this.guidance = answer.guidance;
 		if ("pin" in answer || this.role !== "lane") this.pin = typeof answer.pin === "string" ? answer.pin : undefined;
 		if (answer.shell !== undefined) this.shell = Boolean(answer.shell);
 		if (typeof answer.tern === "boolean") this.tern = answer.tern;
-		if (Array.isArray(answer.tools) || this.role === "none") this.set_tools(answer);
+		if (Array.isArray(answer.tools) || this.role !== previousRole) this.set_tools(answer);
 		if (this.role === "none") {
 			this.switchTo = undefined;
 			[this.key, this.guidance, this.pin, this.shell, this.tern] = [undefined, "", undefined, false, false];
@@ -381,7 +383,7 @@ export class Bridge {
 		const active = new Set(this.pi.getActiveTools());
 		const nonstock = [...new Set(this.pi.getAllTools()
 			.filter(tool => active.has(tool.name) && tool.sourceInfo.source !== "builtin"
-				&& tool.name !== "cataly_lead" && tool.name !== "cataly_lane")
+				&& !this.registered.has(tool.name))
 			.map(tool => tool.name))].sort();
 		const line = this.line("bridge.capabilities", { session: this.session, nonstock });
 		if (line !== this.reportedCapabilities) {
@@ -396,6 +398,7 @@ export class Bridge {
 		const pi = this.pi;
 		const tools = this.role !== "none" && Array.isArray(answer.tools) ? (answer.tools as Json[]) : [];
 		const names = tools.map(def => String(def.name ?? "")).filter(Boolean);
+		this.activeBridgeTools = new Set(names);
 		for (const def of tools.filter(def => def.name)) {
 			const name = String(def.name);
 			if (this.registered.has(name)) continue;
@@ -405,13 +408,14 @@ export class Bridge {
 			const ms = Number(def.timeout_ms) || TOOL_MS, ops = (def.op_timeout_ms ?? {}) as Json;
 			const parameters = (def.parameters ?? { type: "object" }) as ToolDefinition["parameters"];
 			const [label, description] = [String(def.label ?? name), String(def.description ?? "")];
+			const legacyName = typeof def.legacy_name === "string" ? def.legacy_name : undefined;
 			// The hub checks every operation, so OMP need not ask (extension API `approval`; a user deny still wins). An
 			// `essential` tool stays a direct call, never a bash command, where the outer bash approval would ask.
 			const approval = { tier: "write", policy: "allow" } as const;
 			const execute: ToolDefinition["execute"] = (callId, params, _s, _u, ctx) => this.tool(name, Number(ops[String((params as Json)?.op)]) || ms, callId, params as Json, ctx);
-			pi.registerTool({ name, label, description, parameters, approval, loadMode: "essential", execute });
+			pi.registerTool({ name, label, description, parameters, approval, legacyName, loadMode: "essential", execute });
 		}
-		this.toolsActive = this.toolsActive.then(() => safe(() => pi.setActiveTools?.([...(pi.getActiveTools?.() ?? []).filter((n: string) => n !== "cataly_lead" && n !== "cataly_lane"), ...names]))).catch(() => undefined);
+		this.toolsActive = this.toolsActive.then(() => safe(() => pi.setActiveTools?.([...(pi.getActiveTools?.() ?? []).filter(name => !this.registered.has(name)), ...names]))).catch(() => undefined);
 	}
 
 	/** Install handlers once; commands wait for role-tool activation so goal mode cannot drop a pending tool. */
@@ -649,7 +653,7 @@ export class Bridge {
 
 	/** Forward the hub's tool call; the hub owns its validation and effects. */
 	async tool(name: string, ms: number, callId: string, params: Json, ctx: Ctx): Promise<AgentToolResult> {
-		if (!this.main(ctx) || name !== `cataly_${this.role}`) throw new Error(`${name} is not available in this session.`);
+		if (!this.main(ctx) || !this.activeBridgeTools.has(name)) throw new Error(`${name} is not available in this session.`);
 		const call = { session: this.session, agent: ctx?.agent?.id, call: callId, tool: name, input: params };
 		const answer = await this.request("bridge.tool", call, ms);
 		if (!answer) throw new Error(`Cataly did not answer in time: ${UNSURE}`);

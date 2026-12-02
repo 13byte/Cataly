@@ -173,7 +173,7 @@ pub(super) fn describe(v: &View) -> String {
         format!(":{}", v.port)
     };
     let mut line = format!(
-        "{:<14} {}{port}  {state}  lanes {}/{}",
+        "{:<14} {}{port}  {state}  work sessions {}/{}",
         v.name, v.destination, v.lanes, v.lanes_max
     );
     if let (Some(version), Some(os), Some(arch)) = (&v.version, &v.os, &v.arch) {
@@ -219,14 +219,14 @@ struct Enrolment {
     repos: Vec<String>,
 }
 
-/// `--lanes` and `--repo`.
+/// `--work` and `--repo`.
 fn add_options(p: &Parsed) -> Result<(u32, Vec<String>), Failure> {
-    let lanes = match p.value("--lanes") {
+    let lanes = match p.value("--work") {
         Some(n) => n
             .parse::<u32>()
             .ok()
             .filter(|n| (1..=crate::worker::LANES_MAX).contains(n))
-            .ok_or_else(|| Failure::Usage("--lanes takes 1 to 8".into()))?,
+            .ok_or_else(|| Failure::Usage("--work takes 1 to 8".into()))?,
         None => 1,
     };
     let repos = match p.value("--repo") {
@@ -312,7 +312,7 @@ fn print_init(e: &Enrolment, public: &str, from: &[String], name: Option<&str>, 
         out::json(&json!({ "name": e.name, "init": init, "then": again }));
     } else {
         out::line(&format!(
-            "On {}, as the user its lanes will run as (cataly installed, OMP logged in), run:",
+            "On {}, as the user its work sessions will run as (cataly installed, OMP logged in), run:",
             e.machine
         ));
         out::line(&format!("  {init}"));
@@ -393,7 +393,7 @@ async fn pin_and_write(
         }));
     } else {
         out::line(&format!(
-            "{name} enrolled · {} {} · cataly {} (compatible) · {omp} · up to {lanes} lane{}",
+            "{name} enrolled · {} {} · cataly {} (compatible) · {omp} · up to {lanes} work session{}",
             hello.os,
             hello.arch,
             hello.version,
@@ -411,17 +411,20 @@ async fn pin_and_write(
 
 /// `[workers.<name>]` through the shared config writer.
 fn write_section(e: &Enrolment, config_file: &Path) -> Result<(), Failure> {
-    let section = format!("workers.{}", e.name);
-    crate::config::file::edit(config_file, "", |text| {
-        use crate::config::file::{set_key, set_rendered, string_list};
-        let mut t = set_key(text, &section, "destination", &e.dest.config_target());
-        t = set_rendered(&t, &section, "port", &e.dest.port.to_string());
-        t = set_key(&t, &section, "name", &e.machine);
-        let tailscale = if e.tailscale { "true" } else { "false" };
-        t = set_rendered(&t, &section, "tailscale", tailscale);
-        t = set_rendered(&t, &section, "repos", &string_list(&e.repos));
-        t = set_rendered(&t, &section, "lanes", &e.lanes.to_string());
-        Ok(t)
+    use crate::config::file::{self, string_list, toml_string};
+    file::edit(config_file, "", |text| {
+        let mut text = text.to_string();
+        for (key, value) in [
+            ("destination", toml_string(&e.dest.config_target())),
+            ("port", e.dest.port.to_string()),
+            ("name", toml_string(&e.machine)),
+            ("tailscale", e.tailscale.to_string()),
+            ("repos", string_list(&e.repos)),
+            ("work", e.lanes.to_string()),
+        ] {
+            text = file::set_worker_setting(&text, &e.name, key, &value)?;
+        }
+        Ok(text)
     })
     .map(|_| ())
     .map_err(Failure::Refused)
@@ -535,7 +538,7 @@ async fn init(p: &Parsed, paths: &Paths) -> Result<(), Failure> {
             file.display()
         ));
         out::line(&format!(
-            "Lanes from that hub run tools with {user}'s rights: they can read and change everything \
+            "Work sessions from that hub run tools with {user}'s rights: they can read and change everything \
              {user} can. On a machine someone uses daily, enrol a dedicated OS user with its own OMP login."
         ));
         for problem in &problems {

@@ -17,14 +17,14 @@ pub(crate) struct Spec {
 
 pub(crate) const COMMANDS: [Spec; 48] = [
     Spec {
-        path: &["lane", "interrupt"],
+        path: &["work", "interrupt"],
         args: &["key"],
         flags: &["--json"],
         values: &["--revision"],
         summary: "interrupt a work session's turn when it cannot be reached from chat",
     },
     Spec {
-        path: &["lane", "answer"],
+        path: &["work", "answer"],
         args: &["key", "dialog", "answer"],
         flags: &["--json"],
         values: &[],
@@ -42,8 +42,8 @@ pub(crate) const COMMANDS: [Spec; 48] = [
         args: &["area?", "key?"],
         flags: &["--json", "--install", "--all"],
         values: &["--prefix", "--dialog"],
-        summary: "show the hub, lead, lanes [key] [--all], discord, telegram, slack, voice, \
-                  workers, jobs or stats; lanes <key> --dialog <id> reads one full dialog as JSON; \
+        summary: "show the hub, chat, work [key] [--all], discord, telegram, slack, voice, \
+                  workers, jobs or stats; work <key> --dialog <id> reads one full dialog as JSON; \
                   --install checks the installation instead",
     },
     Spec {
@@ -153,8 +153,8 @@ pub(crate) const COMMANDS: [Spec; 48] = [
             "--owner",
             "--guild",
             "--wait",
-            "--lead-model",
-            "--lead-cwd",
+            "--model",
+            "--cwd",
             "--approvals",
             "--backup",
             "--backup-repo",
@@ -176,10 +176,10 @@ pub(crate) const COMMANDS: [Spec; 48] = [
             "--voice-key-file",
         ],
         summary: "the whole setup in one run: asks for the Discord bot token, then fills in defaults \
-                  (owner, #cataly, #cataly-ops and the #cataly-work forum, lead model, remote approvals, bot avatar and banner, \
+                  (owner, #cataly, #cataly-ops and the #cataly-work forum, Cataly's model, remote approvals, bot avatar and banner, \
                   home backup, health and pressure jobs, user service), shows a short summary and asks \
                   once; again later it changes only what a flag names. --yes answers in scripts; \
-                  --owner <id|app>, --guild <id>, --lead-model <provider/id>, --approvals/--backup/--service \
+                  --owner <id|app>, --guild <id>, --model <provider/id>, --approvals/--backup/--service \
                   on|off, --backup-repo owner/name, --profile re-applies the bot's avatar and banner; \
                   --voice on|off turns Discord voice calls on (paid, on your OpenAI key) or off, with \
                   --voice-channel <id|name>, --voice-daily-minutes <n>, --voice-cap-usd <usd> and \
@@ -242,74 +242,74 @@ pub(crate) const COMMANDS: [Spec; 48] = [
         summary: "0.2.10 spelling, kept for this version: runs `omp usage`, which replaced it",
     },
     Spec {
-        path: &["lead", "start"],
+        path: &["chat", "start"],
         args: &[],
         flags: &["--json", "--fresh"],
         values: &[],
-        summary: "start the lead (resumes its last session; --fresh starts a new one)",
+        summary: "start Cataly's chat session (resumes its last session; --fresh starts a new one)",
     },
     Spec {
-        path: &["lead", "stop"],
+        path: &["chat", "stop"],
         args: &[],
         flags: &["--json", "--force"],
         values: &[],
-        summary: "stop the lead (--force interrupts a running turn first)",
+        summary: "stop Cataly's chat session (--force interrupts a running turn first)",
     },
     Spec {
-        path: &["lead", "status"],
+        path: &["chat", "status"],
         args: &[],
         flags: &["--json"],
         values: &[],
-        summary: "show the lead session and its inbox",
+        summary: "show Cataly's chat session and its inbox",
     },
     Spec {
-        path: &["lead", "send"],
+        path: &["chat", "send"],
         args: &["text"],
         flags: &["--json", "--quiet"],
         values: &["--request-id"],
-        summary: "give the lead a message; exit 5 when it is in doubt (never send it again)",
+        summary: "give Cataly a message; exit 5 when it is in doubt (never send it again)",
     },
     Spec {
-        path: &["lead", "inbox"],
+        path: &["chat", "inbox"],
         args: &[],
         flags: &["--json"],
         values: &[],
-        summary: "list the lead's waiting, sent and in-doubt messages and notes for the next wake",
+        summary: "list Cataly's waiting, sent and in-doubt messages and notes for the next wake",
     },
     Spec {
-        path: &["lead", "interrupt"],
+        path: &["chat", "interrupt"],
         args: &[],
         flags: &["--json"],
         values: &[],
-        summary: "interrupt the lead's running turn",
+        summary: "interrupt Cataly's running turn",
     },
     Spec {
-        path: &["lead", "model"],
+        path: &["chat", "model"],
         args: &["model"],
         flags: &["--json"],
         values: &[],
-        summary: "change the idle lead's model (provider/id) with readback",
+        summary: "change Cataly's model while idle (provider/id), with readback",
     },
     Spec {
-        path: &["lead", "accept-model"],
+        path: &["chat", "accept-model"],
         args: &[],
         flags: &["--json"],
         values: &[],
         summary: "accept the model OMP reports after a model mismatch hold",
     },
     Spec {
-        path: &["lead", "answer"],
+        path: &["chat", "answer"],
         args: &["dialog", "answer"],
         flags: &["--json"],
         values: &[],
-        summary: "answer a lead dialog with JSON such as '{\"value\":\"Deny\"}'",
+        summary: "answer a Cataly dialog with JSON such as '{\"value\":\"Deny\"}'",
     },
     Spec {
-        path: &["lead", "events"],
+        path: &["chat", "events"],
         args: &[],
         flags: &["--json"],
         values: &["--after"],
-        summary: "show the lead session's recent events after a sequence number",
+        summary: "show Cataly's recent chat events after a sequence number",
     },
     Spec {
         path: &["discord", "reset"],
@@ -344,17 +344,17 @@ pub(crate) const COMMANDS: [Spec; 48] = [
         args: &["request", "reply"],
         flags: &["--json"],
         values: &["--subject"],
-        summary: "queue the lead's reply to a voice request; it is read aloud at the next pause",
+        summary: "queue Cataly's reply to a voice request; it is read aloud at the next pause",
     },
     Spec {
         path: &["worker", "add"],
         args: &["user@host[:port]"],
         flags: &["--json", "--tailscale"],
-        values: &["--name", "--host-key", "--repo", "--lanes"],
-        summary: "enrol another machine to run lanes over SSH: first run makes its key and prints the \
+        values: &["--name", "--host-key", "--repo", "--work"],
+        summary: "enrol another machine to run work sessions over SSH: first run makes its key and prints the \
                   `worker init` line to run there; again with --host-key SHA256:… pins it, connects, \
                   checks and writes [workers.<name>]. --tailscale resolves the host with `tailscale \
-                  ip`; --repo origin[,origin…]; --lanes 1-8",
+                  ip`; --repo origin[,origin…]; --work 1-8",
     },
     Spec {
         path: &["worker", "init"],
@@ -378,7 +378,7 @@ pub(crate) const COMMANDS: [Spec; 48] = [
         args: &["name"],
         flags: &["--json"],
         values: &[],
-        summary: "remove a worker with no live lane: its line on the worker when it answers, then its \
+        summary: "remove a worker with no live work session: its line on the worker when it answers, then its \
                   key, pin and config section",
     },
     Spec {
@@ -387,7 +387,7 @@ pub(crate) const COMMANDS: [Spec; 48] = [
         flags: &["--json"],
         values: &[],
         summary: "have a worker (or every worker) run its own `cataly update` to this hub's release, \
-                  applied once it has no live lane; an incompatible or package-installed worker is \
+                  applied once it has no live work session; an incompatible or package-installed worker is \
                   named for a manual update",
     },
     Spec {
@@ -435,9 +435,9 @@ pub(crate) enum Invocation {
 
 /// 0.2.10 commands that are now `status` areas, kept for one version with a warning.
 const STATUS_SPELLINGS: [(&[&str], &str); 10] = [
-    (&["lane", "list"], "lanes"),
-    (&["lane", "board"], "lanes"),
-    (&["lane", "status"], "lanes"),
+    (&["lane", "list"], "work"),
+    (&["lane", "board"], "work"),
+    (&["lane", "status"], "work"),
     (&["job", "list"], "jobs"),
     (&["stats"], "stats"),
     (&["discord", "status"], "discord"),
@@ -457,12 +457,6 @@ const RETIRING: [(&[&str], &str); 6] = [
     (&["limits"], "use `omp usage`"),
 ];
 
-fn deprecated(warn: &mut impl FnMut(String), old: &str, new: &str) {
-    warn(format!(
-        "warning: `{old}` is deprecated and supported for one version; use `{new}` instead"
-    ));
-}
-
 /// A 0.2.10 `status` spelling as the `status` command it now is, said once on `warn`.
 fn status_spelling(words: &[String], warn: &mut impl FnMut(String)) -> Option<Vec<String>> {
     let (old, area) = STATUS_SPELLINGS
@@ -478,18 +472,24 @@ fn status_spelling(words: &[String], warn: &mut impl FnMut(String)) -> Option<Ve
     Some(now)
 }
 
-/// Parses the words after the program name, reporting 0.2.10 spellings via `warn` before
-/// dispatch; the error is the one-line refusal.
-pub(crate) fn parse(words: &[String], mut warn: impl FnMut(String)) -> Result<Invocation, String> {
-    match words.first().map(String::as_str) {
-        None | Some("help" | "--help" | "-h") => return Ok(Invocation::Help(None)),
-        _ => {}
-    }
-    let respelled = status_spelling(words, &mut warn);
-    let words = respelled.as_deref().unwrap_or(words);
+fn command(
+    first: &str,
+    words: &[String],
+    warn: &mut impl FnMut(String),
+) -> Result<&'static Spec, String> {
+    let command = match first {
+        "lead" => "chat",
+        "lane" => "work",
+        other => other,
+    };
+    let tail = words.iter().skip(1);
     let spec = COMMANDS
         .iter()
-        .filter(|c| c.path.len() <= words.len() && c.path.iter().zip(words).all(|(p, w)| p == w))
+        .filter(|c| {
+            c.path.len() <= words.len()
+                && c.path.first() == Some(&command)
+                && c.path.iter().skip(1).zip(tail.clone()).all(|(p, w)| p == w)
+        })
         .max_by_key(|c| c.path.len())
         .ok_or_else(|| {
             let typed: Vec<&str> = words.iter().take(2).map(String::as_str).collect();
@@ -501,6 +501,31 @@ pub(crate) fn parse(words: &[String], mut warn: impl FnMut(String)) -> Result<In
             old.join(" ")
         ));
     }
+    if command != first {
+        let typed: Vec<&str> = words
+            .iter()
+            .take(spec.path.len())
+            .map(String::as_str)
+            .collect();
+        deprecated(
+            warn,
+            &format!("cataly {}", typed.join(" ")),
+            &format!("cataly {}", spec.path.join(" ")),
+        );
+    }
+    Ok(spec)
+}
+
+/// Parses the words after the program name, reporting 0.2.10 spellings and aliases via `warn`
+/// before dispatch; the error is the one-line refusal.
+pub(crate) fn parse(words: &[String], mut warn: impl FnMut(String)) -> Result<Invocation, String> {
+    let respelled = status_spelling(words, &mut warn);
+    let words = respelled.as_deref().unwrap_or(words);
+    let first = match words.first().map(String::as_str) {
+        None | Some("help" | "--help" | "-h") => return Ok(Invocation::Help(None)),
+        Some(first) => first,
+    };
+    let spec = command(first, words, &mut warn)?;
     let mut parsed = Parsed {
         spec,
         args: Vec::new(),
@@ -513,7 +538,16 @@ pub(crate) fn parse(words: &[String], mut warn: impl FnMut(String)) -> Result<In
         if word == "--help" || word == "-h" {
             return Ok(Invocation::Help(Some(spec)));
         }
-        if let Some(name) = spec.values.iter().find(|v| **v == word) {
+        let flag = match (spec.path, word) {
+            (["setup"], "--lead-model") => "--model",
+            (["setup"], "--lead-cwd") => "--cwd",
+            (["worker", "add"], "--lanes") => "--work",
+            _ => word,
+        };
+        if flag != word {
+            deprecated(&mut warn, word, flag);
+        }
+        if let Some(name) = spec.values.iter().find(|v| **v == flag) {
             let value = rest.next().ok_or_else(|| format!("{word} needs a value"))?;
             if value.trim().is_empty() {
                 return Err(format!("{word} needs a non-empty value"));
@@ -533,7 +567,23 @@ pub(crate) fn parse(words: &[String], mut warn: impl FnMut(String)) -> Result<In
                     spec.args.get(parsed.args.len()).unwrap_or(&"argument")
                 ));
             }
-            parsed.args.push(word.to_string());
+            let argument = if parsed.is(&["status"]) && parsed.args.is_empty() {
+                match word {
+                    "lead" => "chat",
+                    "lanes" => "work",
+                    _ => word,
+                }
+            } else {
+                word
+            };
+            if argument != word {
+                deprecated(
+                    &mut warn,
+                    &format!("cataly status {word}"),
+                    &format!("cataly status {argument}"),
+                );
+            }
+            parsed.args.push(argument.to_string());
         } else {
             return Err(format!(
                 "unexpected argument '{word}' for '{}'",
@@ -549,6 +599,12 @@ pub(crate) fn parse(words: &[String], mut warn: impl FnMut(String)) -> Result<In
         return Err(format!("'{}' needs <{missing}>", spec.path.join(" ")));
     }
     Ok(Invocation::Run(parsed))
+}
+
+fn deprecated(warn: &mut impl FnMut(String), old: &str, new: &str) {
+    warn(format!(
+        "warning: `{old}` is deprecated and supported for one version; use `{new}` instead"
+    ));
 }
 
 fn synopsis(spec: &Spec) -> String {
@@ -616,9 +672,85 @@ mod tests {
         let p = run(&["events", "--since", "10m", "--follow", "--json"]);
         assert!(p.is(&["events"]) && p.flag("--follow") && p.flag("--json"));
         assert_eq!(p.value("--since"), Some("10m"));
-        let p = run(&["status", "lanes", "nightly", "--all"]);
+        let p = run(&["status", "work", "nightly", "--all"]);
         assert!(p.is(&["status"]) && p.flag("--all"));
-        assert_eq!(p.args, ["lanes", "nightly"]);
+        assert_eq!(p.args, ["work", "nightly"]);
+    }
+
+    #[test]
+    fn renamed_inputs_share_canonical_dispatch_without_rewriting_values() {
+        for (legacy, canonical) in [
+            (
+                &["lead", "send", "lane", "--request-id", "lead"][..],
+                &["chat", "send", "lane", "--request-id", "lead"][..],
+            ),
+            (
+                &["lane", "interrupt", "lead", "--revision", "8"],
+                &["work", "interrupt", "lead", "--revision", "8"],
+            ),
+            (
+                &[
+                    "lane",
+                    "answer",
+                    "work-key",
+                    "dialog",
+                    r#"{"value":"Deny"}"#,
+                ],
+                &[
+                    "work",
+                    "answer",
+                    "work-key",
+                    "dialog",
+                    r#"{"value":"Deny"}"#,
+                ],
+            ),
+            (&["status", "lead"], &["status", "chat"]),
+            (
+                &["status", "--dialog", "lanes", "lanes", "lead"],
+                &["status", "--dialog", "lanes", "work", "lead"],
+            ),
+            (
+                &["setup", "--lead-model", "--lead-cwd"],
+                &["setup", "--model", "--lead-cwd"],
+            ),
+            (
+                &["setup", "--lead-cwd", "/srv/work"],
+                &["setup", "--cwd", "/srv/work"],
+            ),
+            (
+                &["worker", "add", "a@b", "--lanes", "3"],
+                &["worker", "add", "a@b", "--work", "3"],
+            ),
+        ] {
+            let mut warnings = Vec::new();
+            let Invocation::Run(old) =
+                super::parse(&words(legacy), |warning| warnings.push(warning)).unwrap()
+            else {
+                panic!("expected to run {legacy:?}");
+            };
+            assert_eq!(warnings.len(), 1, "{legacy:?}: {warnings:?}");
+            let Invocation::Run(new) =
+                super::parse(&words(canonical), |warning| panic!("{warning}")).unwrap()
+            else {
+                panic!("expected to run {canonical:?}");
+            };
+            assert_eq!(old.spec.path, new.spec.path);
+            assert_eq!(old.args, new.args);
+            assert_eq!(old.values, new.values);
+        }
+    }
+
+    #[test]
+    fn old_and_new_spellings_cannot_set_the_same_option_twice() {
+        let err = parse(&words(&[
+            "setup",
+            "--model",
+            "fake/a",
+            "--lead-model",
+            "fake/b",
+        ]))
+        .unwrap_err();
+        assert_eq!(err, "--lead-model given twice");
     }
 
     #[test]
@@ -627,6 +759,8 @@ mod tests {
         assert_eq!(p.value("--file"), Some("--help"));
         let p = run(&["events", "--after", "-5"]);
         assert_eq!(p.value("--after"), Some("-5"));
+        let p = run(&["setup", "--model", "--lead-cwd"]);
+        assert_eq!(p.value("--model"), Some("--lead-cwd"));
     }
 
     #[test]

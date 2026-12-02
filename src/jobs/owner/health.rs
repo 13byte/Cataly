@@ -119,8 +119,8 @@ fn hub_checks(ctx: &Ctx, config: &Config) -> Vec<Check> {
         out.push(check(
             "lead",
             "warn",
-            "intake configured but no lead: your messages wait with nobody to answer them",
-            Some("cataly setup --lead-model provider/id, then cataly config reload"),
+            "intake configured but no Cataly conversation: your messages wait with nobody to answer them",
+            Some("cataly setup --model provider/id, then cataly config reload"),
         ));
     }
     out
@@ -168,7 +168,7 @@ pub(crate) fn lead_check(view: &crate::host::lead::View) -> Check {
             "lead",
             "info",
             evidence(said("recovering")),
-            Some("cataly lead status"),
+            Some("cataly chat status"),
         ),
         Phase::Starting => check("lead", "ok", "starting", None),
         Phase::NotStarted => check("lead", "info", said("not started"), None),
@@ -184,7 +184,7 @@ pub(crate) fn lead_check(view: &crate::host::lead::View) -> Check {
                     |n| n.lines().collect::<Vec<_>>().join(" ")
                 )
             ),
-            Some("fix the cause, then cataly lead start"),
+            Some("fix the cause, then cataly chat start"),
         ),
     }
 }
@@ -482,7 +482,10 @@ mod tests {
         let checks = super::hub_checks(&ctx, &ctx.config());
         let (level, detail) = find(&checks, "lead").unwrap();
         assert_eq!(level, "warn");
-        assert!(detail.contains("intake configured but no lead"), "{detail}");
+        assert!(
+            detail.contains("intake configured but no Cataly conversation"),
+            "{detail}"
+        );
         let (level, detail) = find(&checks, "discord.token").unwrap();
         assert_eq!(level, "warn", "intake alone needs the token: {detail}");
 
