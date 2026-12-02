@@ -33,6 +33,7 @@ mod approval;
 pub(crate) mod ledger;
 mod models;
 mod panel;
+mod proof;
 mod typed;
 /// The longest excerpt of a waiting dialog in its local notice.
 const NOTICE_DETAIL: usize = 300;
@@ -92,6 +93,16 @@ enum Kind {
     Select,
     Confirm,
     Approval,
+    Proof {
+        key: String,
+        id: String,
+    },
+}
+
+impl Kind {
+    fn buttons_only(&self) -> bool {
+        matches!(self, Self::Approval | Self::Proof { .. })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,6 +147,8 @@ struct Inner {
     timers: HashMap<String, tokio::task::JoinHandle<()>>,
     /// Dialogs answered locally only (not convertible, no route, or a failed post).
     skipped: HashSet<String>,
+    /// Cursor for a proof's interrupted publication search, never a button target.
+    proof_search: HashMap<String, Snowflake>,
 }
 
 /// Cancels card timers even when the intake future itself is dropped.
@@ -148,6 +161,7 @@ impl Drop for RunningCards<'_> {
             timer.abort();
         }
         inner.open.clear();
+        inner.proof_search.clear();
     }
 }
 
@@ -455,7 +469,7 @@ fn answer_of(card: &Card, dialog: &Dialog, index: usize) -> Option<Value> {
         Kind::Ask { question, .. } => {
             json!({"answers": [{"id": question, "selectedOptions": [label]}]})
         }
-        Kind::Fields { .. } | Kind::Asks { .. } => return None,
+        Kind::Fields { .. } | Kind::Asks { .. } | Kind::Proof { .. } => return None,
         Kind::Form {
             field,
             values,
@@ -603,6 +617,7 @@ fn typed_answer(card: &Card, text: &str, words: &typed::Words) -> Result<Value, 
             None => Err(words.number(card.choices.len())),
         },
         Kind::Approval => Err("approvals are answered with the buttons".into()),
+        Kind::Proof { .. } => Err("proof cards are answered with the buttons".into()),
     }
 }
 
@@ -712,10 +727,10 @@ impl<T: Runtime> Intake<T> {
                 .await;
             }
         }
+        self.restore_proofs().await;
     }
 
-    /// Keeps the cards in step with the lead's dialogs and the lanes' eval approvals: new ones are
-    /// posted, gone ones closed.
+    /// Keeps the cards in step with the lead's dialogs, lane eval approvals and submitted proofs.
     pub(super) async fn sync_cards(self: &Arc<Self>) {
         let snapshot = self.lead.snapshot();
         let dialogs: Vec<Dialog> = snapshot
@@ -739,7 +754,11 @@ impl<T: Runtime> Intake<T> {
             inner
                 .open
                 .values()
-                .filter(|c| c.state == State::Open && !live.contains(c.dialog.as_str()))
+                .filter(|c| {
+                    !matches!(c.kind, Kind::Proof { .. })
+                        && c.state == State::Open
+                        && !live.contains(c.dialog.as_str())
+                })
                 .cloned()
                 .collect()
         };
@@ -771,6 +790,7 @@ impl<T: Runtime> Intake<T> {
                     .await;
             }
         }
+        self.sync_proofs().await;
     }
 
     /// Posts a lane's eval approval as an owner-only card in the lane's thread (else the home
@@ -880,8 +900,8 @@ impl<T: Runtime> Intake<T> {
         recommended: Option<usize>,
         kind: &Kind,
     ) -> String {
-        let mut body = if choices.is_empty() || *kind == Kind::Approval {
-            // An approval is answered with its buttons only.
+        let mut body = if choices.is_empty() || kind.buttons_only() {
+            // Owner decisions made with buttons do not offer a text answer.
             head.to_string()
         } else {
             format!(
@@ -891,7 +911,7 @@ impl<T: Runtime> Intake<T> {
         };
         let words = typed::words(self.language);
         match kind {
-            Kind::Approval => {}
+            Kind::Approval | Kind::Proof { .. } => {}
             Kind::Fields { .. } | Kind::Asks { .. } => {
                 let _ = write!(body, "\n{}", words.panel_hint);
             }
@@ -1311,6 +1331,9 @@ impl<T: Runtime> Intake<T> {
                 card.body,
                 if index == 0 { approved } else { denied }
             )
+        } else if matches!(card.kind, Kind::Proof { .. }) {
+            // Only the recorded lane outcome can settle or change a proof card.
+            String::new()
         } else {
             format!("{}\n\nAnswered by Master: {}", card.body, neutral(&label))
         };
@@ -1324,7 +1347,11 @@ impl<T: Runtime> Intake<T> {
             log::info("press not acknowledged", &[("error", &e)]);
             return self.cards.reopen(&card.dialog);
         }
-        self.submit(card, index, done).await;
+        if let Kind::Proof { key, id } = &card.kind {
+            self.submit_proof(&card, key, id, index == 0, &press).await;
+        } else {
+            self.submit(card, index, done).await;
+        }
     }
 
     /// Submits choice `index` of a taken card and closes the card.
@@ -1378,7 +1405,7 @@ impl<T: Runtime> Intake<T> {
             let here: Vec<&Card> = inner
                 .open
                 .values()
-                .filter(|c| c.kind != Kind::Approval && c.channel.to_string() == row.room)
+                .filter(|c| !c.kind.buttons_only() && c.channel.to_string() == row.room)
                 .collect();
             let to = inbound.reply_to.as_deref();
             let replied = here.iter().find_map(|c| {

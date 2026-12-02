@@ -90,12 +90,11 @@ pub(crate) enum EventKind {
     /// A stream job's output line matched (WS-02).
     StreamLine,
     StreamEnded,
-    /// Lanes (LANE, EVR, WS oversight; milestone 3a).
+    WorkSubmitted,
+    WorkMessage,
+    WorkEnded,
+    /// Lane lifecycle and owner notices, not sent to the lead.
     LaneStarted,
-    LaneReport,
-    LaneClaimed,
-    LaneClosed,
-    LaneLost,
     LaneAlert,
     LaneRecap,
     /// A queued launch became ready, held or expired (LANE req. 25).
@@ -128,7 +127,7 @@ type KindRow = (
     &'static str,
 );
 
-const KINDS: [KindRow; 68] = [
+const KINDS: [KindRow; 67] = [
     (
         EventKind::HubStarted,
         "hub.started",
@@ -453,28 +452,22 @@ const KINDS: [KindRow; 68] = [
         "lane {lane} {detail}",
     ),
     (
-        EventKind::LaneReport,
-        "lane.report",
-        &["lane", "kind", "report", "text"],
-        "lane {lane} {kind} report {report}: {text}",
+        EventKind::WorkSubmitted,
+        "work.submitted",
+        &["lane", "proof"],
+        "lane {lane} submitted: {proof}",
     ),
     (
-        EventKind::LaneClaimed,
-        "lane.claimed",
-        &["lane", "closes", "evidence"],
-        "lane {lane} claims completion ({evidence}); it closes at {closes} unless you object",
+        EventKind::WorkMessage,
+        "work.message",
+        &["lane", "text", "needs"],
+        "lane {lane}: {text}",
     ),
     (
-        EventKind::LaneClosed,
-        "lane.closed",
-        &["lane", "outcome", "detail"],
-        "lane {lane} closed {outcome}: {detail}",
-    ),
-    (
-        EventKind::LaneLost,
-        "lane.lost",
-        &["lane", "detail"],
-        "lane {lane} lost its process: {detail}; reopen it to continue",
+        EventKind::WorkEnded,
+        "work.ended",
+        &["lane", "reason"],
+        "lane {lane} ended: {reason}",
     ),
     (
         EventKind::LaneAlert,
@@ -662,11 +655,8 @@ pub(crate) struct Emit {
     pub(crate) values: Vec<(&'static str, String)>,
     pub(crate) body: Option<String>,
     pub(crate) body_path: Option<String>,
-    /// A hub event worded for the owner, line breaks kept ([`owner_post`]).
+    /// A hub event worded for the owner and sent to the home room ([`owner_post`]).
     pub(crate) owner: bool,
-    /// The owner's event also goes to his home room; else only the store, the event log and the
-    /// lead get it.
-    pub(crate) home: bool,
 }
 
 impl Emit {
@@ -680,20 +670,11 @@ impl Emit {
             body: None,
             body_path: None,
             owner: false,
-            home: false,
         }
     }
 
     /// Sends a hub event to the owner's home room too ([`owner_post`]).
     pub(crate) fn for_owner(mut self) -> Self {
-        self.owner = true;
-        self.home = true;
-        self
-    }
-
-    /// Words a hub event for the owner as [`Emit::for_owner`] does, but posts it nowhere: the lead
-    /// hears it when its kind goes to the lead, and decides what to pass on.
-    pub(crate) fn for_owner_via_lead(mut self) -> Self {
         self.owner = true;
         self
     }
@@ -769,13 +750,11 @@ pub(crate) fn owner_post(
 }
 
 /// A hub event: routed nowhere but the store and the event log, except one for the owner
-/// ([`Emit::for_owner`]), which also goes to his home room. One for the owner through the lead
-/// ([`Emit::for_owner_via_lead`]) keeps the owner's wording and goes nowhere.
+/// ([`Emit::for_owner`]), which also goes to the home room.
 pub(crate) fn hub_post(emit: Emit, config: &crate::config::Config, at_ms: i64) -> NewEvent {
     if emit.owner {
         let template = emit.kind.default_wording();
-        let destinations = (!emit.home).then(Vec::new);
-        owner_post(emit, &template, destinations, config, at_ms)
+        owner_post(emit, &template, None, config, at_ms)
     } else {
         build("hub", emit, &[], false, &[], at_ms)
     }
@@ -881,18 +860,15 @@ mod tests {
         let alert = || {
             Emit::new(EventKind::LaneAlert, Severity::Warning, true, "l")
                 .with("lane", "l")
-                .with("what", "stall")
+                .with("what", "start held")
                 .with("detail", "first\nsecond")
-                .with("notice", "lane l stall: first\nsecond")
+                .with("notice", "lane l start held: first\nsecond")
         };
         let home = hub_post(alert().for_owner(), &config, 5);
         assert_eq!(home.destinations, [crate::config::HOME_DESTINATION]);
-        assert_eq!(home.text, "lane l stall: first\nsecond");
-        let lead = hub_post(alert().for_owner_via_lead(), &config, 5);
-        assert_eq!(lead.destinations, Vec::<String>::new());
-        assert_eq!(lead.text, home.text, "only the routing differs");
+        assert_eq!(home.text, "lane l start held: first\nsecond");
         let plain = hub_post(alert(), &config, 5);
         assert_eq!(plain.destinations, Vec::<String>::new());
-        assert_eq!(plain.text, "lane l stall: first second");
+        assert_eq!(plain.text, "lane l start held: first second");
     }
 }

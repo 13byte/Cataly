@@ -120,7 +120,7 @@ impl<R: Runtime> Lanes<R> {
 
     /// Hub start (LANE req. 70; decision 9): finish recorded intents, bring every lane that was
     /// running back on its exact file once the lease is free, resume goals that were active, leave
-    /// held lanes held, then give the lead one recap.
+    /// held lanes held, then give the owner one recap.
     pub(crate) async fn recover(self: &Arc<Self>) {
         let rows = match self.env.store.read(|r| r.lanes(true)).await {
             Ok(rows) => rows,

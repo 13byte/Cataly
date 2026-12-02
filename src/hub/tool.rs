@@ -57,13 +57,13 @@ pub(crate) fn definition() -> Value {
     whole file, checked), \
     profile.snapshot, profile.check, profile.archive (text: decision lines moved out), profile.undo; secret.show \
     (text, message: the owner's message asking to see it unmasked; it goes to him alone by direct message). Lanes: \
-    lane.open (key, title, brief or brief_file, checks: list of {kind: pr_merged|issue_closed|command|file|web, \
-    ...}, thread? or thread_from? discord:<room>/<message> (a message in a lane thread starts a new thread beside it), \
+    lane.open (key, title, brief or brief_file, checks: list of {kind: command, argv, expected_exit?, pattern?, timeout?} \
+    or {kind: owner, text}, thread? or thread_from? discord:<room>/<message> (a message in a lane thread starts a new thread beside it), \
     kickoff? (with thread_from: one line posted first in the new thread), cwd?, model?, origin?, look_only?, \
     worktree? {path, branch, base} (the lane works there), worker? (a configured worker from lane.workers, only on \
     evidence: the owner named it or a platform only it has, or the repository is listed for it), \
     expires_hours? (worker-offline wait), message?: owner's word to bypass the session or worker cap), lane.list (all?), lane.board (key?), \
-    lane.pause|resume (key, reason?), lane.park|abandon (key, reason, condition?), lane.object (key, reason), \
+    lane.pause|resume (key, reason?), lane.park|abandon (key, reason, condition?), lane.submit (key, evidence?), \
     lane.close (key, note?, message?: close on owner's word despite unsent work or failing checks), \
     lane.reopen (key, note?, message?: restart now even while live, keeping the session and work), \
     lane.send (key, text, id?, steer?), lane.release \

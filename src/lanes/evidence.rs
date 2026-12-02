@@ -1,5 +1,4 @@
-//! Reports and evidence (EVR-01 to EVR-16): report input rules, file evidence with a stability
-//! check, tool evidence from the bridge's facts, display cleaning and the thread text.
+//! Report input and display rules, and evidence validation for step receipts.
 
 use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
@@ -9,13 +8,10 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::config::lanes::KINDS;
 use crate::worker::Place;
 
 const TEXT_MAX: usize = 8000;
-const SUMMARY_MAX: usize = 500;
 const FILE_MAX: u64 = 1 << 30;
-const ITEMS_MAX: usize = 64;
 /// Tools that organise the lane rather than change anything (EVR req. 12).
 const ORGANISING: [&str; 11] = [
     "cataly_lane",
@@ -35,33 +31,34 @@ const ORGANISING: [&str; 11] = [
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct ReportInput {
-    pub(crate) kind: String,
     pub(crate) text: String,
-    pub(crate) summary: Option<String>,
-    pub(crate) files: Vec<String>,
-    pub(crate) calls: Vec<String>,
     /// Files the thread post carries as attachments (EVR req. 64).
     pub(crate) attach: Vec<String>,
-    /// The bridge's facts about the calls the report names (EXT req. 21-22).
-    pub(crate) facts: Option<Value>,
+    /// Who the lane needs to hear from, if anyone.
+    pub(crate) needs: Option<Needs>,
 }
 
-/// Checks kind and sizes; nothing is stored when this fails.
-pub(crate) fn check_report(r: &ReportInput) -> Result<(), String> {
-    if !KINDS.contains(&r.kind.as_str()) {
-        return Err(format!("kind must be one of {}", KINDS.join(", ")));
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Needs {
+    Owner,
+    Lead,
+}
+
+impl Needs {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::Owner => "owner",
+            Self::Lead => "lead",
+        }
     }
+}
+
+/// Checks report text before any files are opened or anything is stored.
+pub(crate) fn check_report(r: &ReportInput) -> Result<(), String> {
     let text = r.text.trim();
     if text.is_empty() || text.chars().count() > TEXT_MAX {
         return Err("text must hold 1 to 8000 characters".into());
-    }
-    if let Some(s) = &r.summary
-        && (s.trim().is_empty() || s.chars().count() > SUMMARY_MAX)
-    {
-        return Err("summary must hold 1 to 500 characters".into());
-    }
-    if r.files.len() + r.calls.len() > ITEMS_MAX {
-        return Err("at most 64 evidence items".into());
     }
     Ok(())
 }
@@ -364,19 +361,23 @@ mod tests {
     }
 
     #[test]
-    fn reports_files_and_tools() {
-        let bad = ReportInput {
-            kind: "progress".into(),
-            text: "  ".into(),
+    fn a_report_refuses_blank_or_oversized_text() {
+        for text in ["  ".into(), "é".repeat(TEXT_MAX + 1)] {
+            let input = ReportInput {
+                text,
+                ..ReportInput::default()
+            };
+            assert!(check_report(&input).is_err());
+        }
+        let input = ReportInput {
+            text: "é".repeat(TEXT_MAX),
             ..ReportInput::default()
         };
-        assert!(check_report(&bad).is_err());
-        let ok = ReportInput {
-            kind: "finished".into(),
-            text: "done".into(),
-            ..ReportInput::default()
-        };
-        assert!(check_report(&ok).is_ok());
+        assert!(check_report(&input).is_ok());
+    }
+
+    #[test]
+    fn files_and_tools_are_checked_as_step_evidence() {
         let dir = crate::sys::fs::tests::scratch("evidence");
         std::fs::write(dir.join("a.txt"), "x").unwrap();
         let (ident, hash) = file_item(&dir, "a.txt").unwrap();

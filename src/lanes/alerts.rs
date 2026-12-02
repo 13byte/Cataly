@@ -1,10 +1,8 @@
 //! Lane alerts (COORD req. 8-10; WS req. 18-27): where an alert for the owner goes and its words.
 //! An alert the owner should see posts in the lane's own thread, else in the Discord room the lane
 //! started from, where he follows the lane; his home room gets it only when the lane has neither
-//! or that post fails, so he still hears of a held lane while no lead runs. The lead hears every
-//! alert either way. The owner reads one or two plain sentences in `[hub] language` (DESIGN 12.2
-//! A19), as in the hub's other owner notices; the facts for the lead (reasons, times, counters,
-//! the session) stay in the event's `detail` field, which the lead's copy carries.
+//! or that post fails, so the owner still hears of a held lane while no lead runs. Detailed facts
+//! stay in the event log; the owner sees plain words in the configured language.
 
 use super::{Lanes, Posted};
 use crate::config::Language;
@@ -38,9 +36,9 @@ impl Said {
 
 /// One lane alert before routing.
 struct Alert<'a> {
-    /// The alert's name, English, for the lead and the event's fields.
+    /// The alert's name, English, for the event log.
     what: &'a str,
-    /// The facts for the lead, English; the owner does not read them.
+    /// The facts behind the notice, English, for the event log.
     detail: &'a str,
     /// A hold, a dialog waiting, a delivery in doubt: the owner hears it even with
     /// `[lanes] owner_alerts` off.
@@ -96,13 +94,13 @@ fn said(key: &str, what: &str) -> Said {
             "보류 중에 턴을 시작했습니다. 계속하라고 하실 때까지 보류 상태입니다.",
             "It started a turn while on hold; it stays on hold until you continue it.",
         ),
+        "connection lost" => (
+            "세션 연결에서 응답이 없습니다. 작업 프로세스는 아직 실행 중일 수 있습니다.",
+            "Its connection is not responding. Its process may still be running.",
+        ),
         "lane restored" => (
             "끊겼던 연결이 같은 세션으로 돌아왔습니다.",
             "Its connection is back, on the same session.",
-        ),
-        "claim turned into an objection" => (
-            "완료라고 했지만 마감 검사를 통과하지 못해 계속 작업합니다.",
-            "It claimed to be done but failed the closing checks; it goes on working.",
         ),
         "held by a dialog" => (
             "확인 창의 답을 기다리고 있습니다.",
@@ -119,10 +117,6 @@ fn said(key: &str, what: &str) -> Said {
         "kickoff not posted" => (
             "시작 안내를 스레드에 올리지 못했습니다.",
             "Its kickoff could not be posted in its thread.",
-        ),
-        "report held" => (
-            "보고를 스레드에 올리지 않았습니다.",
-            "A report was not posted in its thread.",
         ),
         "report not posted" => (
             "보고를 스레드에 올리지 못했습니다.",
@@ -150,8 +144,8 @@ fn said(key: &str, what: &str) -> Said {
 }
 
 impl<R: Runtime> Lanes<R> {
-    /// A lane alert: the lead hears it, and the owner, in the lane's room
-    /// ([`super::record::Record::room`]), when it is urgent or `[lanes] owner_alerts` is on.
+    /// A notice for the owner, in the lane's room ([`super::record::Record::room`]) when it is
+    /// urgent or `[lanes] owner_alerts` is on; otherwise kept in the event log only.
     pub(super) async fn alert(&self, key: &str, what: &str, detail: &str, urgent: bool) {
         self.raise(key, Alert::new(what, detail, urgent)).await;
     }
@@ -176,15 +170,12 @@ impl<R: Runtime> Lanes<R> {
             .with("what", alert.what)
             .with("detail", alert.detail)
             .with("notice", &words);
-        if !(alert.urgent || config.lanes.owner_alerts) {
-            self.emit(emit.for_owner_via_lead());
-            return;
-        }
-        let posted = alert.thread && self.post_alert(key, alert.what, &words).await;
-        self.emit(if posted {
-            emit.for_owner_via_lead()
-        } else {
+        let tell_owner = alert.urgent || config.lanes.owner_alerts;
+        let posted = tell_owner && alert.thread && self.post_alert(key, alert.what, &words).await;
+        self.emit(if tell_owner && !posted {
             emit.for_owner()
+        } else {
+            emit
         });
     }
 
@@ -361,12 +352,9 @@ mod tests {
         );
         let event = rig.event();
         assert_eq!(event.destinations, NOWHERE);
-        assert_eq!(
-            event.text, "a-1: Its start is on hold.",
-            "the lead hears it"
-        );
+        assert_eq!(event.text, "a-1: Its start is on hold.");
         let detail = crate::jobs::event::field(event.fields.as_deref(), "detail");
-        assert_eq!(detail.as_deref(), Some("pinned x"), "with the facts");
+        assert_eq!(detail.as_deref(), Some("pinned x"));
     }
 
     #[tokio::test]
@@ -405,20 +393,16 @@ mod tests {
         assert_eq!(rig.event().destinations, [HOME_DESTINATION]);
     }
 
-    /// `[lanes] owner_alerts = false` keeps a non-urgent alert with the lead; an urgent one still
-    /// reaches the owner, in the lane's thread.
+    /// `[lanes] owner_alerts = false` keeps non-urgent notices in the event log; urgent ones
+    /// still reach the owner's room.
     #[tokio::test]
-    async fn owner_alerts_off_keeps_non_urgent_alerts_with_the_lead() {
+    async fn owner_alerts_off_keeps_non_urgent_alerts_in_the_log() {
         let off = "[hub]\nlanguage = \"en\"\n[lanes]\nowner_alerts = false\n";
         let (rig, _keep) = lane("alert-quiet", off, Some(THREAD), None, Posted::Confirmed).await;
         rig.lanes
             .alert("a-1", "goal not set", "refused", false)
             .await;
-        assert_eq!(
-            rig.posts(),
-            NO_POSTS,
-            "a non-urgent alert stays with the lead"
-        );
+        assert_eq!(rig.posts(), NO_POSTS);
         assert_eq!(rig.event().destinations, NOWHERE);
         rig.emitted.lock().unwrap().clear();
         rig.lanes.alert("a-1", "start held", "why", true).await;
@@ -426,8 +410,7 @@ mod tests {
         assert_eq!(rig.event().destinations, NOWHERE);
     }
 
-    /// The owner reads plain words in his language: no English, no internal facts. The facts stay
-    /// in the lead's detail.
+    /// The owner reads plain words in his language; the facts stay in the event log.
     #[tokio::test]
     async fn a_korean_owner_reads_the_alert_in_plain_korean() {
         let (rig, _keep) = lane(
@@ -444,7 +427,7 @@ mod tests {
         let posted = &rig.posts()[0].1;
         assert_eq!(*posted, "a-1: 확인 창의 답을 기다리고 있습니다.");
         let event = rig.event();
-        assert_eq!(event.text, *posted, "the lead reads the same words");
+        assert_eq!(event.text, *posted);
         let detail = crate::jobs::event::field(event.fields.as_deref(), "detail").unwrap();
         assert_eq!(detail, "select 01a230cd");
         rig.emitted.lock().unwrap().clear();

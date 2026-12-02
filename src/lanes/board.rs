@@ -284,7 +284,7 @@ impl<R: Runtime> Lanes<R> {
                 Some(s) => format!(
                     "{}: {}, agent {} since {}{}",
                     rec.key,
-                    rec.status(),
+                    rec.status(self.cfg().hub.language),
                     format!("{:?}", s.status).to_lowercase(),
                     crate::jobs::instant_text(s.updated_ms),
                     if s.dialogs.is_empty() {
@@ -296,7 +296,7 @@ impl<R: Runtime> Lanes<R> {
                 None => format!(
                     "{}: {}, no live agent, opened {}",
                     rec.key,
-                    rec.status(),
+                    rec.status(self.cfg().hub.language),
                     crate::jobs::instant_text(rec.opened_ms)
                 ),
             };

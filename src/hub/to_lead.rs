@@ -8,7 +8,7 @@ use tokio::sync::{broadcast, watch};
 
 use super::Hub;
 use crate::host::inbox::{HUB_SENDER, Message};
-use crate::jobs::event::EventKind;
+use crate::jobs::event::{EventKind, field};
 use crate::log;
 use crate::store::EventRecord;
 use crate::store::lead::LeadWrite;
@@ -16,7 +16,7 @@ use crate::store::lead::LeadWrite;
 /// Event kinds the lead hears (WS req. 3, A24, OJ req. 7, 52). A held room is told to the lead once
 /// (DESIGN 9.3, COORD-13), besides the reply the relay posts in the room; intake stops are the
 /// owner's to fix and stay with him.
-const TO_LEAD: [EventKind; 24] = [
+const TO_LEAD: [EventKind; 19] = [
     EventKind::ModelFallback,
     EventKind::ModelRestored,
     EventKind::ModelUnexpected,
@@ -29,14 +29,9 @@ const TO_LEAD: [EventKind; 24] = [
     EventKind::PrMerged,
     EventKind::PrClosed,
     EventKind::RelayHeld,
-    EventKind::LaneStarted,
-    EventKind::LaneReport,
-    EventKind::LaneClaimed,
-    EventKind::LaneClosed,
-    EventKind::LaneLost,
-    EventKind::LaneAlert,
-    EventKind::LaneRecap,
-    EventKind::LaneQueued,
+    EventKind::WorkSubmitted,
+    EventKind::WorkMessage,
+    EventKind::WorkEnded,
     EventKind::WorkerOffline,
     EventKind::WorkerOnline,
     EventKind::QuestionAnswered,
@@ -61,11 +56,7 @@ fn wakes_lead(e: &EventRecord) -> bool {
 /// subject, so an undelivered earlier one is retired instead of piling up while no lead runs; every
 /// other event is once-only by its ID.
 fn identity_of(e: &EventRecord) -> String {
-    const LATEST: [EventKind; 3] = [
-        EventKind::LaneRecap,
-        EventKind::NotesRefresh,
-        EventKind::Digest,
-    ];
+    const LATEST: [EventKind; 2] = [EventKind::NotesRefresh, EventKind::Digest];
     if LATEST.iter().any(|k| k.name() == e.kind) {
         format!(
             "{}{}:{}",
@@ -95,17 +86,26 @@ async fn cursor(hub: &Hub) -> Result<i64, String> {
     }
 }
 
-/// The text the lead receives for one event. A lane alert's owner words leave out the facts the
-/// lead needs (the reason, times, the session); they follow as its detail.
+/// The text the lead receives for one event. Deliver the full proof like an event body rather
+/// than shortening it to the event-log preview.
 fn text_of(hub: &Hub, e: &EventRecord) -> String {
-    let mut text = format!("[event {}] {}", e.kind, e.text);
-    if e.kind == EventKind::LaneAlert.name()
-        && let Some(detail) = crate::jobs::event::field(e.fields.as_deref(), "detail")
-            .filter(|d| !d.trim().is_empty())
+    let proof = if e.kind == EventKind::WorkSubmitted.name() {
+        field(e.fields.as_deref(), "proof")
+    } else {
+        None
+    };
+    let mut text = if proof.is_some() {
+        format!("[event {}] lane {} submitted", e.kind, e.subject)
+    } else {
+        format!("[event {}] {}", e.kind, e.text)
+    };
+    if e.kind == EventKind::WorkMessage.name()
+        && let Some(needs) = field(e.fields.as_deref(), "needs")
     {
-        let _ = write!(text, "\nDetail: {detail}");
+        let _ = write!(text, "\nNeeds: {needs}");
     }
-    if let Some(body) = e.body.as_deref().filter(|b| !b.trim().is_empty()) {
+    let body = proof.as_deref().or(e.body.as_deref());
+    if let Some(body) = body.filter(|b| !b.trim().is_empty()) {
         if body.len() <= BODY_INLINE {
             text.push('\n');
             text.push_str(body);

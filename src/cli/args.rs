@@ -21,7 +21,7 @@ pub(crate) const COMMANDS: [Spec; 59] = [
         args: &["op", "key?"],
         flags: &["--json"],
         values: &["--params"],
-        summary: "one lane operation (open, list, board, status [key], pause, resume, park, abandon, claim, object, close, \
+        summary: "one lane operation (open, list, board, status [key], pause, resume, park, abandon, submit, close, \
                   reopen, send, release, read, interrupt, model, answer, grant, drift, spend); --params '<json>'",
     },
     Spec {

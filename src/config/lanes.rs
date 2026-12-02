@@ -1,16 +1,10 @@
-//! `[lanes]` (LANE req. 2, 56, 72; COORD req. 6-12; EVR req. 19): defaults for opening lanes, the
-//! objection window and thread posting policy. Retired keys (the lane count, start budget, ceilings,
-//! commit identities, per-lane shell settings and oversight timings) remain accepted and ignored.
+//! Defaults for opening lanes. Retired keys remain accepted and ignored.
 
 use std::path::PathBuf;
-use std::time::Duration;
 
 use super::{ConfigError, Section};
 use crate::omp::tools::Eval;
 use crate::omp::transcript::model_selector;
-
-const SECOND: Duration = Duration::from_secs(1);
-const DAY: Duration = Duration::from_hours(24);
 
 /// The removed oversight's keys under `[lanes.oversight]`, kept accepted after its removal.
 const OVERSIGHT_RETIRED: [&str; 8] = [
@@ -24,15 +18,17 @@ const OVERSIGHT_RETIRED: [&str; 8] = [
     "thread_quiet",
 ];
 
-/// The removed lane count, start budget, ceilings and policy identities under `[lanes]`, kept
-/// accepted after their removal.
-const LANES_RETIRED: [&str; 6] = [
+/// Removed lane settings that remain accepted for older config files.
+const LANES_RETIRED: [&str; 9] = [
     "max",
     "start_budget",
     "ceiling_minutes",
     "ceiling_tokens",
     "ceiling_cost",
     "identities",
+    "objection",
+    "post_kinds",
+    "post_raw",
 ];
 
 /// `[lanes]`.
@@ -40,30 +36,20 @@ const LANES_RETIRED: [&str; 6] = [
 pub(crate) struct LaneSettings {
     pub(crate) model: Option<String>,
     pub(crate) cwd: Option<PathBuf>,
-    pub(crate) objection: Duration,
-    /// Report kinds that post to the lane's thread automatically (EVR req. 19).
-    pub(crate) post_kinds: Vec<String>,
-    /// Raw report text may be posted (else only owner summaries).
-    pub(crate) post_raw: bool,
     /// Add the owner to a lane thread the hub creates (OJ-28).
     pub(crate) thread_member: bool,
-    /// Every lane alert also reaches the owner, in the lane's room (else his home room); off, only
-    /// urgent ones do and the rest reach him through the lead.
+    /// Send non-urgent notices to the owner as well as keeping them in the event log. Urgent
+    /// notices always reach the owner, in the lane's room (else the owner's home room).
     pub(crate) owner_alerts: bool,
     /// The lanes' eval setting (`ask` by default); generic subagents inherit it, look-only lanes deny.
     pub(crate) eval: Eval,
 }
-
-pub(crate) const KINDS: [&str; 5] = ["progress", "stuck", "waiting", "stopped", "finished"];
 
 impl Default for LaneSettings {
     fn default() -> Self {
         Self {
             model: None,
             cwd: None,
-            objection: Duration::from_mins(5),
-            post_kinds: KINDS.iter().map(|k| (*k).to_string()).collect(),
-            post_raw: true,
             thread_member: true,
             owner_alerts: true,
             eval: Eval::Ask,
@@ -94,24 +80,8 @@ pub(super) fn parse(
             errors.push(s.error("cwd", "must be an absolute path"));
         }
     }
-    if let Some(d) = s.duration(errors, "objection", SECOND, DAY) {
-        lanes.objection = d;
-    }
     for key in LANES_RETIRED {
         s.retired(key, retired);
-    }
-    if let Some(kinds) = s.strings(errors, "post_kinds") {
-        if kinds.iter().all(|k| KINDS.contains(&k.as_str())) {
-            lanes.post_kinds = kinds;
-        } else {
-            errors.push(s.error(
-                "post_kinds",
-                &format!("expected kinds from {}", KINDS.join(", ")),
-            ));
-        }
-    }
-    if let Some(raw) = s.bool(errors, "post_raw") {
-        lanes.post_raw = raw;
     }
     if let Some(member) = s.bool(errors, "thread_member") {
         lanes.thread_member = member;
@@ -135,7 +105,7 @@ mod tests {
     #[test]
     fn lanes_section_parses_and_names_errors() {
         let config = crate::config::parse(
-            "[lanes]\nmodel = \"p/m\"\nobjection = \"2s\"\nceiling_cost = 1.5\n\
+            "[lanes]\nmodel = \"p/m\"\nceiling_cost = 1.5\nobjection = 0\npost_kinds = [\"obsolete\"]\npost_raw = \"obsolete\"\n\
              [lanes.oversight]\nenabled = false\nfirst_reminder = \"1s\"\nstall = \"4s\"\nthread_quiet = 3\n\
              [lanes.shell]\ndeny = [\"git push\"]\n[[lanes.shell.allow]]\nlanes = \"web-*\"\npatterns = [\"git push origin x\"]\n",
         )
@@ -145,6 +115,9 @@ mod tests {
             config.retired,
             [
                 "lanes.ceiling_cost",
+                "lanes.objection",
+                "lanes.post_kinds",
+                "lanes.post_raw",
                 "lanes.oversight.enabled",
                 "lanes.oversight.first_reminder",
                 "lanes.oversight.stall",

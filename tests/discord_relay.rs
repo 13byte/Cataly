@@ -10,6 +10,8 @@
     clippy::indexing_slicing
 )]
 
+#[path = "discord_relay/proof.rs"]
+mod proof;
 mod support;
 
 use std::io::{BufRead, BufReader, Write};

@@ -798,7 +798,7 @@ fn lead_tool(b: &mut Bridge, session: &Value, call: &str, input: Value) -> (Stri
 /// A worker lane opened by the lead from the owner's message: its thread with the kickoff saying
 /// where it runs, its session in the worker's own worktree at the pushed commit, a report through
 /// the worker's bridge socket reaching the thread, an owner reply in the thread reaching the lane,
-/// its `command` check run on the worker, and the close removing the worker's worktree.
+/// its submitted proof run on the worker, and automatic completion removing the worker's worktree.
 #[test]
 #[allow(clippy::too_many_lines)]
 fn a_worker_lane_runs_from_a_thread_and_checks_there() {
@@ -842,7 +842,13 @@ fn a_worker_lane_runs_from_a_thread_and_checks_there() {
             ("brief", json!("Run the tests.")),
             (
                 "checks",
-                json!([{ "kind": "command", "argv": ["sh", "-c", "pwd -P | grep -q /cataly/worker/"] }]),
+                json!([{
+                    "kind": "command",
+                    "argv": ["sh", "-c", "test \"$(cat a.txt)\" = 1 && pwd -P | grep -q /cataly/worker/ && printf worker-ready && exit 7"],
+                    "expected_exit": 7,
+                    "pattern": "^worker-ready$",
+                    "timeout": 10
+                }]),
             ),
             ("thread_from", json!(format!("discord:{CH}/{asked}"))),
             (
@@ -911,7 +917,7 @@ fn a_worker_lane_runs_from_a_thread_and_checks_there() {
         "r1",
         "cataly_lane",
         &rec["session_id"],
-        json!({ "op": "report", "kind": "stuck", "text": "the box needs a fixture" }),
+        json!({ "op": "report", "text": "the box needs a fixture" }),
     );
     fake.wait(WAIT, |f| {
         f.bot_messages(&thread)
@@ -931,19 +937,20 @@ fn a_worker_lane_runs_from_a_thread_and_checks_there() {
             .contains("also check logout")
             .then_some(())
     });
-    // The close runs the command check on the worker and removes its worktree there.
-    let mut n = 0;
-    let closed = hub.until(WAIT, || {
-        n += 1;
-        let close = json!({ "op": "lane.close", "key": "box-test", "note": "tested" });
-        let (text, err) = lead_tool(&mut b, &s, &format!("c{n}"), close);
-        (!err).then_some(text)
+    let submitted = lb.tool(
+        "proof",
+        "cataly_lane",
+        &rec["session_id"],
+        json!({ "op": "submit", "evidence": "tests ran on box" }),
+    );
+    assert_ne!(submitted["error"], true, "{submitted}");
+    let rec = hub.until(WAIT, || {
+        let rec = record(&hub, "box-test");
+        (rec["state"] == "closed").then_some(rec)
     });
-    assert!(closed.contains("closed"), "{closed}");
-    let rec = record(&hub, "box-test");
     let receipt = rec["receipt"].to_string();
     assert!(
-        receipt.contains("pass command sh (box): exit 0"),
+        receipt.contains("pass command sh (box): exit 7: worker-ready"),
         "{receipt}"
     );
     assert!(!Path::new(cwd).exists(), "{receipt}");
@@ -988,10 +995,11 @@ fn a_dropped_worker_lane_resumes_on_its_session() {
     assert_eq!(back["session_id"], rec["session_id"]);
     assert_eq!(back["session_file"], rec["session_file"]);
     assert_ne!(w.serve_pid(&hub_id), Some(pid), "a new serve took over");
-    let lost = hub
-        .events()
-        .into_iter()
-        .any(|e| e["kind"] == "lane.lost" && e.to_string().contains("box"));
+    let lost = hub.events().into_iter().any(|e| {
+        e["kind"] == "work.ended"
+            && e.to_string().contains("drop")
+            && e.to_string().contains("process gone")
+    });
     assert!(lost, "{:?}", hub.event_kinds());
     let count = |kind: &str| hub.event_kinds().iter().filter(|k| *k == kind).count();
     assert_eq!(count("worker.offline"), 1);

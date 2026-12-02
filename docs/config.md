@@ -529,11 +529,8 @@ Defaults for lanes (worker sessions the lead opens) and the rules they run under
 |---|---|---|---|---|
 | `model` | string | OMP's default | `provider/id` | Model of new lanes. |
 | `cwd` | string | none | absolute path | Default working folder of new lanes. |
-| `objection` | duration | `"5m"` | 1s–24h | Window in which you can object to a proposed lane. |
-| `post_kinds` | list of strings | all five | `progress`, `stuck`, `waiting`, `stopped`, `finished` | Report kinds posted to the lane's thread automatically. |
-| `post_raw` | boolean | `true` | | Post the lane's own report text (else only summaries). |
 | `thread_member` | boolean | `true` | | Add you to lane threads the hub creates. |
-| `owner_alerts` | boolean | `true` | | Post every lane alert to you as well as to the lead: in the lane's own thread, or in the room the lane started from when it has no thread. Your home room gets one only when the lane has neither (or started from Telegram or Slack) or that post fails. Alerts are worded in your `[hub] language`. With `false` only urgent ones still reach you (a held start or turn, a dialog waiting, a delivery in doubt); the rest reach only the lead. A report, kickoff or recovery result that could not be posted in the lane's thread is told in your home room. Lane recaps still come to you. |
+| `owner_alerts` | boolean | `true` | | Post lane alerts directly to you in the lane's thread, its original room, or your home room. With `false`, only urgent alerts reach you. Alerts are worded in your `[hub] language`. |
 | `eval` | string | `"ask"` | `ask`, `deny` | The lanes' OMP `eval` tool (browser and computer use). `ask`: offered, and every cell waits for your approval on a card in the lane's thread; the lead cannot approve it. `deny`: hidden and refused. Look-only lanes always deny. Applies after a hub restart. See [`[sessions]`](#sessions). |
 
 A work session starts under the same fixed rules as the lead: 60 seconds per attempt, one notice
@@ -553,10 +550,21 @@ ignored output included) is kept and named in the close receipt, as is one whose
 Cataly never deletes kept files or caches by itself: disposing of them is your explicit action,
 for example removing the worktree with git once you have looked at it.
 
-A lane's report is posted in its thread (as `post_kinds` and `post_raw` allow) as soon as the lane
-makes it. When one of the lane's turns ends without a report, the hub posts what the lane last
+A lane's report is text with optional attachments, posted immediately. It may name who needs to
+reply (`needs: owner` or `needs: lead`). When a turn ends without a report, the hub posts what the lane last
 said in that turn to its thread, once; home folder paths show as `~` and secret-shaped text is
 masked, as in the hub's other posts. A turn that made a report posts only the report.
+
+On `submit`, Cataly runs the lane's proof in its working directory. For a command, set `argv` and
+optionally `expected_exit` (default 0), `pattern` (a regular expression on stdout), and `timeout`
+in seconds (default 30). An item such as `{"kind":"owner","text":"Check the exported image"}`
+waits for your decision. The thread card shows the results and masked excerpts. Successful proof
+closes the lane without an objection period. Failed proof returns to the same session; on an owner
+check, only you can finish or send the work back. Closing still protects unsent work and messages.
+
+No longer used: `[lanes] objection`, `post_kinds`, and `post_raw`. `cataly config check` warns
+once for each; the hub ignores their values. Replace old pull request, issue, file, web, or policy
+checks with a command or owner confirmation when opening a lane.
 
 No longer used: `[lanes] max`, `start_budget`, `ceiling_minutes`, `ceiling_tokens`,
 `ceiling_cost` and the `[lanes.identities]` table. `cataly config check` warns once for each, and

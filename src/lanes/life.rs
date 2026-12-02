@@ -1,19 +1,18 @@
 //! Lane lifecycle after the start (LANE req. 43-70; decision 9): hold and continue with goal
-//! readback, park and abandon, the claim with its objection window, the crash-safe close in recorded
-//! steps, reopen on the exact session file, death of a lane's process, and the hub-start pass that
+//! readback, park and abandon, the crash-safe close in recorded steps, reopen on the exact
+//! session file, death of a lane's process, and the hub-start pass that
 //! brings running lanes back from their session files.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use super::record::{Claim, Intent, Record, State, Watch};
-use super::{Lanes, git};
+use super::Lanes;
+use super::record::{Intent, Record, State, Watch};
 use crate::host::dialogs::GoalStatus;
 use crate::host::inbox::LEAD;
 use crate::host::{Control, Runtime, SessionEvent, Status};
 use crate::jobs::event::{Emit, EventKind, Severity};
-use crate::log;
 use crate::store::host::InboxRow;
 use crate::store::lanes::Revision;
 use crate::sys::now_ms;
@@ -353,7 +352,7 @@ impl<R: Runtime> Lanes<R> {
                 .await;
             }
             Err(e) => {
-                log::warn(
+                crate::log::warn(
                     "the lane's own paused goal was not resumed",
                     &[("lane", &key), ("error", &e)],
                 );
@@ -385,7 +384,7 @@ impl<R: Runtime> Lanes<R> {
         }
         match rec.state {
             State::Running | State::Rejected | State::Held => {}
-            State::Claimed => return Err("settle the completion claim first".into()),
+            State::Claimed => return Err("a submission is awaiting proof or confirmation".into()),
             other => return Err(format!("a {} lane cannot be {outcome}", other.name())),
         }
         let pending = self.undelivered(key).await;
@@ -438,9 +437,7 @@ impl<R: Runtime> Lanes<R> {
     }
 
     /// Messages accepted for the lane and not yet in its session (LANE req. 49, 56): everything
-    /// written and unconfirmed, and every pending wake (the lead's and the owner's messages). A
-    /// pending quiet note (the claim notice) is no accepted message: it waits for the next turn, which
-    /// a lane told to stay idle never starts, so counting it would postpone every settle for ever.
+    /// written and unconfirmed, and every pending wake. Quiet notes do not require another turn.
     pub(super) async fn undelivered(&self, key: &str) -> usize {
         self.mailbox(key).list().await.map_or(usize::MAX, |rows| {
             rows.iter()
@@ -449,181 +446,7 @@ impl<R: Runtime> Lanes<R> {
         })
     }
 
-    /// A completion claim (LANE req. 53-54). Local paths in the evidence are masked as in a thread
-    /// post, not refused (plan §7).
-    pub(super) async fn claim(&self, key: &str, evidence: &str) -> Result<String, String> {
-        if evidence.chars().count() > 4000 {
-            return Err(
-                "claim evidence is report IDs and shareable receipts, at most 4000 characters"
-                    .into(),
-            );
-        }
-        let evidence = super::evidence::thread_text(evidence);
-        let _turn = self.turn(key).await?;
-        let (mut rec, rev) = self.load(key).await?;
-        if !matches!(rec.state, State::Running | State::Rejected) || rec.intent.is_some() {
-            return Err(format!("a {} lane cannot claim", rec.state.name()));
-        }
-        let now = now_ms();
-        let window = i64::try_from(self.cfg().lanes.objection.as_millis()).unwrap_or(i64::MAX);
-        let close_at = now.saturating_add(window);
-        rec.claim = Some(Claim {
-            at_ms: now,
-            evidence: evidence.clone(),
-            close_at_ms: close_at,
-        });
-        rec.objection.clear();
-        rec.state = State::Claimed;
-        self.save(&rec, Some(rev), Some("claimed completion".into()))
-            .await?;
-        let at = crate::jobs::instant_text(close_at);
-        self.emit(
-            Emit::new(EventKind::LaneClaimed, Severity::Info, true, key)
-                .with("lane", key)
-                .with("closes", &at)
-                .with("evidence", evidence),
-        );
-        self.tell(
-            key,
-            format!("[claim recorded] The lane closes automatically at {at} unless the lead objects. Stay idle."),
-            Some(format!("claim:{}:{now}", rec.run_id)),
-            false,
-            true,
-        )
-        .await;
-        self.status_word(&rec).await;
-        self.nudge.notify_one();
-        Ok(format!(
-            "claim recorded; closes at {at} unless the lead objects"
-        ))
-    }
-
-    /// An objection (LANE req. 55).
-    pub(super) async fn object(&self, key: &str, reasons: &[String]) -> Result<String, String> {
-        let _turn = self.turn(key).await?;
-        let (rec, rev) = self.load(key).await?;
-        self.reject(rec, rev, reasons, "the lead").await
-    }
-
-    async fn reject(
-        &self,
-        mut rec: Record,
-        rev: Revision,
-        reasons: &[String],
-        by: &str,
-    ) -> Result<String, String> {
-        if rec.state != State::Claimed || rec.intent.is_some() {
-            return Err("no open claim to object to (or the close is already decided)".into());
-        }
-        rec.state = State::Rejected;
-        rec.claim = None;
-        rec.objection = reasons.to_vec();
-        self.save(
-            &rec,
-            Some(rev),
-            Some(format!("claim rejected by {by}: {}", reasons.join("; "))),
-        )
-        .await?;
-        self.tell(
-            &rec.key,
-            format!(
-                "[objection] Your completion claim was rejected: {}. Fix this, then claim again with fresh evidence.",
-                reasons.join("; ")
-            ),
-            None,
-            true,
-            true,
-        )
-        .await;
-        self.status_word(&rec).await;
-        Ok("objection recorded; the lane was told".into())
-    }
-
-    /// The checks before a close, in order (LANE req. 56): unsent work, live signals, undelivered
-    /// messages. `Ok(lines)` to close; `Err(Some(reasons))` objects; `Err(None)` postpones.
-    async fn close_checks(&self, rec: &Record) -> Result<Vec<String>, Option<Vec<String>>> {
-        let mut reasons = Vec::new();
-        let dirs: Vec<PathBuf> = if rec.worktrees.is_empty() {
-            vec![PathBuf::from(&rec.cwd)]
-        } else {
-            rec.worktrees.iter().map(PathBuf::from).collect()
-        };
-        let place = rec.place();
-        for dir in dirs {
-            if let Some(why) = git::unsent(&place, &dir).await {
-                reasons.push(format!("unsent work: {why}"));
-            }
-        }
-        let results = self.read_checks(rec).await;
-        let lines: Vec<String> = results
-            .iter()
-            .map(|o| {
-                format!(
-                    "{} {}: {}",
-                    if o.pass { "pass" } else { "fail" },
-                    o.signal,
-                    o.detail
-                )
-            })
-            .collect();
-        reasons.extend(
-            results
-                .iter()
-                .filter(|o| !o.pass)
-                .map(|o| format!("check failed: {} ({})", o.signal, o.detail)),
-        );
-        if !reasons.is_empty() {
-            return Err(Some(reasons));
-        }
-        if self.undelivered(&rec.key).await > 0 {
-            return Err(None);
-        }
-        if let Some(s) = self.session(&rec.key) {
-            let snap = s.snapshot();
-            if snap.status == Status::Working || !snap.dialogs.is_empty() {
-                return Err(None);
-            }
-        }
-        Ok(lines)
-    }
-
-    /// A claim whose window passed (LANE req. 56); postponed ones are tried again by oversight.
-    pub(super) async fn settle(&self, key: &str) {
-        let Ok(_turn) = self.turn(key).await else {
-            return;
-        };
-        let Ok((rec, rev)) = self.load(key).await else {
-            return;
-        };
-        if rec.state != State::Claimed
-            || rec.claim.as_ref().is_none_or(|c| c.close_at_ms > now_ms())
-        {
-            return;
-        }
-        match self.close_checks(&rec).await {
-            Ok(lines) => {
-                if let Err(e) = self
-                    .commit_close(rec, rev, "closed after an unopposed claim", lines)
-                    .await
-                {
-                    log::warn("lane settle failed", &[("lane", &key), ("error", &e)]);
-                }
-            }
-            Err(Some(reasons)) => {
-                let _ = self.reject(rec, rev, &reasons, "the close checks").await;
-                self.alert(
-                    key,
-                    "claim turned into an objection",
-                    &reasons.join("; "),
-                    true,
-                )
-                .await;
-            }
-            Err(None) => {}
-        }
-    }
-
-    /// A close by the lead (LANE req. 57): the same checks, without the window.
+    /// A close by the lead runs the same proof unless the owner explicitly waived it.
     pub(super) async fn close(
         &self,
         key: &str,
@@ -658,17 +481,24 @@ impl<R: Runtime> Lanes<R> {
                 )
                 .await;
         }
-        match self.close_checks(&rec).await {
-            Ok(lines) => self.commit_close(rec, rev, note, lines).await,
-            Err(Some(reasons)) => Err(format!("not closed: {}", reasons.join("; "))),
-            Err(None) => {
-                Err("not closed: messages are undelivered or the lane is busy; try again".into())
-            }
+        let results = self.proof_results(&rec).await;
+        if results.iter().any(|item| !item.pass) {
+            return Err(format!(
+                "not closed: {}",
+                super::proof::lines(&results).join("; ")
+            ));
         }
+        if !self.ready_to_close(&rec).await {
+            return Err(
+                "not closed: messages are undelivered or the lane is busy; try again".into(),
+            );
+        }
+        self.commit_close(rec, rev, note, super::proof::lines(&results))
+            .await
     }
 
-    /// Records the close intent; from here no claim, objection or message changes it (LANE req. 58).
-    async fn commit_close(
+    /// Records the close intent before stopping the session or touching its worktrees.
+    pub(super) async fn commit_close(
         &self,
         mut rec: Record,
         rev: Revision,
@@ -766,7 +596,7 @@ impl<R: Runtime> Lanes<R> {
             rec.intent = Some(intent.clone());
             rev = self.save(&rec, Some(rev), None).await?;
         }
-        // Notes still waiting (the claim notice) belong to this run; a reopen starts empty.
+        // Quiet notes belong to this run; a reopen starts empty.
         match self.mailbox(&rec.key).retire().await {
             Ok(0) => {}
             Ok(n) => intent.receipt.push(format!("{n} unsent note(s) retired")),
@@ -792,10 +622,16 @@ impl<R: Runtime> Lanes<R> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&rec.key);
         self.emit(
-            Emit::new(EventKind::LaneClosed, Severity::Info, true, &rec.key)
+            Emit::new(EventKind::WorkEnded, Severity::Info, true, &rec.key)
                 .with("lane", &rec.key)
-                .with("outcome", &intent.outcome)
-                .with("detail", rec.receipt.join("; ")),
+                .with(
+                    "reason",
+                    if intent.outcome == "completed" {
+                        "finished"
+                    } else {
+                        "stopped"
+                    },
+                ),
         );
         Ok(format!("closed {}", intent.outcome))
     }
@@ -908,11 +744,7 @@ impl<R: Runtime> Lanes<R> {
                 SessionEvent::LinkLost => {
                     let why = "the terminal session's bridge was silent for 45 s";
                     self.keep(&key, |r| r.lost = Some(why.into())).await;
-                    self.emit(
-                        Emit::new(EventKind::LaneLost, Severity::Warning, true, &key)
-                            .with("lane", &key)
-                            .with("detail", why),
-                    );
+                    self.alert(&key, "connection lost", why, true).await;
                 }
                 SessionEvent::LinkRestored => {
                     self.keep(&key, |r| r.lost = None).await;
@@ -950,14 +782,6 @@ impl<R: Runtime> Lanes<R> {
             return;
         }
         self.drop_session(key);
-        let last: Vec<String> = session
-            .snapshot()
-            .recent
-            .iter()
-            .rev()
-            .take(3)
-            .map(|e| super::evidence::cut(&super::evidence::display(&e.text), 160))
-            .collect();
         let why = format!(
             "{}{}",
             stopped.how,
@@ -972,9 +796,9 @@ impl<R: Runtime> Lanes<R> {
             .save(&rec, Some(rev), Some(format!("lost: {why}")))
             .await;
         self.emit(
-            Emit::new(EventKind::LaneLost, Severity::Warning, true, key)
+            Emit::new(EventKind::WorkEnded, Severity::Warning, true, key)
                 .with("lane", key)
-                .with("detail", format!("{why}; last lines: {}", last.join(" | "))),
+                .with("reason", "process gone"),
         );
         // A worker lane comes back by itself once its worker answers (docs/design/workers.md 2.4).
         if let Some(worker) = rec.worker.clone() {

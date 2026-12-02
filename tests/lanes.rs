@@ -733,36 +733,32 @@ fn owner_alerts_off_keeps_only_urgent_lane_alerts_in_the_home_room() {
     hub.stop();
 }
 
-/// Check 3: report authority and evidence novelty.
+/// A report needs the current run, not a category or separate evidence.
 #[test]
-fn reports_need_the_current_run_and_novelty_counts_only_new_evidence() {
-    let (mut hub, work) = lane_hub("");
+fn reports_need_the_current_run_and_accept_plain_text() {
+    let (mut hub, _) = lane_hub("");
     start(&mut hub);
     open(&hub, "r-1", &json!({}));
     let rec = record(&hub, "r-1");
-    std::fs::write(work.join("out.txt"), "result").unwrap();
     let (mut b, answer) = hello(&hub, &rec);
     assert_eq!(answer["role"], "lane", "{answer}");
     assert_eq!(answer["pin"], "fake/primary");
     let report = |b: &mut Bridge, call: &str, session: &Value| {
-        b.lane_tool(
-            call,
-            session,
-            json!({ "op": "report", "kind": "progress", "text": "built it", "files": ["out.txt"] }),
-        )
+        b.lane_tool(call, session, json!({ "op": "report", "text": "built it" }))
     };
     let first = report(&mut b, "c1", &rec["session_id"]);
-    assert!(
-        first["text"]
-            .as_str()
-            .unwrap()
-            .contains("1 of 1 attached items count as new"),
-        "{first}"
+    assert_eq!(first["error"], false, "{first}");
+    let reports = lane(&hub, "reports", &json!({ "key": "r-1" })).unwrap();
+    assert_eq!(reports[0]["text"], "built it");
+    let invalid = b.lane_tool(
+        "bad-needs",
+        &rec["session_id"],
+        json!({"op":"report","text":"look","needs":"everyone"}),
     );
-    let again = report(&mut b, "c2", &rec["session_id"]);
-    assert!(
-        again["text"].as_str().unwrap().contains("seen before"),
-        "{again}"
+    assert_eq!(invalid["error"], true, "{invalid}");
+    assert_eq!(
+        lane(&hub, "reports", &json!({"key":"r-1"})).unwrap(),
+        reports
     );
     // Another session's connection is refused: the hello named a session the lane does not own.
     open(&hub, "r-2", &json!({}));
@@ -897,15 +893,8 @@ fn git(dir: &Path, args: &[&str]) {
     assert!(ok, "git {args:?}");
 }
 
-/// The quiet claim notice never went out; it belonged to that run and ends with it, so a reopen
-/// starts with an empty inbox apart from its own note.
-fn reopen_leaves_the_claim_notice_behind(hub: &TestHub, closed: &Value) {
-    assert!(
-        closed["receipt"]
-            .to_string()
-            .contains("1 unsent note(s) retired"),
-        "{closed}"
-    );
+/// Reopening after a successful proof resumes the conversation without a stale wait notice.
+fn reopen_after_proof(hub: &TestHub) {
     let note = json!({ "key": "c-ok", "note": "one more thing" });
     let reopened = lane(hub, "reopen", &note).unwrap();
     assert!(
@@ -922,10 +911,10 @@ fn reopen_leaves_the_claim_notice_behind(hub: &TestHub, closed: &Value) {
     lane(hub, "close", &json!({ "key": "c-ok", "note": "done" })).unwrap();
 }
 
-/// Check 4: claim, objection window and automatic close; unsent work and a failing check object;
-/// a crash after the close intent resumes the close from its step.
+/// Failed proof and unsent work go back to the session; passing proof closes automatically.
+/// A crash after the close intent resumes the close from its step.
 #[test]
-fn claims_object_on_unsent_work_and_failing_checks_and_close_survives_a_crash() {
+fn submission_returns_failures_and_close_survives_a_crash() {
     let (mut hub, work) = lane_hub("");
     let repo = work.join("repo");
     std::fs::create_dir_all(&repo).unwrap();
@@ -944,11 +933,11 @@ fn claims_object_on_unsent_work_and_failing_checks_and_close_survives_a_crash() 
     for key in ["c-fail", "c-git"] {
         let out = lane(
             &hub,
-            "claim",
+            "submit",
             &json!({ "key": key, "evidence": "report 1" }),
         )
         .unwrap();
-        assert!(out.as_str().unwrap().contains("closes at"));
+        assert_eq!(out, "submitted for proof");
     }
     let rejected = |key: &str| {
         hub.until(WAIT, || {
@@ -956,29 +945,26 @@ fn claims_object_on_unsent_work_and_failing_checks_and_close_survives_a_crash() 
             (r["state"] == "rejected").then_some(r)
         })
     };
-    let failed = rejected("c-fail");
-    assert!(
-        failed["objection"].to_string().contains("check failed"),
-        "{failed}"
-    );
-    let unsent = rejected("c-git");
-    assert!(
-        unsent["objection"].to_string().contains("unsent work"),
-        "{unsent}"
-    );
-    // An unopposed claim closes by itself after the window. A local path in its evidence is masked,
-    // not refused (plan §7; refused before 0.2.9).
+    for (key, expected) in [("c-fail", "fail command"), ("c-git", "unsent work")] {
+        let failed = rejected(key);
+        let file = failed["session_file"].as_str().unwrap();
+        hub.until(WAIT, || {
+            let session = std::fs::read_to_string(file).unwrap();
+            (session.contains("[proof]") && session.contains(expected)).then_some(())
+        });
+    }
+    // Successful proof needs no vote. The submitted evidence is masked before it leaves the hub.
     open(&hub, "c-ok", &json!({}));
     let evidence = "report 1, log /home/someone/proj/test.log";
     lane(
         &hub,
-        "claim",
+        "submit",
         &json!({ "key": "c-ok", "evidence": evidence }),
     )
     .unwrap();
     let shown = hub.until(WAIT, || {
-        let claimed = events_of(&hub, "lane.claimed");
-        let text = serde_json::to_string(&claimed).unwrap();
+        let submitted = events_of(&hub, "work.submitted");
+        let text = serde_json::to_string(&submitted).unwrap();
         text.contains("c-ok").then_some(text)
     });
     assert!(
@@ -990,7 +976,7 @@ fn claims_object_on_unsent_work_and_failing_checks_and_close_survives_a_crash() 
         (r["state"] == "closed").then_some(r)
     });
     assert_eq!(closed["outcome"], "completed");
-    reopen_leaves_the_claim_notice_behind(&hub, &closed);
+    reopen_after_proof(&hub);
     // A crash right after the close intent: the next hub finishes the close.
     open(&hub, "c-crash", &json!({}));
     hub.stop();
@@ -1376,7 +1362,7 @@ fn retired_lane_settings_leave_claims_closing_without_ceilings() {
     assert_eq!(running["priority"], 5);
     lane(
         &hub,
-        "claim",
+        "submit",
         &json!({ "key": "f-1", "evidence": "report 1" }),
     )
     .unwrap();
@@ -1434,11 +1420,11 @@ fn reports_reach_the_thread_at_once() {
     // Discord holds its answer to the first post: every report still answers at once, and the
     // later posts wait their turn behind it.
     let first_post = fake.hold_create(THREAD);
-    for (n, (kind, text)) in [
-        ("progress", "halfway"),
-        ("stuck", stuck.as_str()),
-        ("progress", "almost"),
-        ("finished", "all done"),
+    for (n, (needs, text)) in [
+        (None, "halfway"),
+        (Some("lead"), stuck.as_str()),
+        (Some("owner"), "which photo?"),
+        (None, "all done"),
     ]
     .into_iter()
     .enumerate()
@@ -1446,7 +1432,7 @@ fn reports_reach_the_thread_at_once() {
         let reply = b.lane_tool(
             &format!("p{n}"),
             &rec["session_id"],
-            json!({ "op": "report", "kind": kind, "text": text }),
+            json!({ "op": "report", "needs": needs, "text": text }),
         );
         assert_eq!(reply["error"], false, "{reply}");
     }
@@ -1457,9 +1443,9 @@ fn reports_reach_the_thread_at_once() {
     assert_eq!(all[0], "Lane update: halfway");
     assert_eq!(
         all[1],
-        "Lane update: blocked on ~/notes.txt and [path removed], see https://ci.example/run"
+        "Lane update: [needs: lead] blocked on ~/notes.txt and [path removed], see https://ci.example/run"
     );
-    assert_eq!(all[2], "Lane update: almost");
+    assert_eq!(all[2], "Lane update: [needs: owner] which photo?");
     assert_eq!(all[3], "Lane update: all done");
     hub.until(WAIT, || {
         let reports = lane(&hub, "reports", &json!({ "key": "t-1" })).unwrap();
@@ -1513,7 +1499,7 @@ fn a_turn_without_a_report_posts_its_last_words_once() {
     let reply = b.lane_tool(
         "r1",
         &rec["session_id"],
-        json!({ "op": "report", "kind": "progress", "text": "tests pass" }),
+        json!({ "op": "report", "text": "tests pass" }),
     );
     assert_eq!(reply["error"], false, "{reply}");
     std::fs::write(data(&hub).join("release"), "").unwrap();
@@ -1662,7 +1648,7 @@ fn report_attachments_reach_the_thread() {
         let refused = b.lane_tool(
             &format!("bad{n}"),
             &rec["session_id"],
-            json!({ "op": "report", "kind": "waiting", "text": "look", "attach": [path] }),
+            json!({ "op": "report", "text": "look", "attach": [path] }),
         );
         assert_eq!(refused["error"], true, "{refused}");
         assert!(refused["text"].as_str().unwrap().contains(why), "{refused}");
@@ -1671,7 +1657,7 @@ fn report_attachments_reach_the_thread() {
     let said = b.lane_tool(
         "ok",
         &rec["session_id"],
-        json!({ "op": "report", "kind": "waiting", "text": "which mockup?",
+        json!({ "op": "report", "needs": "owner", "text": "which mockup?",
             "attach": ["mock/before.png", format!("{}/mock/a.webp", work.display())] }),
     );
     assert_eq!(said["error"], false, "{said}");
@@ -1693,7 +1679,7 @@ fn report_attachments_reach_the_thread() {
     );
     let content = post.body["content"].as_str().unwrap();
     assert!(
-        content.starts_with("Lane update: which mockup?"),
+        content.starts_with("Lane update: [needs: owner] which mockup?"),
         "{content}"
     );
     assert_eq!(post.body["attachments"][1]["filename"], "a.webp");
@@ -1708,7 +1694,7 @@ fn report_attachments_reach_the_thread() {
     let refused = b2.lane_tool(
         "no-thread",
         &bare["session_id"],
-        json!({ "op": "report", "kind": "waiting", "text": "x", "attach": ["mock/a.webp"] }),
+        json!({ "op": "report", "text": "x", "attach": ["mock/a.webp"] }),
     );
     assert_eq!(refused["error"], true, "{refused}");
     assert!(
@@ -2870,7 +2856,7 @@ fn the_lead_delegates_to_a_lane_in_a_thread_and_a_split_opens_another() {
     lb.lane_tool(
         "r1",
         &a["session_id"],
-        json!({ "op": "report", "kind": "stuck", "text": "the login test needs a fixture" }),
+        json!({ "op": "report", "needs": "lead", "text": "the login test needs a fixture" }),
     );
     let posts = hub.until(WAIT, || {
         let p = hub_posts(&fake, &thread_a);
@@ -2878,7 +2864,7 @@ fn the_lead_delegates_to_a_lane_in_a_thread_and_a_split_opens_another() {
     });
     assert_eq!(
         posts[1]["content"],
-        "Lane update: the login test needs a fixture"
+        "Lane update: [needs: lead] the login test needs a fixture"
     );
     // An owner message in the thread reaches the lane, not the lead.
     fake.say(FakeDiscord::message(
@@ -2908,7 +2894,7 @@ fn the_lead_delegates_to_a_lane_in_a_thread_and_a_split_opens_another() {
     lb.lane_tool(
         "r2",
         &a["session_id"],
-        json!({ "op": "report", "kind": "waiting",
+        json!({ "op": "report", "needs": "lead",
             "text": format!("split asked: session check, from discord:{thread_a}/{split}") }),
     );
     let wt_b = work.join("wt-b");
@@ -3275,7 +3261,7 @@ fn a_lane_report_wakes_the_sleeping_lead_on_its_session() {
     let quiet = b.lane_tool(
         "r1",
         &rec["session_id"],
-        json!({ "op": "report", "kind": "progress", "text": "progress-mark-7" }),
+        json!({ "op": "report", "text": "progress-mark-7" }),
     );
     assert_ne!(quiet["error"], true, "{quiet}");
     std::thread::sleep(Duration::from_secs(2));
@@ -3284,7 +3270,7 @@ fn a_lane_report_wakes_the_sleeping_lead_on_its_session() {
     let urgent = b.lane_tool(
         "r2",
         &rec["session_id"],
-        json!({ "op": "report", "kind": "stuck", "text": "stuck-mark-9" }),
+        json!({ "op": "report", "needs": "lead", "text": "stuck-mark-9" }),
     );
     assert_ne!(urgent["error"], true, "{urgent}");
     let woke = hub.until(WAIT, || {

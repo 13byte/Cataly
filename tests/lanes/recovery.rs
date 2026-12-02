@@ -288,7 +288,7 @@ fn in_doubt_deliveries_allow_lifecycle_settlement_but_keep_worktrees() {
             "settle" => {
                 lane(
                     &hub,
-                    "claim",
+                    "submit",
                     &json!({"key":key,"evidence":"checks complete"}),
                 )
                 .unwrap();

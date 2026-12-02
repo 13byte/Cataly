@@ -980,11 +980,7 @@ impl Rest {
             json!({ "parse": [], "replied_user": false }),
         );
         put(&mut body, "enforce_nonce", json!(true));
-        let body = if files.is_empty() {
-            Body::Json(body)
-        } else {
-            form(&body, files)
-        };
+        let body = Body::message(body, files);
         let v = self
             .call_with(
                 "POST channels/messages",
@@ -1021,7 +1017,18 @@ impl Rest {
         &self,
         channel: Snowflake,
         message: Snowflake,
+        body: Value,
+    ) -> Result<(), RestError> {
+        self.edit_with(channel, message, body, &[]).await
+    }
+
+    /// Edits the same message when its replacement content needs an attachment.
+    pub(crate) async fn edit_with(
+        &self,
+        channel: Snowflake,
+        message: Snowflake,
         mut body: Value,
+        files: &[Upload<'_>],
     ) -> Result<(), RestError> {
         if body
             .get("content")
@@ -1037,11 +1044,11 @@ impl Rest {
         }
         put(&mut body, "allowed_mentions", json!({ "parse": [] }));
         let v = self
-            .call(
+            .call_with(
                 "PATCH channels/messages",
                 Method::PATCH,
                 &format!("/channels/{channel}/messages/{message}"),
-                Some(body),
+                Some(Body::message(body, files)),
                 Kind::Idempotent,
             )
             .await?;
@@ -1273,6 +1280,16 @@ enum Body {
     Json(Value),
     /// A `multipart/form-data` body and its content type with the boundary.
     Form(Vec<u8>, HeaderValue),
+}
+
+impl Body {
+    fn message(body: Value, files: &[Upload<'_>]) -> Self {
+        if files.is_empty() {
+            Self::Json(body)
+        } else {
+            form(&body, files)
+        }
+    }
 }
 
 /// A file uploaded with a message.

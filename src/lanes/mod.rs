@@ -19,6 +19,8 @@ mod life;
 mod model;
 pub(crate) mod oversight;
 mod preservation;
+mod proof;
+pub(crate) use proof::{ProofCard, ProofReceipt, ProofRender};
 mod queue;
 pub(crate) mod record;
 mod recovery;
@@ -187,6 +189,10 @@ pub(crate) struct Lanes<R: Runtime> {
     turns: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     inboxes: Inboxes,
     opening: Mutex<Vec<String>>,
+    /// At most one proof task per lane; slow commands must not delay another lane's supervision.
+    proving: Mutex<std::collections::HashSet<String>>,
+    /// Rebuilt from durable receipts on the first Discord connection. Settled lanes leave the set.
+    proof_queue: AsyncMutex<Option<std::collections::BTreeSet<String>>>,
     /// Closes on threads are serialised so two last lanes cannot both skip the hook (LANE req. 42).
     closing: AsyncMutex<()>,
     /// Path reservations (open, reopen, registration) share this lock; a worktree removal takes
@@ -217,16 +223,6 @@ fn s<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
         .filter(|t| !t.is_empty())
 }
 
-/// An objection's reasons: the `reasons` list, or the single `reason`.
-fn reasons(input: &Value) -> Result<Vec<String>, String> {
-    let list = p::REASONS.list(input);
-    if list.is_empty() {
-        Ok(vec![p::REASON.some(input)?.to_string()])
-    } else {
-        Ok(list)
-    }
-}
-
 /// `opened:length`, the revision a caller saw (LANE req. 30, 33).
 pub(crate) fn revision_text(r: Revision) -> String {
     format!("{}:{}", r.0, r.1)
@@ -240,6 +236,8 @@ impl<R: Runtime> Lanes<R> {
             turns: Mutex::new(HashMap::new()),
             inboxes: Inboxes::default(),
             opening: Mutex::new(Vec::new()),
+            proving: Mutex::default(),
+            proof_queue: AsyncMutex::default(),
             closing: AsyncMutex::new(()),
             worktree_use: RwLock::new(()),
             overlay: OnceLock::new(),
@@ -417,7 +415,12 @@ impl<R: Runtime> Lanes<R> {
             .await
             .map_err(|e| e.to_string())?
         {
-            LaneDone::Saved(r) => Ok(r),
+            LaneDone::Saved(r) => {
+                if !rec.submissions.is_empty() {
+                    self.track_proof(rec).await;
+                }
+                Ok(r)
+            }
             LaneDone::Refused(why) => Err(why),
             other => Err(format!("unexpected store answer {other:?}")),
         }
@@ -679,8 +682,7 @@ impl<R: Runtime> Lanes<R> {
                 self.park(key()?, op, p::REASON.some(input)?, p::CONDITION.text(input))
                     .await?,
             ),
-            "claim" => text(self.claim(key()?, p::EVIDENCE.some(input)?).await?),
-            "object" => text(self.object(key()?, &reasons(input)?).await?),
+            "submit" => text(self.submit(key()?, None, p::EVIDENCE.text(input)).await?),
             "close" => text(
                 self.close(
                     key()?,
@@ -764,7 +766,7 @@ impl<R: Runtime> Lanes<R> {
             }
             other => Err(format!(
                 "unknown lane op '{other}'; ops: open, list, board, history, reports, pause, resume, park, \
-                 abandon, claim, object, close, reopen, send, release, read, interrupt, model, answer, \
+                 abandon, submit, close, reopen, send, release, read, interrupt, model, answer, \
                  drift, spend, queued, start, cancel, board-found, admission, \
                  profile-create, profile-show, profile-check, \
                  profile-revert, profile-list (owner)"
@@ -847,11 +849,11 @@ impl<R: Runtime> Lanes<R> {
                     .map_err(|e| e.to_string())?;
                 Ok(json!(steps))
             }
-            "claim" => {
+            "submit" => {
                 if !current {
                     return Err(crate::store::lanes::MOVED_ON.into());
                 }
-                self.claim(&key, p::EVIDENCE.some(input)?)
+                self.submit(&key, Some(&rec.run_id), p::EVIDENCE.text(input))
                     .await
                     .map(Value::String)
             }
@@ -1211,6 +1213,7 @@ impl<R: Runtime> Lanes<R> {
             held_by: None,
             hold_reason: None,
             claim: None,
+            submissions: Vec::new(),
             objection: Vec::new(),
             intent: None,
             receipt: Vec::new(),
@@ -1783,7 +1786,7 @@ impl<R: Runtime> Lanes<R> {
                 "cwd": rec.cwd,
                 "worktrees": rec.worktrees,
                 "state": rec.state.name(),
-                "status": rec.status(),
+                "status": rec.status(self.cfg().hub.language),
                 "outcome": rec.outcome,
                 "opened_ms": rec.opened_ms,
                 "closed_ms": rec.closed_ms,

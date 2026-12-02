@@ -519,7 +519,7 @@ fn stays_awake(hub: &TestHub, pid: &Value, secs: u64) {
     }
 }
 
-/// The owner's lines carrying `marker` in a session file.
+/// User-role entries carrying `marker` in a session file.
 fn user_entries(file: &Value, marker: &str) -> usize {
     std::fs::read_to_string(file.as_str().unwrap())
         .unwrap()
@@ -727,7 +727,7 @@ fn a_lane_is_refused_when_the_lead_and_lanes_reach_the_session_cap() {
     assert!(hub.stop().success());
 }
 
-/// An open lane keeps the lead awake, with the lead's inbox empty.
+/// An open lane keeps the lead awake even when there is nothing for the lead to do.
 #[test]
 fn an_open_lane_keeps_the_lead_awake() {
     let work = "/tmp";
@@ -739,21 +739,57 @@ fn an_open_lane_keeps_the_lead_awake() {
     );
     hub.start();
     let first = live(&hub, &Value::Null);
+    let opened = open_lane(&hub, "awake-1");
+    assert!(opened.status.success(), "{opened:?}");
+    // Observe the lane itself, not a notification sent to the lead.
+    hub.until(Duration::from_secs(20), || {
+        hub.json(&["lane", "list", "--json"])
+            .as_array()
+            .is_some_and(|lanes| {
+                lanes
+                    .iter()
+                    .any(|l| l["key"] == "awake-1" && l["live"] == true)
+            })
+            .then_some(())
+    });
+    stays_awake(&hub, &first["session"]["pid"], 4);
+    assert!(hub.stop().success());
+}
+
+#[test]
+fn the_lead_gets_the_proof_and_end_without_a_lane_start_notice() {
+    let mut hub = sleepy_hub(&[], "0s", "", "[lanes]\nmodel = \"fake/primary\"\n");
+    hub.start();
+    let first = live(&hub, &Value::Null);
+    let file = &first["session"]["session_file"];
+    let key = "proof-1";
     let params = serde_json::json!({
-        "key": "awake-1",
+        "key": key,
         "title": "Work",
         "brief": "Do the work.",
-        "checks": [{ "kind": "command", "argv": ["true"] }],
+        "cwd": hub.root.join("work"),
+        "checks": [{ "kind": "command", "argv": ["printf", "lead-proof-tail"] }],
     })
     .to_string();
     let opened = hub.cli(&["lane", "open", "--json", "--params", &params]);
     assert!(opened.status.success(), "{opened:?}");
-    // The lane's start note (quiet: it waits for the lead's next turn, and alone would not keep
-    // the lead awake) shows the lane started.
+
+    // The note alone is longer than the event log's preview. The proof result must still get to
+    // the lead, not just the beginning of the note.
+    let submission = serde_json::json!({
+        "key": key,
+        "evidence": "long submission context ".repeat(24),
+    })
+    .to_string();
+    let submitted = hub.cli(&["lane", "submit", "--json", "--params", &submission]);
+    assert!(submitted.status.success(), "{submitted:?}");
+
     hub.until(Duration::from_secs(20), || {
-        (lead_view(&hub)["notes"].as_u64() > Some(0)).then_some(())
+        (user_entries(file, "[event work.ended]") == 1).then_some(())
     });
-    stays_awake(&hub, &first["session"]["pid"], 4);
+    assert_eq!(user_entries(file, "[event work.submitted]"), 1);
+    assert_eq!(user_entries(file, "lead-proof-tail"), 1);
+    assert_eq!(user_entries(file, "[event lane.started]"), 0);
     assert!(hub.stop().success());
 }
 

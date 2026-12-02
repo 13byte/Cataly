@@ -141,9 +141,9 @@ impl Lanes {
 }
 
 /// One lane through its whole life in stock OMP: open, a report from the lane's model through the
-/// lane tool, a claim, the objection window and the automatic close.
+/// lane tool, submission by that same lane and automatic close.
 #[test]
-fn open_report_claim_close_in_stock_omp() {
+fn open_report_submit_close_in_stock_omp() {
     if !enabled() {
         return;
     }
@@ -155,7 +155,7 @@ fn open_report_claim_close_in_stock_omp() {
         let r = l.record("cycle-1");
         (r["live"] == true && r["state"] == "running").then_some(r)
     });
-    let report = json!({ "op": "report", "kind": "progress", "text": "built the first part" });
+    let report = json!({ "op": "report", "text": "built the first part" });
     let sent = l.lane(
         "send",
         &json!({ "key": "cycle-1", "text": format!("Report now.\nCALL cataly_lane {report}") }),
@@ -176,8 +176,8 @@ fn open_report_claim_close_in_stock_omp() {
         "{read}"
     );
     l.lane(
-        "claim",
-        &json!({ "key": "cycle-1", "evidence": "report 1" }),
+        "send",
+        &json!({ "key": "cycle-1", "text": "Submit now.\nCALL cataly_lane {\"op\":\"submit\",\"evidence\":\"report 1\"}" }),
     )
     .unwrap();
     let closed = l.hub.until(WAIT, || {

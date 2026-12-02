@@ -118,6 +118,7 @@ pub(crate) struct Record {
     pub(crate) title: String,
     /// The assembled brief the lane receives (LANE req. 12).
     pub(crate) brief: String,
+    #[serde(flatten, with = "checks::storage")]
     pub(crate) checks: Vec<Signal>,
     pub(crate) thread: Option<String>,
     pub(crate) cwd: String,
@@ -150,6 +151,8 @@ pub(crate) struct Record {
     pub(crate) held_by: Option<String>,
     pub(crate) hold_reason: Option<String>,
     pub(crate) claim: Option<Claim>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) submissions: Vec<super::proof::Submission>,
     pub(crate) objection: Vec<String>,
     pub(crate) intent: Option<Intent>,
     pub(crate) receipt: Vec<String>,
@@ -206,8 +209,10 @@ impl Record {
     }
 
     /// The text of the state for listings.
-    pub(crate) fn status(&self) -> String {
-        let mut s = self.state.name().to_string();
+    pub(crate) fn status(&self, language: crate::config::Language) -> String {
+        let mut s = super::ThreadStatus::of(self.state)
+            .word(language)
+            .to_string();
         if let Some(o) = &self.outcome {
             let _ = write!(s, " ({o})");
         }
@@ -476,22 +481,17 @@ pub(crate) fn kickoff(rec: &Record, steps: &[(String, String)]) -> String {
         rec.title,
         rec.brief.trim()
     );
-    let checks: Vec<String> = rec
-        .checks
-        .iter()
-        .map(|s| serde_json::to_string(s).unwrap_or_default())
-        .collect();
+    let checks: Vec<String> = rec.checks.iter().map(Signal::description).collect();
     let _ = write!(
         text,
         "Lane instructions\n\
          - You are lane {key}. Thread: {thread}. Done when every check passes: {checks}.\n\
          - The lead owns the thread's title and finished state; never rename, archive or mark it.\n\
-         - Keep to the recorded directory {cwd}, its repository, branch and acceptance. Ask the lead \
-         (report kind waiting) about missing or conflicting facts; never invent them.\n\
-         - Report with the cataly_lane tool: op report (kind progress, stuck, waiting, stopped or \
-         finished; text; optional summary; files and calls as evidence), op step after each external \
-         effect, op claim with evidence when done. After a claim stay idle; a rejection means fix \
-         and claim again with fresh evidence.\n\
+         - Keep to the recorded directory {cwd}, its repository, branch and acceptance. Report \
+         missing or conflicting facts with needs: lead; never invent them.\n\
+         - Use cataly_lane to report text with optional attachments. Set needs to owner or lead \
+         when you need a reply. Record external effects with step. When the work is complete, \
+         submit it. A failed proof comes back to this session with the item that needs fixing.\n\
          - Never redeem coupons or resets, spend or buy credits, enable overage, or switch account, \
          provider or model yourself. OMP's configured fallback may change the model for you; when \
          it is exhausted, stop, save progress and report.\n\
@@ -519,7 +519,7 @@ pub(crate) fn kickoff(rec: &Record, steps: &[(String, String)]) -> String {
 /// The goal objective set through OMP's goal feature (LANE req. 15g).
 pub(crate) fn objective(rec: &Record) -> String {
     format!(
-        "Lane {}: {}. Stop when the done checks pass and the claim is made.",
+        "Lane {}: {}. Submit the work for proof when it is complete.",
         rec.key, rec.title
     )
 }

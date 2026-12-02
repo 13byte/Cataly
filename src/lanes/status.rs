@@ -47,9 +47,8 @@ impl<R: Runtime> Lanes<R> {
                 .and_then(|v| v.into_iter().next());
             let report = last.map_or("no report".into(), |r| {
                 format!(
-                    "{} {}: {}",
+                    "{}: {}",
                     crate::jobs::instant_text(r.at_ms),
-                    r.kind,
                     evidence::cut(&evidence::display(&r.text), 120)
                 )
             });
@@ -58,7 +57,7 @@ impl<R: Runtime> Lanes<R> {
                 "{} [{}] {} | {}m | agent {agent} | goal {goal} | approvals {approvals} | {}",
                 rec.key,
                 rec.thread.as_deref().unwrap_or("-"),
-                rec.status(),
+                rec.status(self.cfg().hub.language),
                 (now - rec.opened_ms) / 60_000,
                 report
             );

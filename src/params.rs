@@ -42,8 +42,6 @@ pub(crate) enum Type {
     Object(&'static [Prop]),
     /// An array whose items are all of this type.
     Each(&'static Type),
-    /// One of these types.
-    Either(&'static [Type]),
 }
 
 /// One field of an object parameter.
@@ -217,18 +215,6 @@ pub(crate) const CHECK_FIELDS: &[Prop] = &[
         required: true,
     },
     Prop {
-        name: "repo",
-        ty: Type::Text,
-        about: "owner/name",
-        required: false,
-    },
-    Prop {
-        name: "number",
-        ty: Type::Int,
-        about: "the issue or pull request number",
-        required: false,
-    },
-    Prop {
         name: "argv",
         ty: Type::Texts,
         about: "the command and its arguments (no shell)",
@@ -241,39 +227,21 @@ pub(crate) const CHECK_FIELDS: &[Prop] = &[
         required: false,
     },
     Prop {
-        name: "path",
-        ty: Type::Text,
-        about: "a file path",
-        required: false,
-    },
-    Prop {
-        name: "sha256",
-        ty: Type::Text,
-        about: "the file's SHA-256, 64 hex digits",
-        required: false,
-    },
-    Prop {
-        name: "field",
-        ty: Type::Text,
-        about: "a dotted path into the file's JSON",
-        required: false,
-    },
-    Prop {
-        name: "value",
-        ty: Type::Either(&[Type::Text, Type::Int, Type::Flag]),
-        about: "the value at that path",
-        required: false,
-    },
-    Prop {
-        name: "url",
-        ty: Type::Text,
-        about: "the URL",
-        required: false,
-    },
-    Prop {
-        name: "status",
+        name: "expected_exit",
         ty: Type::Int,
-        about: "the HTTP status it must answer",
+        about: "the expected exit code (default 0)",
+        required: false,
+    },
+    Prop {
+        name: "timeout",
+        ty: Type::Int,
+        about: "command timeout in seconds (default 30)",
+        required: false,
+    },
+    Prop {
+        name: "text",
+        ty: Type::Text,
+        about: "what the owner should confirm",
         required: false,
     },
 ];
@@ -301,7 +269,7 @@ pub(crate) const WORKTREE_FIELDS: &[Prop] = &[
 ];
 
 /// The signals a completion check may be.
-pub(crate) const SIGNAL_KINDS: &[&str] = &["pr_merged", "issue_closed", "command", "file", "web"];
+pub(crate) const SIGNAL_KINDS: &[&str] = &["command", "owner"];
 
 /// Declares the parameters: name, JSON type, description, tools, and whether it is required.
 macro_rules! params {
@@ -349,8 +317,6 @@ params! {
     MESSAGE: "message", Type::Text, "the owner's message as received (discord:<room>/<message>), or the announcing message ID", [Lead], false;
     /// Why.
     REASON: "reason", Type::Text, "why", [Lead], false;
-    /// Why, as a list.
-    REASONS: "reasons", Type::Texts, "every reason for the objection", [Lead], false;
     /// The question's options.
     OPTIONS: "options", Type::Texts, "0 to 9 options, one line each; none asks for a free answer", [Lead], false;
     /// The recommended option.
@@ -431,14 +397,12 @@ params! {
     DIALOG: "dialog", Type::Text, "the dialog ID", [Lead], false;
     /// The answer to a dialog.
     ANSWER: "answer", Type::Open, "the answer, in the shape the dialog asks for", [Lead], false;
-    /// A claim's or step's evidence.
+    /// A submission's or step's evidence.
     EVIDENCE: "evidence", Type::Text, "a link or path that shows it", [Lead, Lane], false;
     /// A worktree path.
     PATH: "path", Type::Text, "a worktree path", [Lane], false;
-    /// The report's kind.
-    KIND: "kind", Type::Choice(&crate::config::lanes::KINDS), "the report kind", [Lane], false;
-    /// A one-line summary.
-    SUMMARY: "summary", Type::Text, "one short line for the owner, at most 500 characters", [Lane], false;
+    /// Who the lane needs a reply from.
+    NEEDS: "needs", Type::Choice(&["owner", "lead"]), "who needs to respond", [Lane], false;
     /// Evidence files.
     FILES: "files", Type::Texts, "files whose content is evidence, relative to the working directory", [Lane], false;
     /// Evidence tool calls.
@@ -447,7 +411,7 @@ params! {
     RESULT: "result", Type::Text, "what the step found", [Lane], false;
     /// Remote receipts.
     RECEIPTS: "receipts", Type::Texts, "remote-effect receipts: push commit, merge link, deploy ID", [Lane], false;
-    /// The bridge's facts about the calls a report names.
+    /// The bridge's facts about the calls a step names.
     FACTS: "facts", Type::Any, "the bridge's facts about the named calls", [Lane], false;
     /// A voice request ID.
     VOICE: "voice", Type::Text, "voice.reply: the ID in [voice request <id>]", [Lead], false;
@@ -493,9 +457,6 @@ fn schema(ty: &Type, about: &str) -> Value {
         Type::Choice(choices) => json!({ "type": "string", "enum": choices }),
         Type::Object(fields) => object(fields),
         Type::Each(inner) => json!({ "type": "array", "items": schema(inner, "") }),
-        Type::Either(types) => {
-            json!({ "anyOf": types.iter().map(|t| schema(t, "")).collect::<Vec<_>>() })
-        }
     };
     if let Value::Object(map) = &mut node {
         map.insert("description".to_string(), json!(about));
@@ -1034,7 +995,6 @@ mod tests {
                 Value::Object(map)
             }
             Type::Each(inner) => json!([sample(inner)]),
-            Type::Either(types) => sample(&types[0]),
         }
     }
 
@@ -1094,7 +1054,6 @@ mod tests {
     fn accepts(declared: &Type, read: &Type) -> bool {
         match (declared, read) {
             (Type::Choice(_), Type::Text) => true,
-            (Type::Either(types), read) => types.iter().any(|t| accepts(t, read)),
             (declared, read) => same_type(declared, read),
         }
     }
@@ -1109,9 +1068,6 @@ mod tests {
                     })
             }
             (Type::Each(x), Type::Each(y)) => same_type(x, y),
-            (Type::Either(x), Type::Either(y)) => {
-                x.len() == y.len() && x.iter().zip(*y).all(|(a, b)| same_type(a, b))
-            }
             (a, b) => std::mem::discriminant(a) == std::mem::discriminant(b),
         }
     }
@@ -1237,7 +1193,7 @@ mod tests {
         }
     }
 
-    /// The `checks` item matches the available signals; stored records can also carry `pr_policy`.
+    /// The checks offered by the tools match exactly what a new lane accepts.
     #[test]
     fn the_checks_match_the_signals() {
         use crate::lanes::checks::Signal;
@@ -1250,7 +1206,6 @@ mod tests {
                     |e| e.to_string(),
                 ),
         );
-        let tags: Vec<_> = tags.into_iter().filter(|tag| tag != "pr_policy").collect();
         assert_eq!(tags, SIGNAL_KINDS, "the kinds the schema offers");
         let kind = CHECK_FIELDS
             .iter()

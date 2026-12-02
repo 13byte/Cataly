@@ -825,13 +825,22 @@ fn tern_lane_lost_and_restored_in_stock_omp() {
         after >= Duration::from_secs(30),
         "lost after {after:?}: {lost}"
     );
-    // The event is recorded by the hub's event task after the lane record changed.
+    // A silent bridge is not proof that its process ended.
     hub.until(WAIT, || {
         hub.events()
             .iter()
-            .any(|e| e["kind"] == "lane.lost" && e.to_string().contains("far-1"))
+            .any(|e| {
+                e["kind"] == "lane.alert"
+                    && e.to_string().contains("connection lost")
+                    && e.to_string().contains("far-1")
+            })
             .then_some(())
     });
+    assert!(
+        !hub.events()
+            .iter()
+            .any(|e| e["kind"] == "work.ended" && e.to_string().contains("far-1"))
+    );
     let cont = Command::new("kill")
         .args(["-CONT", &pid.to_string()])
         .status()

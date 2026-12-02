@@ -44,13 +44,17 @@
 - The hub no longer reminds lanes or tells you a lane is stalled or stuck. Instead, when a lane's
   turn ends without a report, what the lane last said in that turn is posted to its thread, once.
   A turn that made a report posts only the report.
-- A lane's progress report is posted to its thread right away, like its other reports, instead of
-  after 20 quiet minutes. A progress report still waiting for quiet when you update is posted once
-  when the hub starts again.
+- A lane posts text and attachments immediately. It names the owner or lead only when it needs
+  a reply. On submission the thread shows each proof result and a masked excerpt; failed proof
+  goes back to the same session. When every item passes there is no waiting period. Only the
+  owner can confirm items that need a human or send them back for more work. A progress report
+  0.2.10 still held back for 20 quiet minutes when you update is posted once when the hub starts
+  again.
 - `[lanes.oversight]` no longer does anything: `enabled`, `first_reminder`, `second_reminder`,
   `stall`, `busy`, `quiet`, `sweep` and `thread_quiet` are accepted and ignored, and
-  `cataly config check` warns once for each. Closing a claim after its window, dialog notices and
-  held messages work as before.
+  `cataly config check` warns once for each. `objection`, `post_kinds`, and `post_raw` are also
+  ignored. Use command proof (30 seconds by default, adjustable per item) or owner confirmation
+  rather than the old issue, pull request, file, or web checks.
 - Low memory or disk still raises an alert, but no longer stops the lead or a work session from
   starting. `[sessions] cap` limits session starts; workers keep their own caps. `[lanes] max`
   is ignored.

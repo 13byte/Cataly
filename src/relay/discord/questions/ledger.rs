@@ -122,7 +122,7 @@ fn excerpt(text: &str) -> String {
 
 /// The question's body followed by `status`, within one Discord message: a body too long to leave
 /// room for the status is cut at its end and marked with "…", so the status always shows.
-fn closed(body: &str, status: &str) -> String {
+pub(super) fn closed(body: &str, status: &str) -> String {
     const CUT: &str = "…";
     let tail = format!("\n\n{status}");
     let full = body.encode_utf16().count() + tail.encode_utf16().count();

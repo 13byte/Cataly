@@ -13,7 +13,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use super::Lanes;
-use super::checks::{CLEAN_ENV, Outcome, Site};
+use super::checks::{CLEAN_ENV, Outcome};
 use super::git::git;
 use super::record::{Record, State, Validated};
 use crate::config::Config;
@@ -323,19 +323,10 @@ impl<R: Runtime> Lanes<R> {
         }
     }
 
-    /// Reads a lane's done checks back live where their facts are (design 2.7).
+    /// Reads proof in the work session's actual place and directory.
     pub(super) async fn read_checks(&self, rec: &Record) -> Vec<Outcome> {
         let place = rec.place();
-        let cwd = PathBuf::from(&rec.cwd);
-        let site = match &place {
-            Place::Local => Site::local(&cwd),
-            Place::Worker(_) => Site {
-                place: &place,
-                cwd: &cwd,
-                hub_dir: &self.env.state_dir,
-            },
-        };
-        super::checks::run_all(&rec.checks, &site).await
+        super::checks::run_all(&rec.checks, &place, Path::new(&rec.cwd)).await
     }
 
     /// Brings back every lane a dropped worker connection lost, once its worker answers again
