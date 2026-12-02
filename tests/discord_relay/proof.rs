@@ -6,7 +6,7 @@ use super::{
     BOT, CH, FakeDiscord, OTHER, OWNER, TestHub, WAIT, button, callback, lane_hub, now_id, ready,
 };
 
-fn open(hub: &TestHub, fake: &FakeDiscord, work: &Path, key: &str, checks: Value) -> String {
+fn open(hub: &TestHub, fake: &FakeDiscord, work: &Path, key: &str, checks: &Value) -> String {
     let source = now_id();
     let thread = source.to_string();
     fake.put(FakeDiscord::message(CH, source, OWNER, "start work"));
@@ -55,7 +55,7 @@ fn command_proof_results_are_posted_in_the_threads_without_owner_actions() {
         &fake,
         &work,
         "good",
-        json!([{
+        &json!([{
             "kind": "command", "argv": ["printf", "verified-output"], "pattern": "verified-output"
         }]),
     );
@@ -64,7 +64,7 @@ fn command_proof_results_are_posted_in_the_threads_without_owner_actions() {
         &fake,
         &work,
         "bad",
-        json!([{
+        &json!([{
             "kind": "command", "argv": ["printf", "mismatched-output"], "pattern": "not matched"
         }]),
     );
@@ -97,7 +97,7 @@ fn the_same_review_buttons_work_only_for_the_owner_after_restart() {
         &fake,
         &work,
         "review",
-        json!([{ "kind": "owner", "text": review }]),
+        &json!([{ "kind": "owner", "text": review }]),
     );
     let note = format!("{}end of submitted evidence", "owner note ".repeat(230));
     submit(&hub, "review", &note);
@@ -160,7 +160,7 @@ fn a_review_posted_before_its_ack_is_recovered_without_a_second_create() {
         &fake,
         &work,
         "review",
-        json!([{ "kind": "owner", "text": review }]),
+        &json!([{ "kind": "owner", "text": review }]),
     );
     let hold = fake.hold_create(&thread);
     submit(&hub, "review", review);
