@@ -119,8 +119,8 @@ impl Default for Pressure {
     /// pressure job is configured (HOST req. 90).
     fn default() -> Self {
         Self {
-            min_free_memory: 20,
-            min_free_disk_gb: 50,
+            min_free_memory: 10,
+            min_free_disk_gb: 16,
             disk_path: None,
         }
     }

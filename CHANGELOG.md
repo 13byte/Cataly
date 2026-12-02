@@ -19,6 +19,9 @@
   `[ops] alerts.pressure`). The "ready for heavy work" and "busy again" notices and the high-load
   alert are gone. The `pressure` job only measures now; its `alert_load`, `ready_load` and
   `max_sessions` are ignored (`cataly config check` names them; delete the lines).
+- New `pressure` defaults: memory is low below 10 % free, disk below 16 GB free; low memory
+  clears at 5 points above that, low disk at 8 GB above. A `min_free_memory` or
+  `min_free_disk_gb` in your file still applies.
 - `cataly slot` is gone; run heavy commands directly. `[coord.slots]` is ignored.
 - `cataly transcribe` is gone; `[transcribe]` is ignored.
 - Slack works only as the app's bot user. `[slack] role` is ignored, and the Slack token file

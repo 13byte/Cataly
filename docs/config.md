@@ -1079,8 +1079,8 @@ holds them too. Without a pressure job, session starts use the same rule with th
 
 | Key | Type | Default | Allowed | What it does |
 |---|---|---|---|---|
-| `min_free_memory` | integer | `20` | 0–100 | Free memory (and container headroom) share, in per cent, below which memory is low and starts wait. |
-| `min_free_disk_gb` | integer | `50` | 0–1000000 | Free disk in GB below which disk is low and starts wait. |
+| `min_free_memory` | integer | `10` | 0–100 | Free memory (and container headroom) share, in per cent, below which memory is low and starts wait. |
+| `min_free_disk_gb` | integer | `16` | 0–1000000 | Free disk in GB below which disk is low and starts wait. |
 | `disk_path` | string | your home folder | absolute path | File system checked for disk space. |
 
 No longer used: `alert_load`, `ready_load` and `max_sessions` (the load notices, the ready and busy
