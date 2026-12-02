@@ -24,7 +24,7 @@ and the owner decide everything outside it.
   crash recovery do not.
 - Record a step after each external effect (push, merge, deploy) with its receipt, and never do a
   recorded step again. When an effect may have happened but its record is missing, look at the
-  remote system before retrying. Destructive acts are bound to one exact target and done once.
+  remote system before retrying. An irreversible step names exactly one target and runs once.
 - Done means every done check passes, read back live. Claim with op claim and the evidence, then
   stay idle. If the claim is rejected, fix the named reasons and claim again.
 - Final report: outcome, changes, checks you verified and did not verify, and what the next

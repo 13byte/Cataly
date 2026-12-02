@@ -54,7 +54,7 @@ pub(crate) enum SlackRole {
     /// The app's bot user: sees only conversations it is in.
     #[default]
     App,
-    /// A member through the app's user token: sees what that member sees.
+    /// A member through the app's user token, with that member's own access.
     Member,
 }
 

@@ -317,7 +317,7 @@ fn relay_value(
             },
             Some(
                 "app: the bot user sees only conversations it is in; member: the app's user \
-                     token sees what that member sees and needs a paid seat"
+                     token works with that member's own access and needs a paid seat"
                     .to_string(),
             ),
         ),

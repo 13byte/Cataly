@@ -1,6 +1,6 @@
 //! First run and onboarding (OPC-66 to OPC-73): the consent state lives in the hub, not in the
 //! lead's memory. Onboarding starts with one consent question; a "no" is stored and
-//! `onboarding.start` refuses to ask again unless the owner raises it himself. Tools are asked about
+//! `onboarding.start` stays closed until the owner brings it up himself. Tools are asked about
 //! one at a time and each answer is kept: no tool's data is read without its own answer. Nothing
 //! else waits for onboarding; work the owner asks for meanwhile runs as usual (plan §7).
 
@@ -46,8 +46,8 @@ pub(crate) async fn recap_line(hub: &Hub) -> String {
             .into();
     };
     match (memory.get(PHASE, "value"), memory.get(CONSENT, "answer")) {
-        (None, _) => "First run: greet the owner through the bot before anything else, then call \
-                      onboarding.start and ask its one consent question before reading anything."
+        (None, _) => "First run: say hello to the owner from the bot first, then call \
+                      onboarding.start and ask its one consent question; read nothing before the answer."
             .into(),
         (Some("running"), None) => {
             "Onboarding runs: the consent question is unanswered; read nothing yet.".into()
@@ -56,7 +56,7 @@ pub(crate) async fn recap_line(hub: &Hub) -> String {
             "Onboarding runs: ask before reading each tool, finish with onboarding.finish.".into()
         }
         (_, Some("no")) => {
-            "Onboarding: the owner declined; do not ask again unless the owner raises it.".into()
+            "Onboarding: the owner declined; it stays closed until he brings it up.".into()
         }
         _ => "Onboarding: done.".into(),
     }
@@ -94,7 +94,7 @@ async fn run(hub: &Hub, verb: &str, input: &Value) -> Result<String, String> {
             memory.transition(CONSENT, "at", &now_ms().to_string());
             if reply == "no" {
                 memory.transition(PHASE, "value", "done");
-                Ok("Stored: the owner said no. Read nothing; do not ask again unless the owner raises it.".into())
+                Ok("Stored: the owner said no. Read nothing; onboarding stays closed until he brings it up.".into())
             } else {
                 Ok("Stored: the owner agreed. Ask about each tool before reading it (onboarding.tool).".into())
             }
@@ -135,8 +135,8 @@ fn start(
     }
     if (consent == Some("no") || phase == "done") && !(reopen && message.is_some()) {
         return Err(if consent == Some("no") {
-            "The owner declined onboarding. Do not ask again unless the owner raises it; then call \
-             onboarding.start with reopen true and the owner's message."
+            "The owner declined onboarding. It stays closed until he brings it up; then call \
+             onboarding.start with reopen true and his message."
                 .into()
         } else {
             "Onboarding is done. Start it again only when the owner asks: reopen true and the owner's message.".into()

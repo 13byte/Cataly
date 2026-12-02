@@ -395,7 +395,7 @@ Intake runs when `owner` is set. Only your messages, and those of members in `al
 |---|---|---|---|---|---|
 | `token_file` | string | `secrets/slack-tokens` | absolute path | The tokens file (see [Tokens](#tokens-and-keys)). | `--slack-token-file` |
 | `api_base` | string | Slack's API | localhost only | Test override. | |
-| `role` | string | `"app"` | `app`, `member` | `app`: the bot user, sees only conversations it is in. `member`: the app's user token, sees what that member sees (needs a paid seat). | `--slack-role` |
+| `role` | string | `"app"` | `app`, `member` | `app`: the bot user, sees only conversations it is in. `member`: the app's user token, with that member's own access (needs a paid seat). | `--slack-role` |
 | `owner` | string | none | member ID starting with `U` or `W`, such as `U0123ABCD` | Your account. | `--slack-owner` |
 | `allow` | list of strings | `[]` | Slack member IDs | Further members whose messages are taken. | |
 
