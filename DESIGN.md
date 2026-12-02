@@ -326,10 +326,10 @@ Each relay (Discord, Telegram, Slack) implements one trait; everything after nor
 | Commit | Position, queue removal and hand-off receipt in one store transaction (DISC-IN req. 49, MSG-03). |
 | Send / edit / upload | One `SendRequest` shape; outcome Confirmed(ids) / Rejected / Uncertain (MSG-05, DISC-OUT-06). Uncertain is never repeated unless the write carries an enforced deterministic nonce (Discord) or is naturally idempotent. |
 | Split limit | Discord 2000 UTF-16 units with fence repair (DISC-OUT-03), Telegram 4096 (TELE-08), Slack per API. |
-| Seen mark | 👀 on admission, in parallel with hand-off; failure logged, never re-admits (MSG-04, DISC-OUT-08). |
-| Typing | Discord only, driven by session state (OJ-30, owner-jobs requirement 57). Other relays report "unsupported". |
+| Seen mark | None since 0.2.11 (changed in 0.2.11: the 👀 and ✅ marks of MSG-04 and DISC-OUT-08 are gone on every relay; Discord typing shows the lead at work). |
+| Typing | Discord only, driven by session state (OJ-30, owner-jobs requirement 57): from turn start, renewed every 8 s, stopped at turn end, session fault or stop, and after 30 minutes of one turn (changed in 0.2.11). Other relays report "unsupported". |
 | Questions | Post a form or approval card, receive answers as `Inbound::Answer` (buttons on Discord; replies on all). |
-| Threads | Create, rename, archive, status prefix (Discord threads and forum posts; Slack thread memory). |
+| Threads | Create and rename; a post in the work-session forum (the watched forum with a status tag) carries its status as a forum tag, nothing is archived and no title carries a status word (changed in 0.2.11; Discord threads and forum posts; Slack thread memory). |
 | Health | Connected, last good event, receive-lag percentiles (TELE-07, MSG requirement 15). |
 
 Shared pipeline, one implementation: normalise → gate → durable arrival queue → route (open question answer,
@@ -390,7 +390,7 @@ Every timed or watching behaviour is a row in one `jobs` table plus a built-in *
 | `health` (self health, file age) | OJ-16, OJ-18, WS-34 | 2 min | health, 2 strikes |
 | `items` (new-items watch, e.g. mail) | OJ-19 | 30 min / 5 min | new item |
 | `digest` (owner return) | OJ-20, OJ-21 | on owner message | — |
-| `unanswered` | OJ-22 | 5 min | new item by age |
+| `unanswered` | OJ-22 | removed in 0.2.11 | — |
 | `oversight` (per lane) | WS-10 to WS-22, COORD-06 | deadline-driven + 5 min sweep | state difference |
 | `pressure` (host) | LANE-09 | 60 s | state difference |
 | `notes` (owner-notes refresh) | COORD-36 | once a day at `notes_hour` | — |
@@ -1019,11 +1019,11 @@ numbers are kept from the first draft so references stay stable; decided rows mo
 | --- | --- | --- | --- |
 | C1 | Control of headless sessions: rpc or bridge (EXT Q1 vs LANE, HOST) | rpc for headless; bridge controls only tern (3.5) | Bridge-based control would add a command channel in `cataly.ts` and a second liveness rule; the `Runtime` trait would stay. |
 | C3 | Lead events through the bridge's `sendMessage` (WS req. 5) vs rpc | Inbox in the hub; urgent = rpc wake, quiet waits for the next wake as part of one batch | None at the owner level; only a change of mechanism. |
-| C4 | Typing indicator: DROP in DISC-OUT-26, OPC-07, MSG-10; MERGE in OJ-30 | Keep Discord typing driven by turn state (OJ requirement 57); no helper for other relays | Remove one small Discord call. |
+| C4 | Typing indicator: DROP in DISC-OUT-26, OPC-07, MSG-10; MERGE in OJ-30 | Keep Discord typing driven by turn state (OJ requirement 57); no helper for other relays. Changed in 0.2.11: it also stops on a session fault or stop and after 30 minutes of one turn, and it replaces the seen mark | Remove one small Discord call. |
 | C6 | Quiet-lane nudges: WS-10 (15 min prompt) vs COORD-06 (10 and 20 min reminders, 40 min alert) vs WS-16 stuck | One `oversight` job: COORD timings and texts (the reminder also asks for the progress line), WS-10 gating conditions, WS-16 stuck verdict and WS-18 ceilings beside them | Different timings are configuration only. |
 | C7 | Report relay to threads: at once (EVR-19) vs after 20 quiet minutes (WS-11) | Stuck, waiting-on-owner, stopped and finished post at once; progress posts by the quiet rule, at most one per 20 minutes | Policy lists in config. |
-| C8 | Owed replies: OPC-14/15 (60 s reminder, any reply closes) vs DISC-OUT-09 (linked reply + read mark, stop gate) | DISC-OUT req. 33 settle rule; both reminders (60 s wake and stop gate) share one cap of 3 and the 30-minute window | Looser settling is one predicate. |
-| C9 | Seen mark timing: after hand-off (DISC-IN req. 44) vs on admission (DISC-OUT req. 30, OPC-13, MSG-04) | On durable admission, all routes, in parallel with hand-off | Moving it after confirmation adds latency to the mark only. |
+| C8 | Owed replies: OPC-14/15 (60 s reminder, any reply closes) vs DISC-OUT-09 (linked reply + read mark, stop gate) | DISC-OUT req. 33 settle rule; the stop gate's reminders have a cap of 3 and the 30-minute window. Changed in 0.2.11: a confirmed linked reply alone settles; the 60 s wake is gone | Looser settling is one predicate. |
+| C9 | Seen mark timing: after hand-off (DISC-IN req. 44) vs on admission (DISC-OUT req. 30, OPC-13, MSG-04) | Changed in 0.2.11: no seen mark on any route; typing (C4) shows the lead at work | — |
 | C10 | Spend-guard setting `codexResets.autoRedeem` (OJ-33) | Does not exist in 19.1.1; the overlay sets `codexResets.autoRedeem5h/Weekly` and `claudeResets.autoRedeem5h/Weekly/Fable` to `no` | Nothing; correction of a name. |
 | C11 | Auto-pick of a recommended form answer after 3 min (DISC-OUT-17) vs "never forward timed-out flags" (HOST req. 47) and "silence never authorises" (OPC-10) | Kept for OMP forms with exactly one recommended option: the hub submits that value explicitly (no timed-out flag), says so in the question; never for approvals or confirms | Turning it off makes unattended forms wait until answered. |
 | C12 | Hand-off proof: user entry with room and message IDs (DISC-IN req. 48) vs `custom_message` with delivery ID (PATCH-01) | Headless: envelope line in the `user` entry; tern: `details` of a `custom_message` | None. |
@@ -1031,7 +1031,7 @@ numbers are kept from the first draft so references stay stable; decided rows mo
 | C14 | Session cap: HOST-29 (8, range 1-32) vs LANE req. 18 lane count (20) | One cap `max_sessions` = 8 including the lead | Raise the number; memory admission still applies. |
 | C15 | Owner notes (COORD-34 to 37) vs owner profile (OPC-79) | One profile file with COORD format, checker, snapshots and OPC-79's evidence rule | Two files if the owner wants them separate. |
 | C16 | Request log: lead adds (EVR req. 44) vs hub opens on admission (OPC-80) | Hub opens an entry per admitted request; lead keeps next step and closes | None. |
-| C17 | Thread status: lead-set check-mark prefix (DISC-OUT-12) vs hub-set status words from lane state, no emoji (OPC-25, OPC-03) | Hub sets `[working]`, `[waiting]`, `[done]` from lane state and archives on close; the lead may set the same words by hand; `done` refused while a lane is open | A different prefix style is configuration. |
+| C17 | Thread status: lead-set check-mark prefix (DISC-OUT-12) vs hub-set status words from lane state, no emoji (OPC-25, OPC-03) | Changed in 0.2.11: the hub derives one status from the stored lane state (in progress, needs you, done; done refused while another lane on the thread is open); it is the post's tag in the work-session forum (the watched forum with a status tag) and the ops panel's lanes line, never a title word; nothing is archived, and a word an earlier version put in a title comes off at the next change | Tag names are matched in either language. |
 | C18 | Lane board vs ops panel | Lane-only board removed in 0.2.9; the panel retains the shared create/edit and uncertain-create recovery rule | None. |
 | C19 | Extension loading: `-e <path>` (HOST req. 19) vs global link (IR-23, EXT-01) | Global link only; a missing link fails health and start | Passing `-e` with `--no-extensions` would disable the owner's other extensions. |
 | C20 | TELE-15 merges into a "recall spec" that does not exist | Telegram turns feed the earlier-conversation store of DISC-IN-18 | None. |

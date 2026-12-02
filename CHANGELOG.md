@@ -13,6 +13,26 @@
   (where OMP's `browser` and `computer` helpers run), and every eval run waits for your
   approval; nothing runs eval without it. Set `eval = "deny"` under `[lead]` or `[lanes]` to turn
   it off again. The setting takes effect when the hub restarts.
+- Your messages no longer get 👀 and then ✅ (👌 on Telegram) marks, on Discord, Telegram or
+  Slack. While the lead works on your message, Discord shows Cataly typing instead; Telegram and
+  Slack show nothing until the answer comes. Slack no longer gets the eyes and check marks, so
+  the app's `reactions:write` scope is no longer used.
+- The lead no longer gets a reminder a minute after your message is still unanswered; the answer
+  posted at the end of its turn, and the reminder when a turn ends without one, stay.
+- Work-session threads no longer carry `[working]`, `[waiting]` or `[done]` in their titles and
+  are never archived. Run `cataly setup` once: it makes the forum `#cataly-work` in the Cataly
+  category, and each new work session opens there as a post tagged 진행, 확인 필요 or 끝남. Without
+  the forum, a work session's thread opens on your message as before, and the ops panel's lanes
+  line shows where it stands. An older thread loses its status word the next time its status
+  changes.
+- Messages from other people are no longer reported to the lead after a while.
+  `[discord] others`, `others_alert` and `others_drop` are ignored; `cataly config check` warns
+  about them and they can be deleted.
+- A rollback to 0.2.10 needs no config change: `#cataly-work` stays in `channels`, and 0.2.10
+  treats it like any watched forum, reading your messages in its posts. It adds no marks to
+  answers this version posted, marks the messages it answers itself again as before, puts its
+  status words back in front of a work-session thread's title at its next status change, and
+  archives one that finishes.
 
 ### Models
 
@@ -52,8 +72,8 @@
   long; only a real sign (the turn ended without it, OMP stopped, the session changed) does that.
   Nothing is sent while the session waits on a question to you, so a message never answers it.
 - When you write to the lead again while it is still working on your last message, its one answer
-  covers both: it is posted as the reply to your latest message, and the earlier one is marked done
-  with no reminder about it.
+  covers both: it is posted as the reply to your latest message, and the earlier one counts as
+  answered, with no reminder about it.
 - Lane alerts now reach you where you follow the lane: in its own thread, or in the room it
   started from when it has no thread. Your home room gets one only when the lane has neither, or
   when that post fails. `[lanes] owner_alerts` keeps its meaning: off, only urgent alerts reach
@@ -96,6 +116,18 @@
   name your configured model first: `리드: 대기 · claude-opus-5-5 (대체 중: deepseek-v4.1-flash,
   Refusal (cyber))`.
 
+### Discord
+
+- Typing shows while the lead works on your message, renewed every 8 seconds, and stops when the
+  turn ends, when the lead's session fails or stops, and after 30 minutes of one turn.
+- Work sessions open in the work-session forum: the first watched forum that carries a status tag
+  (`#cataly-work`, made by `cataly setup`). A work session opened from your message becomes a
+  post there, starting with a link to your message; its status is the post's tag (진행 / 확인 필요
+  / 끝남, or In progress / Needs you / Done), found by name in either language, and tags you added
+  yourself stay.
+- The ops panel's lanes line uses the same words as the tags (`레인: 진행 2 · 확인 필요 1`), taken
+  from the stored work-session state.
+
 ### Workers on the ops panel
 
 - A worker no lane keeps connected is checked every 10 minutes (`[workers.<name>] check`, jittered,
@@ -108,9 +140,11 @@
 
 ### Setup
 
-- `cataly setup` now creates `#cataly` and `#cataly-ops` inside a `Cataly` category (#278). The
-  category is made once and found by its name on every later run. Channels that already exist stay
-  where they are: setup moves nothing, and makes no category when there is no channel to create.
+- `cataly setup` now creates `#cataly`, `#cataly-ops` and the forum `#cataly-work` inside a
+  `Cataly` category (#278). The category is made once and found by its name on every later run.
+  Channels that already exist stay where they are: setup moves nothing, and makes no category when
+  there is no channel to create. When Discord refuses the forum, setup says so and carries on.
+- The invite link no longer asks for Add Reactions.
 - The npm packages name [cataly.dev](https://cataly.dev/) as their homepage, and every README links
   to it.
 

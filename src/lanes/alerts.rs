@@ -322,7 +322,7 @@ mod tests {
     use tokio::sync::watch;
 
     use super::super::record::{self, OpenInput, State};
-    use super::super::{BoxFut, Env, Threads, attach};
+    use super::super::{BoxFut, Env, ThreadStatus, Threads, attach};
     use super::*;
     use crate::config::{Config, HOME_DESTINATION};
     use crate::jobs::event::hub_post;
@@ -356,7 +356,7 @@ mod tests {
             Box::pin(std::future::ready(self.answer.clone()))
         }
 
-        fn status<'a>(&'a self, _: &'a str, _: &'a str, _: bool) -> BoxFut<'a, Result<(), String>> {
+        fn status<'a>(&'a self, _: &'a str, _: ThreadStatus) -> BoxFut<'a, Result<(), String>> {
             Box::pin(std::future::ready(Ok(())))
         }
 

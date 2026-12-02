@@ -48,10 +48,6 @@ const UNKNOWN_CHANNEL: u64 = 10_003;
 const ARCHIVED_THREAD: u64 = 50_083;
 /// Discord's epoch, in Unix milliseconds.
 const EPOCH_MS: u64 = 1_420_070_400_000;
-/// The seen mark, eyes (U+1F440), URL-encoded for the reaction route (DISC-OUT req. 30).
-pub(crate) const SEEN: &str = "%F0%9F%91%80";
-/// The done mark once the answer is posted, a white heavy check mark (U+2705) (DISC-OUT req. 30).
-pub(crate) const DONE: &str = "%E2%9C%85";
 
 /// A callback's share of Discord's three-second interaction window.
 const CALLBACK_BUDGET: Duration = Duration::from_millis(2_500);
@@ -686,6 +682,28 @@ impl Rest {
         .await
     }
 
+    /// Creates one forum (channel type 15) inside the category `parent`, with a tag of each name
+    /// in `tags`, under the same never-repeated rule as a text channel.
+    pub(crate) async fn create_forum(
+        &self,
+        guild: Snowflake,
+        name: &str,
+        topic: &str,
+        parent: Snowflake,
+        tags: &[&str],
+    ) -> Result<Value, RestError> {
+        let tags: Vec<Value> = tags.iter().map(|t| json!({ "name": t })).collect();
+        self.call(
+            "POST guilds/channels",
+            Method::POST,
+            &format!("/guilds/{guild}/channels"),
+            Some(json!({ "name": name, "type": 15, "topic": topic,
+                "parent_id": parent.to_string(), "available_tags": tags })),
+            Kind::Once,
+        )
+        .await
+    }
+
     /// Creates one category (channel type 4), under the same never-repeated rule as a channel: a
     /// second run finds the category by name.
     pub(crate) async fn create_category(
@@ -851,48 +869,6 @@ impl Rest {
             Kind::Read,
         )
         .await
-    }
-
-    /// The bot's reaction with `emoji` (URL-encoded: [`SEEN`], [`DONE`]) on a message (DISC-OUT
-    /// req. 30); adding it again changes nothing.
-    pub(crate) async fn react(
-        &self,
-        channel: Snowflake,
-        message: Snowflake,
-        emoji: &str,
-    ) -> Result<(), RestError> {
-        self.call(
-            "PUT channels/messages/reactions",
-            Method::PUT,
-            &format!("/channels/{channel}/messages/{message}/reactions/{emoji}/@me"),
-            None,
-            Kind::Idempotent,
-        )
-        .await
-        .map(drop)
-    }
-
-    /// Removes the bot's reaction with `emoji` from a message (DISC-OUT req. 30); a 404 (the
-    /// reaction or the message is gone) counts as removed.
-    pub(crate) async fn unreact(
-        &self,
-        channel: Snowflake,
-        message: Snowflake,
-        emoji: &str,
-    ) -> Result<(), RestError> {
-        match self
-            .call(
-                "DELETE channels/messages/reactions",
-                Method::DELETE,
-                &format!("/channels/{channel}/messages/{message}/reactions/{emoji}/@me"),
-                None,
-                Kind::Idempotent,
-            )
-            .await
-        {
-            Err(e) if e.status == Some(404) => Ok(()),
-            other => other.map(drop),
-        }
     }
 
     /// Deletes a bot message; a 404 (the message is gone) counts as deleted.

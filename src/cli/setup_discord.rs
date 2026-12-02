@@ -6,11 +6,13 @@
 //! invite link carries exactly the permissions Cataly uses; the servers the bot is in are read until
 //! it joins one; the lead's channel and the `cataly-ops` destination the config already names are
 //! kept by their IDs, whatever their names now, and made again only when Discord says the channel
-//! is gone (unknown channel); otherwise text channels named `cataly` and `cataly-ops` are found,
-//! and missing ones are created only once the owner said yes to the setup; no other channel is
-//! touched. The owner is the application's owner unless `--owner` or the config names someone.
-//! Every fact is read again on each run and a setting is written only when it differs, so a second
-//! run changes nothing.
+//! is gone (unknown channel); a watched forum with a status tag is kept as the work-session forum
+//! whatever its name; otherwise text channels named `cataly` and `cataly-ops` and the forum
+//! `cataly-work` are found, and missing ones are created only once the owner said yes to the
+//! setup; no other channel is touched. The forum is the one optional channel: when it cannot be
+//! made, setup says so and goes on. The owner is the application's owner unless `--owner` or the
+//! config names someone. Every fact is read again on each run and a setting is written only when
+//! it differs, so a second run changes nothing.
 //!
 //! At a terminal the token is asked for without echo; a script saves it in the token file. A step
 //! that still needs the owner ends the run with exit status 1 and names that step.
@@ -24,7 +26,9 @@ use super::args::Parsed;
 use super::out;
 use super::setup::Terminal;
 use crate::config::file;
-use crate::config::{self, Config, Destination, sha256_hex};
+use crate::config::{self, Config, Destination, Language, sha256_hex};
+use crate::lanes::ThreadStatus;
+use crate::relay::discord::threads::work_forum;
 use crate::relay::discord::{API, ChannelRef, Rest, Snowflake};
 use crate::relay::http::Base;
 use crate::sys::paths::Paths;
@@ -38,12 +42,11 @@ const MESSAGE_CONTENT_LIMITED: u64 = 1 << 19;
 /// The application flags a bot may set itself: the presence, members and message content intents
 /// of a bot in fewer than 100 servers.
 const LIMITED_INTENTS: u64 = (1 << 13) | (1 << 15) | MESSAGE_CONTENT_LIMITED;
-/// What Cataly does in its server: manage channels (setup creates its two), add reactions, view
-/// channels, send messages, read message history, connect and speak in a voice channel (voice
-/// calls), manage threads, create public threads, send messages in threads, pin messages (the ops
-/// panel pins its message; it works unpinned without).
+/// What Cataly does in its server: manage channels (setup creates its own), view channels, send
+/// messages, read message history, connect and speak in a voice channel (voice calls), manage
+/// threads, create public threads, send messages in threads, pin messages (the ops panel pins its
+/// message; it works unpinned without).
 const PERMISSIONS: u64 = (1 << 4)
-    | (1 << 6)
     | VIEW_CHANNEL
     | (1 << 11)
     | (1 << 16)
@@ -66,7 +69,10 @@ const VOICE_NEEDS: [(u64, &str); 3] = [
 /// The lead's channel and the job notices' channel (also the name of the destination for it).
 pub(super) const LEAD: &str = "cataly";
 pub(super) const OPS: &str = "cataly-ops";
-/// The category `#cataly` and `#cataly-ops` are created in (issue #278). One fixed name.
+/// The forum work sessions open their threads in, as posts tagged with their status.
+pub(super) const WORK: &str = "cataly-work";
+/// The category `#cataly`, `#cataly-ops` and `#cataly-work` are created in (issue #278). One
+/// fixed name.
 pub(super) const CATEGORY: &str = "Cataly";
 /// How often the server list is read while waiting for the bot to join.
 const POLL: Duration = Duration::from_secs(3);
@@ -166,11 +172,13 @@ pub(super) struct Discord {
     app: Value,
     pub(super) guild: Snowflake,
     pub(super) server: String,
-    /// The two channels; `None` until created.
+    /// The three channels; `None` until created (the forum stays `None` when it cannot be made).
     pub(super) lead: Option<Snowflake>,
     pub(super) ops: Option<Snowflake>,
     /// Setup sets the `cataly-ops` destination: the config names none, or its channel is gone.
     pub(super) ops_set: bool,
+    /// The work-session forum.
+    pub(super) work: Option<Snowflake>,
     /// The `Cataly` category; `None` until it exists.
     category: Option<Snowflake>,
     pub(super) owner: Snowflake,
@@ -214,6 +222,7 @@ pub(super) async fn discover(
                 lead,
                 ops,
                 ops_set,
+                work,
                 category,
             },
             (owner, owner_source),
@@ -234,6 +243,7 @@ pub(super) async fn discover(
                 lead,
                 ops,
                 ops_set,
+                work,
                 category,
                 owner,
                 owner_source,
@@ -245,11 +255,12 @@ pub(super) async fn discover(
 
 /// What the channel step found.
 struct Channels {
-    /// The lead's channel and the ops channel; `None` for one to create.
+    /// The lead's channel, the ops channel and the work-session forum; `None` for one to create.
     lead: Option<Snowflake>,
     ops: Option<Snowflake>,
     /// Whether setup sets the `cataly-ops` destination.
     ops_set: bool,
+    work: Option<Snowflake>,
     /// The `Cataly` category, when it exists.
     category: Option<Snowflake>,
 }
@@ -552,12 +563,14 @@ impl Flow<'_> {
         None
     }
 
-    /// The lead's channel and `#cataly-ops`: the ones the config names, kept by their IDs whatever
-    /// their names now, else the text channels with those names; `None` for one to create. A
-    /// configured channel counts as gone only when Discord says so (unknown channel); any other
-    /// failure stops the run, so no channel is made on a guess. The flag says whether setup sets
-    /// the `cataly-ops` destination. Also the category named `Cataly`, where channels to create
-    /// go; existing channels stay where they are.
+    /// The lead's channel, `#cataly-ops` and the work-session forum: the ones the config names
+    /// (the forum: the watched one with a status tag), kept by their IDs whatever their names now,
+    /// else the channels with those names (text channels; a forum for `#cataly-work`); `None` for
+    /// one to create. A configured channel counts as gone only when Discord says so (unknown
+    /// channel); any other failure stops the run, so no channel is made on a guess. The flag says
+    /// whether setup sets the `cataly-ops` destination.
+    /// Also the category named `Cataly`, where channels to create go; existing channels stay where
+    /// they are.
     async fn channels(&mut self, rest: &Rest, guild: Snowflake) -> Result<Channels, String> {
         let all = rest
             .guild_channels(guild)
@@ -565,9 +578,9 @@ impl Flow<'_> {
             .map_err(|e| self.stop("channels", format!("reading the server's channels: {e}")))?;
         let mut ids = Vec::new();
         let mut ops_set = true;
-        for name in [LEAD, OPS] {
+        for name in [LEAD, OPS, WORK] {
             let mut gone = None;
-            match configured(self.config, name) {
+            match configured(self.config, &all, name) {
                 Configured::Nothing => {}
                 Configured::Kept => {
                     self.found
@@ -595,10 +608,15 @@ impl Flow<'_> {
                     gone = Some(id.to_string());
                 }
             }
+            let (kind, shown) = if name == WORK {
+                (15, "forums")
+            } else {
+                (0, "text channels")
+            };
             let same: Vec<Snowflake> = all
                 .iter()
                 .filter(|c| {
-                    c.get("type").and_then(Value::as_u64) == Some(0)
+                    c.get("type").and_then(Value::as_u64) == Some(kind)
                         && c.get("name").and_then(Value::as_str) == Some(name)
                 })
                 .filter_map(|c| {
@@ -613,6 +631,9 @@ impl Flow<'_> {
                         json!({ "name": name, "id": one.to_string(), "state": "existing", "gone": gone }),
                     );
                     ids.push(Some(*one));
+                    if name == WORK && work_forum(&[*one], &all).is_none() {
+                        self.say(&untagged());
+                    }
                 }
                 [] => {
                     self.found.channels.push(
@@ -624,7 +645,7 @@ impl Flow<'_> {
                     return Err(self.stop(
                         "channels",
                         format!(
-                            "{} text channels are named #{name}; rename all but one, then run setup again",
+                            "{} {shown} are named #{name}; rename all but one, then run setup again",
                             more.len()
                         ),
                     ));
@@ -633,11 +654,16 @@ impl Flow<'_> {
         }
         let lead = ids.first().copied().flatten();
         let ops = ids.get(1).copied().flatten();
-        let category = self.category_of(&all, lead.is_none() || (ops.is_none() && ops_set))?;
+        let work = ids.get(2).copied().flatten();
+        let category = self.category_of(
+            &all,
+            lead.is_none() || (ops.is_none() && ops_set) || work.is_none(),
+        )?;
         Ok(Channels {
             lead,
             ops,
             ops_set,
+            work,
             category,
         })
     }
@@ -783,6 +809,47 @@ impl Discord {
             .ok_or_else(|| "the channels could not be settled".into())
     }
 
+    /// Creates the forum `#cataly-work` when it is missing, after the owner's yes, inside the
+    /// `Cataly` category, with a tag for each status a work session shows, named in the owner's
+    /// language. `Err` says why it was not made; the caller notes it and setup goes on, work
+    /// sessions then opening their threads on the owner's messages.
+    pub(super) async fn create_work(&mut self, lang: Language) -> Result<(), String> {
+        if self.work.is_some() {
+            return Ok(());
+        }
+        let parent = self.settle_category().await?;
+        let tags = ThreadStatus::ALL.map(|s| s.word(lang));
+        let topic = "Cataly's work sessions: one post each, tagged with where it stands.";
+        match self
+            .rest
+            .create_forum(self.guild, WORK, topic, parent, &tags)
+            .await
+        {
+            Ok(v) => {
+                let id = v
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .and_then(Snowflake::parse)
+                    .filter(|_| v.get("name").and_then(Value::as_str) == Some(WORK))
+                    .ok_or_else(|| {
+                        format!("Discord's answer named no #{WORK}; run setup again, it finds the forum if it was made")
+                    })?;
+                for c in &mut self.found.channels {
+                    if c.get("name").and_then(Value::as_str) == Some(WORK) {
+                        c["id"] = json!(id.to_string());
+                        c["state"] = json!("created");
+                    }
+                }
+                self.work = Some(id);
+                Ok(())
+            }
+            Err(e) if e.uncertain => Err(format!(
+                "Discord did not confirm #{WORK} ({e}); run setup again, it finds the forum if it was made"
+            )),
+            Err(e) => Err(format!("creating #{WORK}: {e}")),
+        }
+    }
+
     /// The `Cataly` category: the one found, else made now. Never made twice: after an uncertain
     /// answer the next run finds it by name.
     async fn settle_category(&mut self) -> Result<Snowflake, String> {
@@ -808,6 +875,7 @@ impl Discord {
                 let missing: Vec<String> = [
                     (LEAD, self.lead.is_none()),
                     (OPS, self.ops.is_none() && self.ops_set),
+                    (WORK, self.work.is_none()),
                 ]
                 .into_iter()
                 .filter(|(_, missing)| *missing)
@@ -1113,13 +1181,18 @@ enum Configured {
     Kept,
 }
 
-/// The lead's channel (`[discord] home`, or the one watched channel) or the `cataly-ops`
-/// destination, as `config` names it.
-fn configured(config: &Config, name: &str) -> Configured {
+/// The lead's channel (`[discord] home`, or the one watched channel), the `cataly-ops`
+/// destination, as `config` names it, or the work-session forum: the watched forum with a status
+/// tag among the server's channels `all`, whatever its name.
+fn configured(config: &Config, all: &[Value], name: &str) -> Configured {
     if name == LEAD {
         return config
             .discord
             .home()
+            .map_or(Configured::Nothing, Configured::Id);
+    }
+    if name == WORK {
+        return work_forum(&config.discord.channels, all)
             .map_or(Configured::Nothing, Configured::Id);
     }
     match config.destinations.get(OPS) {
@@ -1131,9 +1204,22 @@ fn configured(config: &Config, name: &str) -> Configured {
     }
 }
 
-/// The config with the guild, owner, the lead's channel and the `cataly-ops` destination; a
-/// setting is written only when the file says something else, the destination only when setup
-/// sets it. A new lead's channel becomes the home once there are several (the old home is gone).
+/// What setup says about a `#cataly-work` without status tags.
+fn untagged() -> String {
+    let words = |lang| ThreadStatus::ALL.map(|s| s.word(lang)).join(", ");
+    format!(
+        "#{WORK} has no status tag, so work sessions open their threads on the owner's messages \
+         until it has the tags {} (or {})",
+        words(Language::English),
+        words(Language::Korean)
+    )
+}
+
+/// The config with the guild, owner, the lead's channel, the work-session forum and the
+/// `cataly-ops` destination; a setting is written only when the file says something else, the
+/// destination only when setup sets it. The lead's channel and the forum are watched. A new
+/// channel to watch makes the lead's channel the home once there are several (the old home may be
+/// gone).
 pub(super) fn config_text(
     config: &Config,
     mut text: String,
@@ -1148,11 +1234,16 @@ pub(super) fn config_text(
     if c.owner != Some(d.owner) {
         text = file::set_key(&text, "discord", "owner", &d.owner.to_string());
     }
-    if !c.channels.contains(&lead) {
-        let mut channels = c.channels.clone();
+    let mut channels = c.channels.clone();
+    if !channels.contains(&lead) {
         channels.push(lead);
+    }
+    if let Some(work) = d.work.filter(|w| !channels.contains(w)) {
+        channels.push(work);
+    }
+    if channels != c.channels {
         text = file::set_rendered(&text, "discord", "channels", &file::string_list(&channels));
-        if channels.len() > 1 {
+        if channels.len() > 1 && c.home != Some(lead) {
             text = file::set_key(&text, "discord", "home", &lead.to_string());
         }
     }
@@ -1356,24 +1447,42 @@ mod tests {
     #[test]
     fn the_configured_channels_are_named_by_id() {
         let ops = Snowflake::parse("111").unwrap();
-        let text = "[discord]\nowner = \"100000000000000001\"\nchannels = [\"333\"]\n\n[destinations.cataly-ops]\nkind = \"discord\"\nchannel = \"111\"\n";
+        let text = "[discord]\nowner = \"100000000000000001\"\nchannels = [\"333\", \"444\"]\nhome = \"333\"\n\n[destinations.cataly-ops]\nkind = \"discord\"\nchannel = \"111\"\n";
         let config = config::parse(text).unwrap();
         let lead = Snowflake::parse("333").unwrap();
-        assert_eq!(configured(&config, LEAD), Configured::Id(lead));
-        assert_eq!(configured(&config, OPS), Configured::Id(ops));
+        assert_eq!(configured(&config, &[], LEAD), Configured::Id(lead));
+        assert_eq!(configured(&config, &[], OPS), Configured::Id(ops));
+        // The work-session forum is the watched forum with a status tag, whatever its name.
+        let forum = |tag: &str| {
+            json!({ "id": "444", "type": 15, "name": "sessions",
+                "available_tags": [{ "id": "1", "name": tag }] })
+        };
+        let work = Snowflake::parse("444").unwrap();
+        assert_eq!(
+            configured(&config, &[forum("확인 필요")], WORK),
+            Configured::Id(work)
+        );
+        assert_eq!(
+            configured(&config, &[forum("bug")], WORK),
+            Configured::Nothing
+        );
         let named = "[discord]\nguild = \"100000000000000002\"\n\n[destinations.cataly-ops]\nkind = \"discord\"\nchannel = \"alerts\"\n";
         let config = config::parse(named).unwrap();
-        assert_eq!(configured(&config, OPS), Configured::Kept);
+        assert_eq!(configured(&config, &[], OPS), Configured::Kept);
         let fresh = Config::default();
-        assert_eq!(configured(&fresh, LEAD), Configured::Nothing);
-        assert_eq!(configured(&fresh, OPS), Configured::Nothing);
+        assert_eq!(configured(&fresh, &[], LEAD), Configured::Nothing);
+        assert_eq!(configured(&fresh, &[], OPS), Configured::Nothing);
+        assert_eq!(
+            configured(&fresh, &[forum("Done")], WORK),
+            Configured::Nothing
+        );
         let written = ops_text(String::new(), Some(Snowflake::parse("222").unwrap()));
         assert!(written.contains("[destinations.cataly-ops]") && written.contains("222"));
     }
 
     #[test]
     fn invite_permissions_are_the_ones_cataly_uses() {
-        assert_eq!(PERMISSIONS, 2_252_126_234_414_160);
+        assert_eq!(PERMISSIONS, 2_252_126_234_414_096);
         assert_eq!(PERMISSIONS & (CONNECT | SPEAK), CONNECT | SPEAK);
     }
 

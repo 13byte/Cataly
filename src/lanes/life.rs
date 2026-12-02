@@ -684,10 +684,6 @@ impl<R: Runtime> Lanes<R> {
             rev = self.save(&rec, Some(rev), None).await?;
         }
         if intent.step == "gone" {
-            if intent.outcome == "completed" {
-                let line = self.thread_finished(&rec).await;
-                intent.receipt.push(line);
-            }
             let spend = self.read_spend(&rec);
             intent.receipt.push(match &spend {
                 Ok((t, c)) => format!("spend: {t} tokens, {c:.4} USD (estimate)"),
@@ -746,31 +742,6 @@ impl<R: Runtime> Lanes<R> {
                 .with("detail", rec.receipt.join("; ")),
         );
         Ok(format!("closed {}", intent.outcome))
-    }
-
-    /// The thread-finished hook (LANE req. 42): once, only when no other lane on the thread is open.
-    async fn thread_finished(&self, rec: &Record) -> String {
-        let Some(thread) = rec.thread.clone() else {
-            return "no thread".into();
-        };
-        let _one = self.closing.lock().await;
-        match self.others_open(rec, &thread).await {
-            Ok(0) => match self
-                .env
-                .threads
-                .status(
-                    thread.strip_prefix("discord:").unwrap_or(&thread),
-                    "done",
-                    true,
-                )
-                .await
-            {
-                Ok(()) => "thread marked done and archived".into(),
-                Err(e) => format!("thread-finished hook failed: {e}"),
-            },
-            Ok(n) => format!("thread left open: {n} other lane(s) on it"),
-            Err(e) => format!("thread-finished hook skipped: {e}"),
-        }
     }
 
     /// How many lanes other than `rec` are open on `thread` (closed lanes of any outcome do not

@@ -2,12 +2,12 @@
 //! change of what it manages. It makes Cataly's folders owner-only (0700, files 0600, whatever the
 //! umask), runs the Discord steps only the owner can take (the bot token, asked without echo; the
 //! invite link, then a wait for the bot to join), and fills in the rest with defaults, asking
-//! nothing: the application's owner as the owner, `#cataly` and `#cataly-ops` found or created,
-//! OMP's default model for the lead, remote approvals on, the home backup to
-//! `<gh login>/cataly-home`, the health and pressure jobs, and the user service. It shows one short
-//! summary and asks one yes/no before it changes anything; `--yes` answers it in scripts. A default
-//! is applied only where the config says nothing yet, so a second run shows what is set and changes
-//! nothing; a flag changes its setting on any run.
+//! nothing: the application's owner as the owner, `#cataly`, `#cataly-ops` and the forum
+//! `#cataly-work` found or created, OMP's default model for the lead, remote approvals on, the home
+//! backup to `<gh login>/cataly-home`, the health and pressure jobs, and the user service. It shows
+//! one short summary and asks one yes/no before it changes anything; `--yes` answers it in scripts.
+//! A default is applied only where the config says nothing yet, so a second run shows what is set
+//! and changes nothing; a flag changes its setting on any run.
 //!
 //! The config file is written without clobbering a hand edit: setup snapshots it (identity and
 //! SHA-256), re-checks the snapshot just before an atomic replace (or a create that never
@@ -586,22 +586,23 @@ fn decide(
             )
         };
         let settled = match (d.lead, d.ops) {
-            (Some(lead), ops) if ops.is_some() || !d.ops_set => {
+            (Some(lead), ops) if (ops.is_some() || !d.ops_set) && d.work.is_some() => {
                 discord::config_text(planned, String::new(), d, lead, ops).is_empty()
             }
             _ => false,
         };
-        let makes = d.lead.is_none() || (d.ops.is_none() && d.ops_set);
+        let makes = d.lead.is_none() || (d.ops.is_none() && d.ops_set) || d.work.is_none();
         items.push(Item::new(
             "channels",
             format!(
-                "{} for the lead, {} for job notices{}",
+                "{} for the lead, {} for job notices, {} for work sessions{}",
                 shown(discord::LEAD, d.lead),
                 if d.ops_set {
                     shown(discord::OPS, d.ops)
                 } else {
                     format!("the configured {} destination", discord::OPS)
                 },
+                shown(discord::WORK, d.work),
                 if makes {
                     format!("; new ones go in the {} category", discord::CATEGORY)
                 } else {
@@ -893,6 +894,13 @@ fn apply(
     let mut text = decided.text.clone();
     if let Some(d) = &mut decided.discord {
         let (lead, ops) = block_on(d.create_missing()).map_err(Failure::Refused)?;
+        if let Err(e) = block_on(d.create_work(planned.hub.language)) {
+            notes.push(format!(
+                "#{} not made ({e}); work sessions open threads on your messages until a later \
+                 `cataly setup` makes it",
+                discord::WORK
+            ));
+        }
         text = discord::config_text(planned, text, d, lead, ops);
         if let Some(v) = &decided.voice {
             text = super::setup_voice::apply(v, d, text).map_err(Failure::Refused)?;

@@ -239,7 +239,7 @@ async fn moving_numbers_edit_the_panel_once_a_quarter_hour() {
     // Created (pending, then posted) and four edits.
     assert_eq!(versions, 6);
     let last = room.fake.calls().last().unwrap().1.clone();
-    assert!(last.contains("실행 3"), "{last}");
+    assert!(last.contains("진행 3"), "{last}");
     assert!(last.contains("160 GB"), "the numbers of minute 50: {last}");
 }
 
@@ -772,7 +772,7 @@ fn the_live_omp_usage_renders_named_providers_and_green() {
 }
 
 #[test]
-fn picked_keeps_hidden_channels_a_watched_home_and_watched_others() {
+fn picked_keeps_hidden_channels_and_a_watched_home() {
     let id = |n: u64| Snowflake::parse(&(600 + n).to_string()).unwrap();
     let settings = |channels: &[u64], home: Option<u64>| DiscordSettings {
         channels: channels.iter().map(|n| id(*n)).collect(),
@@ -782,7 +782,6 @@ fn picked_keeps_hidden_channels_a_watched_home_and_watched_others() {
     let pick = |channels: &[u64], home: Option<u64>, kept: usize| Picked {
         channels: channels.iter().map(|n| id(*n)).collect(),
         home: home.map(id),
-        others: None,
         kept,
     };
     // One channel, home unset: two chosen make the current home explicit.
@@ -807,9 +806,4 @@ fn picked_keeps_hidden_channels_a_watched_home_and_watched_others() {
         picked(&settings(&many, Some(0)), &[id(5)]),
         pick(&[5, 25, 26], Some(5), 2)
     );
-    // A dropped channel leaves `others`; a watched one stays; untouched `others` is not written.
-    let mut now = settings(&[1, 2, 3], Some(1));
-    now.others = vec![id(2), id(3)];
-    assert_eq!(picked(&now, &[id(1), id(3)]).others, Some(vec![id(3)]));
-    assert_eq!(picked(&now, &[id(1), id(2), id(3)]).others, None);
 }

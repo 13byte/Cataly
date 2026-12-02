@@ -66,11 +66,11 @@ asks only what Discord forces, then fills in defaults without asking:
 2. **Message Content intent**: switched on through `PATCH /applications/@me` (Discord allows it for
    a bot in fewer than 100 servers). If Discord does not take it, setup names the place: Developer
    Portal, your application, **Bot**, **Privileged Gateway Intents**, **Message Content Intent**.
-3. **Invite link**: `https://discord.com/oauth2/authorize?client_id=<application>&scope=bot&permissions=2252126234414160`,
+3. **Invite link**: `https://discord.com/oauth2/authorize?client_id=<application>&scope=bot&permissions=2252126234414096`,
    exactly the permissions Cataly uses (Manage Channels, View Channels, Send Messages, Read Message
-   History, Add Reactions, Connect and Speak for voice calls, Create Public Threads, Send Messages
-   in Threads, Manage Threads, Pin Messages; the ops panel pins its message with it and works
-   unpinned without). Setup
+   History, Connect and Speak for voice calls, Create Public Threads, Send Messages in Threads,
+   Manage Threads, Pin Messages; the ops panel pins its message with it and works unpinned
+   without). Setup
    reads the bot's servers every 3 s until it joins (10 minutes at a terminal; `--wait 5m` in a
    script, none by default). With several servers it asks which (`--guild <id>`).
 
@@ -80,6 +80,7 @@ Then the defaults, each applied only where the config says nothing yet:
 |---|---|---|
 | Owner | the application's owner (the team's owner for a team application) | `--owner <id>` |
 | Channels | the text channels `#cataly` (your talks with the lead) and `#cataly-ops` (the [status panel and alerts](#ops)) are reused, missing ones created inside a category named `Cataly` (found by that name in any letter case, such as `CATALY`, else made once; an existing channel is never moved, and no category is made when no channel is to be created; a new channel takes the category's permissions); no other channel is touched. The lead's channel the file already names (`[discord] home`, or its one watched channel) and a `cataly-ops` destination already in the file are kept by their IDs, even renamed, and then no channel is created for them. Only when Discord says such a channel is gone (unknown channel) does setup say so, create it again and point the file at the new one; when Discord cannot be read, setup stops and changes nothing. A `cataly-ops` destination given by name, or not on Discord, is kept as it is | |
+| Work-session forum | the forum `#cataly-work`, where each [work session](#lanes) opens as a post tagged with where it stands (진행 / 확인 필요 / 끝남, or In progress / Needs you / Done in English, after `[hub] language`): a watched forum that already carries these tags is kept whatever its name, else a forum of that name is reused, else one is created in the `Cataly` category like the channels above. Setup adds the forum to `channels` and makes `#cataly` the `home` when several channels are watched. When Discord refuses the forum (a server without forums, for one), setup says so and carries on without it; work sessions then open threads on your messages, and a later run tries again | |
 | Lead | the model OMP starts with (`omp config get modelRoles`) | `--lead-model provider/id`, `--lead-cwd` |
 | Remote approvals | on: OMP's permission requests get buttons; only your presses count | `--approvals on\|off` |
 | Bot profile | Cataly's avatar and banner on the bot (`PATCH /users/@me`) and the avatar as the application's icon (`PATCH /applications/@me`), each only where there is none or still the one Cataly set; your own images are kept | `--profile` re-applies Cataly's |
@@ -347,21 +348,31 @@ when both `owner` and `channels` are set; setting one without the other is an er
 | `guild` | string | none | Discord ID | Your server. Needed for destinations that name a channel by name, and for voice. | `--guild` |
 | `api_base` | string | Discord's API | `http(s)://` on localhost only | Test override of the API address. | |
 | `owner` | string | none | Discord user ID | Your account. | `--owner` (default: the application's owner) |
-| `channels` | list of strings | `[]` | Discord IDs, at most 256, duplicates dropped | Watched channels, threads, DMs and forums. Can also be set from the [ops panel](#ops)'s 📡 button; a change applies on the running connection. | `#cataly`, found or created |
+| `channels` | list of strings | `[]` | Discord IDs, at most 256, duplicates dropped | Watched channels, threads, DMs and forums. Can also be set from the [ops panel](#ops)'s 📡 button; a change applies on the running connection. | `#cataly` and the forum `#cataly-work`, found or created |
 | `follow_threads` | boolean | `true` | | Also take threads under watched channels. Answers go into owner-started threads and lead work threads outside lanes. A lane-owned thread keeps its kickoff first and the lead's pointer in the channel. A definite refusal may move the remaining answer to the channel; an uncertain part stays at its saved destination, even after a restart or closure. Off: answers stay in the channel. | |
 | `home` | string | the one watched channel, if there is exactly one | one of `channels` | Where the lead's questions go when nothing else names a room: not a room or thread, a request-log item with a room, a lane (`source` `lane:<key>`: its thread, else the room it started from), nor lane events that woke the lead. OMP's questions in a run your message did not start go to the room of the lane events that woke it, else here. | `#cataly` when there are several |
 | `remote_approvals` | boolean | `false` | | Let you approve OMP permission requests by button, on a card in `[hub] language` with the command (or an eval cell's code) in a code block. A lane's eval approvals get such a card in the lane's thread. Cataly's own tools never ask; other approvals follow your OMP settings. Cataly adds no fixed read-only command list. The card replies to your message that started the lead's run; in a run that lane events woke, it goes to that lane's thread (else the room it started from); with neither, the request is denied. | `--approvals on\|off` (setup's default: on) |
 | `form_default_after` | duration | `"3m"` | 1s–1h | A question from OMP with one recommended choice takes it after this long. A question the lead records (`question.ask`) never takes its recommended option by itself. | |
 | `profile` | boolean | `true` | | `cataly setup` puts Cataly's avatar and banner on the bot where the bot has none (or still has Cataly's older ones); an image you set yourself is kept. Off: setup leaves the profile alone. | `--profile` re-applies them |
 | `away` | duration | `"3h"` | 1s–720h | You count as back when your message comes this long after your previous one. | |
-| `others` | list of strings | `[]` | subset of `channels` | Watched rooms where you talk with other people. | |
-| `others_alert` | duration | `"120m"` | 1s–168h | A message from someone else in those rooms unanswered this long is reported once. | |
-| `others_drop` | duration | `"24h"` | 1s–720h | Such entries older than this are dropped silently. | |
+
+**Work-session forum.** The first forum in `channels` that is in `guild` and carries a status tag
+(진행 / 확인 필요 / 끝남, or In progress / Needs you / Done; either language's names are recognised)
+is the work-session forum; `cataly setup` makes `#cataly-work` so. A lane opened from your message
+is a post there, starting with a link to your message, and its status is the post's tag; your own
+tags stay, and a post is never archived. Without such a forum, a lane's thread opens on your
+message and its status shows only on the ops panel's lanes line. Lane thread titles carry no status
+word (one an earlier version put there comes off at the next status change).
+
+No longer used: `others`, `others_alert` and `others_drop` (0.2.11 removed the report of other
+people's unanswered messages). They are accepted and ignored; `cataly config check` warns once for
+each, and they can be deleted.
 
 ```toml
 [discord]
 owner = "100000000000000001"
-channels = ["100000000000000010"]
+channels = ["100000000000000010", "100000000000000011"]
+home = "100000000000000010"
 ```
 
 ## `[telegram]`
@@ -819,8 +830,9 @@ the watched channels already chosen. On submit the hub first asks Discord, once 
 channel and within 2 s in all, whether the bot may view it and read its history; if not, the
 whole pick is refused with the channel and the missing permission named, and nothing changes.
 Then it writes `[discord] channels` into the file as it is at that moment, keeping your other
-lines, moves `home` to a watched channel when it would no longer be one (or sets it when several
-channels are now watched and it was unset), and drops channels no longer watched from `others`.
+lines, and moves `home` to a watched channel when it would no longer be one (or sets it when
+several channels are now watched and it was unset). Leaving `#cataly-work` out stops lanes from
+opening their posts there.
 The result is checked as `cataly config check` does and applied as `cataly config reload` does;
 a result that is not valid, or a file that cannot be written, changes nothing and is reported. A
 new channel is read from the moment the change was applied (a message sent meanwhile is caught

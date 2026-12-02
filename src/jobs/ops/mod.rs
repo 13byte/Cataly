@@ -1137,8 +1137,8 @@ impl Jobs {
 
     /// The owner submitted the watched-channel picker (the caller checked the owner and the
     /// server). Each newly picked channel must first be readable by the bot; then the config file
-    /// as it is now gets the chosen channels, then those the picker could not show, a home that
-    /// is still watched and `others` without the dropped channels; the result is checked as
+    /// as it is now gets the chosen channels, then those the picker could not show, and a home
+    /// that is still watched; the result is checked as
     /// `cataly config check` does and applied as `cataly config reload` does. A refused check or
     /// an invalid result writes nothing.
     pub(crate) async fn watch_channels(&self, values: &[String]) -> Value {
@@ -1189,9 +1189,6 @@ impl Jobs {
             );
             if let Some(home) = pick.home {
                 text = file::set_key(&text, "discord", "home", &home.to_string());
-            }
-            if let Some(others) = &pick.others {
-                text = file::set_rendered(&text, "discord", "others", &file::string_list(others));
             }
             applied = pick;
             Ok(text)
@@ -1274,8 +1271,6 @@ struct Picked {
     channels: Vec<Snowflake>,
     /// The home to write; `None` leaves it.
     home: Option<Snowflake>,
-    /// `others` without the channels no longer watched; `None` when it is unchanged.
-    others: Option<Vec<Snowflake>>,
     /// How many channels the picker could not show were kept.
     kept: usize,
 }
@@ -1283,7 +1278,6 @@ struct Picked {
 /// The watched list after the picker. Channels the picker could not show come after the chosen
 /// ones. The home stays while it is watched; else, or when it was unset and several channels are
 /// now watched, it becomes the current home if still watched, else the first chosen channel.
-/// `others` keeps only watched channels.
 fn picked(now: &DiscordSettings, chosen: &[Snowflake]) -> Picked {
     let mut channels: Vec<Snowflake> = Vec::with_capacity(chosen.len() + now.channels.len());
     for c in chosen {
@@ -1305,17 +1299,9 @@ fn picked(now: &DiscordSettings, chosen: &[Snowflake]) -> Picked {
         None if channels.len() > 1 => now.home().filter(|h| channels.contains(h)).or(first),
         None => None,
     };
-    let others = now.others.iter().any(|o| !channels.contains(o)).then(|| {
-        now.others
-            .iter()
-            .filter(|o| channels.contains(o))
-            .copied()
-            .collect()
-    });
     Picked {
         channels,
         home,
-        others,
         kept,
     }
 }

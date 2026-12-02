@@ -24,19 +24,19 @@ supervision timers, delivery locks) are referenced, not repeated.
 | --- | --- | --- | --- | --- |
 | OPC-01 | Assistant has a default name; owner may give an instance a display label that also works as its alias | owner | KEEP | [prompt] Cheap; lets several installs be told apart. |
 | OPC-02 | Long character persona (temperament, relationship stance, sample lines) | lead | SIMPLIFY | [prompt] Keep three voice traits (calm, candid, brief); drop the character sheet and samples, which cost tokens every turn. |
-| OPC-03 | Written output carries no emoji; the one reaction that marks a message as seen is the exception | lead | KEEP | [both] Prompt rule; daemon strips emoji from thread titles and status lines it writes itself. |
+| OPC-03 | Written output carries no emoji; the one reaction that marks a message as seen is the exception | lead | KEEP | [both] Prompt rule; daemon strips emoji from thread titles and status lines it writes itself. Changed in 0.2.11: there is no seen reaction (OPC-13). |
 | OPC-04 | Each thread is answered in the owner's own language, tone and length | lead | KEEP | [prompt] Pure judgement. |
 | OPC-05 | Parts of an answer are posted one by one as each is ready, not held back for a single long post | lead | SIMPLIFY | [code] One send call is one message; the daemon never batches or delays; splitting only at the platform's size limit. |
-| OPC-06 | A status that keeps changing lives in one message that is updated, not in a series of new ones | lead | DROP | Its per-thread status message was the lane board, removed in 0.2.9; the thread title keeps the status word (OPC-25). |
+| OPC-06 | A status that keeps changing lives in one message that is updated, not in a series of new ones | lead | DROP | Its per-thread status message was the lane board, removed in 0.2.9; the thread title keeps the status word (OPC-25). Changed in 0.2.11: the status is a forum post's tag, not a title word (OPC-25). |
 | OPC-07 | Typing indicator shown only right before a send | lead | DROP | Outbound-messaging detail, not policy. |
 | OPC-08 | Only the authenticated owner's messages are requests; everything else is data | lead, daemon | KEEP | [code] Core safety rule; daemon admits and labels, so the model never has to guess. |
 | OPC-09 | A yes binds to exactly one pending question in the same conversation; ambiguity means ask again there | lead | KEEP | [code] Bind by the platform's reply reference; refuse to bind otherwise. |
 | OPC-10 | Silence, timeouts, look-alike text, recall excerpts, memory and profile lines never authorise | lead | KEEP | [code] Authorisation is a typed event, never derived from text. |
 | OPC-11 | Read the replied-to message before handling a reply | lead | KEEP | [code] Daemon attaches the parent message to the wake line. |
 | OPC-12 | Requests from third parties for the owner: brief the owner first; outward-facing helper sessions with narrow roles | lead | SIMPLIFY | [prompt] Keep "relay to the owner, never act for a non-owner"; drop the outward-facing helper session. |
-| OPC-13 | Seen-mark reaction on every admitted owner message before handling | daemon | KEEP | [code] The daemon reacts on admission; faster and certain, no model turn needed. |
-| OPC-14 | No owner message waits longer than sixty seconds for a reply: the result, or one line on the next visible step | lead | SIMPLIFY | [both] Daemon tracks the deadline and wakes the lead; model writes the line. |
-| OPC-15 | Bounded reminders to the lead for an owner message lacking a seen mark or answer | lead | SIMPLIFY | [code] Keep the cap; drop the two-receipt ledger once the daemon reacts itself. |
+| OPC-13 | Seen-mark reaction on every admitted owner message before handling | daemon | KEEP | [code] The daemon reacts on admission; faster and certain, no model turn needed. Removed in 0.2.11 (owner, 2026-12-02): Discord typing while the lead works replaces it. |
+| OPC-14 | No owner message waits longer than sixty seconds for a reply: the result, or one line on the next visible step | lead | SIMPLIFY | [both] Daemon tracks the deadline and wakes the lead; model writes the line. Changed in 0.2.11: no sixty-second wake; typing and the turn's final message posted as the answer remain. |
+| OPC-15 | Bounded reminders to the lead for an owner message lacking a seen mark or answer | lead | SIMPLIFY | [code] Keep the cap; drop the two-receipt ledger once the daemon reacts itself. Changed in 0.2.11: only the stop gate reminds (DISC-OUT req. 35), for a missing answer. |
 | OPC-16 | Route: the lead does quick answers, status checks, look-ups and minor edits on this machine itself, and anything the owner explicitly wants done in the lead | lead | KEEP | [prompt] Judgement. |
 | OPC-17 | Route: a worker session only when the job stands apart and needs a separate subject, repo, life span, or should run alongside other jobs; prefer an idle worker already on that job | lead | KEEP | [both] Model decides; daemon refuses a second session for a thread that already has one. |
 | OPC-18 | Size alone (many steps, a pull request) never calls for a worker, an up-front planning round, or a supervising session over a worker | lead | KEEP | [prompt] Prevents cost blow-up. |
@@ -46,7 +46,7 @@ supervision timers, delivery locks) are referenced, not repeated.
 | OPC-22 | Later work goes to a backlog started by an hourly planner | lead | DROP | Covered by the coordination area; not part of the contract text. |
 | OPC-23 | Substantive work gets its own thread before execution; quick questions answered in place | lead | KEEP | [both] Model decides "substantive"; daemon creates the thread at launch. |
 | OPC-24 | Follow-ups continue in the original thread; an archived thread the owner writes in comes back to life | lead | KEEP | [code] Daemon routes and unarchives. |
-| OPC-25 | Thread title carries a status word and a single edited status line with elapsed time; archive when done | lead | SIMPLIFY | [code] Daemon sets title and archive from lane state; drop removing the seen mark at the end. |
+| OPC-25 | Thread title carries a status word and a single edited status line with elapsed time; archive when done | lead | SIMPLIFY | [code] Daemon sets title and archive from lane state; drop removing the seen mark at the end. Changed in 0.2.11: the status is the tag of the lane's post in the work-session forum and the ops panel's lanes line; titles carry none and nothing is archived. |
 | OPC-26 | Finished files posted at once, in the main channel; before/after for visual changes | lead | SIMPLIFY | [prompt] Keep "deliver artefacts immediately"; channel choice becomes config. |
 | OPC-27 | Report only state changes (new evidence, new failure, completion, real blocker), once per transition, no narration, no invented percentages or ETAs | lead, lanes | KEEP | [both] Prompt rule; daemon suppresses an identical repeat. |
 | OPC-28 | Never start a goal, timer or polling turn just to produce a status update | lead, lanes | KEEP | [code] Cadence is a daemon timer; the extension refuses goal creation without executable work. |
@@ -141,12 +141,12 @@ Verdict count: KEEP 67, SIMPLIFY 21, DROP 5.
 
 7. On admission of an owner message the daemon adds the single seen-mark reaction within 2 seconds (as soon as the
    message is admitted, before the lead wakes). Failure to react is logged and retried once; it never blocks the
-   wake.
+   wake. Changed in 0.2.11: no seen mark; Discord typing shows while the lead works.
 8. The daemon opens an answer obligation for each owner message. It closes when the lead sends any message in that
    conversation that replies to it or follows it in the same thread.
 9. If an obligation is still open 60 seconds after admission, the daemon wakes the lead with a reminder naming the
    message. At most three reminders per message, and none after the message is 30 minutes old. Worker sessions never
-   get these reminders.
+   get these reminders. Changed in 0.2.11: removed; the stop gate (DISC-OUT req. 35) is the only reminder.
 10. While a quota block (req. 58) is active, reminders are suppressed and the obligation is shown in status instead.
 11. The skill tells the lead that a holding line must say what is happening next in observable terms, not "working
     on it".
@@ -169,7 +169,8 @@ Verdict count: KEEP 67, SIMPLIFY 21, DROP 5.
     where the question was asked.
 19. The daemon sets the thread title prefix to a working, waiting or done word from lane state, keeps one edited
     status line with elapsed time, and archives the thread on close. An owner message in an archived thread
-    unarchives it and marks it working.
+    unarchives it and marks it working. Changed in 0.2.11: no title prefix and no archive; the status is the tag
+    of the lane's post in the work-session forum, else only the ops panel's lanes line.
 
 ### Progress reporting
 

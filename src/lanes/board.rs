@@ -10,8 +10,8 @@ use serde_json::{Value, json};
 
 use super::docs::{self, BOARD};
 use super::record::Record;
-use super::{BoxFut, Lanes};
-use crate::host::{Control, Runtime, Status};
+use super::{BoxFut, Lanes, ThreadStatus};
+use crate::host::{Control, Runtime};
 use crate::params as p;
 use crate::store::Store;
 pub(crate) const EVERY_MS: i64 = 60_000;
@@ -209,12 +209,12 @@ pub(crate) async fn publish<B: Board + ?Sized>(
     None
 }
 
-/// The lanes as the ops panel counts them.
+/// The lanes as the ops panel counts them, by the status their threads show ([`ThreadStatus`]).
 #[derive(Debug, Default)]
 pub(crate) struct OpsCounts {
-    /// Open lanes whose session is working.
+    /// Open lanes in progress.
     pub(crate) running: usize,
-    /// The other open lanes.
+    /// The other open lanes: they need the owner.
     pub(crate) waiting: usize,
     /// The model of each live lane session (`provider/id`, or the requested selector until OMP
     /// names one).
@@ -234,13 +234,14 @@ impl<R: Runtime> Lanes<R> {
             .unwrap_or_default();
         let mut counts = OpsCounts::default();
         for row in &rows {
-            if self
-                .session(&row.key)
-                .is_some_and(|s| s.snapshot().status == Status::Working)
+            let rec = serde_json::from_str::<Record>(&row.record).ok();
+            if rec
+                .as_ref()
+                .is_some_and(|r| ThreadStatus::of(r.state) == ThreadStatus::Working)
             {
                 counts.running += 1;
             }
-            if let Ok(rec) = serde_json::from_str::<Record>(&row.record)
+            if let Some(rec) = rec
                 && let Some(worker) = rec.worker
             {
                 let on = counts.workers.entry(worker).or_default();

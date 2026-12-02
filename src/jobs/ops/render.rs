@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use crate::config::Language;
 use crate::jobs::event::field;
 use crate::jobs::owner::pressure::Causes;
+use crate::lanes::ThreadStatus;
 
 pub(crate) const BANNER: &str = "panel-banner.jpg";
 pub(crate) const THUMB: &str = "panel-thumb.jpg";
@@ -709,16 +710,16 @@ fn people_value(p: &People, lang: Language) -> String {
         let on = t(lang, "대체 중", "on fallback");
         format!(" ({on}: {}, {cause})", name(&f.model))
     });
-    match lang {
-        Language::Korean => format!(
-            "리드: {lead}{model}{fallback}\n레인: 실행 {} · 대기 {}",
-            p.running, p.waiting
-        ),
-        Language::English => format!(
-            "Lead: {lead}{model}{fallback}\nLanes: {} running · {} waiting",
-            p.running, p.waiting
-        ),
-    }
+    // The lanes in the words their threads show.
+    let working = ThreadStatus::Working.word(lang);
+    let needs = ThreadStatus::NeedsYou.word(lang);
+    format!(
+        "{}: {lead}{model}{fallback}\n{}: {working} {} · {needs} {}",
+        t(lang, "리드", "Lead"),
+        t(lang, "레인", "Lanes"),
+        p.running,
+        p.waiting
+    )
 }
 
 fn jobs_value(jobs: usize, issues: &[Issue], lang: Language) -> String {
@@ -1947,7 +1948,7 @@ pub(crate) mod tests {
             "### 🖥️ 서버\n부하 `▰▰▰▱▱▱▱▱` 40%",
             "세션 3/20",
             "### 👥 리드와 레인\n리드: 작업 중 · claude-opus-5-5",
-            "레인: 실행 2 · 대기 1",
+            "레인: 진행 2 · 확인 필요 1",
             "### 🛠️ 작업\n✅ 모두 정상 (5개)",
             "### 📮 최근\n- 🐙 새 PR me/app#12 · <t:1700000000:R>",
             "<t:1800000000:R>",
@@ -1984,7 +1985,7 @@ pub(crate) mod tests {
             "## 🟡 Worth a look\nopenai-codex limit 97%",
             "### 🖥️ Host",
             "### 👥 Lead and lanes\nLead: working",
-            "2 running · 1 waiting",
+            "Lanes: In progress 2 · Needs you 1",
             "✅ all fine (5)",
             "🐙 New PR me/app#12",
         ] {

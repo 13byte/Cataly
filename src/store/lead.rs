@@ -1,14 +1,14 @@
 //! Store rows of the lead's records (DESIGN 7.3 "Owner"): the request log (EVR req. 44), the owner
-//! question ledger (EVR req. 34-43), messages from others left unanswered (OJ req. 53-54), the
-//! lead's stream jobs (WS req. 75), owed-reply reminders (DISC-OUT req. 35, OPC req. 9) and small
-//! `meta` values. Each write is one savepoint in the writer's transaction.
+//! question ledger (EVR req. 34-43), the lead's stream jobs (WS req. 75), owed-reply reminders
+//! (DISC-OUT req. 35) and small `meta` values. Each write is one savepoint in the writer's
+//! transaction.
 
 use rusqlite::{OptionalExtension, Row, Transaction, params};
 use serde::Serialize;
 
 use super::Reads;
 
-/// Reminders per owed reply, shared by the 60 s wake and the stop gate (DESIGN 12.2 C8).
+/// Reminders per owed reply the stop gate gives (DESIGN 12.2 C8).
 pub(crate) const REMINDERS_MAX: i64 = 3;
 /// Maximum UTF-8 bytes of accepted notes, including separators (EVR req. 44).
 const NOTES_MAX: usize = 16 * 1024;
@@ -44,15 +44,6 @@ pub(crate) struct QuestionRow {
     pub(crate) state: String,
     pub(crate) outcome: Option<String>,
     pub(crate) created_ms: i64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct OtherRow {
-    pub(crate) room: String,
-    pub(crate) message: String,
-    pub(crate) author: String,
-    pub(crate) text: String,
-    pub(crate) at_ms: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,24 +83,6 @@ pub(crate) enum LeadWrite {
         id: String,
         state: String,
         outcome: String,
-    },
-    Other {
-        relay: String,
-        row: OtherRow,
-    },
-    /// A message of the owner or the bot closes every earlier entry of the room (OJ req. 54).
-    OthersAnswered {
-        relay: String,
-        room: String,
-        at_ms: i64,
-    },
-    OtherReported {
-        relay: String,
-        room: String,
-        message: String,
-    },
-    OthersDrop {
-        before_ms: i64,
     },
     StreamSave {
         name: String,
@@ -219,26 +192,6 @@ pub(crate) fn write(tx: &Transaction<'_>, w: &LeadWrite, now: i64) -> rusqlite::
         LeadWrite::QuestionSettle { id, state, outcome } => {
             question_settle(tx, id, state, outcome, now)?
         }
-        LeadWrite::Other { relay, row } => LeadDone::Count(tx.execute(
-            "INSERT OR IGNORE INTO unanswered (relay, room, message, author, text, at_ms) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![relay, row.room, row.message, row.author, row.text, row.at_ms],
-        )?),
-        LeadWrite::OthersAnswered { relay, room, at_ms } => LeadDone::Count(tx.execute(
-            "DELETE FROM unanswered WHERE relay = ?1 AND room = ?2 AND at_ms <= ?3",
-            params![relay, room, at_ms],
-        )?),
-        LeadWrite::OtherReported {
-            relay,
-            room,
-            message,
-        } => LeadDone::Count(tx.execute(
-            "UPDATE unanswered SET reported = 1 WHERE relay = ?1 AND room = ?2 AND message = ?3",
-            params![relay, room, message],
-        )?),
-        LeadWrite::OthersDrop { before_ms } => LeadDone::Count(
-            tx.execute("DELETE FROM unanswered WHERE at_ms < ?1", [before_ms])?,
-        ),
         LeadWrite::StreamSave { name, spec } => LeadDone::Count(tx.execute(
             "INSERT INTO stream_jobs (name, spec, created_ms) VALUES (?1, ?2, ?3) \
              ON CONFLICT (name) DO UPDATE SET spec = excluded.spec",
@@ -517,28 +470,6 @@ impl Reads {
         self.0
             .query_row(&sql, [room, message], question_of)
             .optional()
-    }
-
-    /// Entries not reported yet that arrived before `before_ms`.
-    pub(crate) fn others_due(
-        &self,
-        relay: &str,
-        before_ms: i64,
-    ) -> rusqlite::Result<Vec<OtherRow>> {
-        let mut stmt = self.0.prepare(
-            "SELECT room, message, author, text, at_ms FROM unanswered WHERE relay = ?1 \
-             AND reported = 0 AND at_ms <= ?2 ORDER BY at_ms LIMIT 100",
-        )?;
-        stmt.query_map(params![relay, before_ms], |r| {
-            Ok(OtherRow {
-                room: r.get(0)?,
-                message: r.get(1)?,
-                author: r.get(2)?,
-                text: r.get(3)?,
-                at_ms: r.get(4)?,
-            })
-        })?
-        .collect()
     }
 
     pub(crate) fn stream_jobs(&self) -> rusqlite::Result<Vec<(String, String)>> {
