@@ -24,9 +24,9 @@ use tokio::sync::{Mutex as AsyncMutex, broadcast, mpsc, watch};
 use super::bridge::Links;
 use super::dialogs::{
     self, AnswerFrame, Dialog, Facts, ReadState, RecentOutput, Ring, Status, UiFrame, read_state,
-    same_model, spend_offer,
+    spend_offer,
 };
-use super::model::{Proof, Resolution};
+use super::model::{ChangeTarget, ModelState, Proof, Resolution, Selection};
 use super::startup::{Cleanup, STARTUP_BUDGET, StartupOutcome, StartupStage};
 use super::{
     Control, DeliverOutcome, Delivery, EventPage, OnFallback, Role, Runtime, SessionEvent,
@@ -488,11 +488,11 @@ struct State {
     spend_offers: VecDeque<i64>,
     cancelled_offers: VecDeque<String>,
     /// The fallback OMP moved to and the hub reported, until the requested model is back.
-    fallback: Option<OnFallback>,
+    fallback: Option<ActiveFallback>,
     /// OMP's latest fallback report, until a readback shows its model in use.
     fallback_report: Option<FallbackReport>,
-    /// The model the hub asked for with `set_model`, which replaces the start model as expected.
-    asked_model: Option<String>,
+    /// The model the owner explicitly accepted when waiving a startup hold.
+    accepted_model: Option<String>,
     /// What OMP resolved the expected selector to, as the bridge proved it.
     resolution: Option<Resolution>,
     /// The unexpected model already reported, so one model is reported once (DESIGN 6.1).
@@ -504,11 +504,51 @@ struct State {
     updated_ms: i64,
 }
 
+impl State {
+    fn check_model_session(&self, target: ChangeTarget<'_>) -> Result<(), String> {
+        let current = self.latest.as_ref().filter(|s| {
+            self.bound
+                .as_ref()
+                .is_some_and(|(id, _)| id == &s.session_id)
+                && self.fault.is_none()
+                && !self.stopping
+                && self.stop.is_none()
+        });
+        target.check_session(current.map(|s| s.session_id.as_str()))
+    }
+
+    fn idle_for_model(&self, target: Option<ChangeTarget<'_>>) -> Result<&ReadState, String> {
+        if let Some(target) = target {
+            self.check_model_session(target)?;
+        }
+        if self.fault.is_some() || self.held.is_some() || !self.dialogs.is_empty() {
+            return Err("the session is held".into());
+        }
+        self.latest
+            .as_ref()
+            .filter(|s| s.idle())
+            .ok_or_else(|| "the session is not idle".into())
+    }
+}
+
 /// One `retry_fallback_applied` report.
 struct FallbackReport {
     from: String,
     to: String,
     reason: String,
+}
+
+/// The readback that confirmed a fallback, with base ID and upstream compared separately.
+struct ActiveFallback {
+    base: String,
+    upstream: Option<String>,
+    notice: OnFallback,
+}
+
+impl ActiveFallback {
+    fn matches(&self, live: ModelState<'_>) -> bool {
+        live.model == Some(self.base.as_str()) && live.upstream == self.upstream.as_deref()
+    }
 }
 
 /// Who ended the child.
@@ -652,20 +692,6 @@ fn limit_reached(reason: &str) -> bool {
         .any(|p| reason.contains(p))
 }
 
-/// Whether the session runs on the fallback OMP reported.
-fn on_fallback(st: &State, model: &str) -> bool {
-    st.fallback.as_ref().is_some_and(|f| f.model == model)
-}
-
-/// Whether an OMP model selector (`provider/id`, optionally `:<thinking>`) names `model`.
-fn names_model(selector: &str, model: &str) -> bool {
-    let rest = selector.as_bytes().get(model.len()..).unwrap_or_default();
-    matches!(rest.first(), None | Some(b':'))
-        && selector
-            .get(..model.len())
-            .is_some_and(|base| same_model(base, model))
-}
-
 enum BindFailure {
     Rpc(RpcError),
     Invalid(String),
@@ -797,14 +823,12 @@ impl Session {
         };
         let first = state().await?;
         let second = state().await?;
-        if (first.session_id.as_str(), first.session_file.as_str())
-            != (second.session_id.as_str(), second.session_file.as_str())
-        {
+        if first.session_id != second.session_id || first.session_file != second.session_file {
             return Err(BindFailure::Invalid(
                 "two get_state answers named different sessions".into(),
             ));
         }
-        if first.model != second.model || first.thinking != second.thinking {
+        if first.model_state() != second.model_state() {
             return Err(BindFailure::Invalid(
                 "two get_state answers named different model/thinking settings".into(),
             ));
@@ -843,8 +867,10 @@ impl Session {
             .links
             .resolve_model(
                 &inner.handle,
-                &spec.model,
-                spec.thinking.as_deref(),
+                Selection::Resolve {
+                    selector: &spec.model,
+                    thinking: spec.thinking.as_deref(),
+                },
                 (connect_by, deadline),
             )
             .await
@@ -855,12 +881,13 @@ impl Session {
                     BindFailure::Invalid(format!("model resolution: {e}"))
                 }
             })?;
-        let held = proof.hold(first.model.as_deref(), first.thinking.as_deref());
+        let held = proof.hold(first.model_state());
         {
             let mut st = inner.lock();
             st.bound = Some((first.session_id.clone(), reported_file.clone()));
             st.held.clone_from(&held);
-            if let Proof::Resolved(r) = proof {
+            if let Proof::Resolved(mut r) = proof {
+                r.record_headless_start(&spec.model, first.model_state());
                 inner.settings.links.resolved(&inner.handle, r.clone());
                 st.resolution = Some(r);
             }
@@ -973,27 +1000,27 @@ impl Session {
     /// Moves the session to what OMP resolves `selector` to (HOST req. 27): the base model, then
     /// the level its suffix requests, each read back. A bridge that cannot resolve it changes
     /// nothing.
-    async fn change_model(&self, selector: &str) -> Result<Resolution, String> {
+    async fn change_model(
+        &self,
+        selector: &str,
+        target: Option<ChangeTarget<'_>>,
+    ) -> Result<Resolution, String> {
         let inner = &self.inner;
         if selector.len() > 256 || !crate::omp::transcript::model_selector(selector) {
             return Err("expected provider/id without spaces, at most 256 characters".into());
         }
+        let exact = target.is_some();
         inner.readback().await?;
-        let current = {
-            let st = inner.lock();
-            if st.fault.is_some() || st.held.is_some() || !st.dialogs.is_empty() {
-                return Err("the session is held".into());
-            }
-            if !st.latest.as_ref().is_some_and(ReadState::idle) {
-                return Err("the session is not idle".into());
-            }
-            st.latest.clone()
-        };
+        inner.lock().idle_for_model(target)?;
         let until = tokio::time::Instant::now() + RESPONSE_TIMEOUT;
         let r = match inner
             .settings
             .links
-            .resolve_model(&inner.handle, selector, None, (until, until))
+            .resolve_model(
+                &inner.handle,
+                Selection::Change { selector, exact },
+                (until, until),
+            )
             .await?
         {
             Proof::Resolved(r) => r,
@@ -1001,22 +1028,49 @@ impl Session {
                 return Err(format!("model unverified: {why}; nothing was changed"));
             }
         };
-        let (model, thinking) = current.map_or((None, None), |s| (s.model, s.thinking));
+        if target.is_some() {
+            // Resolution waits on the bridge. Check the live RPC binding again before writing.
+            inner.readback().await?;
+        }
+        self.apply_model(r, target).await
+    }
+
+    async fn apply_model(
+        &self,
+        mut r: Resolution,
+        target: Option<ChangeTarget<'_>>,
+    ) -> Result<Resolution, String> {
+        let inner = &self.inner;
+        // Do not settle a fallback or publish an unexpected model between its model and effort
+        // writes. A fresh readback after both writes confirms the selection before pinning it.
+        let _gate = inner.readback_gate.lock().await;
+        let current = inner.lock().idle_for_model(target)?.clone();
+        let live = current.model_state();
+        let switch_model = !r.matches_model(live);
+        if switch_model {
+            r.check_headless_switch()?;
+        }
         let mut calls = Vec::new();
-        if !model.as_deref().is_some_and(|m| same_model(m, &r.model())) {
+        if switch_model {
             calls.push((
                 "set_model",
                 vec![("provider", json!(r.provider)), ("modelId", json!(r.id))],
             ));
         }
-        if let Some(level) = r
-            .requested
-            .as_deref()
-            .filter(|l| thinking.as_deref() != Some(*l))
-        {
+        if let Some(level) = r.requested.as_deref().filter(|level| {
+            switch_model
+                || live.configured != Some(*level)
+                || live.reported_effort(level) != Some(*level)
+        }) {
             calls.push(("set_thinking_level", vec![("level", json!(level))]));
         }
+        if let Some(target) = target {
+            target.authorize()?;
+        }
         for (kind, fields) in calls {
+            if let Some(target) = target {
+                inner.lock().check_model_session(target)?;
+            }
             match inner.call(kind, &fields).await {
                 Ok(reply) if reply.success => {}
                 Ok(reply) => {
@@ -1029,45 +1083,38 @@ impl Session {
             }
         }
         {
-            // A change asked for here is no fallback and becomes the expected model; the
-            // readback after it must be new.
+            // The readback after the change must describe the newly written state.
             let mut st = inner.lock();
-            st.fallback_report = None;
-            st.asked_model = Some(selector.to_string());
-            st.resolution = Some(r.clone());
+            if let Some(target) = target {
+                st.check_model_session(target)?;
+            }
             st.fresh = false;
             inner.publish(&mut st);
         }
-        inner.readback().await?;
-        let (model, thinking) = inner
-            .lock()
-            .latest
-            .clone()
-            .map_or((None, None), |s| (s.model, s.thinking));
-        match r.judge(model.as_deref(), thinking.as_deref()) {
-            None => {
-                // Only a confirmed change moves the pin the lane barrier holds turns to.
-                inner.settings.links.resolved(&inner.handle, r.clone());
-                Ok(r)
-            }
-            Some(reason) => Err(format!("model readback: {reason}")),
-        }
+        inner.readback_locked(Some(&mut r)).await?;
+        Ok(r)
     }
 
     /// Before a turn the hub starts, back from a fallback that is the hub's to end (see
     /// [`OnFallback::limit`]) to the requested model, by OMP's public `set_model`. A failed return
-    /// leaves this turn on the fallback, still shown as one; the next turn tries again.
+    /// is retried at the next turn.
     async fn leave_fallback(&self) {
-        let selector = {
+        let (primary, accepted_model) = {
             let st = self.inner.lock();
-            if st.fallback.as_ref().is_none_or(|f| f.limit) {
+            if st.fallback.as_ref().is_none_or(|f| f.notice.limit) {
                 return;
             }
-            st.asked_model
-                .clone()
-                .unwrap_or_else(|| self.inner.requested_model.clone())
+            (st.resolution.clone(), st.accepted_model.clone())
         };
-        if let Err(e) = self.change_model(&selector).await {
+        let result = if let Some(primary) = primary {
+            self.apply_model(primary, None).await
+        } else {
+            let selector = accepted_model
+                .as_deref()
+                .unwrap_or(&self.inner.requested_model);
+            self.change_model(selector, None).await
+        };
+        if let Err(e) = result {
             log::warn(
                 "the requested model is not back from a fallback",
                 &[("handle", &self.inner.handle), ("error", &e)],
@@ -1092,6 +1139,8 @@ fn placeholder(spec: &StartSpec, now: i64) -> Snapshot {
         session_file: None,
         goal: None,
         model: None,
+        upstream: None,
+        thinking: None,
         requested_model: spec.model.clone(),
         turn_started_ms: None,
         turn_ended_ms: None,
@@ -1151,13 +1200,15 @@ impl Inner {
             session_file: identity.map(|(_, file)| file.clone()),
             goal: latest.map(|s| s.goal.clone()),
             model: latest.and_then(|s| s.model.clone()),
+            upstream: latest.and_then(|s| s.upstream.clone()),
+            thinking: latest.and_then(|s| s.thinking.clone()),
             requested_model: self.requested_model.clone(),
             turn_started_ms: st.turn_started_ms,
             turn_ended_ms: st.turn_ended_ms,
             streaming: st.fresh && latest.is_some_and(|s| s.streaming),
             reason: st.fault.clone().or_else(|| st.held.clone()),
             quota_blocked: st.quota_blocked.clone(),
-            fallback: st.fallback.clone(),
+            fallback: st.fallback.as_ref().map(|f| f.notice.clone()),
             dialogs: st.dialogs.clone(),
             recent: st.ring.recent(),
             view: self.view,
@@ -1224,10 +1275,14 @@ impl Inner {
         if self.readbacks.load(Ordering::Acquire) != seen && self.lock().fresh {
             return Ok(());
         }
+        self.readback_locked(None).await
+    }
+
+    async fn readback_locked(&self, selection: Option<&mut Resolution>) -> Result<(), String> {
         self.readbacks.fetch_add(1, Ordering::AcqRel);
         let result = self.get_state().await;
         match result {
-            Ok(state) => self.apply(state),
+            Ok(state) => self.apply(state, selection),
             Err(e) => {
                 if self.rpc.closed() || e.contains("rpc protocol") {
                     self.fault(&e);
@@ -1238,8 +1293,8 @@ impl Inner {
     }
 
     /// Compares a readback with the bound identity and the spend rules.
-    fn apply(&self, state: ReadState) -> Result<(), String> {
-        let fault = {
+    fn apply(&self, state: ReadState, selection: Option<&mut Resolution>) -> Result<(), String> {
+        let (fault, confirmed) = {
             let mut st = self.lock();
             let mut fault = None;
             if let Some((id, file)) = &st.bound
@@ -1264,20 +1319,45 @@ impl Inner {
             if state.idle() && st.turn_started_ms.take().is_some() {
                 st.turn_ended_ms = Some(now_ms());
             }
-            let previous = st.latest.as_ref().and_then(|s| s.model.clone());
+            let changed = st.latest.as_ref().is_some_and(|previous| {
+                previous.model.is_some()
+                    && (previous.model != state.model || previous.upstream != state.upstream)
+            });
             st.latest = Some(state);
             st.fresh = true;
-            self.track_model(&mut st, previous);
+            let confirmed = match selection {
+                Some(r) if fault.is_none() => self.confirm_model(&mut st, r),
+                _ => Ok(()),
+            };
+            self.track_model(&mut st, changed);
             self.publish(&mut st);
-            fault
+            (fault, confirmed)
         };
         match fault {
             Some(reason) => {
                 self.fault(&reason);
                 Err(reason)
             }
-            None => Ok(()),
+            None => confirmed,
         }
+    }
+
+    fn confirm_model(&self, st: &mut State, r: &mut Resolution) -> Result<(), String> {
+        if st.fault.is_some() || st.stopping || st.stop.is_some() {
+            return Err("the session changed".into());
+        }
+        let live = st.latest.as_ref().map_or_default(ReadState::model_state);
+        if let Some(reason) = r.judge(live) {
+            return Err(format!("model readback: {reason}"));
+        }
+        r.record_readback(live);
+        r.launch_mode = st.resolution.as_ref().and_then(|r| r.launch_mode);
+        st.fallback_report = None;
+        st.accepted_model = None;
+        st.resolution = Some(r.clone());
+        // Only the confirmed readback moves the pin the lane barrier holds turns to.
+        self.settings.links.resolved(&self.handle, r.clone());
+        Ok(())
     }
 
     /// Model events from what readbacks show (HOST req. 77): one `ModelChanged` per change, one
@@ -1286,11 +1366,12 @@ impl Inner {
     /// `ModelUnexpected` when a turn is over on a model nobody asked for and OMP did not report as a
     /// fallback (DESIGN 6.1; OMP reports a fallback during the turn, so judging at the turn's end
     /// never mistakes a move whose report is still on its way).
-    fn track_model(&self, st: &mut State, previous: Option<String>) {
-        let Some(model) = st.latest.as_ref().and_then(|s| s.model.clone()) else {
+    fn track_model(&self, st: &mut State, changed: bool) {
+        let live = st.latest.as_ref().map_or_default(ReadState::model_state);
+        let Some(model) = live.routed_model() else {
             return;
         };
-        if previous.is_some_and(|p| p != model) {
+        if changed {
             self.emit(
                 st,
                 SessionEvent::ModelChanged {
@@ -1302,14 +1383,19 @@ impl Inner {
         if !st.latest.as_ref().is_some_and(ReadState::idle) {
             return;
         }
-        let requested = st
-            .asked_model
-            .clone()
-            .unwrap_or_else(|| self.requested_model.clone());
-        let expected = self.expects(st, &model) || on_fallback(st, &model);
+        let live = st.latest.as_ref().map_or_default(ReadState::model_state);
+        let expected =
+            self.expects(st, live) || st.fallback.as_ref().is_some_and(|f| f.matches(live));
         if expected {
             st.unexpected = None;
         } else if st.unexpected.as_deref() != Some(model.as_str()) {
+            let requested = st
+                .resolution
+                .as_ref()
+                .map(|r| r.selector.as_str())
+                .or(st.accepted_model.as_deref())
+                .unwrap_or(&self.requested_model)
+                .to_owned();
             st.unexpected = Some(model.clone());
             self.emit(st, SessionEvent::ModelUnexpected { model, requested });
         }
@@ -1317,48 +1403,60 @@ impl Inner {
 
     /// Whether `model` is the one the hub expects: what OMP resolved the selector to once the
     /// bridge proved it (HOST req. 27), else the selector read as `provider/id[:level]`.
-    fn expects(&self, st: &State, model: &str) -> bool {
+    fn expects(&self, st: &State, live: ModelState<'_>) -> bool {
         match &st.resolution {
-            Some(r) => same_model(model, &r.model()),
-            None => names_model(
-                st.asked_model.as_deref().unwrap_or(&self.requested_model),
-                model,
+            Some(r) => r.matches_model(live),
+            None => live.matches_legacy_selector(
+                st.accepted_model
+                    .as_deref()
+                    .unwrap_or(&self.requested_model),
             ),
         }
     }
 
     /// Matches a pending fallback report against the model in use.
     fn settle_fallback(&self, st: &mut State) {
-        let Some(model) = st.latest.as_ref().and_then(|s| s.model.clone()) else {
+        let live = st.latest.as_ref().map_or_default(ReadState::model_state);
+        let (Some(base), Some(model)) = (live.model, live.routed_model()) else {
             return;
         };
-        if st.fallback.is_some() && self.expects(st, &model) {
-            st.fallback = None;
-            self.emit(
-                st,
-                SessionEvent::FallbackRecovered {
-                    model: model.clone(),
-                },
-            );
-        }
-        if !st
+        let reported = st
             .fallback_report
             .as_ref()
-            .is_some_and(|r| names_model(&r.to, &model))
-        {
+            .is_some_and(|r| live.matches_fallback(&r.to));
+        let on_primary = self.expects(st, live)
+            && st
+                .resolution
+                .as_ref()
+                .and_then(|r| r.requested.as_deref())
+                .is_none_or(|level| live.reported_effort(level) == Some(level));
+        if on_primary {
+            if reported && st.fresh {
+                st.fallback_report = None;
+            }
+            if st.fallback.take().is_some() {
+                self.emit(st, SessionEvent::FallbackRecovered { model });
+            }
+            return;
+        }
+        if !reported {
             return;
         }
         let Some(report) = st.fallback_report.take() else {
             return;
         };
-        if on_fallback(st, &model) {
+        if st.fallback.as_ref().is_some_and(|f| f.matches(live)) {
             return;
         }
         let limit = limit_reached(&report.reason);
-        st.fallback = Some(OnFallback {
-            model,
-            reason: report.reason.clone(),
-            limit,
+        st.fallback = Some(ActiveFallback {
+            base: base.to_owned(),
+            upstream: live.upstream.map(str::to_owned),
+            notice: OnFallback {
+                model,
+                reason: report.reason.clone(),
+                limit,
+            },
         });
         self.emit(
             st,
@@ -1547,8 +1645,8 @@ impl Inner {
                     to: text("to"),
                     reason: text("reason"),
                 });
-                self.settle_fallback(&mut st);
                 st.fresh = false;
+                self.settle_fallback(&mut st);
                 self.publish(&mut st);
                 drop(st);
                 self.queue_readback();
@@ -1851,9 +1949,35 @@ impl Control for Session {
         }
     }
 
-    async fn set_model(&self, selector: &str) -> Result<Resolution, String> {
+    fn place(&self) -> crate::worker::Place {
+        crate::worker::Place::of(self.inner.worker.as_deref())
+    }
+
+    async fn resolve_model(
+        &self,
+        selector: &str,
+        thinking: Option<&str>,
+    ) -> Result<Resolution, String> {
+        let until = tokio::time::Instant::now() + RESPONSE_TIMEOUT;
+        self.inner
+            .settings
+            .links
+            .resolve_model(
+                &self.inner.handle,
+                Selection::Resolve { selector, thinking },
+                (until, until),
+            )
+            .await?
+            .require()
+    }
+
+    async fn set_model_for(
+        &self,
+        selector: &str,
+        target: Option<ChangeTarget<'_>>,
+    ) -> Result<Resolution, String> {
         let _busy = self.begin()?;
-        self.change_model(selector).await
+        self.change_model(selector, target).await
     }
 
     async fn goal(&self, op: &str, objective: Option<&str>) -> Result<dialogs::Goal, String> {
@@ -1937,7 +2061,10 @@ impl Control for Session {
         }
         st.held = None;
         st.resolution = None;
-        st.asked_model = st.latest.as_ref().and_then(|s| s.model.clone());
+        st.accepted_model = st
+            .latest
+            .as_ref()
+            .and_then(|s| s.model_state().routed_model());
         self.inner.publish(&mut st);
         Ok(())
     }
@@ -2409,18 +2536,22 @@ mod tests {
         let fake = Fake::start();
         let session = started(&fake).await;
         let mut events = session.subscribe();
-        let report = json!({"type": "retry_fallback_applied", "from": "fake/primary:high", "to": "fake/backup:high", "role": "default", "reason": "usage limit"});
+        let report = json!({"type": "retry_fallback_applied", "from": "fake/primary:high", "to": "openrouter/backup:high", "role": "default", "reason": "usage limit"});
         // A message after the reports: once it shows, the reports before it are handled.
         let sync = json!({"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "sync"}]}});
         // OMP switches the model during a turn (a bare `model_changed`), then reports the fallback.
         fake.set(|s| {
             s.streaming = true;
-            s.model = ("fake".into(), "backup".into());
+            s.model = ("openrouter".into(), "backup".into());
+            s.upstream = Some("catalog-route".into());
         });
         fake.push(json!({"type": "model_changed"}));
         fake.push(report.clone());
-        fake.wait_for(&session, |s| s.model.as_deref() == Some("fake/backup"))
-            .await;
+        let fallen = fake.wait_for(&session, |s| s.fallback.is_some()).await;
+        assert_eq!(
+            fallen.fallback.as_ref().unwrap().model,
+            "openrouter/backup@catalog-route"
+        );
         // The same move reported again, and an advisor's report that moves nothing.
         fake.push(report);
         fake.push(json!({"type": "model_changed"}));
@@ -2432,6 +2563,7 @@ mod tests {
         fake.set(|s| {
             s.streaming = false;
             s.model = ("fake".into(), "primary".into());
+            s.upstream = None;
         });
         fake.push(json!({"type": "model_changed"}));
         fake.wait_for(&session, |s| s.model.as_deref() == Some("fake/primary"))
@@ -2461,10 +2593,10 @@ mod tests {
         }
         assert_eq!(kinds.len(), 5, "{kinds:?}");
         assert!(
-            matches!(&kinds[0], SessionEvent::ModelChanged { model } if model == "fake/backup")
+            matches!(&kinds[0], SessionEvent::ModelChanged { model } if model == "openrouter/backup@catalog-route")
         );
         assert!(
-            matches!(&kinds[1], SessionEvent::Fallback { from, to, .. } if from == "fake/primary:high" && to == "fake/backup:high")
+            matches!(&kinds[1], SessionEvent::Fallback { from, to, .. } if from == "fake/primary:high" && to == "openrouter/backup:high")
         );
         assert!(
             matches!(&kinds[2], SessionEvent::ModelChanged { model } if model == "fake/primary")
@@ -2575,6 +2707,95 @@ mod tests {
             }
         }
         assert_eq!(recovered, 1);
+    }
+
+    #[tokio::test]
+    async fn a_same_model_fallback_tracks_the_observed_route_until_recovery() {
+        const BASE: &str = "openrouter/family:tag@literal";
+        let fake = Fake::start();
+        fake.set(|s| {
+            s.catalog.insert(BASE.into(), Some("first".into()));
+            s.model = ("openrouter".into(), "family:tag@literal".into());
+            s.upstream = Some("first".into());
+            s.thinking = Some("low".into());
+        });
+        let mut start = spec("h1", None);
+        start.model = format!("{BASE}@first");
+        start.thinking = Some("low".into());
+        let (session, started) = fake.bind(start).await.unwrap();
+        assert_eq!(started.held, None);
+
+        let report = |to: String| {
+            json!({"type": "retry_fallback_applied", "from": format!("{BASE}@first:low"),
+            "to": to, "role": "default", "reason": "Refusal"})
+        };
+        fake.set(|s| {
+            s.upstream = Some("second".into());
+            s.thinking = Some("high".into());
+            s.streaming = true;
+        });
+        fake.push(report(format!("{BASE}@unrelated:high")));
+        let moving = fake
+            .wait_for(&session, |s| s.upstream.as_deref() == Some("second"))
+            .await;
+        assert!(moving.fallback.is_none());
+
+        fake.set(|s| s.streaming = false);
+        fake.push(report(format!("{BASE}@second:high")));
+        let fallen = fake
+            .wait_for(&session, |s| s.fresh && s.fallback.is_some())
+            .await;
+        assert_eq!(fallen.model.as_deref(), Some(BASE));
+        assert_eq!(
+            fallen.fallback.as_ref().unwrap().model,
+            format!("{BASE}@second")
+        );
+
+        let delivery = || Delivery {
+            expected_session: fake.session_id(),
+            text: "next".into(),
+            timing: Timing::Idle,
+            steer: false,
+            fresh: false,
+        };
+        fake.set(|s| s.refuse_model = true);
+        assert!(matches!(
+            session.deliver(delivery()).await,
+            DeliverOutcome::Delivered { .. }
+        ));
+        let still_fallen = fake
+            .wait_for(&session, |s| s.fresh && s.status == Status::Idle)
+            .await;
+        assert_eq!(still_fallen.upstream.as_deref(), Some("second"));
+        assert!(still_fallen.fallback.is_some());
+
+        fake.set(|s| s.refuse_model = false);
+        assert!(matches!(
+            session.deliver(delivery()).await,
+            DeliverOutcome::Delivered { .. }
+        ));
+        let back = session.snapshot();
+        assert_eq!(back.upstream.as_deref(), Some("first"));
+        assert_eq!(back.thinking.as_deref(), Some("low"));
+        assert!(back.fallback.is_none());
+        let events = session.events_after(0, 100).events;
+        let route_events: Vec<_> = events
+            .iter()
+            .filter_map(|(_, e)| match e {
+                SessionEvent::Fallback { to, .. } => Some(to.as_str()),
+                SessionEvent::FallbackRecovered { model } => Some(model.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            route_events,
+            [format!("{BASE}@second:high"), format!("{BASE}@first")]
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|(_, e)| matches!(e, SessionEvent::ModelUnexpected { .. }))
+        );
     }
 
     /// A usage or rate limit makes the requested model unavailable: the fallback stays until OMP
@@ -2780,12 +3001,97 @@ mod tests {
 
         let fake = Fake::start();
         let session = started(&fake).await;
-        assert_eq!(
-            session.set_model("fake/other:low").await.unwrap().model(),
-            "fake/other"
-        );
+        let changed = session.set_model("fake/other:low").await.unwrap();
+        assert_eq!(changed.model(), "fake/other");
+        assert_eq!(changed.observed.as_deref(), Some("low"));
         assert_eq!(fake.seen("set_model")[0]["modelId"], "other");
         assert_eq!(fake.seen("set_thinking_level")[0]["level"], "low");
+        assert_eq!(session.snapshot().thinking.as_deref(), Some("low"));
+    }
+
+    #[tokio::test]
+    async fn headless_model_changes_require_the_catalog_route_before_switching() {
+        let fake = Fake::start();
+        fake.set(|state| {
+            state
+                .catalog
+                .insert("openrouter/base".into(), Some("first".into()));
+        });
+        let (session, started) = fake.bind(spec("h1", None)).await.unwrap();
+        assert_eq!(started.held, None);
+        let target = ChangeTarget {
+            session_id: &started.session_id,
+            authorized: &|| true,
+        };
+        let refused = session
+            .set_model_for("openrouter/base@second:high", Some(target))
+            .await
+            .unwrap_err();
+        assert!(refused.contains("upstream"), "{refused}");
+        assert_eq!(fake.seen("set_model"), Vec::<Value>::new());
+        assert_eq!(fake.seen("set_thinking_level"), Vec::<Value>::new());
+
+        fake.set(|state| state.catalog_proof = false);
+        let unknown = session
+            .set_model_for("openrouter/base@first:low", Some(target))
+            .await
+            .unwrap_err();
+        assert!(unknown.contains("upstream"), "{unknown}");
+        assert_eq!(session.snapshot().model.as_deref(), Some("fake/primary"));
+        assert_eq!(fake.seen("set_model"), Vec::<Value>::new());
+        assert_eq!(fake.seen("set_thinking_level"), Vec::<Value>::new());
+
+        fake.set(|state| state.catalog_proof = true);
+        let confirmed = session
+            .set_model_for("openrouter/base@first:low", Some(target))
+            .await
+            .unwrap();
+        assert_eq!(confirmed.model(), "openrouter/base@first");
+        assert_eq!(confirmed.observed_upstream.as_deref(), Some("first"));
+        assert_eq!(confirmed.configured.as_deref(), Some("low"));
+        assert_eq!(session.snapshot().upstream.as_deref(), Some("first"));
+
+        let same_route = session
+            .set_model_for("openrouter/base@first:high", Some(target))
+            .await
+            .unwrap();
+        assert_eq!(same_route.configured.as_deref(), Some("high"));
+        assert_eq!(fake.seen("set_model").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_legacy_bridge_cannot_drop_a_model_tag_before_an_effort_suffix() {
+        let fake = Fake::start();
+        fake.set(|state| {
+            state.change_proof = false;
+            state.catalog_proof = false;
+        });
+        let session = started(&fake).await;
+        let error = session
+            .set_model("fake/other:missing:low")
+            .await
+            .unwrap_err();
+        assert!(error.contains("cannot verify"), "{error}");
+        assert_eq!(fake.seen("set_model"), Vec::<Value>::new());
+        assert_eq!(fake.seen("set_thinking_level"), Vec::<Value>::new());
+
+        let confirmed = session.set_model("fake/other:low").await.unwrap();
+        assert_eq!(confirmed.model(), "fake/other");
+        assert_eq!(confirmed.observed.as_deref(), Some("low"));
+    }
+
+    #[tokio::test]
+    async fn headless_model_change_to_fixed_effort_leaves_auto_at_the_same_effective_level() {
+        let fake = Fake::start();
+        let session = started(&fake).await;
+        let auto = session.set_model("fake/primary:auto").await.unwrap();
+        assert_eq!(auto.requested.as_deref(), Some("auto"));
+        assert_eq!(auto.configured.as_deref(), Some("auto"));
+        assert_eq!(auto.observed.as_deref(), Some("medium"));
+        let fixed = session.set_model("fake/primary:medium").await.unwrap();
+        assert_eq!(fixed.requested.as_deref(), Some("medium"));
+        assert_eq!(fixed.configured.as_deref(), Some("medium"));
+        assert_eq!(fixed.observed.as_deref(), Some("medium"));
     }
 
     /// The lane model barrier pins what the registry holds: only a change read back as asked

@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::time::Instant;
 
-use super::model::{Proof, Resolution};
+use super::model::{Proof, Resolution, Selection, model_version, supports_change_proof};
 use super::{Role, StartSpec};
 use crate::omp::launch::Target;
 use crate::proto::Response;
@@ -70,7 +70,14 @@ struct Query {
     session: String,
     /// `Err` with the reason when the hello lacks the model-resolution capability.
     capable: Result<(), String>,
+    change_proof: bool,
     tx: mpsc::Sender<Response>,
+}
+
+struct PendingQuery {
+    handle: String,
+    key: String,
+    reply: oneshot::Sender<Value>,
 }
 
 #[derive(Default)]
@@ -84,8 +91,8 @@ struct Inner {
     pids: VecDeque<(u32, String, Option<Role>)>,
     /// The queryable connection of each session.
     queries: HashMap<String, Query>,
-    /// Queries sent, by number: the session's handle and the waiter.
-    asked: HashMap<u64, (String, oneshot::Sender<Value>)>,
+    /// Each numbered query belongs to the exact connection that received it.
+    asked: HashMap<u64, PendingQuery>,
     next: u64,
     /// A lead hello has been accepted in this hub run.
     lead_greeted: bool,
@@ -256,7 +263,7 @@ impl Links {
         }
         if inner.queries.get(handle).is_some_and(|q| q.key == key) {
             inner.queries.remove(handle);
-            inner.asked.retain(|_, (h, _)| h != handle);
+            inner.asked.retain(|_, query| query.handle != handle);
         }
     }
 
@@ -278,7 +285,7 @@ impl Links {
             .is_some_and(|query| query.key == key)
         {
             inner.queries.remove(handle);
-            inner.asked.retain(|_, (h, _)| h != handle);
+            inner.asked.retain(|_, query| query.handle != handle);
         }
     }
 
@@ -308,28 +315,31 @@ impl Links {
         tx: mpsc::Sender<Response>,
     ) {
         let text = |k: &str| hello.get(k).and_then(Value::as_str).unwrap_or_default();
-        let capable = match hello
-            .get("model_resolution_version")
-            .and_then(Value::as_u64)
-        {
-            Some(super::model::VERSION) => Ok(()),
-            _ => Err(super::model::old_bridge(text("version"))),
-        };
+        let capable = model_version(hello)
+            .map(|_| ())
+            .ok_or_else(|| super::model::old_bridge(text("version")));
         let query = Query {
             key: key.to_string(),
             session: text("session").to_string(),
             capable,
+            change_proof: supports_change_proof(hello),
             tx,
         };
         self.lock().queries.insert(handle.to_string(), query);
         self.arrived.notify_waiters();
     }
 
-    /// A `bridge.reply` to a query.
-    pub(crate) fn answer(&self, params: &Value) {
+    /// A `bridge.reply` to a query from the connection that received it.
+    pub(crate) fn answer(&self, handle: &str, key: &str, params: &Value) {
         let n = params.get("n").and_then(Value::as_u64).unwrap_or(0);
-        if let Some((_, waiter)) = self.lock().asked.remove(&n) {
-            let _ = waiter.send(params.clone());
+        let mut inner = self.lock();
+        if inner
+            .asked
+            .get(&n)
+            .is_some_and(|query| query.handle == handle && query.key == key)
+            && let Some(query) = inner.asked.remove(&n)
+        {
+            let _ = query.reply.send(params.clone());
         }
     }
 
@@ -343,11 +353,10 @@ impl Links {
     pub(crate) async fn resolve_model(
         &self,
         handle: &str,
-        selector: &str,
-        thinking: Option<&str>,
+        selection: Selection<'_>,
         (connect_by, until): (Instant, Instant),
     ) -> Result<Proof, String> {
-        let (session, tx) = loop {
+        let (session, key, tx) = loop {
             let arrived = self.arrived.notified();
             tokio::pin!(arrived);
             arrived.as_mut().enable();
@@ -355,7 +364,10 @@ impl Links {
                 if let Err(why) = &q.capable {
                     return Ok(Proof::Unverified(why.clone()));
                 }
-                break (q.session.clone(), q.tx.clone());
+                if let Err(why) = selection.check_bridge(q.change_proof) {
+                    return Ok(Proof::Unverified(why));
+                }
+                break (q.session.clone(), q.key.clone(), q.tx.clone());
             }
             if tokio::time::timeout_at(connect_by.min(until), arrived)
                 .await
@@ -372,22 +384,34 @@ impl Links {
             }
             inner.next += 1;
             let n = inner.next;
-            inner.asked.insert(n, (handle.to_string(), waiter));
+            inner.asked.insert(
+                n,
+                PendingQuery {
+                    handle: handle.to_owned(),
+                    key,
+                    reply: waiter,
+                },
+            );
             n
         };
-        let cmd = json!({ "cmd": { "op": "model.resolve", "n": n, "session": session,
-            "selector": selector, "thinking": thinking } });
+        let mut cmd = selection.resolve_fields();
+        cmd.insert("op".into(), json!("model.resolve"));
+        cmd.insert("n".into(), json!(n));
+        cmd.insert("session".into(), json!(session));
         let closed = "the session's Cataly bridge closed before answering";
-        let reply = match tokio::time::timeout_at(until, tx.send(Response::item(0, cmd))).await {
-            Ok(Ok(())) => match tokio::time::timeout_at(until, answered).await {
-                Ok(Ok(reply)) => Ok(reply),
-                Ok(Err(_)) => Err(closed),
-                Err(_) => Err("the session's Cataly bridge did not answer in time"),
-            },
-            _ => Err(closed),
-        };
+        let reply =
+            match tokio::time::timeout_at(until, tx.send(Response::item(0, json!({ "cmd": cmd }))))
+                .await
+            {
+                Ok(Ok(())) => match tokio::time::timeout_at(until, answered).await {
+                    Ok(Ok(reply)) => Ok(reply),
+                    Ok(Err(_)) => Err(closed),
+                    Err(_) => Err("the session's Cataly bridge did not answer in time"),
+                },
+                _ => Err(closed),
+            };
         self.lock().asked.remove(&n);
-        Proof::from_reply(&reply?)
+        selection.proof(&reply?)
     }
 
     /// Records what a bridge proved about a session's model (also over a terminal port).
@@ -667,7 +691,14 @@ mod tests {
             let links = Arc::clone(&links);
             tokio::spawn(async move {
                 links
-                    .resolve_model("h1", "p/m:high", None, (until, until))
+                    .resolve_model(
+                        "h1",
+                        Selection::Resolve {
+                            selector: "p/m:high",
+                            thinking: None,
+                        },
+                        (until, until),
+                    )
                     .await
             })
         };
@@ -680,9 +711,18 @@ mod tests {
             (&cmd["op"], &cmd["session"], &cmd["selector"]),
             (&json!("model.resolve"), &json!("s1"), &json!("p/m:high"))
         );
-        links.answer(&json!({ "n": cmd["n"], "model_resolution": { "version": 1,
+        links.answer(
+            "h1",
+            "another-key",
+            &json!({ "n": cmd["n"], "refused": "from another connection" }),
+        );
+        links.answer(
+            "h1",
+            "k1",
+            &json!({ "n": cmd["n"], "model_resolution": { "version": 1,
             "selector": "p/m:high", "provider": "p", "id": "m",
-            "thinking": { "requested": "high", "observed": "high" } } }));
+            "thinking": { "requested": "high", "observed": "high" } } }),
+        );
         let Ok(Ok(Proof::Resolved(r))) = asked.await else {
             panic!("no resolution");
         };
@@ -700,7 +740,14 @@ mod tests {
             tx,
         );
         let old = links
-            .resolve_model("h2", "p/m", None, (until, until))
+            .resolve_model(
+                "h2",
+                Selection::Resolve {
+                    selector: "p/m",
+                    thinking: None,
+                },
+                (until, until),
+            )
             .await
             .unwrap();
         assert!(
@@ -712,9 +759,18 @@ mod tests {
         links.open_query("h3", "k3", &json!({ "model_resolution_version": 1 }), tx);
         let closing = {
             let links = Arc::clone(&links);
-            tokio::spawn(
-                async move { links.resolve_model("h3", "p/m", None, (until, until)).await },
-            )
+            tokio::spawn(async move {
+                links
+                    .resolve_model(
+                        "h3",
+                        Selection::Resolve {
+                            selector: "p/m",
+                            thinking: None,
+                        },
+                        (until, until),
+                    )
+                    .await
+            })
         };
         while links.lock().asked.is_empty() {
             tokio::task::yield_now().await;

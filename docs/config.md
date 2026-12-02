@@ -796,7 +796,23 @@ top it shows:
 
 Buttons, for the owner only (anyone else gets a private refusal): 📊 details (a private reply
 with every limit), 🔄 refresh (once a minute at most), 🔕 mute (silences new alerts for `mute`;
-while muted it turns green and unmutes; the panel keeps updating), 📡 watched channels.
+while muted it turns green and unmutes; the panel keeps updating), 📡 watched channels, and Models.
+
+**Models** opens a private list of the running lead and lanes. Select a session to see its current
+model and suggestions from the hub configuration and that session's OMP host. You can also enter
+an exact `provider/id` with an optional thinking level such as `:high` or `:auto`. Cataly verifies
+the idle session before saving and sends the result privately. A Tern session can switch to an
+upstream such as `openrouter/provider/model@vendor` when OMP confirms the route. Headless OMP
+can keep the active upstream or switch to the upstream configured on a catalog model.
+
+The lead reads `[lead]` on its next start. A lane reads its saved model. An explicit thinking level
+also applies on restart. A bare model clears Cataly's saved thinking override. OMP uses its default
+for a new conversation and restores the recorded level when it resumes an existing one. Reopen
+Models if the process restarts or the selected conversation changes.
+
+The lead's model changes three ways: Models changes the running lead and saves `[lead]`;
+`cataly lead model` changes only the running lead; the owner's `model.set` only saves
+`[lead] model` for the next start.
 
 **📡 Watched channels** opens a private channel picker (text and forum channels, up to 25) with
 the watched channels already chosen. On submit the hub first asks Discord, once per newly picked

@@ -53,6 +53,9 @@ pub(crate) const SEEN: &str = "%F0%9F%91%80";
 /// The done mark once the answer is posted, a white heavy check mark (U+2705) (DISC-OUT req. 30).
 pub(crate) const DONE: &str = "%E2%9C%85";
 
+/// A callback's share of Discord's three-second interaction window.
+const CALLBACK_BUDGET: Duration = Duration::from_millis(2_500);
+
 /// A Discord ID.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct Snowflake(NonZeroU64);
@@ -387,10 +390,14 @@ impl Rest {
         let guild = self
             .guild
             .ok_or("a channel name needs [discord] guild in the config")?;
+        self.resolve_name(guild, name).await
+    }
+
+    async fn resolve_name(&self, guild: Snowflake, name: &str) -> Result<Snowflake, String> {
         let all = self.guild_channels(guild).await.map_err(|e| e.why)?;
         let matches: Vec<Snowflake> = all
             .iter()
-            .filter(|c| c.get("name").and_then(Value::as_str) == Some(name.as_str()))
+            .filter(|c| c.get("name").and_then(Value::as_str) == Some(name))
             .filter_map(|c| {
                 c.get("id")
                     .and_then(Value::as_str)
@@ -1028,6 +1035,18 @@ impl Rest {
         token: &str,
         body: Value,
     ) -> Result<(), RestError> {
+        self.callback_until(id, token, body, Instant::now() + CALLBACK_BUDGET)
+            .await
+    }
+
+    /// Shares the callback budget with preparation that began before the request.
+    async fn callback_until(
+        &self,
+        id: &str,
+        token: &str,
+        body: Value,
+        deadline: Instant,
+    ) -> Result<(), RestError> {
         let path = format!("/interactions/{id}/{token}/callback");
         let call = self.request_as(
             "POST interactions/callback",
@@ -1037,7 +1056,7 @@ impl Rest {
             Kind::Once,
             false,
         );
-        match tokio::time::timeout(Duration::from_millis(2_500), call).await {
+        match tokio::time::timeout_at(deadline, call).await {
             Ok(Outcome::Done(_)) => Ok(()),
             Ok(other) => Err(RestError::from_outcome(other)),
             Err(_) => Err(RestError {
@@ -1075,6 +1094,31 @@ impl Rest {
                 why: "no answer within 5 s".into(),
                 uncertain: true,
             }),
+        }
+    }
+
+    /// Updates the message acknowledged by this interaction, including an ephemeral picker.
+    /// The interaction token lasts 15 minutes, so this uses the normal idempotent REST budget.
+    pub(crate) async fn edit_original(
+        &self,
+        application: Snowflake,
+        token: &str,
+        body: Value,
+    ) -> Result<(), RestError> {
+        let path = format!("/webhooks/{application}/{token}/messages/@original");
+        match self
+            .request_as(
+                "PATCH webhooks/messages/@original",
+                Method::PATCH,
+                &path,
+                Some(Body::Json(body)),
+                Kind::Idempotent,
+                false,
+            )
+            .await
+        {
+            Outcome::Done(_) => Ok(()),
+            other => Err(RestError::from_outcome(other)),
         }
     }
 

@@ -31,6 +31,7 @@ use crate::sys::secrets;
 
 mod approval;
 pub(crate) mod ledger;
+mod models;
 mod panel;
 mod typed;
 /// The longest excerpt of a waiting dialog in its local notice.
@@ -1244,6 +1245,9 @@ impl<T: Runtime> Intake<T> {
                 crate::jobs::ops::refusal(lang)
             };
             return self.refuse(press, refusal).await;
+        }
+        if press.custom_id == models::OPEN || press.custom_id.starts_with("ops:model:") {
+            return self.model_press(press, lang).await;
         }
         let body = if press.custom_id == crate::jobs::ops::render::WATCHED {
             self.jobs.watch_channels(&press.values).await

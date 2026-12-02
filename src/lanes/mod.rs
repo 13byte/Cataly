@@ -16,6 +16,7 @@ pub(crate) mod docs;
 pub(crate) mod evidence;
 mod git;
 mod life;
+mod model;
 pub(crate) mod oversight;
 mod preservation;
 mod queue;
@@ -695,16 +696,16 @@ impl<R: Runtime> Lanes<R> {
             ),
             "release" => text(self.release(key()?, p::NOTE.some(input)?).await?),
             "read" => self.read(key()?, p::COUNT.uint(input)),
-            "interrupt" => text(
-                self.control(key()?, p::REVISION.text(input), |s| {
-                    Box::pin(async move { s.interrupt().await })
-                })
-                .await?,
-            ),
+            "interrupt" => {
+                let key = key()?;
+                let _turn = self.turn(key).await?;
+                let (_, _, session) = self.control_session(key, p::REVISION.text(input)).await?;
+                text(session.interrupt().await?)
+            }
             "model" => {
-                let model = p::MODEL.some(input)?.to_string();
+                let model = p::MODEL.some(input)?;
                 text(
-                    self.set_model(key()?, p::REVISION.text(input), &model)
+                    self.set_model(key()?, p::REVISION.text(input), model)
                         .await?,
                 )
             }
@@ -994,31 +995,40 @@ impl<R: Runtime> Lanes<R> {
         let Some((rec, _)) = found else {
             return (false, "this session belongs to no open lane".into());
         };
-        let fact = |k: &str| s(facts, k).unwrap_or_default();
-        let (now, fallback) = (fact("model"), fact("fallback"));
-        let same = |m: &str| !m.is_empty() && crate::host::dialogs::same_model(now, m);
-        // OMP names a fallback with its thinking suffix (`provider/model:level`).
-        let fell_back = same(fallback) || fallback.rsplit_once(':').is_some_and(|(m, _)| same(m));
-        let (model, thinking) = resolved.map_or_else(
-            || (rec.model.clone(), rec.thinking.clone()),
-            |r| (r.model(), r.requested),
+        let fact = |key: &str| s(facts, key).filter(|value| !value.is_empty());
+        let launch = resolved.as_ref().and_then(|r| r.launch_mode);
+        let mut live = crate::host::model::ModelState::from_bridge(facts, launch);
+        if facts.get("thinking_journal").is_none() && facts.get("configured_thinking").is_none() {
+            // Older bridges can rely on RPC readback to prove a fresh headless auto launch.
+            live.configured = resolved
+                .as_ref()
+                .and_then(|r| r.configured.as_deref())
+                .filter(|level| *level == "auto");
+        }
+        let now = live.routed_model();
+        let fell_back = fact("fallback").is_some_and(|selector| live.matches_fallback(selector));
+        let (matches, thinking) = resolved.as_ref().map_or_else(
+            || {
+                (
+                    live.matches_legacy_selector(&rec.model),
+                    rec.thinking.as_deref(),
+                )
+            },
+            |r| (r.matches_model(live), r.requested.as_deref()),
         );
-        let thinking_ok = thinking.as_deref().is_none_or(|t| fact("thinking") == t);
-        if (same(&model) || fell_back) && thinking_ok {
+        if (matches || fell_back)
+            && thinking.is_none_or(|level| live.reported_effort(level) == Some(level))
+        {
             return (true, String::new());
         }
         let pin = rec
             .thinking
             .as_ref()
             .map_or_else(|| rec.model.clone(), |t| format!("{}:{t}", rec.model));
-        let on = if now.is_empty() {
-            "an unknown model"
-        } else {
-            now
-        };
+        let on = now.as_deref().unwrap_or("an unknown model");
         let detail = format!(
             "pinned {pin}; OMP is on {on} at thinking {}",
-            fact("thinking")
+            live.configured.or(live.effective).unwrap_or_default()
         );
         self.alert(&rec.key, "model hold", &detail, true).await;
         (
@@ -1753,14 +1763,12 @@ impl<R: Runtime> Lanes<R> {
         )
     }
 
-    /// A control that names the revision it saw (LANE req. 33).
-    async fn control<T>(
+    /// Checks the record and live binding while the caller holds the lane's turn.
+    async fn control_session(
         &self,
         key: &str,
         revision: Option<&str>,
-        f: impl FnOnce(Arc<R::Session>) -> BoxFut<'static, Result<T, String>>,
-    ) -> Result<T, String> {
-        let _turn = self.turn(key).await?;
+    ) -> Result<(Record, Revision, Arc<R::Session>), String> {
         let (rec, rev) = self.load(key).await?;
         if revision.is_some_and(|r| r != revision_text(rev)) || !rec.open() {
             return Err(crate::store::lanes::MOVED_ON.into());
@@ -1769,34 +1777,7 @@ impl<R: Runtime> Lanes<R> {
         if session.snapshot().session_id != rec.session_id {
             return Err(crate::store::lanes::MOVED_ON.into());
         }
-        f(session).await
-    }
-
-    /// A lead-approved model change: the pin moves with it (EXT req. 39), to what OMP resolved
-    /// the selector to: a literal colon ID stays whole and a level suffix stays the thinking level.
-    async fn set_model(
-        &self,
-        key: &str,
-        revision: Option<&str>,
-        model: &str,
-    ) -> Result<String, String> {
-        if let Some(e) = record::model_error(model) {
-            return Err(e);
-        }
-        let m = model.to_string();
-        let resolved = self
-            .control(key, revision, move |s| {
-                Box::pin(async move { s.set_model(&m).await })
-            })
-            .await?;
-        let (model, thinking) = (resolved.model(), resolved.requested);
-        let done = model.clone();
-        self.keep(key, |r| {
-            r.model = model;
-            r.thinking = thinking;
-        })
-        .await;
-        Ok(done)
+        Ok((rec, rev, session))
     }
 
     /// Answers the lane's pending dialog (LANE req. 34). An eval approval is the owner's own: the

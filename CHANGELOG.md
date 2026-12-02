@@ -4,10 +4,24 @@
 
 ### Upgrade notes
 
+- A lead or lane started by an older Cataly extension refuses a model change from the ops panel
+  ("update the extension and restart the session"); restart the session after updating.
 - Browser and computer use are on by default. The lead and lanes now have OMP's `eval` tool
   (where OMP's `browser` and `computer` helpers run), and every eval run waits for your
   approval; nothing runs eval without it. Set `eval = "deny"` under `[lead]` or `[lanes]` to turn
   it off again. The setting takes effect when the hub restarts.
+
+### Models
+
+- The Discord ops panel's Models button lets the owner change the running lead or a lane to a
+  suggested model or an exact `provider/id`, with an optional thinking level such as `:high` or
+  `:auto`. Cataly checks the change with that session's OMP before it reports it, and saves it for
+  the next start: the lead's `[lead] model` and `thinking`, a lane's saved model.
+- Model selectors may name an upstream route (`provider/model@vendor`); the lead and lanes keep it
+  across fallback and resume, and a lane's saved model keeps it too.
+- A fallback now ends only when OMP is back on the configured model and route, not on the model
+  alone. An explicit thinking level, `:auto` included, is kept through selection, fallback and
+  resume.
 
 ### Browser and computer use
 

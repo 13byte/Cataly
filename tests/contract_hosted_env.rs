@@ -507,7 +507,10 @@ fn stock_bindings(host: &Hosted) -> BTreeSet<(String, String)> {
                     let dir: PathBuf = root.join(format!("{batch}-{n}"));
                     let names = &names;
                     scope.spawn(move || {
-                        overridden_by(&dir, names, id, value, probe).map(|name| (id.clone(), name))
+                        let binding = overridden_by(&dir, names, id, value, probe);
+                        // Each temporary home contains OMP's extracted native addon.
+                        support::tree::release(&dir);
+                        binding.map(|name| (id.clone(), name))
                     })
                 })
                 .collect();

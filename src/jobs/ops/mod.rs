@@ -22,12 +22,13 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::Notify;
+use tokio::sync::{Mutex as AsyncMutex, Notify};
 
 use self::render::{Host, HostState, Issue, Level, Limit, Panel, People, Recent};
 use super::{Ctx, Jobs, JobsError};
 use crate::config::ops::{AlertKind, OpsSettings};
 use crate::config::{Config, Destination, DiscordSettings, Language, Owner, Work, file};
+use crate::host::{Runtime, lead::Lead};
 use crate::jobs::owner::pressure::{self, ALERT_AFTER_MS};
 use crate::lanes::BoxFut;
 use crate::lanes::board::{self, Board, EVERY_MS, Post};
@@ -67,6 +68,8 @@ pub(crate) struct Ops {
     voice: OnceLock<VoiceFn>,
     /// The owner asked for a refresh.
     refresh: AtomicBool,
+    /// Serializes panel config edits through reload, including the live lead switch.
+    config_edit: AsyncMutex<()>,
     /// The last reason the panel could not be kept, logged once.
     trouble: Mutex<Option<String>>,
     /// Whether the panel is pinned, for this hub run.
@@ -943,6 +946,69 @@ fn worst_per_provider(limits: &[crate::omp::usage::Limit]) -> Vec<Limit> {
 }
 
 impl Jobs {
+    /// Prompts the panel task to gather the current state.
+    pub(crate) fn wake_ops_panel(&self) {
+        self.ctx.ops.wake.notify_one();
+    }
+
+    /// Switches the selected lead process and applies the confirmed model to its start settings.
+    pub(crate) async fn change_panel_lead<R: Runtime>(
+        &self,
+        lead: &Lead<R>,
+        handle: &str,
+        session_id: &str,
+        selector: &str,
+        authorized: impl Fn() -> bool + Send + Sync,
+    ) -> Result<String, String> {
+        let _edit = self.ctx.ops.config_edit.lock().await;
+        let config = self.ctx.config();
+        let observed = config
+            .lead
+            .as_ref()
+            .ok_or("the hub has no [lead] settings")?;
+        if !authorized() {
+            return Err(refusal(config.hub.language).into());
+        }
+        let resolved = lead
+            .set_panel_model(handle, session_id, selector, &authorized)
+            .await?;
+        let mut expected = observed.clone();
+        expected.model = resolved.model();
+        expected.thinking = resolved.requested;
+        let selected = match expected.thinking.as_deref() {
+            Some(level) => format!("{}:{level}", expected.model),
+            None => expected.model.clone(),
+        };
+
+        file::edit(&self.ctx.config_file, "", |text| {
+            let current = crate::config::parse(text)
+                .map_err(|e| format!("invalid current config ({})", crate::config::describe(&e)))?;
+            let on_disk = current
+                .lead
+                .as_ref()
+                .ok_or("[lead] was removed from the config")?;
+            if on_disk != observed || self.ctx.config().lead.as_ref() != Some(observed) {
+                return Err("[lead] settings changed during the model switch".into());
+            }
+            file::set_lead_model(text, &expected.model, expected.thinking.as_deref())
+        })
+        .map_err(|e| {
+            format!("Live lead model changed to {selected}. Saving [lead] failed ({e}).")
+        })?;
+
+        self.reload().await.map_err(|e| {
+            format!(
+                "Live lead model changed to {selected}. [lead] was saved and reload failed ({e})."
+            )
+        })?;
+        if self.ctx.config().lead.as_ref() != Some(&expected) {
+            return Err(format!(
+                "Live lead model changed to {selected}. [lead] settings changed before the update applied."
+            ));
+        }
+        Ok(selected)
+    }
+
     /// The owner pressed a panel button or chose from its worker select (the caller checked it is
     /// the owner's press); returns the interaction answer. `values` are a select's choices.
     pub(crate) async fn ops_press(
@@ -1091,6 +1157,15 @@ impl Jobs {
             log::info("watched channels refused", &[("error", &why)]);
             return render::watch_failed(&why, lang);
         }
+        let Ok(_edit) = self.ctx.ops.config_edit.try_lock() else {
+            let why = match lang {
+                Language::Korean => "다른 설정을 변경하는 중이에요. 감시 채널을 다시 열어 주세요.",
+                Language::English => {
+                    "a config change is in progress. Reopen Watched channels and try again."
+                }
+            };
+            return render::watch_failed(why, lang);
+        };
         let mut applied = Picked::default();
         let written = file::edit(&self.ctx.config_file, "", |text| {
             let now = crate::config::parse(text)
