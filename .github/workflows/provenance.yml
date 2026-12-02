@@ -3,13 +3,15 @@ name: provenance
 # Keeps what enters Cataly within docs/provenance.md ("How new code stays clean"): no history from
 # another project, no names or record keys of a project Cataly takes nothing from, and the CLA for
 # every contribution. The logic is scripts/provenance-check.sh. A pull request runs it again when
-# its text changes, so ticking the CLA box clears the check.
+# its text changes, so ticking the CLA box clears the check. A dispatch (ci watch sends one after
+# its merges) checks the newest commit of the ref against its first parent.
 
 on:
   pull_request:
     types: [opened, synchronize, reopened, edited]
   push:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
