@@ -762,15 +762,21 @@ fn slack_acks_during_catch_up_without_overtaking_history() {
         (requests(&hub, &format!("[slack {DM}/{live}]")).len() == 1).then_some(())
     });
     let delivered = requests(&hub, &format!("[slack {DM}/"));
+    let prefix = format!("[slack {DM}/");
     let ids: Vec<_> = delivered
         .iter()
-        .filter_map(|text| {
-            [&seed, &missed, &live]
-                .into_iter()
-                .find(|ts| text.contains(&format!("[slack {DM}/{ts}]")))
+        .flat_map(|text| text.lines())
+        .filter_map(|line| {
+            line.strip_prefix(&prefix)?
+                .split_once(']')
+                .map(|(id, _)| id)
         })
         .collect();
-    assert_eq!(ids, [&seed, &missed, &live], "{delivered:?}");
+    assert_eq!(
+        ids,
+        [seed.as_str(), missed.as_str(), live.as_str()],
+        "{delivered:?}"
+    );
     assert!(hub.stop().success());
 }
 
