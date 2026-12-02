@@ -121,8 +121,8 @@ fn slack_posts_in(slack: &FakeSlack, thread: &str) -> Vec<fake_slack::Seen> {
 }
 
 /// Check 5 with stock OMP: a Telegram and a Slack request each reach the lead and get its answer in
-/// place, with no mark on the request. Then 20 more requests per relay for the intake latency,
-/// Telegram receive lag, and hub RSS with three relays connected, idle.
+/// place with a seen mark. Then 20 more requests per relay for the intake latency, Telegram receive
+/// lag, and hub RSS with three relays connected, idle.
 #[test]
 fn telegram_and_slack_requests_against_stock_omp() {
     if !enabled() {
@@ -142,10 +142,22 @@ fn telegram_and_slack_requests_against_stock_omp() {
     let answer = tg.wait(WAIT, |f| tg_replies_to(f, 11).pop());
     assert_eq!(answer.body["chat_id"], 7);
     assert_eq!(answer.body["text"], "ok");
+    let marks = tg.wait(WAIT, |f| {
+        let m = f.calls("setMessageReaction");
+        (m.len() >= 2).then_some(m)
+    });
+    assert_eq!(marks.len(), 2, "one seen mark, one done mark");
+    assert!(marks.iter().all(|m| m.body["message_id"] == 11));
     settled(&hub);
     let ts = slack.say(DM, fake_slack::OWNER, "hello from slack", None);
     let posted = slack.wait(WAIT, |f| slack_posts_in(f, &ts).pop());
     assert_eq!(posted.body["text"], "ok");
+    let reactions = slack.wait(WAIT, |f| {
+        let r = f.calls("reactions.add");
+        (r.len() >= 2).then_some(r)
+    });
+    assert_eq!(reactions.len(), 2, "one seen mark, one done mark");
+    assert!(reactions.iter().all(|r| r.body["timestamp"] == ts.as_str()));
     settled(&hub);
     let rounds = 20;
     for n in 0..rounds {
@@ -164,8 +176,16 @@ fn telegram_and_slack_requests_against_stock_omp() {
         let s = hub.json(&[relay, "status", "--json"]);
         assert_eq!(s["counts"]["owed_settled"], rounds + 1, "{relay}: {s}");
     }
-    assert!(tg.calls("setMessageReaction").is_empty(), "no mark");
-    assert!(slack.calls("reactions.add").is_empty(), "no mark");
+    // A seen mark and a done mark per request.
+    let marks = usize::try_from(2 * (rounds + 1)).unwrap();
+    tg.wait(WAIT, |f| {
+        (f.calls("setMessageReaction").len() >= marks).then_some(())
+    });
+    slack.wait(WAIT, |f| {
+        (f.calls("reactions.add").len() >= marks).then_some(())
+    });
+    assert_eq!(tg.calls("setMessageReaction").len(), marks);
+    assert_eq!(slack.calls("reactions.add").len(), marks);
     std::thread::sleep(Duration::from_secs(10));
     let stats = hub.json(&["stats", "--json"]);
     eprintln!(

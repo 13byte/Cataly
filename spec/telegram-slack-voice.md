@@ -27,7 +27,7 @@ every credential and connection. Discord text intake and output have their own s
 | MSG-01 | One normalised inbound event for all platforms | daemon, lead | KEEP | One intake and routing path for all three. |
 | MSG-02 | Per-platform sender gate, fail closed | daemon | KEEP | Only authorised people may wake the agent. |
 | MSG-03 | At-least-once intake: commit position only after hand-off | daemon | KEEP | No lost owner message across crashes. |
-| MSG-04 | Seen receipt (reaction) on admitted new messages | owner | KEEP | Owner relies on it to know a message was taken. Removed in 0.2.11 (owner, 2026-12-02): no reaction on any platform. |
+| MSG-04 | Seen receipt (reaction) on admitted new messages | owner | KEEP | Owner relies on it to know a message was taken. |
 | MSG-05 | One send request shape with confirmed / rejected / uncertain outcome | sessions | KEEP | Prevents duplicate posts on every platform. |
 | MSG-06 | One HTTP policy: deadlines, read retries, rate limits, no blind write retry | all | SIMPLIFY | Old policy had no request deadlines and per-platform special cases. |
 | MSG-07 | Positional text lines on standard output as the intake contract | lead, monitors | DROP | Exists only because intake ran as child processes. |
@@ -129,8 +129,7 @@ Totals: KEEP 36, SIMPLIFY 12, MERGE 3, DROP 11 (62 capabilities).
    eyes (`no_reaction` counts as removed); Telegram sets 👌 (U+1F44C) in their place, because a bot
    sets one reaction per message and ✅ is not among the emoji the Bot API lets a bot set
    (`ReactionTypeEmoji`). A failure is logged once per platform per run; the message is still
-   delivered and the done reaction is not tried again. Changed in 0.2.11: no reaction is set,
-   replaced or removed on Telegram or Slack; neither shows anything until the answer comes.
+   delivered and the done reaction is not tried again.
 7. MSG-05 A send names platform, account, conversation, optional sub-conversation, text, and
    optionally a reply target, an edit target or a file. Only the daemon performs sends.
 8. MSG-05 Each send ends as exactly one of: confirmed (all created message IDs), rejected (nothing
@@ -255,8 +254,7 @@ Totals: KEEP 36, SIMPLIFY 12, MERGE 3, DROP 11 (62 capabilities).
     name); the completion must list the same file ID, else uncertain.
 48. SLACK-12 Admitted new messages get the "eyes" reaction, replaced by `white_check_mark` (added
     first, then the eyes removed) once their answer is posted, when the app has the reactions
-    scope; without it receipts are skipped and status says so once. Changed in 0.2.11: no
-    reaction; the reactions scope is no longer used.
+    scope; without it receipts are skipped and status says so once.
 
 ### Voice (VOICE)
 

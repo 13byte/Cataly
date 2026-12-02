@@ -1,8 +1,8 @@
 //! A fake Discord on loopback only (DISC-OUT-27): the REST calls Cataly makes (bot and application
 //! identity, the Gateway URL, channels, history, single messages, active threads, message create and
-//! edit, pins, typing, interaction callbacks and edits of their originals, thread and forum-post
-//! edits with their tags, and the bot account with its avatar and banner, intent flags, guilds and
-//! channel creation for setup, forums with their tags among it) and a Gateway
+//! edit, pins, reactions, typing, interaction callbacks and edits of their originals, thread and
+//! forum-post edits with their tags, and the bot account with its avatar and banner, intent flags,
+//! guilds and channel creation for setup, forums with their tags among it) and a Gateway
 //! WebSocket server. It records
 //! every request, deduplicates creates by their enforced nonce as Discord does, keeps a history per
 //! channel, answers a reply with message type 19 and its reference, and lets a test script the next
@@ -1044,9 +1044,13 @@ fn respond(
         }
         ("PATCH", ["channels", id, "messages", mid]) => edit_message(&mut s, id, mid, body),
         ("DELETE", ["channels", id, "messages", mid]) => delete_message(&mut s, id, mid),
-        ("PUT", ["channels", _, "messages", "pins", _]) | ("POST", ["channels", _, "typing"]) => {
-            reply(204, &Value::Null)
-        }
+        (
+            "PUT",
+            ["channels", _, "messages", _, "reactions", _, "@me"]
+            | ["channels", _, "messages", "pins", _],
+        )
+        | ("DELETE", ["channels", _, "messages", _, "reactions", _, "@me"])
+        | ("POST", ["channels", _, "typing"]) => reply(204, &Value::Null),
         ("POST", ["interactions", id, token, "callback"]) => callback(&mut s, id, token, body),
         _ => reply(404, &json!({ "message": "Unknown", "code": 0 })),
     };

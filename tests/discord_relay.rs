@@ -138,37 +138,60 @@ fn reference(create: &support::discord::Seen) -> Option<String> {
         .map(str::to_string)
 }
 
-/// The bot's reaction calls, of which there are none: typing shows the lead at work instead.
-fn reactions(fake: &FakeDiscord) -> Vec<String> {
+/// The bot's reaction calls on one message in order, as `PUT 👀`, `PUT ✅`, `DELETE 👀`.
+fn reactions(fake: &FakeDiscord, message: &str) -> Vec<String> {
+    let on = format!("/messages/{message}/reactions/");
     fake.seen()
         .into_iter()
-        .filter(|s| s.path.contains("/reactions/"))
-        .map(|s| format!("{} {}", s.method, s.path))
+        .filter(|s| s.path.contains(&on))
+        .map(|s| {
+            let emoji = if s.path.ends_with("/%F0%9F%91%80/@me") {
+                "👀"
+            } else if s.path.ends_with("/%E2%9C%85/@me") {
+                "✅"
+            } else {
+                "?"
+            };
+            format!("{} {emoji}", s.method)
+        })
         .collect()
 }
 
+/// The seen mark, then once the answer is posted the done mark added and the seen mark removed.
+const REPLACED: [&str; 3] = ["PUT 👀", "PUT ✅", "DELETE 👀"];
+
 /// Check 1: an owner message wakes the idle lead; the answer is posted as a confirmed linked reply
-/// in parts with deterministic enforced nonces, no mark goes on the message and the owed reply
-/// settles.
+/// in parts with deterministic enforced nonces, the seen mark is added and the owed reply settles.
 #[test]
 fn owner_message_is_answered_in_linked_parts() {
     let fake = FakeDiscord::start();
     let mut hub = relay_hub(&fake, &[], "");
     let long = "word ".repeat(600);
     hub.fixture("omp", "answer.json", Some(&json!(long).to_string()));
+    hub.fixture("omp", "hold", Some("hello lead"));
     hub.start();
     ready(&hub);
+    let source = "800000000000000001";
+    let typing = format!("/channels/{CH}/typing");
+    let seen = fake.hold(
+        "PUT",
+        &format!("/channels/{CH}/messages/{source}/reactions/%F0%9F%91%80/@me"),
+    );
     fake.say(FakeDiscord::message(
         CH,
         800_000_000_000_000_001,
         OWNER,
         "hello lead",
     ));
+    // Typing starts for this request before Discord acknowledges its seen mark.
+    fake.wait(WAIT, |f| {
+        (reactions(f, source) == ["PUT 👀"] && !f.calls("POST", &typing).is_empty()).then_some(())
+    });
+    assert!(fake.creates().is_empty(), "the turn is still running");
+    seen.send(()).unwrap();
+    hub.fixture("omp", "release", Some(""));
     let creates = fake.wait_creates(2, WAIT);
-    assert_eq!(
-        reference(&creates[0]).as_deref(),
-        Some("800000000000000001")
-    );
+    assert_eq!(reference(&creates[0]).as_deref(), Some(source));
     assert_eq!(
         creates[0].body["message_reference"]["fail_if_not_exists"],
         true
@@ -193,6 +216,8 @@ fn owner_message_is_answered_in_linked_parts() {
     // answer is matched against those stored parts.
     let first = creates[0].body["content"].as_str().unwrap();
     assert!(first.encode_utf16().count() > 1958, "{}", first.len());
+    // The seen mark, replaced by the done mark once the answer is posted: ✅ first, then 👀 goes.
+    fake.wait(WAIT, |f| (reactions(f, source) == REPLACED).then_some(()));
     let s = hub.until(WAIT, || {
         let s = status(&hub);
         // The queue item finishes when the receipt confirms the hand-off, maybe after the answer.
@@ -201,16 +226,15 @@ fn owner_message_is_answered_in_linked_parts() {
     assert_eq!(s["counts"]["owed_open"], 0, "{s}");
     assert_eq!(s["counts"]["queued"], 0);
     let rooms = s["rooms"].as_array().unwrap();
-    assert_eq!(rooms[0]["position"], "800000000000000001", "{s}");
+    assert_eq!(rooms[0]["position"], source, "{s}");
     let asked = requests(&hub);
     assert_eq!(asked.len(), 1, "{asked:?}");
     assert!(
         asked[0].contains("request from the owner (authenticated)")
             && asked[0].contains("> hello lead")
     );
-    assert!(reactions(&fake).is_empty(), "{:?}", reactions(&fake));
+    assert_eq!(reactions(&fake, source), REPLACED);
     // Typing showed while the turn ran and is not renewed once it ended.
-    let typing = format!("/channels/{CH}/typing");
     let typed = fake.calls("POST", &typing).len();
     assert!(typed >= 1, "typing showed");
     std::thread::sleep(Duration::from_secs(9));
@@ -225,7 +249,7 @@ fn owner_message_is_answered_in_linked_parts() {
 /// Check 2, with steering: a second message while the lead works is steered into its running turn
 /// at the next tool boundary, not held to the turn's end. The turn's one final answer covers both:
 /// it is posted as the reply to the second (the latest owner message of the turn), and the first
-/// is settled by it with its owed reply closed. Nothing is posted twice, and no mark goes on either.
+/// is settled by it with its done mark and its owed reply closed. Nothing is posted twice.
 #[test]
 fn busy_lead_answers_in_order() {
     let fake = FakeDiscord::start();
@@ -259,6 +283,12 @@ fn busy_lead_answers_in_order() {
     let second_at = entries.find("> second").unwrap();
     let answer_at = entries.find("\"role\":\"assistant\"").unwrap();
     assert!(second_at < answer_at, "{entries}");
+    fake.wait(WAIT, |f| {
+        ["800000000000000011", "800000000000000012"]
+            .iter()
+            .all(|m| reactions(f, m) == REPLACED)
+            .then_some(())
+    });
     hub.until(WAIT, || {
         (owed_settled(&hub, "800000000000000011") && owed_settled(&hub, "800000000000000012"))
             .then_some(())
@@ -266,7 +296,6 @@ fn busy_lead_answers_in_order() {
     assert_eq!(answer_state(&hub, "800000000000000011"), "posted");
     std::thread::sleep(Duration::from_secs(1));
     assert_eq!(fake.creates().len(), 1);
-    assert!(reactions(&fake).is_empty(), "{:?}", reactions(&fake));
     assert!(hub.stop().success());
 }
 
@@ -581,7 +610,16 @@ fn an_answer_goes_into_the_thread_started_from_the_request() {
         fake.calls("POST", &format!("/channels/{CH}/typing"))
             .is_empty()
     );
-    assert!(reactions(&fake).is_empty(), "{:?}", reactions(&fake));
+    // Both marks are on the request in the channel, though the answer is in the thread.
+    fake.wait(WAIT, |f| (reactions(f, &thread) == REPLACED).then_some(()));
+    let on = format!("/channels/{CH}/messages/{thread}/");
+    assert!(
+        fake.seen()
+            .iter()
+            .filter(|s| s.path.contains("/reactions/"))
+            .all(|s| s.path.starts_with(&on)),
+        "on the request"
+    );
     assert!(hub.stop().success());
 }
 
@@ -1626,10 +1664,10 @@ fn crash_after_arrival_delivers_once() {
     assert!(hub.stop().success());
 }
 
-/// An answer in doubt leaves its owed reply open; once its part is confirmed after all, the owed
-/// reply settles. No mark goes on the message either way.
+/// An answer in doubt keeps its seen mark and owed reply open; once confirmed, the done mark
+/// replaces the seen mark once and the owed reply settles.
 #[test]
-fn an_answer_in_doubt_settles_once_it_is_posted() {
+fn an_answer_in_doubt_gets_the_done_mark_once_it_is_posted() {
     let fake = FakeDiscord::start();
     let mut hub = relay_hub(&fake, &[], "");
     hub.start();
@@ -1646,18 +1684,92 @@ fn an_answer_in_doubt_settles_once_it_is_posted() {
     fake.wait(WAIT, |f| {
         (f.calls("POST", &format!("/channels/{CH}/messages")).len() >= 2).then_some(())
     });
+    fake.wait(WAIT, |f| (!reactions(f, source).is_empty()).then_some(()));
     assert_eq!(
         answer_state(&hub, source),
         "posting",
         "the answer is in doubt"
     );
+    assert_eq!(reactions(&fake, source), ["PUT 👀"], "the seen mark stays");
     assert!(!owed_settled(&hub, source), "still owed");
     fake.unscript_in(CH);
     hub.until(WAIT, || {
         (answer_state(&hub, source) == "posted" && owed_settled(&hub, source)).then_some(())
     });
+    fake.wait(WAIT, |f| (reactions(f, source) == REPLACED).then_some(()));
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(reactions(&fake, source), REPLACED, "replaced once");
     assert_eq!(fake.bot_messages(CH).len(), 1, "the part exists once");
-    assert!(reactions(&fake).is_empty(), "{:?}", reactions(&fake));
+    assert!(hub.stop().success());
+}
+
+/// The hub dies after the answer is posted and before its done mark: the restart replaces the
+/// seen mark once, posts nothing again, and a further restart changes nothing.
+#[test]
+fn a_crash_before_the_done_mark_adds_it_once_after_the_restart() {
+    let fake = FakeDiscord::start();
+    let mut hub = relay_hub(&fake, &[], "");
+    hub.env
+        .push(("CATALY_FAULT".into(), PathBuf::from("answer_before_done")));
+    hub.start();
+    ready(&hub);
+    let source = "800000000000000331";
+    fake.say(FakeDiscord::message(
+        CH,
+        800_000_000_000_000_331,
+        OWNER,
+        "mark it done",
+    ));
+    let exit = hub.wait_exit(WAIT);
+    assert!(!exit.success(), "the fault point ended the hub");
+    assert_eq!(answer_state(&hub, source), "posted");
+    assert_eq!(reactions(&fake, source), ["PUT 👀"]);
+    hub.env.clear();
+    hub.start();
+    ready(&hub);
+    fake.wait(WAIT, |f| (reactions(f, source) == REPLACED).then_some(()));
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(hub.stop().success());
+    hub.start();
+    ready(&hub);
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(reactions(&fake, source), REPLACED, "replaced once");
+    assert_eq!(fake.creates().len(), 1, "answered once");
+    assert!(hub.stop().success());
+}
+
+/// The hub dies between adding the done mark and removing the seen mark: the restart finishes the
+/// removal once (adding ✅ again changes nothing), and a further restart changes nothing.
+#[test]
+fn a_crash_between_the_done_mark_and_the_removal_finishes_it_after_the_restart() {
+    let fake = FakeDiscord::start();
+    let mut hub = relay_hub(&fake, &[], "");
+    hub.env
+        .push(("CATALY_FAULT".into(), PathBuf::from("done_before_unseen")));
+    hub.start();
+    ready(&hub);
+    let source = "800000000000000341";
+    fake.say(FakeDiscord::message(
+        CH,
+        800_000_000_000_000_341,
+        OWNER,
+        "replace it",
+    ));
+    let exit = hub.wait_exit(WAIT);
+    assert!(!exit.success(), "the fault point ended the hub");
+    assert_eq!(reactions(&fake, source), ["PUT 👀", "PUT ✅"]);
+    hub.env.clear();
+    hub.start();
+    ready(&hub);
+    let done = ["PUT 👀", "PUT ✅", "PUT ✅", "DELETE 👀"];
+    fake.wait(WAIT, |f| (reactions(f, source) == done).then_some(()));
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(hub.stop().success());
+    hub.start();
+    ready(&hub);
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(reactions(&fake, source), done, "the seen mark removed once");
+    assert_eq!(fake.creates().len(), 1, "answered once");
     assert!(hub.stop().success());
 }
 
@@ -1694,7 +1806,7 @@ fn typing_stops_when_the_lead_session_stops() {
         "no renewal after the session stopped"
     );
     assert_eq!(answer_state(&hub, "800000000000000351"), "waiting");
-    assert!(reactions(&fake).is_empty(), "{:?}", reactions(&fake));
+    assert_eq!(reactions(&fake, "800000000000000351"), ["PUT 👀"]);
     assert!(hub.stop().success());
 }
 

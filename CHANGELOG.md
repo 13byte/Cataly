@@ -13,10 +13,8 @@
   (where OMP's `browser` and `computer` helpers run), and every eval run waits for your
   approval; nothing runs eval without it. Set `eval = "deny"` under `[lead]` or `[lanes]` to turn
   it off again. The setting takes effect when the hub restarts.
-- Your messages no longer get 👀 and then ✅ (👌 on Telegram) marks, on Discord, Telegram or
-  Slack. While the lead works on your message, Discord shows Cataly typing instead; Telegram and
-  Slack show nothing until the answer comes. Slack no longer gets the eyes and check marks, so
-  the app's `reactions:write` scope is no longer used.
+- Discord shows Cataly typing while it works on your message. The existing 👀 and ✅ reactions
+  stay, as do the receipt and answer reactions on Telegram and Slack.
 - The lead no longer gets a reminder a minute after your message is still unanswered; the answer
   posted at the end of its turn, and the reminder when a turn ends without one, stay.
 - Work-session threads no longer carry `[working]`, `[waiting]` or `[done]` in their titles and
@@ -29,10 +27,9 @@
   `[discord] others`, `others_alert` and `others_drop` are ignored; `cataly config check` warns
   about them and they can be deleted.
 - A rollback to 0.2.10 needs no config change: `#cataly-work` stays in `channels`, and 0.2.10
-  treats it like any watched forum, reading your messages in its posts. It adds no marks to
-  answers this version posted, marks the messages it answers itself again as before, puts its
-  status words back in front of a work-session thread's title at its next status change, and
-  archives one that finishes.
+  treats it like any watched forum, reading your messages in its posts. It puts its status words
+  back in front of a work-session thread's title at its next status change and archives one that
+  finishes.
 
 ### Models
 
@@ -72,8 +69,8 @@
   long; only a real sign (the turn ended without it, OMP stopped, the session changed) does that.
   Nothing is sent while the session waits on a question to you, so a message never answers it.
 - When you write to the lead again while it is still working on your last message, its one answer
-  covers both: it is posted as the reply to your latest message, and the earlier one counts as
-  answered, with no reminder about it.
+  covers both: it is posted as the reply to your latest message, and the earlier one is marked done
+  with no reminder about it.
 - Lane alerts now reach you where you follow the lane: in its own thread, or in the room it
   started from when it has no thread. Your home room gets one only when the lane has neither, or
   when that post fails. `[lanes] owner_alerts` keeps its meaning: off, only urgent alerts reach
