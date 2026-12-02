@@ -23,6 +23,7 @@
 </p>
 
 <p align="center">
+  <a href="https://cataly.dev/"><strong>Website</strong></a> ·
   <a href="#get-started"><strong>Get started</strong></a> ·
   <a href="#how-it-works"><strong>How it works</strong></a> ·
   <a href="#everyday-use"><strong>Everyday use</strong></a> ·

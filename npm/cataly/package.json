@@ -3,7 +3,7 @@
 	"version": "0.0.0-source",
 	"description": "Cataly: a hub over OMP that you drive from Discord, Telegram or Slack",
 	"license": "MIT",
-	"homepage": "https://github.com/vntrevx/Cataly",
+	"homepage": "https://cataly.dev/",
 	"bin": {
 		"cataly": "bin/cataly.js"
 	},
