@@ -141,7 +141,7 @@ cataly setup
 
 | 명령 | 하는 일 |
 | --- | --- |
-| `cataly status` | 허브와 세션 상태를 한눈에 봅니다. |
+| `cataly status [영역]` | 허브 상태를 봅니다. `lead`, `lanes`, 메신저 이름, `voice`, `jobs`, `workers`, `stats`로 자세히 봅니다. |
 | `cataly health` | 아직 고칠 것과 고치는 방법을 알려줍니다. |
 | `cataly update` | 허브를 순서대로 멈추고(작업 중인 세션은 끊지 않습니다) 새 버전을 설치한 뒤 다시 띄워 돌던 세션을 이어갑니다(일시 정지한 세션은 그대로 둡니다). 새 버전이 응답하지 않으면 되돌립니다. |
 | `cataly rollback` | 이전 버전으로 돌아갑니다(`install.sh` 설치). |

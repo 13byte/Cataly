@@ -95,7 +95,7 @@ impl Hub {
         }
     }
 
-    async fn status(&self) -> Result<Status, crate::store::StoreError> {
+    async fn status(&self, show_people: bool) -> Result<Status, crate::store::StoreError> {
         let last_event_id = self.store.read(crate::store::Reads::last_event_id).await?;
         let now = now_ms();
         let omp = self.jobs.ctx().omp.report().map(|r| (*r).clone());
@@ -103,20 +103,35 @@ impl Hub {
             Some(r) => r.sessions().err(),
             None => Some("OMP has not been probed yet".into()),
         };
-        let model = self.config().lead.as_ref().map(|l| l.model.clone());
-        let lead = match model {
-            Some(model) => {
-                let view = self.lead.view().await;
-                let phase = match &view.asleep {
-                    Some(a) => format!("asleep since {}", crate::jobs::instant_text(a.since_ms)),
-                    None => serde_json::to_value(view.phase)
-                        .ok()
-                        .and_then(|v| v.as_str().map(|s| s.replace('_', " ")))
-                        .unwrap_or_default(),
-                };
-                Some(format!("{model}, {phase}"))
-            }
-            None => None,
+        let config = self.config();
+        let workers = self.workers.list();
+        let view = if config.lead.is_some() || show_people {
+            Some(self.lead.view().await)
+        } else {
+            None
+        };
+        let lead = config.lead.as_ref().zip(view.as_ref()).map(|(lead, view)| {
+            let phase = match &view.asleep {
+                Some(a) => format!("asleep since {}", crate::jobs::instant_text(a.since_ms)),
+                None => serde_json::to_value(&view.phase)
+                    .ok()
+                    .and_then(|v| v.as_str().map(|s| s.replace('_', " ")))
+                    .unwrap_or_default(),
+            };
+            format!("{}, {phase}", lead.model)
+        });
+        let summary = if let Some(view) = view.as_ref().filter(|_| show_people) {
+            let (people, unanswered) = tokio::join!(
+                panel_people(view, &self.lanes, workers.clone()),
+                self.store.read(crate::store::Reads::owed_reply_count),
+            );
+            Some(crate::jobs::ops::render::people_value(
+                &people,
+                unanswered.ok(),
+                config.hub.language,
+            ))
+        } else {
+            None
         };
         Ok(Status {
             version: env!("CARGO_PKG_VERSION").to_string(),
@@ -129,7 +144,7 @@ impl Hub {
             config_file: self.paths.config_file.display().to_string(),
             config_error: self.jobs.ctx().config_error(),
             config_digest: self.jobs.ctx().config_digest(),
-            jobs: self.config().jobs.len(),
+            jobs: config.jobs.len(),
             jobs_running: self.jobs.running_count(),
             last_event_id,
             task_restarts: self.supervisor.restarts(),
@@ -139,8 +154,9 @@ impl Hub {
             // For 0.2.3 updaters only; removable once no 0.2.3 hub or CLI can still be updating.
             quota_gate: crate::proto::legacy_gate(),
             lead,
+            summary,
             resumed: self.resumed(),
-            workers: self.workers.list(),
+            workers,
             tools: self.links.tool_reports(None),
         })
     }
@@ -463,7 +479,7 @@ async fn serve(paths: &Paths, config: Config, store: Store) -> u8 {
     let omp = Omp::new();
     let files = Files {
         dir: paths.files_dir.clone(),
-        event_log: paths.event_log(),
+        update_log: paths.logs_dir.join("update.log"),
         config_file: paths.config_file.clone(),
     };
     let ctx = Ctx::new(
@@ -872,72 +888,75 @@ fn ops_people(
     lanes: &Arc<crate::lanes::Lanes<Hosted>>,
     workers: &Arc<crate::worker::link::Workers>,
 ) {
-    use crate::host::Status;
-    use crate::host::lead::Phase;
-    use crate::jobs::ops::render::WorkerLine;
-    use crate::jobs::ops::render::{LeadState, People};
     let (lead, lanes, workers) = (Arc::clone(lead), Arc::clone(lanes), Arc::clone(workers));
     jobs.ctx().ops.set_people(Arc::new(move || {
         let (lead, lanes) = (Arc::clone(&lead), Arc::clone(&lanes));
         let views = workers.list();
-        Box::pin(async move {
-            let view = lead.view().await;
-            let counts = lanes.ops_counts().await;
-            // A worker's lanes are its open lane records, lost ones included.
-            let workers: Vec<WorkerLine> = views
-                .into_iter()
-                .map(|view| {
-                    let (lanes, lost) = counts.workers.get(&view.name).copied().unwrap_or_default();
-                    WorkerLine { view, lanes, lost }
-                })
-                .collect();
-            let state = match (&view.session, &view.phase) {
-                (Some(s), _) if s.quota_blocked.is_some() => LeadState::Held,
-                (Some(s), _) => match s.status {
-                    Status::Working => LeadState::Working,
-                    Status::Blocked => LeadState::Blocked,
-                    Status::Error => LeadState::Error,
-                    Status::Idle | Status::Unknown => LeadState::Idle,
-                },
-                (None, Phase::Starting | Phase::Stopped) if view.recovering => {
-                    LeadState::Recovering
-                }
-                (None, Phase::Starting) => LeadState::Starting,
-                (None, Phase::Stopped) => LeadState::Stopped,
-                (None, Phase::Held) => LeadState::Held,
-                (None, Phase::Asleep) => LeadState::Asleep,
-                (None, Phase::NotStarted | Phase::Live) => LeadState::Off,
-            };
-            // The lead counts as live exactly as the lanes' session cap counts it.
-            let mut models: Vec<String> = view
-                .session
-                .as_ref()
-                .map(|s| s.model.clone().unwrap_or_else(|| s.requested_model.clone()))
-                .into_iter()
-                .collect();
-            models.extend(counts.models);
-            // On a fallback the panel names the configured model first, then the fallback.
-            let fallback = view.session.as_ref().and_then(|s| s.fallback.clone());
-            let model = view.session.as_ref().and_then(|s| {
-                if fallback.is_some() {
-                    Some(s.requested_model.clone())
-                } else {
-                    s.model.clone()
-                }
-            });
-            People {
-                lead: state,
-                model,
-                fallback,
-                running: counts.running,
-                waiting: counts.waiting,
-                models,
-                workers,
-                work: counts.work,
-                work_error: counts.work_error,
-            }
-        })
+        Box::pin(async move { panel_people(&lead.view().await, &lanes, views).await })
     }));
+}
+
+/// People facts rendered by both the panel and the unified status.
+async fn panel_people(
+    view: &crate::host::lead::View,
+    lanes: &crate::lanes::Lanes<Hosted>,
+    workers: Vec<crate::worker::link::View>,
+) -> crate::jobs::ops::render::People {
+    use crate::host::Status;
+    use crate::host::lead::Phase;
+    use crate::jobs::ops::render::{LeadState, People, WorkerLine};
+    let counts = lanes.ops_counts().await;
+    // A worker's lanes are its open lane records, lost ones included.
+    let workers = workers
+        .into_iter()
+        .map(|view| {
+            let (lanes, lost) = counts.workers.get(&view.name).copied().unwrap_or_default();
+            WorkerLine { view, lanes, lost }
+        })
+        .collect();
+    let state = match (&view.session, &view.phase) {
+        (Some(s), _) if s.quota_blocked.is_some() => LeadState::Held,
+        (Some(s), _) => match s.status {
+            Status::Working => LeadState::Working,
+            Status::Blocked => LeadState::Blocked,
+            Status::Error => LeadState::Error,
+            Status::Idle | Status::Unknown => LeadState::Idle,
+        },
+        (None, Phase::Starting | Phase::Stopped) if view.recovering => LeadState::Recovering,
+        (None, Phase::Starting) => LeadState::Starting,
+        (None, Phase::Stopped) => LeadState::Stopped,
+        (None, Phase::Held) => LeadState::Held,
+        (None, Phase::Asleep) => LeadState::Asleep,
+        (None, Phase::NotStarted | Phase::Live) => LeadState::Off,
+    };
+    // The lead counts as live exactly as the lanes' session cap counts it.
+    let mut models: Vec<String> = view
+        .session
+        .as_ref()
+        .map(|s| s.model.clone().unwrap_or_else(|| s.requested_model.clone()))
+        .into_iter()
+        .collect();
+    models.extend(counts.models);
+    // On a fallback the panel names the configured model first, then the fallback.
+    let fallback = view.session.as_ref().and_then(|s| s.fallback.clone());
+    let model = view.session.as_ref().and_then(|s| {
+        if fallback.is_some() {
+            Some(s.requested_model.clone())
+        } else {
+            s.model.clone()
+        }
+    });
+    People {
+        lead: state,
+        model,
+        fallback,
+        running: counts.running,
+        waiting: counts.waiting,
+        models,
+        workers,
+        work: counts.work,
+        work_error: counts.work_error,
+    }
 }
 
 /// Events to the lead, a supervised task.

@@ -70,7 +70,7 @@ impl<R: Runtime> Lanes<R> {
         let exe = self
             .admission(&config, rec.worker.as_deref(), authorized)
             .await?;
-        self.tern_spend(&config, &rec).await?;
+        self.tern_spend(&rec).await?;
         if let Some(word) = &owner {
             crate::hub::owner::once(&self.env.store, word, &format!("lane.reopen:{key}")).await?;
         }

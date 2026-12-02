@@ -1,8 +1,7 @@
-//! `[sessions]`, `[lead]` and `[fallback]` (HOST req. 17-18, 21, 89; DESIGN 4.2, 9.2): the session cap,
-//! the provider credentials and extra flags OMP children get, the owner's spend-offer phrases, the
-//! standing lead, and the model fallback OMP may apply.
+//! `[sessions]` and `[lead]` (HOST req. 17-18, 21, 89; DESIGN 4.2, 9.2): the session cap,
+//! the provider credentials and extra flags OMP children get, the owner's spend-offer phrases, and
+//! the standing lead.
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -22,8 +21,6 @@ const IDLE_SLEEP_MAX: Duration = Duration::from_hours(720);
 pub(crate) const THINKING: [&str; 8] = [
     "off", "minimal", "low", "medium", "high", "xhigh", "max", "auto",
 ];
-/// `retry.fallbackOn` values.
-pub(crate) const FALLBACK_ON: [&str; 3] = ["any", "usage-limit", "except-usage-limit"];
 /// Flags the hub sets itself or that would change what the hub controls (HOST req. 18-19).
 const RESERVED_FLAGS: [&str; 23] = [
     "mode",
@@ -194,15 +191,6 @@ pub(super) fn eval(errors: &mut Vec<ConfigError>, s: &mut Section<'_>) -> Eval {
     }
 }
 
-/// `[fallback]`: carried into the overlay only when set (DESIGN 9.2).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct FallbackSettings {
-    /// `retry.fallbackOn`.
-    pub(crate) on: Option<String>,
-    /// `retry.fallbackChains`: role -> ordered `provider/id` list.
-    pub(crate) chains: BTreeMap<String, Vec<String>>,
-}
-
 fn absolute(
     errors: &mut Vec<ConfigError>,
     s: &Section<'_>,
@@ -334,7 +322,6 @@ pub(super) fn parse(
     root: &mut Section<'_>,
     sessions: &mut SessionSettings,
     lead: &mut Option<LeadSettings>,
-    fallback: &mut FallbackSettings,
 ) {
     if let Some(mut s) = root.table(errors, "sessions") {
         if let Some(cap) = s.integer(errors, "cap", 1, 32) {
@@ -369,33 +356,6 @@ pub(super) fn parse(
     if let Some(l) = root.table(errors, "lead") {
         *lead = lead_section(errors, l);
     }
-    if let Some(mut f) = root.table(errors, "fallback") {
-        if let Some(on) = f.string(errors, "on") {
-            if FALLBACK_ON.contains(&on) {
-                fallback.on = Some(on.to_string());
-            } else {
-                errors.push(f.error("on", &format!("expected one of {}", FALLBACK_ON.join(", "))));
-            }
-        }
-        if let Some(mut chains) = f.table(errors, "chains") {
-            for (role, value) in chains.entries() {
-                let path = chains.child(role);
-                let list: Option<Vec<String>> = value
-                    .as_array()
-                    .and_then(|a| a.iter().map(|v| v.as_str().map(str::to_string)).collect());
-                match list {
-                    Some(list) if list.iter().all(|m| model_selector(m)) => {
-                        fallback.chains.insert(role.clone(), list);
-                    }
-                    _ => errors.push(ConfigError {
-                        path,
-                        message: "expected a list of provider/id models".into(),
-                    }),
-                }
-            }
-        }
-        f.finish(errors);
-    }
 }
 
 #[cfg(test)]
@@ -427,15 +387,13 @@ mod tests {
     fn sections_parse_and_name_their_errors() {
         let config = crate::config::parse(
             "[sessions]\ncap = 4\ncredentials = [\"ANTHROPIC_API_KEY\"]\nspend_phrases = [\"Top Up\"]\n\
-             [lead]\nmodel = \"p/m\"\nthinking = \"low\"\n\
-             [fallback]\non = \"usage-limit\"\n[fallback.chains]\ndefault = [\"p/n\"]\n",
+             [lead]\nmodel = \"p/m\"\nthinking = \"low\"\n",
         )
         .unwrap();
         assert_eq!(config.sessions.cap, 4);
         assert_eq!(config.sessions.spend_phrases, ["top up"]);
         assert_eq!(config.lead.as_ref().unwrap().model, "p/m");
         assert_eq!(config.lead.as_ref().unwrap().answers, Answers::Final);
-        assert_eq!(config.fallback.chains["default"], ["p/n"]);
         let tool = crate::config::parse("[lead]\nmodel = \"p/m\"\nanswers = \"tool\"\n").unwrap();
         assert_eq!(tool.lead.unwrap().answers, Answers::Tool);
         assert!(crate::config::parse("[lead]\nmodel = \"p/m\"\nanswers = \"auto\"\n").is_err());
@@ -458,18 +416,11 @@ mod tests {
             assert!(errors.iter().any(|e| e.path == "lead.eval"), "{bad}");
         }
         let errors = crate::config::parse(
-            "[sessions]\ncap = 99\ncredentials = [\"CATALY_X\"]\n[lead]\nmodel = \"bad\"\n\
-             [fallback]\non = \"never\"\n[fallback.chains]\ndefault = [\"x\"]\n",
+            "[sessions]\ncap = 99\ncredentials = [\"CATALY_X\"]\n[lead]\nmodel = \"bad\"\n",
         )
         .unwrap_err();
         let paths: Vec<&str> = errors.iter().map(|e| e.path.as_str()).collect();
-        for p in [
-            "sessions.cap",
-            "sessions.credentials",
-            "lead.model",
-            "fallback.on",
-            "fallback.chains.default",
-        ] {
+        for p in ["sessions.cap", "sessions.credentials", "lead.model"] {
             assert!(paths.contains(&p), "{p}: {paths:?}");
         }
     }

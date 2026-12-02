@@ -1,6 +1,6 @@
 //! The hub's side of a worker (design 2.1, 2.2, 2.9): one `ssh` child per worker in use, closed
 //! after 5 minutes with no remote lane and no pending operation; the channel-0 client; and the table
-//! of every configured worker with its state, as `worker list`, `status` and the panel show it.
+//! of every configured worker with its state, as `status` and the panel show it.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -1015,7 +1015,7 @@ impl Resources {
     }
 }
 
-/// One worker as `worker list`, `status` and the panel show it.
+/// One worker as `status` and the panel show it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct View {
     pub(crate) name: String,

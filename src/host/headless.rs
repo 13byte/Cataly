@@ -2164,11 +2164,10 @@ mod tests {
 
     #[test]
     fn worker_env_ends_with_the_policy_pins() {
-        use crate::config::session::FallbackSettings;
         use crate::omp::tools::{Eval, Role as ToolRole};
         for (eval, value) in [(Eval::Deny, "0"), (Eval::Ask, "1")] {
             for role in [ToolRole::Lead, ToolRole::Lane] {
-                let overlay = crate::omp::launch::overlay(&FallbackSettings::default(), role, eval);
+                let overlay = crate::omp::launch::overlay(role, eval);
                 let pins = crate::omp::launch::pins(overlay.to_string().as_bytes()).unwrap();
                 let env = worker_env("PI_PY=1", pins);
                 let tail: Vec<(&str, &str)> = env[env.len() - 2..]

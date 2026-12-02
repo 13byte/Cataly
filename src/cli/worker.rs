@@ -1,5 +1,5 @@
 //! `cataly worker …` (docs/design/workers.md 3, 4.2): `add` and `init` act on this machine's files
-//! (the hub's keys and pins, or the worker's `authorized_keys`); `list`, `doctor`, `remove` and
+//! (the hub's keys and pins, or the worker's `authorized_keys`); `doctor`, `remove` and
 //! `update` ask the hub; `serve` is worker mode, started by sshd.
 
 use std::fmt::Write as _;
@@ -44,7 +44,6 @@ pub(super) fn local(p: &Parsed, paths: &Paths) -> Option<Result<(), Failure>> {
 pub(super) fn remote(p: &Parsed, hub: &mut Client, as_json: bool) -> Option<Result<(), Failure>> {
     let name = p.args.first().cloned();
     let (m, timeout) = match p.spec.path {
-        ["worker", "list"] => (method::WORKER_LIST, CALL),
         ["worker", "doctor"] => (method::WORKER_DOCTOR, SLOW_CALL),
         ["worker", "remove"] => (method::WORKER_REMOVE, SLOW_CALL),
         ["worker", "update"] => (method::WORKER_UPDATE, UPDATE_CALL),
@@ -65,10 +64,6 @@ pub(super) fn remote(p: &Parsed, hub: &mut Client, as_json: bool) -> Option<Resu
         return Some(Ok(()));
     }
     Some(match m {
-        method::WORKER_LIST => {
-            decode::<Vec<View>>(reply.get("workers").cloned().unwrap_or_default())
-                .map(|views| print_list(&views))
-        }
         method::WORKER_DOCTOR => print_doctor(&reply),
         method::WORKER_UPDATE => print_update(&reply),
         _ => {
@@ -127,11 +122,11 @@ pub(super) fn update_lines(reply: &Value, lang: Language) -> Vec<String> {
     if !pass.done {
         lines.push(match lang {
             Language::Korean => {
-                "워커 업데이트가 아직 진행 중이에요. 상황판이나 `cataly worker list`에서 볼 수 있어요."
+                "워커 업데이트가 아직 진행 중이에요. 상황판이나 `cataly status workers`에서 볼 수 있어요."
                     .into()
             }
             Language::English => {
-                "worker updates are running; see the panel or `cataly worker list`".into()
+                "worker updates are running; see the panel or `cataly status workers`".into()
             }
         });
     }
@@ -166,18 +161,7 @@ fn print_doctor(reply: &Value) -> Result<(), Failure> {
     }
 }
 
-/// One line per worker: name, destination, state, version and compatibility, lanes, last seen.
-fn print_list(views: &[View]) {
-    if views.is_empty() {
-        out::line("no workers; enrol one with cataly worker add user@host");
-        return;
-    }
-    for v in views {
-        out::line(&describe(v));
-    }
-}
-
-/// The line `worker list` and `cataly status` show for one worker.
+/// The line `cataly status` shows for one worker.
 pub(super) fn describe(v: &View) -> String {
     let state = serde_json::to_value(v.state)
         .ok()

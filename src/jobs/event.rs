@@ -1,7 +1,7 @@
 //! The typed event (WS req. 2, DESIGN 6.1): kinds with their named fields, default wording, owner
 //! templates (OJ req. 13), and the one-line text rule.
 
-use crate::store::NewEvent;
+use crate::store::{EventRecord, NewEvent};
 
 /// Longest event text, in characters.
 pub(crate) const TEXT_MAX: usize = 400;
@@ -678,7 +678,7 @@ impl Emit {
     }
 }
 
-/// Words and routes an emit. Dry events go nowhere but the store and the event log.
+/// Words and routes an emit. Dry events are stored but not delivered.
 pub(crate) fn build(
     job: &str,
     emit: Emit,
@@ -740,8 +740,7 @@ pub(crate) fn owner_post(
     event
 }
 
-/// A hub event: routed nowhere but the store and the event log, except one for the owner
-/// ([`Emit::for_owner`]), which also goes to the home room.
+/// A hub event is stored; one for the owner ([`Emit::for_owner`]) also goes to the home room.
 pub(crate) fn hub_post(emit: Emit, config: &crate::config::Config, at_ms: i64) -> NewEvent {
     if emit.owner {
         let template = emit.kind.default_wording();
@@ -767,6 +766,15 @@ fn fields_json(values: &[(&'static str, String)]) -> Option<String> {
 pub(crate) fn field(fields: Option<&str>, name: &str) -> Option<String> {
     let map: serde_json::Value = serde_json::from_str(fields?).ok()?;
     map.get(name)?.as_str().map(str::to_string)
+}
+
+/// The full proof attached to a work submission, rather than the short event preview.
+pub(crate) fn submitted_proof(event: &EventRecord) -> Option<String> {
+    if event.kind == EventKind::WorkSubmitted.name() {
+        field(event.fields.as_deref(), "proof")
+    } else {
+        None
+    }
 }
 
 /// Flattens control characters, line separators and bidirectional overrides to spaces and cuts to

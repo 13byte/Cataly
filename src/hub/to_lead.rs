@@ -4,11 +4,11 @@
 use std::fmt::Write as _;
 use std::sync::Arc;
 
-use tokio::sync::{broadcast, watch};
+use tokio::sync::watch;
 
 use super::Hub;
 use crate::host::inbox::{HUB_SENDER, Message};
-use crate::jobs::event::{EventKind, field};
+use crate::jobs::event::{EventKind, field, submitted_proof};
 use crate::log;
 use crate::store::EventRecord;
 use crate::store::lead::LeadWrite;
@@ -37,7 +37,7 @@ const TO_LEAD: [EventKind; 19] = [
     EventKind::WorkerOnline,
     EventKind::LaneQueued,
 ];
-/// A body over this size goes to a private file (WS req. 5, OJ req. 52).
+/// A longer body is read separately from the store (WS req. 5, OJ req. 52).
 const BODY_INLINE: usize = 64 * 1024;
 const PAGE: u32 = 256;
 
@@ -107,14 +107,10 @@ async fn cursor(hub: &Hub) -> Result<i64, String> {
     }
 }
 
-/// The text the lead receives for one event. Deliver the full proof like an event body rather
-/// than shortening it to the event-log preview.
-fn text_of(hub: &Hub, e: &EventRecord) -> String {
-    let proof = if e.kind == EventKind::WorkSubmitted.name() {
-        field(e.fields.as_deref(), "proof")
-    } else {
-        None
-    };
+/// The text the lead receives for one event, including the proof rather than just its preview, and
+/// the body of a restart notice (the open 0.2.10 requests it hands over once).
+fn text_of(e: &EventRecord, executable: &std::path::Path) -> String {
+    let proof = submitted_proof(e);
     let mut text = if e.kind == EventKind::HubResumed.name() {
         format!("[event] {}", e.text)
     } else if proof.is_some() {
@@ -133,23 +129,13 @@ fn text_of(hub: &Hub, e: &EventRecord) -> String {
             text.push('\n');
             text.push_str(body);
         } else {
-            let dir = hub.paths.files_dir.join("lead");
-            let path = dir.join(format!("event-{}.txt", e.id));
-            let saved = crate::sys::fs::ensure_private_dir(&dir)
-                .and_then(|()| crate::sys::fs::write_atomic(&path, body.as_bytes()));
-            match saved {
-                Ok(()) => {
-                    let _ = write!(
-                        text,
-                        "\n(body of {} bytes in {})",
-                        body.len(),
-                        path.display()
-                    );
-                }
-                Err(e) => {
-                    let _ = write!(text, "\n(body not saved: {e})");
-                }
-            }
+            let executable = executable.display().to_string().replace('\'', "'\\''");
+            let _ = write!(
+                text,
+                "\n(body of {} bytes: run `'{executable}' events --body {}`)",
+                body.len(),
+                e.id
+            );
         }
     } else if let Some(path) = &e.body_path {
         let _ = write!(text, "\n(body in {path})");
@@ -161,6 +147,7 @@ fn text_of(hub: &Hub, e: &EventRecord) -> String {
 pub(crate) async fn route(hub: Arc<Hub>, mut stop: watch::Receiver<bool>) -> Result<(), String> {
     let mut live = hub.jobs.stream().subscribe();
     let mut at = cursor(&hub).await?;
+    let executable = std::env::current_exe().map_err(|e| format!("this binary's path: {e}"))?;
     loop {
         let page = hub
             .store
@@ -171,7 +158,7 @@ pub(crate) async fn route(hub: Arc<Hub>, mut stop: watch::Receiver<bool>) -> Res
         for e in page.iter().filter(|e| routed(e) && !e.dry) {
             let message = Message {
                 sender: HUB_SENDER.into(),
-                text: text_of(&hub, e),
+                text: text_of(e, &executable),
                 urgent: wakes_lead(e),
                 owner: false,
                 identity: Some(identity_of(e)),
@@ -194,7 +181,7 @@ pub(crate) async fn route(hub: Arc<Hub>, mut stop: watch::Receiver<bool>) -> Res
             continue;
         }
         tokio::select! {
-            got = live.recv() => if let Err(broadcast::error::RecvError::Closed) = got { return Ok(()) },
+            got = live.changed() => if got.is_err() { return Ok(()); },
             _ = stop.changed() => return Ok(()),
         }
     }
@@ -203,8 +190,27 @@ pub(crate) async fn route(hub: Arc<Hub>, mut stop: watch::Receiver<bool>) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::tests::{event, open_temp};
 
-    fn event(kind: EventKind, fields: Option<&str>) -> EventRecord {
+    #[tokio::test]
+    async fn oversized_submission_proof_points_to_the_stored_event() {
+        let (store, _writer, _dir) = open_temp("lead-event-proof");
+        let mut submission = event("hub", EventKind::WorkSubmitted.name(), &[]);
+        let proof = "submission evidence\n".repeat(4096);
+        submission.fields = Some(serde_json::json!({ "proof": proof }).to_string());
+        let records = store.append_events(vec![submission]).await.unwrap();
+        let record = &records[0];
+
+        let message = text_of(record, std::path::Path::new("/tmp/Cataly's bin/cataly"));
+
+        assert!(message.contains(&format!(
+            "`'/tmp/Cataly'\\''s bin/cataly' events --body {}`",
+            record.id
+        )));
+        assert!(!message.contains("submission evidence"));
+    }
+
+    fn record(kind: EventKind, fields: Option<&str>) -> EventRecord {
         EventRecord {
             id: 1,
             at_ms: 1,
@@ -224,15 +230,15 @@ mod tests {
     /// A lane alert reaches the lead only when the owner was not told; queued launches always do.
     #[test]
     fn the_lead_hears_alerts_the_owner_was_not_told() {
-        assert!(routed(&event(
+        assert!(routed(&record(
             EventKind::LaneAlert,
             Some(r#"{"to":"lead"}"#)
         )));
-        assert!(!routed(&event(
+        assert!(!routed(&record(
             EventKind::LaneAlert,
             Some(r#"{"to":"owner"}"#)
         )));
-        assert!(!routed(&event(EventKind::LaneAlert, None)));
-        assert!(routed(&event(EventKind::LaneQueued, None)));
+        assert!(!routed(&record(EventKind::LaneAlert, None)));
+        assert!(routed(&record(EventKind::LaneQueued, None)));
     }
 }

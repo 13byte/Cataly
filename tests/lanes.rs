@@ -79,15 +79,11 @@ fn start(hub: &mut TestHub) {
     });
 }
 
-/// One lane operation; `Err` is the CLI's refusal.
+/// One lane operation through the owner's control socket.
 fn lane(hub: &TestHub, op: &str, params: &Value) -> Result<Value, String> {
-    let text = params.to_string();
-    let out = hub.cli(&["lane", op, "--json", "--params", &text]);
-    if out.status.success() {
-        Ok(serde_json::from_slice(&out.stdout).unwrap())
-    } else {
-        Err(String::from_utf8_lossy(&out.stderr).into_owned())
-    }
+    let mut params = params.clone();
+    params["op"] = op.into();
+    hub.call("lane", params)
 }
 
 fn open(hub: &TestHub, key: &str, extra: &Value) -> Value {
@@ -104,7 +100,7 @@ fn open(hub: &TestHub, key: &str, extra: &Value) -> Value {
 }
 
 fn record(hub: &TestHub, key: &str) -> Value {
-    let all = lane(hub, "list", &json!({ "all": true })).unwrap();
+    let all = lane(hub, "status", &json!({ "all": true })).unwrap();
     all.as_array()
         .unwrap()
         .iter()
@@ -113,7 +109,7 @@ fn record(hub: &TestHub, key: &str) -> Value {
         .unwrap_or(Value::Null)
 }
 
-/// The serialized record older hubs read, rather than the projection returned by `lane list`.
+/// The serialized record older hubs read, rather than the projection returned by `lane.status`.
 fn stored_record(hub: &TestHub, key: &str) -> Value {
     let raw: String = recovery::db(hub)
         .query_row("SELECT record FROM lanes WHERE key = ?1", [key], |row| {
@@ -254,7 +250,7 @@ fn open_refusals_and_dedupe() {
         );
     }
     assert_eq!(
-        lane(&hub, "list", &json!({ "all": true })).unwrap(),
+        lane(&hub, "status", &json!({ "all": true })).unwrap(),
         json!([])
     );
     assert_eq!(pids(), before, "a refused open started no process");
@@ -663,6 +659,109 @@ fn a_long_dialog_answer_is_not_refused_for_its_size() {
     hub.stop();
 }
 
+#[test]
+fn local_status_exposes_the_original_dialog_and_owner_cli_can_answer() {
+    let (mut hub, _) = lane_hub("");
+    let omp = hub.root.join("bin/omp");
+    let fixture = std::fs::read_to_string(&omp).unwrap();
+    std::fs::write(&omp, fixture.replace("eval-1", "Eval-Local1")).unwrap();
+    hub.fixture("omp", "evalask", Some(""));
+    start(&mut hub);
+    open(&hub, "local-dialog", &json!({}));
+    lane(
+        &hub,
+        "send",
+        &json!({"key":"local-dialog","text":"EVALASK"}),
+    )
+    .unwrap();
+    let status = hub.until(WAIT, || {
+        let status = hub.json(&["status", "lanes", "local-dialog", "--json"]);
+        (status[0]["dialogs"][0]["id"] == "Eval-Local1").then_some(status)
+    });
+    let id = status[0]["dialogs"][0]["id"].as_str().unwrap();
+    let dialog = hub.json(&["status", "lanes", "local-dialog", "--dialog", id, "--json"]);
+    assert_eq!(
+        dialog["title"],
+        "Allow tool: eval\nLanguage: javascript\nCode:\nconsole.log(1)"
+    );
+    assert_eq!(dialog["options"], json!(["Approve", "Deny"]));
+    let shown = hub.cli(&["status", "lanes", "local-dialog", "--dialog", id]);
+    assert!(shown.status.success(), "{shown:?}");
+    let shown = String::from_utf8(shown.stdout).unwrap();
+    assert!(
+        shown.contains("Eval-Local1") && shown.contains("console.log(1)"),
+        "{shown}"
+    );
+    let answered = hub.cli(&[
+        "lane",
+        "answer",
+        "local-dialog",
+        dialog["id"].as_str().unwrap(),
+        r#"{"value":"Approve"}"#,
+    ]);
+    assert!(answered.status.success(), "{answered:?}");
+    hub.until(WAIT, || {
+        let status = hub.json(&["status", "lanes", "local-dialog", "--json"]);
+        (status[0]["dialogs"] == json!([])).then_some(())
+    });
+    let responses = hub.until(WAIT, || {
+        let text = std::fs::read_to_string(data(&hub).join("responses")).ok()?;
+        let responses = text
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<Result<Vec<Value>, _>>()
+            .ok()?;
+        (!responses.is_empty()).then_some(responses)
+    });
+    assert_eq!(
+        responses,
+        [json!({"type":"extension_ui_response","id":"Eval-Local1","value":"Approve"})]
+    );
+    hub.stop();
+}
+
+#[test]
+fn status_lists_large_dialogs_and_reads_one_in_bounded_pages() {
+    let (mut hub, _) = lane_hub("");
+    let omp = hub.root.join("bin/omp");
+    let fixture = std::fs::read_to_string(&omp).unwrap();
+    let code = format!("{}한글", "console.log(1);".repeat(40_000));
+    std::fs::write(&omp, fixture.replace("console.log(1)", &code)).unwrap();
+    hub.fixture("omp", "evalask", Some(""));
+    start(&mut hub);
+    for key in ["large-one", "large-two"] {
+        open(&hub, key, &json!({}));
+        lane(&hub, "send", &json!({"key":key,"text":"EVALASK"})).unwrap();
+    }
+    let status = hub.until(WAIT, || {
+        let status = hub.json(&["status", "lanes", "--json"]);
+        let rows = status.as_array().unwrap();
+        (rows.len() == 2 && rows.iter().all(|row| row["dialogs"][0]["id"] == "eval-1"))
+            .then_some(status)
+    });
+    for row in status.as_array().unwrap() {
+        assert_eq!(row["approvals"], 1);
+    }
+    let dialog = hub.json(&[
+        "status",
+        "lanes",
+        "large-one",
+        "--dialog",
+        "eval-1",
+        "--json",
+    ]);
+    assert_eq!(dialog["id"], "eval-1");
+    assert_eq!(
+        dialog["title"],
+        format!("Allow tool: eval\nLanguage: javascript\nCode:\n{code}")
+    );
+    assert_eq!(dialog["options"], json!(["Approve", "Deny"]));
+    let missing = hub.cli(&["status", "lanes", "large-one", "--dialog", "missing"]);
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("no such pending dialog"));
+    hub.stop();
+}
+
 /// With `[lanes] owner_alerts = false` a lane alert that needs no action now (a refused goal) is
 /// recorded for the lead but routed to no destination, while an urgent one (a held start) still
 /// posts to the owner's home room, so a held lane never waits on a lead that is not running. An
@@ -999,7 +1098,7 @@ fn waiting_lane_gets_the_answer(config: &str) {
     let id = rec["session_id"].as_str().unwrap();
     let session_file = || std::fs::read_to_string(rec["session_file"].as_str().unwrap()).unwrap();
     hub.until(WAIT, || {
-        (hub.json(&["discord", "status", "--json"])["healthy"] == true).then_some(())
+        (hub.json(&["status", "discord", "--json"])["healthy"] == true).then_some(())
     });
     // The lane sets its goal to `status` in a turn of its own, as OMP's goal tool does while the
     // lane waits on the owner.
@@ -2172,6 +2271,55 @@ fn owner_bound_ops_run_on_the_owners_word_only() {
 }
 
 #[test]
+fn model_setting_requires_owner_authority_and_preserves_the_live_model() {
+    let (fake, mut hub, _) = discord_lane_hub();
+    std::fs::set_permissions(
+        hub.config_path().parent().unwrap(),
+        std::fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    let (mut bridge, meta) = lead_bridge(&hub);
+    let session = &meta["session"];
+    let said = owner_says(&fake, &hub, 800_000_000_000_000_701, "set fake/backup");
+    let before = std::fs::read_to_string(hub.config_path()).unwrap();
+    let live_model = hub.json(&["status", "lead", "--json"])["session"]["model"].clone();
+    for (index, message) in [
+        Value::Null,
+        json!(said.stranger),
+        json!(said.forward),
+        json!(said.quoted),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (why, error) = lead_tool(
+            &mut bridge,
+            session,
+            &format!("model-denied-{index}"),
+            json!({"op":"model.set", "model":"fake/backup", "message":message}),
+        );
+        assert!(error, "model changed without the owner's word: {why}");
+    }
+    assert_eq!(std::fs::read_to_string(hub.config_path()).unwrap(), before);
+    let (saved, error) = lead_tool(
+        &mut bridge,
+        session,
+        "model-set",
+        json!({"op":"model.set", "model":"fake/backup", "message":said.own}),
+    );
+    assert!(!error, "{saved}");
+    let configured: toml::Value =
+        toml::from_str(&std::fs::read_to_string(hub.config_path()).unwrap()).unwrap();
+    assert_eq!(configured["lead"]["model"].as_str(), Some("fake/backup"));
+    assert_eq!(
+        hub.json(&["status", "lead", "--json"])["session"]["model"],
+        live_model,
+        "model.set changes the next start, not the live session"
+    );
+    hub.stop();
+}
+
+#[test]
 fn work_stop_requires_the_owners_word_and_cannot_repeat_on_a_reopened_run() {
     let (fake, mut hub, _) = discord_lane_hub();
     open(&hub, "owner-stop", &json!({}));
@@ -2231,7 +2379,7 @@ fn discord_lane_hub() -> (FakeDiscord, TestHub, PathBuf) {
     ));
     start(&mut hub);
     hub.until(WAIT, || {
-        (hub.json(&["discord", "status", "--json"])["healthy"] == true).then_some(())
+        (hub.json(&["status", "discord", "--json"])["healthy"] == true).then_some(())
     });
     (fake, hub, work)
 }
@@ -2381,7 +2529,7 @@ fn the_leads_shell_veto_refuses_spend_and_requires_direct_tool_calls() {
     assert_eq!(meta["hello"]["role"], "lead");
     assert_eq!(meta["hello"]["shell"], true);
     let s = meta["session"].clone();
-    let (listed, error) = lead_tool(&mut b, &s, "list", json!({ "op": "lane.list" }));
+    let (listed, error) = lead_tool(&mut b, &s, "list", json!({ "op": "lane.status" }));
     assert!(!error, "{listed}");
     assert_eq!(serde_json::from_str::<Value>(&listed).unwrap(), json!([]));
     let shell = |b: &mut Bridge, command: &str| {
@@ -2405,7 +2553,7 @@ fn the_leads_shell_veto_refuses_spend_and_requires_direct_tool_calls() {
     // call, which is the only form OMP offers (DESIGN 12.2 A13).
     let own = shell(
         &mut b,
-        "cataly_lead lane.list 2>&1; echo ---; cataly_lead jobs",
+        "cataly_lead lane.status 2>&1; echo ---; cataly_lead jobs",
     );
     assert_eq!(own["allow"], false);
     assert!(
@@ -2521,7 +2669,7 @@ fn the_lead_delegates_to_a_lane_in_a_thread_and_a_split_opens_another() {
     ));
     start(&mut hub);
     hub.until(WAIT, || {
-        (hub.json(&["discord", "status", "--json"])["healthy"] == true).then_some(())
+        (hub.json(&["status", "discord", "--json"])["healthy"] == true).then_some(())
     });
     let (mut b, meta) = lead_bridge(&hub);
     let s = meta["session"].clone();
@@ -2709,7 +2857,7 @@ fn a_lane_from_an_owner_message_is_a_tagged_post_in_the_work_forum() {
     ));
     start(&mut hub);
     hub.until(WAIT, || {
-        (hub.json(&["discord", "status", "--json"])["healthy"] == true).then_some(())
+        (hub.json(&["status", "discord", "--json"])["healthy"] == true).then_some(())
     });
     let (mut b, meta) = lead_bridge(&hub);
     let s = meta["session"].clone();
@@ -2918,7 +3066,7 @@ fn an_answer_while_its_lane_thread_is_made_stays_in_the_channel() {
     ));
     start(&mut hub);
     hub.until(WAIT, || {
-        (hub.json(&["discord", "status", "--json"])["healthy"] == true).then_some(())
+        (hub.json(&["status", "discord", "--json"])["healthy"] == true).then_some(())
     });
     let (mut b, meta) = lead_bridge(&hub);
     let lead_file = hub.json(&["lead", "status", "--json"])["session"]["session_file"].clone();
@@ -3076,7 +3224,7 @@ fn an_open_waiting_in_git_holds_up_no_other_open() {
     start(&mut hub);
     let params = |key: &str, extra: Value| {
         let mut p = json!({
-            "key": key,
+            "op": "open", "key": key,
             "title": format!("Work {key}"),
             "brief": "Do the work.",
             "checks": [{ "kind": "command", "argv": ["true"] }],
@@ -3084,32 +3232,47 @@ fn an_open_waiting_in_git_holds_up_no_other_open() {
         for (k, v) in extra.as_object().unwrap() {
             p[k] = v.clone();
         }
-        p.to_string()
+        p
     };
     let slow = params(
         "slow",
         json!({"cwd": repo, "worktree": {"path": work.join("slow-tree"), "branch": "slow", "base": "HEAD"}}),
     );
-    let mut slow = hub
-        .command(&["lane", "open", "--json", "--params", &slow])
-        .stdout(std::process::Stdio::null())
-        .spawn()
+    let send = |params: Value| {
+        let mut stream = UnixStream::connect(hub.socket()).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        writeln!(
+            stream,
+            "{}",
+            json!({"v": 1, "id": 1, "method": "lane", "params": params})
+        )
         .unwrap();
+        BufReader::new(stream)
+    };
+    let mut slow = send(slow);
     hub.until(WAIT, || entered.exists().then_some(()));
-    let quick = params("quick", json!({}));
-    let mut quick = hub
-        .command(&["lane", "open", "--json", "--params", &quick])
-        .stdout(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
-    let opened = hub.until(Duration::from_secs(20), || quick.try_wait().unwrap());
-    assert!(opened.success(), "the second open failed");
-    assert!(
-        slow.try_wait().unwrap().is_none(),
+    let mut quick = send(params("quick", json!({})));
+    let mut line = String::new();
+    quick.read_line(&mut line).unwrap();
+    let opened: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(opened["ok"]["outcome"], "started", "{opened}");
+    slow.get_mut().set_nonblocking(true).unwrap();
+    line.clear();
+    assert_eq!(
+        slow.read_line(&mut line).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock,
         "the first open is still in git"
     );
+    slow.get_mut().set_nonblocking(false).unwrap();
     std::fs::write(&gate, b"go\n").unwrap();
-    assert!(slow.wait().unwrap().success(), "the first open failed");
+    slow.read_line(&mut line).unwrap();
+    let opened: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(opened["ok"]["outcome"], "started", "{opened}");
     assert_eq!(record(&hub, "slow")["state"], "running");
     assert_eq!(record(&hub, "quick")["state"], "running");
 }
@@ -3572,21 +3735,18 @@ fn stopping_cancels_an_existing_session_start_without_losing_work() {
 }
 
 #[test]
-fn lane_status_selects_the_positional_key() {
+fn status_lanes_selects_the_positional_key() {
     let (mut hub, _) = lane_hub("");
     start(&mut hub);
     open(&hub, "cli-one", &json!({}));
     open(&hub, "cli-two", &json!({}));
-    let status = hub.cli(&["lane", "status", "cli-one"]);
+    let status = hub.cli(&["status", "lanes", "cli-one"]);
     assert!(status.status.success(), "{status:?}");
     let text = String::from_utf8(status.stdout).unwrap();
     assert!(text.contains("cli-one"), "{text}");
     assert!(!text.contains("cli-two"), "{text}");
-    let json_status = hub.json(&["lane", "status", "cli-two", "--json"]);
-    let text = json_status.as_str().unwrap();
-    assert!(
-        text.contains("cli-two") && !text.contains("cli-one"),
-        "{text}"
-    );
+    let json_status = hub.json(&["status", "lanes", "cli-two", "--json"]);
+    assert_eq!(json_status.as_array().unwrap().len(), 1, "{json_status}");
+    assert_eq!(json_status[0]["key"], "cli-two", "{json_status}");
     hub.stop();
 }

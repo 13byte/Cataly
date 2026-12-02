@@ -35,7 +35,7 @@ use crate::sys::install::Layout;
 use crate::sys::paths::Paths;
 
 /// The settings setup writes straight from their flags: (section, key, flag).
-const MANAGED: [(&str, &str, &str); 13] = [
+const MANAGED: [(&str, &str, &str); 11] = [
     ("hub", "log_level", "--log-level"),
     ("omp", "path", "--omp"),
     ("discord", "token_file", "--discord-token-file"),
@@ -45,8 +45,6 @@ const MANAGED: [(&str, &str, &str); 13] = [
     ("telegram", "topic", "--telegram-topic"),
     ("slack", "token_file", "--slack-token-file"),
     ("slack", "owner", "--slack-owner"),
-    ("fallback", "on", "--fallback-on"),
-    ("fallback.chains", "default", "--fallback-chain"),
     ("lead", "model", "--lead-model"),
     ("lead", "cwd", "--lead-cwd"),
 ];
@@ -112,7 +110,7 @@ impl Terminal {
     }
 }
 
-/// Why a managed owner, room or fallback value is not valid, if it is not.
+/// Why a managed owner, room or lead value is not valid, if it is not.
 fn invalid(section: &str, key: &str, v: &str) -> Option<&'static str> {
     let int = v.parse::<i64>().ok();
     let ok = match (section, key) {
@@ -120,10 +118,6 @@ fn invalid(section: &str, key: &str, v: &str) -> Option<&'static str> {
         ("telegram", "group") => int.is_some_and(|n| n < 0),
         ("telegram", "topic") => int.is_some_and(|n| n > 0),
         ("slack", "owner") => v.starts_with(['U', 'W']) && crate::config::relays::slack_id(v),
-        ("fallback", _) => config::session::FALLBACK_ON.contains(&v),
-        ("fallback.chains", _) => {
-            !comma_list(v).is_empty() && comma_list(v).iter().all(|m| model_selector(m))
-        }
         ("lead", "model") => model_selector(v),
         ("lead", "cwd") => Path::new(v).is_absolute(),
         _ => true,
@@ -133,22 +127,10 @@ fn invalid(section: &str, key: &str, v: &str) -> Option<&'static str> {
         ("telegram", "group") => "expected the group's Telegram chat ID (a negative number)",
         ("telegram", _) => "expected the forum topic's ID (a positive number)",
         ("slack", "owner") => "expected the owner's Slack member ID, such as U0123ABCD",
-        ("fallback", _) => "expected any, usage-limit or except-usage-limit",
-        ("fallback.chains", _) => {
-            "expected the models to fall back to, in order, as provider/id separated by commas"
-        }
         ("lead", "model") => "expected the lead's model as provider/id",
         ("lead", _) => "expected the lead's working folder as an absolute path",
         _ => "expected app or member",
     })
-}
-
-/// The items of a comma-separated value, in order.
-fn comma_list(v: &str) -> Vec<&str> {
-    v.split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect()
 }
 
 const NEW_FILE: &str = "# Cataly configuration. Check it with `cataly config check`; apply it with\n\
@@ -224,21 +206,6 @@ fn value_of(
             (config.omp.path.clone(), Some(note))
         }
         ("telegram" | "slack", _) => relay_value(paths, config, section, key),
-        ("fallback", _) => (
-            config.fallback.on.clone().unwrap_or_else(|| "-".to_string()),
-            Some("when OMP falls back: any error, usage-limit or except-usage-limit; unset keeps OMP's own setting".to_string()),
-        ),
-        ("fallback.chains", _) => (
-            config
-                .fallback
-                .chains
-                .get("default")
-                .map_or_else(|| "-".to_string(), |c| c.join(",")),
-            Some(
-                "the models OMP may move to, in order, when the model in use runs out; never a reset, credits or overage"
-                    .to_string(),
-            ),
-        ),
         ("lead", "model") => (
             config
                 .lead
@@ -341,13 +308,6 @@ fn set_value(
     }
     if let Some(why) = invalid(section, key, v.trim()) {
         return Err(Failure::Usage(format!("{flag}: {why}")));
-    }
-    let list = |items: &[&str]| {
-        let quoted: Vec<String> = items.iter().map(|s| toml_string(s)).collect();
-        format!("[{}]", quoted.join(", "))
-    };
-    if section == "fallback.chains" {
-        return Ok(set_rendered(text, section, key, &list(&comma_list(v))));
     }
     if section == "lead" && key == "model" {
         return file::set_lead_model(text, v.trim(), file::Thinking::Keep)
@@ -1034,22 +994,13 @@ pub(super) fn write_one(
     .map(drop)
 }
 
-/// Sets managed settings by their flags (`--lead-model`, `--fallback-chain`…), checked as a setup
-/// run checks them, outside a setup run: the lead's owner-bound `model.set` writes through here.
-pub(crate) fn set_managed(paths: &Paths, values: &[(&str, &str)]) -> Result<(), String> {
+/// Persists the lead's configured model with the same validation as `setup --lead-model`.
+pub(crate) fn set_model(paths: &Paths, model: &str) -> Result<(), String> {
     file::edit(&paths.config_file, NEW_FILE, |text| {
-        let mut text = text.to_string();
-        for (flag, v) in values {
-            let managed = MANAGED
-                .iter()
-                .find(|m| m.2 == *flag)
-                .ok_or_else(|| format!("{flag} is not a setting setup manages"))?;
-            text = set_value(&text, *managed, v).map_err(|f| match f {
-                Failure::Usage(m) | Failure::Refused(m) | Failure::Status(_, m) => m,
-                Failure::Client(e) => e.to_string(),
-            })?;
-        }
-        Ok(text)
+        set_value(text, ("lead", "model", "--lead-model"), model).map_err(|f| match f {
+            Failure::Usage(m) | Failure::Refused(m) | Failure::Status(_, m) => m,
+            Failure::Client(e) => e.to_string(),
+        })
     })
     .map(drop)
 }

@@ -66,8 +66,7 @@ pub(crate) async fn run(
     let started = Instant::now();
     // Keep the old log open: a new owner request replaces it atomically and reports its own
     // outcome. The old updater may still append its final result after this hub starts.
-    let mut outcome_log =
-        std::fs::File::open(jobs.ctx().event_log.with_file_name("update.log")).ok();
+    let mut outcome_log = std::fs::File::open(&jobs.ctx().update_log).ok();
     let mut memory = load(&jobs).await?;
     let mut watched = BTreeSet::new();
     let mut pending = None;
@@ -449,11 +448,11 @@ pub(crate) fn resumed_text(language: Language, resumed: Option<Resumed>) -> Stri
     let held = match (resumed.lanes_held.len(), korean) {
         (0, _) => None,
         (n, true) => Some(format!(
-            "lane {n}개가 보류되었습니다(작업과 worktree는 보존됨): {}. `cataly lane list`로 확인하세요.",
+            "lane {n}개가 보류되었습니다(작업과 worktree는 보존됨): {}. `cataly status lanes`로 확인하세요.",
             list(&resumed.lanes_held)
         )),
         (n, false) => Some(format!(
-            "{n} lane(s) held, work and worktrees kept: {}; see `cataly lane list`.",
+            "{n} lane(s) held, work and worktrees kept: {}; see `cataly status lanes`.",
             list(&resumed.lanes_held)
         )),
     };
@@ -870,14 +869,14 @@ mod tests {
                 ),
                 "update-outcome",
             );
-            let log = ctx.event_log.with_file_name("update.log");
+            let log = &ctx.update_log;
             let message = "discord:600000000000000001/800000000000000004";
             let header =
                 format!("update started on the owner's message {message}: update cataly\n");
             let ending =
                 format!("cataly: {outcome}: the replacement did not start; check the service\n");
-            std::fs::write(&log, format!("{header}{}\n", "진행".repeat(20_000))).unwrap();
-            let mut writer = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+            std::fs::write(log, format!("{header}{}\n", "진행".repeat(20_000))).unwrap();
+            let mut writer = std::fs::OpenOptions::new().append(true).open(log).unwrap();
             let mut appended = !late;
             if appended {
                 writer.write_all(ending.as_bytes()).unwrap();
@@ -1046,10 +1045,8 @@ mod tests {
         );
         assert!(!held.contains("recovery is held"), "{held}");
         assert!(held.contains("An update does not lift the hold by itself."));
-        assert!(
-            held.ends_with(
-                "1 lane(s) held, work and worktrees kept: docs; see `cataly lane list`."
-            )
-        );
+        assert!(held.ends_with(
+            "1 lane(s) held, work and worktrees kept: docs; see `cataly status lanes`."
+        ));
     }
 }

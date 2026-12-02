@@ -27,13 +27,7 @@ cwd = "/home/owner/work"
 autostart = true
 eval = "ask"                            # browser/computer use; every run waits for your approval ("deny": off)
 
-# When the lead's model fails, OMP moves to the next model of the chain. Never a reset, credits
-# or overage.
-[fallback]
-on = "usage-limit"                      # any, usage-limit or except-usage-limit
-
-[fallback.chains]
-default = ["anthropic/claude-sonnet-4-5", "openai/gpt-5"]
+# Retry and fallback use your OMP retry.* settings, not this file.
 
 # Discord intake: your messages in the watched channel reach the lead.
 [discord]
@@ -52,16 +46,11 @@ eval = "ask"                            # as [lead] eval; the lead can never app
 [outgoing]
 placeholder_words = ["TODO", "lorem ipsum"]
 
-# The account-limits view (`cataly limits`); the quota job shares its cache.
-[limits]
-enabled = true
-cache = "5m"
-warn_percent = 80
 
 [health]
 ignore = []                             # check names to leave out, such as "bridge"
 
-# Where job events go besides the local event log.
+# Where job events go besides the local store.
 [destinations.owner-dm]
 kind = "discord"
 channel = "100000000000000004"

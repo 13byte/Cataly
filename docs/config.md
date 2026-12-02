@@ -25,6 +25,29 @@ that breaks it and names the fix (for example `chmod go=`). The folders it owns 
 `secrets/` and the state folder) it creates with mode `700` and its files with mode `600`, whatever
 your umask; one of those folders that is yours but open to group or others is tightened to `700`.
 
+Event records live only in `cataly.db`. Read them with `cataly events --follow`, or read an exact
+event's stored text or submission proof with `cataly events --body <id>`. Run output and stream
+spills represented by `body_path` remain at their original artifact paths; the command does not
+copy or read those files. Older `logs/events.jsonl` files are left untouched.
+Home backups stop tracking `logs/`; local log files and older backup commits stay.
+
+### Status and recovery
+
+The ops panel and `cataly status [area]` show the same state. Areas are `hub` (the default),
+`lead`, `lanes`, `discord`, `telegram`, `slack`, `voice`, `jobs`, `workers`, and `stats`.
+Use `cataly status lanes [key] --all` to include closed sessions, and `--json` for structured data.
+`cataly health` diagnoses problems; `cataly status --install` checks the installation.
+`status lanes <key>` shows original pending dialog IDs and short titles. Read one complete prompt
+with `cataly status lanes <key> --dialog <id>` (JSON, read in bounded pages), then answer with
+`cataly lane answer <key> <dialog-id> '<JSON answer>'` when a question card is unavailable.
+If the prompt changes during a paged read, the read is refused rather than mixing versions.
+
+Separate relay status, job/worker list, and stats commands are gone. Ask Cataly to manage jobs,
+follow pull requests, restart voice, or manage a work session. Recovery commands remain:
+lead start/stop/status, send/model/answer/interrupt/inbox/accept-model, relay reset, lane
+interrupt/answer, worker diagnostics, update, and rollback. `lane.status` is the single tool
+operation replacing `lane.list` and `lane.board`.
+
 ### Tokens and keys
 
 Tokens never go into the config file. Each one sits in its own owner-only file (same rules as the
@@ -121,8 +144,6 @@ These flags write their keys as given:
 | `--discord-token-file` | `[discord] token_file` |
 | `--telegram-token-file`, `--telegram-owner`, `--telegram-group`, `--telegram-topic` | `[telegram] token_file`, `owner`, `group`, `topic` |
 | `--slack-token-file`, `--slack-owner` | `[slack] token_file`, `owner` |
-| `--fallback-on` | `[fallback] on` |
-| `--fallback-chain` (comma-separated `provider/id`) | `[fallback.chains] default` |
 | `--lead-model` (`provider/id`), `--lead-cwd` (absolute folder) | `[lead] model`, `cwd` |
 
 A new file also gets `[hub] log_level = "info"` and `[omp] path = "omp"`.
@@ -223,8 +244,8 @@ runtimes) it follows `[lead] eval` and `[lanes] eval`:
   approval mode, and no approval covers the next cell. The approval shows the cell's code. The
   lead's goes where its other approvals go (a Discord card with `[discord] remote_approvals`,
   else `cataly lead answer`). A lane's is posted as a card in the lane's thread that only you can
-  press (with `remote_approvals`; otherwise `cataly lane answer <key> --params
-  '{"dialog":"<id>","answer":{"value":"Approve"}}'`). The lead may deny a lane's eval approval but
+  press (with `remote_approvals`; otherwise `cataly lane answer <key> <dialog-id>
+  '{"value":"Approve"}'`). The lead may deny a lane's eval approval but
   never approve it. A lane's subagents cannot be asked, so OMP refuses their eval calls.
 - `deny`: the overlay sets `eval.py: false`, `eval.js: false` and `tools.approval.eval: deny`, so
   neither eval nor its helper instructions are advertised. The lead and lanes are told to name
@@ -323,25 +344,15 @@ Starting and resuming the lead. These limits are fixed, not settings:
   Discord, Telegram or Slack are the exception: one in doubt is written once more under its
   original ID, so it may reach the lead twice but is never lost, and its room never waits for it.
 
-## `[fallback]`
+## `[fallback]` (no longer used)
 
-What OMP may do when a model fails. Written into OMP's settings for hosted sessions only when set;
-unset keeps OMP's own setting. Fallback moves to another configured model. Cataly's `NO_REDEEM`
-overlay stops only OMP's automatic reset redemption, not explicit CLI/API redemption. Metered
-fallback and already-enabled overage can still cost money; this is not a hard no-spend guarantee.
+This section is accepted with one warning and ignored, including all nested keys.
+`cataly setup --fallback-on` and `--fallback-chain` are gone; `model.set` sets only the model.
+Configure OMP's own `retry.modelFallback`, `retry.fallbackOn`, `retry.fallbackChains`, and
+`retry.fallbackRevertPolicy` instead. Cataly does not override them for hosted sessions.
 
-| Key | Type | Default | Allowed | What it does | Setup |
-|---|---|---|---|---|---|
-| `on` | string | unset | `any`, `usage-limit`, `except-usage-limit` | Which errors make OMP fall back (OMP `retry.fallbackOn`). | `--fallback-on` |
-| `chains.<role>` | list of strings | none | `provider/id` models | Ordered models OMP may move to for that role (OMP `retry.fallbackChains`). | `--fallback-chain` writes `chains.default` |
-
-```toml
-[fallback]
-on = "usage-limit"
-
-[fallback.chains]
-default = ["anthropic/claude-sonnet-4-5", "openai/gpt-5"]
-```
+Cataly's `NO_REDEEM` overlay still blocks automatic reset redemption. This is not a spending
+cap: an explicit reset, metered fallback, or already-enabled overage can cost money.
 
 ## `[discord]`
 
@@ -460,7 +471,7 @@ field, but the rest of the configuration still applies. A build without the `voi
 `enabled = true` the same way. Voice also needs `[discord] guild` and `[discord] owner`.
 
 The bot joins `voice_channel` when you join it and leaves when you leave. At hub start, after
-an update, or after `cataly voice restart`, it joins only if the Gateway shows you there; otherwise
+an update, or after you ask Cataly to restart voice, it joins only if the Gateway shows you there; otherwise
 it waits for you. Silence closes only the paid provider session: while you remain in the channel,
 the bot stays connected so your next speech can wake it. Holds and minute and spending caps still
 govern whether a paid session can start.
@@ -543,8 +554,8 @@ A work session starts under the same fixed rules as the lead: 60 seconds per att
 if it is still starting at 15 seconds, and retries within 5 minutes when resuming a known session
 after a timeout with proven exit. After a hub restart, update or worker reconnection, a lane
 resumes its own conversation. If it cannot come back, it is held with the reason and keeps its
-record, conversation, messages and worktrees. `cataly lane reopen` answers `resumed`,
-`recovering` (the final result follows in the lane's thread) or `held`.
+record, conversation, messages and worktrees. Ask Cataly to reopen it: the `lane.reopen` operation
+answers `resumed`, `recovering` (the final result follows in the lane's thread), or `held`.
 
 On your own message, the lead can close despite unsent work or failed checks, open past the
 session or worker cap, or restart a live lane now.
@@ -634,21 +645,12 @@ placeholder_words = ["TODO", "lorem ipsum"]
 banned_characters = ["—"]
 ```
 
-## `[limits]`
+## `[limits]` (no longer used)
 
-The account-limits view (`cataly limits`), and the cache the quota job shares.
-
-| Key | Type | Default | Allowed | What it does |
-|---|---|---|---|---|
-| `enabled` | boolean | `false` | | Turns the view on; off, `cataly limits` is refused. |
-| `cache` | duration | `"5m"` | 1m–24h | How long fetched usage data counts as fresh. |
-| `warn_percent` | integer | none | 1–100 | Shows each window's headroom to this level. |
-
-```toml
-[limits]
-enabled = true
-warn_percent = 80
-```
+This section is accepted with one warning and ignored, including all nested keys.
+`cataly limits` is gone; use `omp usage` for the account view. Quota alert jobs and the ops
+panel's usage view remain. The panel reuses fetched usage for five minutes; quota jobs fetch
+fresh usage on each tick.
 
 ## `[health]`
 
@@ -665,7 +667,7 @@ Each check reports `ok`, `info` or `warn`, and a warning names its fix:
 | `bridge` | OMP's extension folder does not link this version's bridge | `cataly status --install` |
 | `discord.token`, `telegram.token`, `slack.token` | a messenger is configured but its token file is missing, empty or not owner-only | put the token in that file, mode `600` |
 | `lead` | a messenger is configured but there is no `[lead]`: messages wait with nobody to answer | `cataly setup --lead-model provider/id`, then `cataly config reload` |
-| `job.<name>` | a scheduled job has had no good tick for twice its cadence | `cataly job list` and the hub log |
+| `job.<name>` | a scheduled job has had no good tick for twice its cadence | `cataly status jobs` and the hub log |
 | `file.<path>` | a file watched by a `health` job is missing or older than its limit | check the path in the health job |
 | `host` | the enabled `pressure` job last found free memory or free disk low (or unreadable) | free some memory or disk; the ops panel shows the numbers |
 

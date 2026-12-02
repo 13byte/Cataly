@@ -51,15 +51,6 @@ fn start(hub: &mut TestHub) -> Instant {
     at
 }
 
-fn lane(hub: &TestHub, op: &str, params: &Value) -> Result<Value, String> {
-    let out = hub.cli(&["lane", op, "--json", "--params", &params.to_string()]);
-    if out.status.success() {
-        Ok(serde_json::from_slice(&out.stdout).unwrap())
-    } else {
-        Err(String::from_utf8_lossy(&out.stderr).into_owned())
-    }
-}
-
 fn open_params(key: &str) -> Value {
     json!({
         "key": key,
@@ -70,7 +61,7 @@ fn open_params(key: &str) -> Value {
 }
 
 fn record(hub: &TestHub, key: &str) -> Value {
-    lane(hub, "list", &json!({ "all": true }))
+    hub.call("lane", json!({ "op": "status", "key": key }))
         .unwrap()
         .as_array()
         .unwrap()
@@ -85,10 +76,11 @@ fn record(hub: &TestHub, key: &str) -> Value {
 fn legacy_predecessor_launch_stays_held_and_can_be_cancelled() {
     let (mut hub, _) = coord_hub("");
     start(&mut hub);
-    let mut input = open_params("old-queue");
-    input["after"] = json!(["not-finished"]);
-    assert!(lane(&hub, "open", &input).unwrap_err().contains("after"));
-    input.as_object_mut().unwrap().remove("after");
+    let input = open_params("old-queue");
+    let mut rejected = input.clone();
+    rejected["op"] = json!("open");
+    rejected["after"] = json!(["not-finished"]);
+    assert!(hub.call("lane", rejected).unwrap_err().contains("after"));
     assert!(hub.stop().success());
     let db = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
     let doc = json!({
@@ -103,7 +95,9 @@ fn legacy_predecessor_launch_stays_held_and_can_be_cancelled() {
     .unwrap();
     drop(db);
     start(&mut hub);
-    let queued = lane(&hub, "queued", &json!({"key": "old-queue"})).unwrap();
+    let queued = hub
+        .call("lane", json!({"op": "queued", "key": "old-queue"}))
+        .unwrap();
     assert_eq!(queued["queued"][0]["ready"], false);
     assert!(
         queued["queued"][0]["held"]
@@ -112,12 +106,13 @@ fn legacy_predecessor_launch_stays_held_and_can_be_cancelled() {
             .contains("predecessor launches were removed")
     );
     assert!(
-        lane(&hub, "start", &json!({"key": "old-queue"}))
+        hub.call("lane", json!({"op": "start", "key": "old-queue"}))
             .unwrap_err()
             .contains("predecessor launches were removed")
     );
     assert_eq!(record(&hub, "old-queue"), Value::Null);
-    lane(&hub, "cancel", &json!({"key": "old-queue"})).unwrap();
+    hub.call("lane", json!({"op": "cancel", "key": "old-queue"}))
+        .unwrap();
     assert!(hub.stop().success());
 }
 
@@ -273,7 +268,9 @@ fn removed_features_settings_are_accepted_and_ignored() {
         "ceiling",
         "priority",
     ] {
-        let refused = lane(&hub, op, &json!({ "pr": "o/r#7" })).unwrap_err();
+        let refused = hub
+            .call("lane", json!({ "op": op, "pr": "o/r#7" }))
+            .unwrap_err();
         assert!(refused.contains("unknown lane op"), "{refused}");
     }
     assert!(hub.stop().success());
@@ -297,9 +294,11 @@ fn board_found_is_retired_and_preserves_the_uncertain_panel() {
     )
     .unwrap();
     start(&mut hub);
-    let params = json!({"destination": destination, "message": "700000000000000001"});
+    let params = json!({
+        "op": "board-found", "destination": destination, "message": "700000000000000001",
+    });
     assert!(
-        lane(&hub, "board-found", &params)
+        hub.call("lane", params)
             .unwrap_err()
             .contains("unknown lane op")
     );

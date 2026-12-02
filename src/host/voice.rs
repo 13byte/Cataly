@@ -228,7 +228,7 @@ impl<R: Runtime> HubVoice<R> {
         }
     }
 
-    /// Lifts the hold (`cataly voice restart`).
+    /// Lifts the hold for the owner's `voice.restart` operation.
     pub(crate) async fn lift(&self) -> Result<Option<String>, String> {
         let held = self.held().await.map_err(|e| e.0)?;
         self.store

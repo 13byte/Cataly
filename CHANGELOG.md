@@ -4,6 +4,20 @@
 
 ### Upgrade notes
 
+- Status is in the ops panel and `cataly status [area]`; choose `lead`, `lanes [key]`, a messenger,
+  `voice`, `jobs`, `workers`, or `stats`. Work-session rows share the panel's renderer.
+  `lane.status` replaces `lane.list` and `lane.board`. Separate status/list commands and duplicate
+  job, pull-request, voice-restart and work-session management CLI paths are gone; ask Cataly.
+  Recovery commands, including `lead status`, `lead accept-model`, and lane interrupt/answer, remain.
+- Events are stored once in SQLite. Use `cataly events --follow` and `cataly events --body <id>`;
+  long event messages link to that exact body instead of a copied file. Existing event logs stay
+  untouched. Home backups stop tracking `logs/` without deleting local files or old commits.
+- `cataly limits` is gone; use `omp usage`. Quota alerts and the panel's usage view remain.
+  `[limits]` and `[fallback]` are accepted with one warning per section and ignored.
+  Setup's `--fallback-*` flags and `model.set` fallback arguments are gone. Hosted sessions use
+  your OMP `retry.*` settings without Cataly overrides; model checks and spending guards remain.
+- Rust reconnect and restart paths share one capped backoff implementation, with their existing
+  delays and reset windows preserved.
 - Questions use OMP's `ask` tool and Cataly's existing form cards. The separate question and
   request ledgers are gone; their old database rows remain. The ops panel shows unanswered messages.
   On the first updated hub start, the requests a 0.2.10 lead left open go to Cataly once, with its
@@ -178,8 +192,8 @@
 - After Claude refuses one message, the lead (or a lane) goes back to your configured model for
   its next turn. Before, OMP's fallback for a refusal stuck for good, so the lead stayed on the
   fallback model for a day although Claude was fine. A fallback because the model hit its usage or
-  rate limit still waits for the limit's cooldown, as before. The fallback notice now says which
-  of the two it is (`until its next turn` or `until the limit's cooldown ends`), the hub tells you
+  rate limit follows your OMP retry settings. The fallback notice distinguishes
+  a return at the next turn from OMP-controlled recovery, the hub tells you
   when the configured model is back, and while a fallback lasts the panel and `cataly lead status`
   name your configured model first: `리드: 대기 · claude-opus-5-5 (대체 중: deepseek-v4.1-flash,
   Refusal (cyber))`.

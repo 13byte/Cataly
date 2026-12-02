@@ -484,9 +484,8 @@ impl Restarts {
             return None;
         }
         let doublings = u32::try_from(self.recent.len()).unwrap_or(u32::MAX);
-        let delay = RESTART_FIRST
-            .saturating_mul(2u32.saturating_pow(doublings))
-            .min(RESTART_MAX);
+        let delay =
+            crate::sys::backoff::Backoff::new(RESTART_FIRST, RESTART_MAX).delay_at(doublings);
         self.recent.push_back(now);
         self.due = Some((now + delay, session));
         Some((delay, self.recent.len()))
@@ -1555,7 +1554,6 @@ impl<R: Runtime> Lead<R> {
         }
         let path = crate::omp::launch::write_overlay(
             &self.env.state_dir,
-            &config.fallback,
             crate::omp::tools::Role::Lead,
             config.lead.as_ref().map_or_default(|l| l.eval),
         )
@@ -1734,7 +1732,7 @@ impl<R: Runtime> Lead<R> {
                     .with(
                         "until",
                         if limit {
-                            "until the limit's cooldown ends"
+                            "until OMP returns under your retry settings"
                         } else {
                             "until its next turn"
                         },

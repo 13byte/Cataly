@@ -611,7 +611,7 @@ fn usage_value(limits: Option<&[Limit]>, lang: Language) -> String {
     lines.join("\n")
 }
 
-fn people_value(p: &People, unanswered: Option<i64>, lang: Language) -> String {
+pub(crate) fn people_value(p: &People, unanswered: Option<i64>, lang: Language) -> String {
     let lead = match p.lead {
         LeadState::Working => t(lang, "작업 중", "working"),
         LeadState::Idle => t(lang, "대기", "idle"),
@@ -1091,7 +1091,7 @@ fn worker_times(v: &crate::worker::link::View, lang: Language, lines: &mut Vec<S
 }
 
 /// The select of the workers the panel only counts, for their details; ephemeral. Discord shows
-/// 25 at most; `cataly worker list` shows every worker.
+/// 25 at most; `cataly status workers` shows every worker.
 pub(crate) fn worker_picker(rest: &[WorkerLine], lang: Language) -> Value {
     let options: Vec<Value> = rest
         .iter()
@@ -1119,9 +1119,9 @@ pub(crate) fn worker_picker(rest: &[WorkerLine], lang: Language) -> Value {
         let _ = match lang {
             Language::Korean => write!(
                 text,
-                " 목록에 없는 {left}대는 `cataly worker list`로 볼 수 있어요."
+                " 목록에 없는 {left}대는 `cataly status workers`로 볼 수 있어요."
             ),
-            Language::English => write!(text, " `cataly worker list` shows the other {left}."),
+            Language::English => write!(text, " `cataly status workers` shows the other {left}."),
         };
     }
     json!({ "type": 4, "data": {
@@ -1783,7 +1783,7 @@ pub(crate) mod tests {
             body["data"]["content"]
                 .as_str()
                 .unwrap()
-                .ends_with("`cataly worker list` shows the other 5.")
+                .ends_with("`cataly status workers` shows the other 5.")
         );
     }
 

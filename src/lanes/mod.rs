@@ -573,13 +573,8 @@ impl<R: Runtime> Lanes<R> {
             crate::omp::tools::Role::Lane,
             crate::omp::tools::Role::LookOnly,
         ] {
-            crate::omp::launch::write_overlay(
-                &self.env.state_dir,
-                &config.fallback,
-                role,
-                config.lanes.eval,
-            )
-            .map_err(|e| e.to_string())?;
+            crate::omp::launch::write_overlay(&self.env.state_dir, role, config.lanes.eval)
+                .map_err(|e| e.to_string())?;
         }
         self.overlay.get_or_init(|| ());
         Ok(())
@@ -623,16 +618,13 @@ impl<R: Runtime> Lanes<R> {
     /// reports extra usage; OMP 19.1.1 gives extensions no view of that state, so the bridge cannot
     /// report it from a tern session. A tern lane therefore starts only while a fresh account-limits
     /// read shows no paid extra usage for its model's provider; an unreadable answer refuses too.
-    async fn tern_spend(&self, config: &Config, rec: &Record) -> Result<(), String> {
+    async fn tern_spend(&self, rec: &Record) -> Result<(), String> {
         if rec.runtime != crate::config::session::RuntimeKind::Tern {
             return Ok(());
         }
         let provider = rec.model.split_once('/').map_or("", |(p, _)| p);
         let omp = &self.env.omp;
-        let read = omp
-            .usage
-            .read(omp.path().as_deref(), config.limits.cache, false)
-            .await;
+        let read = omp.usage.read(omp.path().as_deref(), false).await;
         let snapshot = read.snapshot.filter(|_| !read.stale).ok_or_else(|| {
             format!(
                 "a tern lane starts only after the account limits rule out paid extra usage, and \
@@ -660,8 +652,7 @@ impl<R: Runtime> Lanes<R> {
         let text = |t: String| Ok(json!(t));
         match op {
             "open" => self.open(input).await,
-            "list" => self.list(p::ALL.flag(input)).await,
-            "board" => self.board(p::KEY.text(input)).await.map(Value::String),
+            "status" => self.status(p::KEY.text(input), p::ALL.flag(input)).await,
             "history" | "reports" => self.ledger(op, key()?).await,
             "stop" => {
                 let key = key()?;
@@ -752,7 +743,7 @@ impl<R: Runtime> Lanes<R> {
                 },
             ),
             other => Err(format!(
-                "unknown lane op '{other}'; ops: open, list, board, history, reports, stop, \
+                "unknown lane op '{other}'; ops: open, status, history, reports, stop, \
                  submit, close, reopen, send, read, interrupt, model, answer, \
                  drift, spend, queued, start, cancel, admission"
             )),
@@ -1204,7 +1195,7 @@ impl<R: Runtime> Lanes<R> {
             .admission(&config, valid.worker.as_deref(), valid.owner_word.is_some())
             .await?;
         let mut rec = Self::build(&valid, &config, crate::host::random_hex(8));
-        self.tern_spend(&config, &rec).await?;
+        self.tern_spend(&rec).await?;
         if let Some(word) = &valid.owner_word {
             crate::hub::owner::once(&self.env.store, word, &format!("lane.open:{}", valid.key))
                 .await?;
@@ -1658,57 +1649,6 @@ impl<R: Runtime> Lanes<R> {
         }
         let id = rec.session_id.unwrap_or_default();
         session.answer(&id, dialog, answer).await
-    }
-
-    /// Listing (LANE req. 32): key, title, thread, state, outcome, times; held ones with reasons.
-    async fn list(&self, all: bool) -> Result<Value, String> {
-        let rows = self
-            .env
-            .store
-            .read(move |r| r.lanes(!all))
-            .await
-            .map_err(|e| e.to_string())?;
-        let mut out = Vec::new();
-        for row in rows {
-            let Ok(rec) = serde_json::from_str::<Record>(&row.record) else {
-                out.push(json!({ "key": row.key, "state": "damaged" }));
-                continue;
-            };
-            out.push(json!({
-                "key": rec.key,
-                "title": rec.title,
-                "thread": rec.thread,
-                "worker": rec.worker,
-                "cwd": rec.cwd,
-                "worktrees": rec.worktrees,
-                "state": rec.state.name(),
-                "status": rec.status(self.cfg().hub.language),
-                "outcome": rec.outcome,
-                "opened_ms": rec.opened_ms,
-                "closed_ms": rec.closed_ms,
-                "revision": revision_text((row.opened_ms, row.revision)),
-                "run_id": rec.run_id,
-                "session_id": rec.session_id,
-                "session_file": rec.session_file,
-                "pid": rec.pid,
-                "held_by": rec.held_by,
-                "reason": rec.hold_reason.as_ref().or(rec.intent.as_ref().map(|i| &i.note)),
-                "resume_condition": rec.intent.as_ref().and_then(|i| i.condition.clone()),
-                "continue_with": match (rec.state, &rec.intent) {
-                    (State::Held, None) if rec.lost.is_some() => Some("reopen"),
-                    (State::Held, None) => Some("resume"),
-                    (State::Closed, _) | (State::Held, Some(_)) => Some("reopen"),
-                    _ => None,
-                },
-                "lost": rec.lost,
-                "claim": rec.claim,
-                "objection": rec.objection,
-                "receipt": rec.receipt,
-                "doubt": rec.doubt,
-                "live": self.session(&rec.key).is_some(),
-            }));
-        }
-        Ok(Value::Array(out))
     }
 
     /// The drift report (LANE req. 71); changes nothing.

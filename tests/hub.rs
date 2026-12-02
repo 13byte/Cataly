@@ -121,7 +121,7 @@ fn status_stats_and_usage_errors() {
     for _ in 0..5 {
         hub.cli(&["status"]);
     }
-    let figures = hub.json(&["stats", "--json"]);
+    let figures = hub.json(&["status", "stats", "--json"]);
     assert!(figures["rss_bytes"].as_u64().unwrap() > 0);
     assert!(figures["control_latency"]["count"].as_u64().unwrap() >= 5);
     assert!(figures["store_commit_latency"]["count"].as_u64().unwrap() >= 1);
@@ -279,35 +279,57 @@ fn events_since_and_follow() {
         .unwrap();
     assert_eq!(fired["body"], "hello\n");
     assert_eq!(fired["urgent"], true);
+    let log = hub.state().join("logs/events.jsonl");
+    assert!(!log.exists(), "events are stored only in SQLite");
+    let newest = hub.events().last().unwrap()["id"].as_i64().unwrap();
+    let after = (newest - 1).to_string();
 
     let mut follower = hub
-        .command(&["events", "--follow", "--json"])
+        .command(&["events", "--follow", "--after", &after, "--json"])
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-    let mut lines = BufReader::new(follower.stdout.take().unwrap()).lines();
-    std::thread::sleep(Duration::from_millis(300));
+    let stdout = follower.stdout.take().unwrap();
+    let (send, receive) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            if send.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    // A replayed event proves this socket subscribed before the new commit.
+    let ready = receive
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap()
+        .unwrap();
+    let ready: serde_json::Value = serde_json::from_str(&ready).unwrap();
+    assert_eq!(ready["id"], newest);
     assert!(hub.cli(&["job", "run", "p"]).status.success());
-    let line = lines.next().unwrap().unwrap();
-    let event: serde_json::Value = serde_json::from_str(&line).unwrap();
+    let line = receive.recv_timeout(Duration::from_secs(5));
+    follower.kill().unwrap();
+    follower.wait().unwrap();
+    reader.join().unwrap();
+    let event: serde_json::Value = serde_json::from_str(&line.unwrap().unwrap()).unwrap();
     assert_eq!(
         (event["kind"].as_str(), event["dry"].as_bool()),
         (Some("probe.fired"), Some(true))
     );
-    follower.kill().unwrap();
-    let _ = follower.wait();
 
-    // The owner-readable event log holds every event once.
-    let log = std::fs::read_to_string(hub.state().join("logs/events.jsonl")).unwrap();
-    let ids: Vec<i64> = log
-        .lines()
-        .map(|l| {
-            serde_json::from_str::<serde_json::Value>(l).unwrap()["id"]
-                .as_i64()
-                .unwrap()
-        })
+    let ids: Vec<i64> = hub
+        .events()
+        .iter()
+        .map(|event| event["id"].as_i64().unwrap())
         .collect();
-    assert!(ids.windows(2).all(|w| w[0] < w[1]) && !ids.is_empty());
+    assert!(ids.windows(2).all(|w| w[0] < w[1]));
+    let id = fired["id"].as_i64().unwrap().to_string();
+    assert_eq!(hub.cli(&["events", "--body", &id]).stdout, b"hello\n");
+    // An old log remains untouched across restart; reading still uses the store.
+    std::fs::write(&log, "legacy log\n").unwrap();
+    assert!(hub.stop().success());
+    hub.start();
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), "legacy log\n");
+    assert_eq!(hub.cli(&["events", "--body", &id]).stdout, b"hello\n");
     hub.stop();
 }
 
@@ -395,69 +417,30 @@ fn owner_only_files_and_directories() {
     hub.stop();
 }
 
-/// `cataly setup --fallback-on --fallback-chain`: reported without a write, validated, then applied
-/// with `--yes` against the report's hash; the hub's config parser takes the result (decision 7).
-/// The config folder, made under the test's umask, is tightened rather than refused.
+/// Retired setup flags cannot write configuration; old config sections remain accepted.
 #[test]
-fn setup_sets_the_fallback_chain() {
-    let hub = TestHub::new("[hub]\nlog_level = \"info\"\n[telegram]\nowner = 7\n");
+fn fallback_settings_belong_to_omp() {
+    let hub = TestHub::new(
+        "[hub]\nlog_level = \"info\"\n[fallback]\non = \"old-value\"\n\
+         [fallback.chains]\ndefault = [\"no-provider\"]\n[limits]\nenabled = \"old-value\"\n",
+    );
     let before = std::fs::read_to_string(hub.config_path()).unwrap();
-    for bad in [
-        ["--fallback-on", "sometimes"],
-        ["--fallback-chain", "no-provider"],
-    ] {
-        let out = hub.cli(&["setup", bad[0], bad[1]]);
-        assert!(!out.status.success(), "{bad:?} refused");
+    for flag in ["--fallback-on", "--fallback-chain"] {
+        let out = hub.cli(&["setup", flag, "fake/backup"]);
+        assert!(!out.status.success(), "{flag} refused");
         assert!(
-            String::from_utf8_lossy(&out.stderr).contains(bad[0]),
-            "{bad:?}: the error names the flag"
+            String::from_utf8_lossy(&out.stderr).contains(flag),
+            "{flag}: the error names the flag"
         );
+        assert_eq!(std::fs::read_to_string(hub.config_path()).unwrap(), before);
     }
-    let args = [
-        "setup",
-        "--fallback-on",
-        "usage-limit",
-        "--fallback-chain",
-        "fake/backup, other/model",
-        "--backup",
-        "off",
-        "--json",
-    ];
-    let preview = hub.json(&args);
-    assert_eq!(preview["action"], "update");
-    assert_eq!(preview["valid"], true);
-    assert_eq!(std::fs::read_to_string(hub.config_path()).unwrap(), before);
-    let chain = preview["sources"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|s| s["setting"] == "fallback.chains.default")
-        .unwrap()
-        .clone();
-    assert_eq!(chain["value"], "fake/backup,other/model");
-    assert_eq!(
-        chain["source"],
-        "this file, when the hub starts (no hub is running)"
-    );
-    let expect = preview["before"].as_str().unwrap().to_string();
-    let mut apply = args.to_vec();
-    apply.extend(["--yes", "--expect", &expect]);
-    assert_eq!(hub.json(&apply)["applied"], true);
-    let text = std::fs::read_to_string(hub.config_path()).unwrap();
-    assert!(
-        text.contains("[fallback]\non = \"usage-limit\"\n"),
-        "{text}"
-    );
-    assert!(
-        text.contains("[fallback.chains]\ndefault = [\"fake/backup\", \"other/model\"]\n"),
-        "{text}"
-    );
     let check = hub.cli(&["config", "check"]);
-    assert!(
-        check.status.success(),
-        "{}",
-        String::from_utf8_lossy(&check.stderr)
-    );
+    let warning = String::from_utf8_lossy(&check.stdout);
+    assert!(check.status.success(), "{warning}");
+    for section in ["fallback", "limits"] {
+        assert_eq!(warning.matches(section).count(), 1, "{warning}");
+    }
+    assert_eq!(std::fs::read_to_string(hub.config_path()).unwrap(), before);
 }
 
 /// `cataly setup --lead-model --lead-cwd` writes `[lead]` (review 5): a bad value names its flag, and

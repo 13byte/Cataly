@@ -97,14 +97,9 @@ impl Lanes {
     }
 
     fn lane(&self, op: &str, params: &Value) -> Result<Value, String> {
-        let out = self
-            .hub
-            .cli(&["lane", op, "--json", "--params", &params.to_string()]);
-        if out.status.success() {
-            Ok(serde_json::from_slice(&out.stdout).unwrap())
-        } else {
-            Err(String::from_utf8_lossy(&out.stderr).into_owned())
-        }
+        let mut params = params.clone();
+        params["op"] = op.into();
+        self.hub.call("lane", params)
     }
 
     fn open(&self, key: &str) -> Value {
@@ -118,7 +113,7 @@ impl Lanes {
     }
 
     fn record(&self, key: &str) -> Value {
-        let all = self.lane("list", &json!({ "all": true })).unwrap();
+        let all = self.lane("status", &json!({ "all": true })).unwrap();
         all.as_array()
             .unwrap()
             .iter()

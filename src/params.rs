@@ -370,10 +370,6 @@ params! {
     NEEDS: "needs", Type::Choice(&["owner", "lead"]), "who needs to respond", [Lane], false;
     /// A voice request ID.
     VOICE: "voice", Type::Text, "voice.reply: the ID in [voice request <id>]", [Lead], false;
-    /// The fallback models.
-    FALLBACK: "fallback", Type::Text, "model.set: the models to fall back to, in order, provider/id separated by commas", [Lead], false;
-    /// When to fall back.
-    FALLBACK_ON: "fallback_on", Type::Choice(&["any", "usage-limit", "except-usage-limit"]), "model.set: on which errors OMP falls back", [Lead], false;
     /// A worker's address.
     HOST: "host", Type::Text, "worker.add: user@host[:port]", [Lead], false;
     /// A worker's host key.

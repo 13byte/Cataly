@@ -211,7 +211,7 @@ fn first_add(hub: &TestHub, dest: &str, extra: &[&str]) -> String {
 }
 
 fn list(hub: &TestHub) -> Vec<Value> {
-    hub.json(&["worker", "list", "--json"])["workers"]
+    hub.json(&["status", "workers", "--json"])["workers"]
         .as_array()
         .unwrap()
         .clone()
@@ -619,16 +619,13 @@ fn start(hub: &mut TestHub) {
 
 /// One lane operation as the owner; `Err` is the refusal.
 fn lane(hub: &TestHub, op: &str, params: &Value) -> Result<Value, String> {
-    let out = hub.cli(&["lane", op, "--json", "--params", &params.to_string()]);
-    if out.status.success() {
-        Ok(serde_json::from_slice(&out.stdout).unwrap())
-    } else {
-        Err(stderr(&out))
-    }
+    let mut params = params.clone();
+    params["op"] = op.into();
+    hub.call("lane", params)
 }
 
 fn record(hub: &TestHub, key: &str) -> Value {
-    lane(hub, "list", &json!({ "all": true }))
+    lane(hub, "status", &json!({ "all": true }))
         .unwrap()
         .as_array()
         .unwrap()
@@ -818,7 +815,7 @@ fn a_worker_lane_runs_from_a_thread_and_checks_there() {
     std::fs::write(repo.join("a.txt"), "edited here").unwrap();
     start(&mut hub);
     hub.until(WAIT, || {
-        (hub.json(&["discord", "status", "--json"])["healthy"] == true).then_some(())
+        (hub.json(&["status", "discord", "--json"])["healthy"] == true).then_some(())
     });
     let (mut b, meta) = lead_bridge(&hub);
     let s = meta["session"].clone();
@@ -1252,7 +1249,7 @@ fn model_picker_uses_omp_settings_from_the_chosen_host() {
     assert_eq!(lane(&hub, "open", &open).unwrap()["outcome"], "started");
     hub.until(WAIT, || {
         (hub.json(&["lead", "status", "--json"])["phase"] == "live"
-            && hub.json(&["discord", "status", "--json"])["healthy"] == true)
+            && hub.json(&["status", "discord", "--json"])["healthy"] == true)
             .then_some(())
     });
     let panel_id = fake.wait(WAIT, |f| {
@@ -1283,7 +1280,7 @@ fn model_picker_uses_omp_settings_from_the_chosen_host() {
             .iter()
             .map(|option| option["value"].as_str().unwrap())
             .collect();
-        let mut expected = vec![configured, "fake/primary", "fake/backup:low"];
+        let mut expected = vec![configured, "fake/primary"];
         expected.extend(discovered);
         assert_eq!(options, expected, "{label}: {menu}");
     }

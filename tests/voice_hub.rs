@@ -151,7 +151,7 @@ impl Call {
     }
 
     fn status(&self) -> Value {
-        self.hub.json(&["voice", "status", "--json"])
+        self.hub.json(&["status", "voice", "--json"])
     }
 
     fn sessions(&self) -> usize {
@@ -244,7 +244,7 @@ fn owner_absent_at_start_and_voice_restart_does_not_join() {
     );
     assert_eq!(call.sessions(), 0);
     assert_eq!(call.status()["call"], "waiting");
-    assert!(call.hub.cli(&["voice", "restart"]).status.success());
+    call.hub.call("voice.restart", json!({})).unwrap();
     assert_eq!(call.status()["call"], "waiting");
     assert!(call.discord.voice_ops().is_empty(), "restart still waits");
     assert_eq!(call.sessions(), 0);
@@ -252,7 +252,7 @@ fn owner_absent_at_start_and_voice_restart_does_not_join() {
     assert!(!call.until(Duration::from_secs(31), |c| {
         !c.discord.voice_ops().is_empty() || c.status()["state"] != "running"
     }));
-    let shown = call.hub.cli(&["voice", "status"]);
+    let shown = call.hub.cli(&["status", "voice"]);
     assert!(
         String::from_utf8_lossy(&shown.stdout)
             .contains(&format!("waiting for you in <#{VOICE_CH}>"))
@@ -404,7 +404,7 @@ fn check1_settings_name_the_field_and_valid_ones_start() {
     hub.write_config(&config(&hub, &discord, &missing));
     hub.start();
     let off = hub.until(WAIT, || {
-        let s = hub.json(&["voice", "status", "--json"]);
+        let s = hub.json(&["status", "voice", "--json"]);
         (s["state"] == "off").then_some(s)
     });
     assert!(
@@ -419,7 +419,7 @@ fn check1_settings_name_the_field_and_valid_ones_start() {
     hub.write_config(&config(&hub, &discord, &no_key));
     assert!(hub.cli(&["config", "reload"]).status.success());
     let off = hub.until(WAIT, || {
-        let s = hub.json(&["voice", "status", "--json"]);
+        let s = hub.json(&["status", "voice", "--json"]);
         s["reason"]
             .as_str()
             .is_some_and(|r| r.contains("voice.key_file"))
@@ -433,7 +433,7 @@ fn check1_settings_name_the_field_and_valid_ones_start() {
     hub.write_config(&config(&hub, &discord, &valid));
     assert!(hub.cli(&["config", "reload"]).status.success());
     hub.until(WAIT, || {
-        (hub.json(&["voice", "status", "--json"])["state"] == "running").then_some(())
+        (hub.json(&["status", "voice", "--json"])["state"] == "running").then_some(())
     });
     let op = hub.until(WAIT, || discord.voice_ops().first().cloned());
     assert_eq!(op["channel_id"], VOICE_CH);
@@ -815,7 +815,7 @@ fn reply_proof(t: &str) {
 }
 both!(check5_reply_proof, reply_proof);
 
-/// Check 6: a provider failure holds voice across a hub restart until `cataly voice restart`, with
+/// Check 6: a provider failure holds voice across a hub restart until the owner restarts voice, with
 /// no paid retry; the notice and summary posts go out.
 fn failure_holds(t: &str) {
     let script = Script {
@@ -852,12 +852,7 @@ fn failure_holds(t: &str) {
     assert!(s["held"].as_str().unwrap().contains("server_error"), "{s}");
     std::thread::sleep(Duration::from_secs(2));
     assert_eq!(call.sessions(), 1, "held after restart");
-    let out = call.hub.cli(&["voice", "restart"]);
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    call.hub.call("voice.restart", json!({})).unwrap();
     assert!(
         call.until(WAIT, |c| c.sessions() == 2),
         "restart lifts the hold"

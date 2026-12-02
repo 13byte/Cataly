@@ -15,14 +15,20 @@ pub(crate) struct Spec {
     pub(crate) summary: &'static str,
 }
 
-pub(crate) const COMMANDS: [Spec; 54] = [
+pub(crate) const COMMANDS: [Spec; 42] = [
     Spec {
-        path: &["lane"],
-        args: &["op", "key?"],
+        path: &["lane", "interrupt"],
+        args: &["key"],
         flags: &["--json"],
-        values: &["--params"],
-        summary: "one lane operation (open, list, board, status [key], stop, submit, close, \
-                  reopen, send, read, interrupt, model, answer, drift, spend); --params '<json>'",
+        values: &["--revision"],
+        summary: "interrupt a work session's turn when it cannot be reached from chat",
+    },
+    Spec {
+        path: &["lane", "answer"],
+        args: &["key", "dialog", "answer"],
+        flags: &["--json"],
+        values: &[],
+        summary: "answer a work session's dialog with JSON when its question card is unavailable",
     },
     Spec {
         path: &["hub"],
@@ -33,31 +39,20 @@ pub(crate) const COMMANDS: [Spec; 54] = [
     },
     Spec {
         path: &["status"],
-        args: &[],
-        flags: &["--json", "--install"],
-        values: &["--prefix"],
-        summary: "show the hub's state; --install checks the installation instead (links, records, hashes)",
+        args: &["area?", "key?"],
+        flags: &["--json", "--install", "--all"],
+        values: &["--prefix", "--dialog"],
+        summary: "show the hub, lead, lanes [key] [--all], discord, telegram, slack, voice, \
+                  workers, jobs or stats; lanes <key> --dialog <id> reads one full dialog as JSON; \
+                  --install checks the installation instead",
     },
     Spec {
         path: &["events"],
         args: &[],
         flags: &["--json", "--follow"],
-        values: &["--since", "--after", "--limit"],
-        summary: "show events; --since 10m|<instant>, --after <id>, --follow to keep reading",
-    },
-    Spec {
-        path: &["stats"],
-        args: &[],
-        flags: &["--json"],
-        values: &[],
-        summary: "memory and latency figures",
-    },
-    Spec {
-        path: &["job", "list"],
-        args: &[],
-        flags: &["--json"],
-        values: &[],
-        summary: "list jobs and their state",
+        values: &["--since", "--after", "--limit", "--body"],
+        summary: "show events; --since 10m|<instant>, --after <id>, --follow to keep reading, \
+                  or --body <id> to write one stored body",
     },
     Spec {
         path: &["job", "run"],
@@ -65,20 +60,6 @@ pub(crate) const COMMANDS: [Spec; 54] = [
         flags: &["--json"],
         values: &[],
         summary: "run one dry tick of a job now and show its events",
-    },
-    Spec {
-        path: &["job", "enable"],
-        args: &["name"],
-        flags: &["--json", "--ack"],
-        values: &[],
-        summary: "resume a held job (--ack after a broken-off run)",
-    },
-    Spec {
-        path: &["job", "disable"],
-        args: &["name"],
-        flags: &["--json"],
-        values: &[],
-        summary: "put a job on hold",
     },
     Spec {
         path: &["config", "check"],
@@ -188,8 +169,6 @@ pub(crate) const COMMANDS: [Spec; 54] = [
             "--telegram-topic",
             "--slack-token-file",
             "--slack-owner",
-            "--fallback-on",
-            "--fallback-chain",
             "--voice",
             "--voice-channel",
             "--voice-daily-minutes",
@@ -212,27 +191,6 @@ pub(crate) const COMMANDS: [Spec; 54] = [
         flags: &["--json"],
         values: &[],
         summary: "check the hub, OMP, jobs and files; exit 1 while a warning is not ignored",
-    },
-    Spec {
-        path: &["limits"],
-        args: &[],
-        flags: &["--json", "--refresh"],
-        values: &[],
-        summary: "show account usage limits from OMP (cached; --refresh reads now)",
-    },
-    Spec {
-        path: &["pr", "follow"],
-        args: &["pr"],
-        flags: &["--json"],
-        values: &["--job"],
-        summary: "follow a pull request (owner/repo#N or its URL)",
-    },
-    Spec {
-        path: &["pr", "unfollow"],
-        args: &["pr"],
-        flags: &["--json"],
-        values: &["--job"],
-        summary: "stop following a pull request",
     },
     Spec {
         path: &["pr", "list"],
@@ -312,13 +270,6 @@ pub(crate) const COMMANDS: [Spec; 54] = [
         summary: "show the lead session's recent events after a sequence number",
     },
     Spec {
-        path: &["discord", "status"],
-        args: &[],
-        flags: &["--json"],
-        values: &[],
-        summary: "show Discord intake: connection, catch-up, queue, held rooms and owed replies",
-    },
-    Spec {
         path: &["discord", "reset"],
         args: &[],
         flags: &["--json"],
@@ -326,25 +277,11 @@ pub(crate) const COMMANDS: [Spec; 54] = [
         summary: "forget Discord intake state (needed after changing the bot or the owner)",
     },
     Spec {
-        path: &["telegram", "status"],
-        args: &[],
-        flags: &["--json"],
-        values: &[],
-        summary: "show Telegram intake: polling, queue, held rooms, owed replies and receive lag",
-    },
-    Spec {
         path: &["telegram", "reset"],
         args: &[],
         flags: &["--json"],
         values: &[],
         summary: "forget Telegram intake state (needed after changing the bot or the owner)",
-    },
-    Spec {
-        path: &["slack", "status"],
-        args: &[],
-        flags: &["--json"],
-        values: &[],
-        summary: "show Slack intake: socket, catch-up, queue, held rooms, remembered threads",
     },
     Spec {
         path: &["slack", "reset"],
@@ -359,20 +296,6 @@ pub(crate) const COMMANDS: [Spec; 54] = [
         flags: &["--json"],
         values: &["--thread"],
         summary: "upload a file into a Slack conversation, named <workspace>/<conversation> (optionally a thread)",
-    },
-    Spec {
-        path: &["voice", "status"],
-        args: &[],
-        flags: &["--json"],
-        values: &[],
-        summary: "show voice: running or off and why, hold, today's usage and waiting replies",
-    },
-    Spec {
-        path: &["voice", "restart"],
-        args: &[],
-        flags: &["--json"],
-        values: &[],
-        summary: "lift a voice hold and start voice again",
     },
     Spec {
         path: &["voice", "reply"],
@@ -399,13 +322,6 @@ pub(crate) const COMMANDS: [Spec; 54] = [
         summary: "on the worker: allow the hub's key only for worker mode (--hub-key '<line>', \
                   --from <hub addresses>), check omp, git and the bridge link, and print the host-key \
                   fingerprint for `worker add`; --remove takes the line out",
-    },
-    Spec {
-        path: &["worker", "list"],
-        args: &[],
-        flags: &["--json"],
-        values: &[],
-        summary: "list workers: destination, state, version, compatibility, lanes and last seen",
     },
     Spec {
         path: &["worker", "doctor"],
@@ -600,9 +516,9 @@ mod tests {
         let p = run(&["events", "--since", "10m", "--follow", "--json"]);
         assert!(p.is(&["events"]) && p.flag("--follow") && p.flag("--json"));
         assert_eq!(p.value("--since"), Some("10m"));
-        let p = run(&["job", "enable", "nightly", "--ack"]);
-        assert!(p.is(&["job", "enable"]) && p.flag("--ack"));
-        assert_eq!(p.args, ["nightly"]);
+        let p = run(&["status", "lanes", "nightly", "--all"]);
+        assert!(p.is(&["status"]) && p.flag("--all"));
+        assert_eq!(p.args, ["lanes", "nightly"]);
     }
 
     #[test]

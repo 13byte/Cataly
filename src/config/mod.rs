@@ -1,5 +1,5 @@
 //! The owner's TOML configuration (WS req. 79-82, OJ req. 2): `[hub]`, `[omp]`, `[discord]`,
-//! `[outgoing]`, `[limits]`, `[health]`, `[destinations.<name>]` and `[jobs.<name>]`. Validation is
+//! `[outgoing]`, `[health]`, `[destinations.<name>]` and `[jobs.<name>]`. Validation is
 //! strict and every error names its setting path. A missing file means built-in defaults; an invalid
 //! file is never applied.
 
@@ -34,7 +34,7 @@ pub(crate) use owner::Owner;
 
 /// Largest config file accepted.
 const FILE_MAX: u64 = 1024 * 1024;
-/// The built-in destination that keeps events locally (store and event log only).
+/// The built-in destination that keeps events only in the store.
 pub(crate) const LOG_DESTINATION: &str = "log";
 /// The built-in destination for the owner's home room: the lead's Discord channel, else the
 /// Telegram group (and topic) or DM. Not a valid configured name, so it cannot clash with one.
@@ -44,9 +44,6 @@ pub(crate) const DISCORD_DESTINATION_PREFIX: &str = "@discord:";
 const PROBE_MIN: Duration = Duration::from_secs(30);
 const DAY: Duration = Duration::from_hours(24);
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
-/// Account-limits cache period: default and minimum (WS req. 38).
-const LIMITS_CACHE: Duration = Duration::from_mins(5);
-const LIMITS_CACHE_MIN: Duration = Duration::from_mins(1);
 
 /// A validated configuration.
 #[derive(Debug, Clone)]
@@ -58,11 +55,9 @@ pub(crate) struct Config {
     pub(crate) slack: relays::SlackSettings,
     pub(crate) context: relays::ContextSettings,
     pub(crate) outgoing: Checks,
-    pub(crate) limits: LimitsSettings,
     pub(crate) health: HealthSettings,
     pub(crate) sessions: session::SessionSettings,
     pub(crate) lead: Option<session::LeadSettings>,
-    pub(crate) fallback: session::FallbackSettings,
     pub(crate) lanes: lanes::LaneSettings,
     pub(crate) coord: coord::CoordSettings,
     pub(crate) update: release::UpdateSettings,
@@ -93,15 +88,9 @@ impl Default for Config {
             ops: ops::OpsSettings::default(),
             setup: SetupSettings::default(),
             outgoing: Checks::default(),
-            limits: LimitsSettings {
-                enabled: false,
-                cache: LIMITS_CACHE,
-                warn_percent: None,
-            },
             health: HealthSettings::default(),
             sessions: session::SessionSettings::default(),
             lead: None,
-            fallback: session::FallbackSettings::default(),
             lanes: lanes::LaneSettings::default(),
             coord: coord::CoordSettings::default(),
             destinations: BTreeMap::new(),
@@ -278,14 +267,6 @@ impl Config {
             },
         })
     }
-}
-
-/// `[limits]`: the account-limits view (WS req. 37-38, 81).
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct LimitsSettings {
-    pub(crate) enabled: bool,
-    pub(crate) cache: Duration,
-    pub(crate) warn_percent: Option<u8>,
 }
 
 /// `[health]`: check names left out of the report's status (WS req. 78).
@@ -642,7 +623,7 @@ fn destination(
     dest
 }
 
-/// `[omp]`, `[discord]`, `[outgoing]`, `[limits]` and `[health]`.
+/// `[omp]`, `[discord]`, `[outgoing]`, `[health]`, and the session and relay sections.
 fn sections(errors: &mut Vec<ConfigError>, root: &mut Section<'_>, config: &mut Config) {
     if let Some(mut omp) = root.table(errors, "omp") {
         if let Some(path) = omp.string(errors, "path") {
@@ -699,27 +680,13 @@ fn sections(errors: &mut Vec<ConfigError>, root: &mut Section<'_>, config: &mut 
         }
         o.finish(errors);
     }
-    if let Some(mut l) = root.table(errors, "limits") {
-        config.limits.enabled = l.bool(errors, "enabled").unwrap_or(false);
-        if let Some(cache) = l.duration(errors, "cache", LIMITS_CACHE_MIN, DAY) {
-            config.limits.cache = cache;
-        }
-        config.limits.warn_percent = l
-            .integer(errors, "warn_percent", 1, 100)
-            .and_then(|p| u8::try_from(p).ok());
-        l.finish(errors);
-    }
+    root.retired("limits", &mut config.retired);
+    root.retired("fallback", &mut config.retired);
     if let Some(mut h) = root.table(errors, "health") {
         config.health.ignore = h.strings(errors, "ignore").unwrap_or_default();
         h.finish(errors);
     }
-    session::parse(
-        errors,
-        root,
-        &mut config.sessions,
-        &mut config.lead,
-        &mut config.fallback,
-    );
+    session::parse(errors, root, &mut config.sessions, &mut config.lead);
     lanes::parse(errors, root, &mut config.lanes, &mut config.retired);
     coord::parse(errors, root, &mut config.coord, &mut config.retired);
     relays::parse(
@@ -1413,6 +1380,18 @@ dry_run = true
     }
 
     #[test]
+    fn removed_limits_and_fallback_warn_once_per_section_regardless_of_value() {
+        for text in [
+            "limits = false\nfallback = 17",
+            "[limits]\nenabled = 'yes'\nwarn_percent = -1\ncache = []\n\
+             [fallback]\non = 'never'\n[fallback.chains]\ndefault = 42",
+        ] {
+            let config = parse(text).unwrap();
+            assert_eq!(config.retired, ["limits", "fallback"]);
+        }
+    }
+
+    #[test]
     fn durations_and_names() {
         assert_eq!(parse_duration("1h30m"), Some(Duration::from_mins(90)));
         assert_eq!(parse_duration("45s"), Some(Duration::from_secs(45)));
@@ -1439,9 +1418,6 @@ dry_run = true
         let lead = c.lead.as_ref().expect("[lead]");
         assert_eq!(lead.model, "anthropic/claude-sonnet-4-5");
         assert!(c.discord.intake());
-        assert_eq!(c.fallback.on.as_deref(), Some("usage-limit"));
-        assert_ne!(c.fallback.chains["default"].len(), 0);
-        assert!(c.limits.enabled);
         assert!(matches!(
             c.destinations["owner-dm"],
             Destination::Discord { .. }

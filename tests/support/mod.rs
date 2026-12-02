@@ -286,6 +286,27 @@ impl TestHub {
         serde_json::from_str(&self.try_request(line).expect("no reply")).unwrap()
     }
 
+    /// Calls the owner protocol, including operations that wait for a session to start.
+    pub fn call(&self, method: &str, params: Value) -> Result<Value, String> {
+        let mut stream = UnixStream::connect(self.socket()).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(240)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut request = json!({"v": 1, "id": 1, "method": method});
+        request["params"] = params;
+        writeln!(stream, "{request}").unwrap();
+        let mut line = String::new();
+        BufReader::new(stream).read_line(&mut line).unwrap();
+        let response: Value = serde_json::from_str(&line).unwrap();
+        match response.get("ok") {
+            Some(value) => Ok(value.clone()),
+            None => Err(response["err"]["message"].as_str().unwrap().to_owned()),
+        }
+    }
+
     pub fn signal(&self, sig: &str) {
         let status = Command::new("kill")
             .args([sig, &self.pid().to_string()])
@@ -359,7 +380,7 @@ impl TestHub {
     }
 
     pub fn job(&self, name: &str) -> serde_json::Value {
-        let list = self.json(&["job", "list", "--json"]);
+        let list = self.json(&["status", "jobs", "--json"]);
         list["jobs"]
             .as_array()
             .unwrap()

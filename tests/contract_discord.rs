@@ -74,7 +74,7 @@ fn settled(hub: &TestHub) -> Value {
     let deadline = std::time::Instant::now() + WAIT;
     loop {
         let lead = hub.json(&["lead", "status", "--json"]);
-        let discord = hub.json(&["discord", "status", "--json"]);
+        let discord = hub.json(&["status", "discord", "--json"]);
         if lead["phase"] == "live"
             && lead["session"]["status"] == "idle"
             && lead["sent"] == 0
@@ -168,7 +168,7 @@ fn discord_requests_against_stock_omp() {
         fake.wait_connections(n + 2, WAIT);
         settled(&hub);
     }
-    let stats = hub.json(&["stats", "--json"]);
+    let stats = hub.json(&["status", "stats", "--json"]);
     eprintln!(
         "MEASURE discord_wake={} catch_up={} rss_discord_lead={} hub_wake={} agent_start={}",
         stats["discord_wake_latency"],
@@ -372,11 +372,11 @@ fn rss_with_discord_lead_and_owner_jobs() {
     fake.wait_creates(1, WAIT);
     settled(&hub);
     std::thread::sleep(Duration::from_secs(10));
-    let listed = hub.json(&["job", "list", "--json"]).to_string();
+    let listed = hub.json(&["status", "jobs", "--json"]).to_string();
     for name in ["gh", "pr", "q", "bk", "h", "mail", "host"] {
         assert!(listed.contains(&format!("\"{name}\"")), "{listed}");
     }
-    let stats = hub.json(&["stats", "--json"]);
+    let stats = hub.json(&["status", "stats", "--json"]);
     eprintln!("MEASURE rss_discord_lead_owner_jobs={}", stats["rss_bytes"]);
     assert!(hub.stop().success());
 }

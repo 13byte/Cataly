@@ -150,7 +150,7 @@ fn the_panel_is_one_pinned_message_with_owner_only_buttons() {
     let message = pinned(&fake);
     fake.wait_connections(1, WAIT);
     hub.until(WAIT, || {
-        (hub.json(&["discord", "status", "--json"])["healthy"] == true).then_some(())
+        (hub.json(&["status", "discord", "--json"])["healthy"] == true).then_some(())
     });
     // Someone else's press gets the ephemeral refusal and changes nothing.
     let refused = press(&fake, OTHER, &message, "ops:mute");
@@ -271,18 +271,19 @@ fn model_hub(fake: &FakeDiscord) -> TestHub {
         (hub.json(&["lead", "status", "--json"])["phase"] == "live").then_some(())
     });
     let params = json!({
+        "op": "open",
         "key": LANE, "title": "Model controls", "brief": "Do the work.",
         "checks": [{"kind": "command", "argv": ["true"]}]
     });
-    hub.json(&["lane", "open", "--json", "--params", &params.to_string()]);
+    hub.call("lane", params).unwrap();
     hub
 }
 
 fn live_model_panel(hub: &TestHub, fake: &FakeDiscord) -> String {
     hub.until(WAIT, || {
         let lead = hub.json(&["lead", "status", "--json"]);
-        let lanes = hub.json(&["lane", "list", "--json"]);
-        let discord = hub.json(&["discord", "status", "--json"]);
+        let lanes = hub.json(&["status", "lanes", "--json"]);
+        let discord = hub.json(&["status", "discord", "--json"]);
         (lead["phase"] == "live"
             && discord["healthy"] == true
             && lanes.as_array().unwrap().iter().any(|lane| {
@@ -626,7 +627,7 @@ fn models_accept_numeric_ops_channels_outside_the_configured_guild() {
     hub.start();
     let dm_panel = panel_message(&fake, &dm);
     hub.until(WAIT, || {
-        (hub.json(&["discord", "status", "--json"])["healthy"] == true).then_some(())
+        (hub.json(&["status", "discord", "--json"])["healthy"] == true).then_some(())
     });
     let models_button = json!({"component_type": 2, "custom_id": "ops:model"});
     let in_dm = || {
@@ -663,7 +664,7 @@ fn models_distinguish_named_ops_channel_lookup_failure_from_a_wrong_guild() {
     hub.start();
     let panel = panel_message(&fake, OPS);
     hub.until(WAIT, || {
-        (hub.json(&["discord", "status", "--json"])["healthy"] == true).then_some(())
+        (hub.json(&["status", "discord", "--json"])["healthy"] == true).then_some(())
     });
 
     let lookup = format!("/guilds/{GUILD}/channels");
@@ -915,13 +916,8 @@ fn stopping_from_the_work_list_keeps_the_conversation_and_rejects_old_buttons() 
     let stopped = stored_lane(&hub);
     assert_eq!(stopped["session_file"], before["session_file"]);
     assert!(std::path::Path::new(before["session_file"].as_str().unwrap()).exists());
-    hub.json(&[
-        "lane",
-        "reopen",
-        "--json",
-        "--params",
-        &json!({"key": LANE}).to_string(),
-    ]);
+    hub.call("lane", json!({"op": "reopen", "key": LANE}))
+        .unwrap();
     let reopened = stored_lane(&hub);
     assert_eq!(reopened["session_file"], before["session_file"]);
     assert_ne!(reopened["run_id"], before["run_id"]);
@@ -1035,7 +1031,7 @@ fn worker_details_answer_the_owner_only() {
         .unwrap();
     fake.wait_connections(1, WAIT);
     hub.until(WAIT, || {
-        (hub.json(&["discord", "status", "--json"])["healthy"] == true).then_some(())
+        (hub.json(&["status", "discord", "--json"])["healthy"] == true).then_some(())
     });
     let pick = |user: &str, values: &[&str]| {
         let before = answers(&fake).len();

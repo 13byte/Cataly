@@ -255,7 +255,7 @@ async fn checks_and_host(ctx: &Ctx) -> Result<(Vec<Check>, Low), JobsError> {
                     (now - since) / 1000,
                     every.as_secs()
                 ),
-                Some("see cataly job list and the hub log"),
+                Some("see cataly status jobs and the hub log"),
             )
         } else {
             check(&label, "ok", "ticking", None)

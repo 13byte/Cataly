@@ -22,22 +22,19 @@ pub(crate) mod method {
     pub(crate) const STATUS: &str = "status";
     /// Every lane operation; `params.op` names it (LANE, EVR, COORD of milestone 3a).
     pub(crate) const LANE: &str = "lane";
-    pub(crate) const STATS: &str = "stats";
     pub(crate) const EVENTS_SINCE: &str = "events.since";
+    pub(crate) const EVENTS_BODY: &str = "events.body";
     pub(crate) const EVENTS_FOLLOW: &str = "events.follow";
-    pub(crate) const JOB_LIST: &str = "job.list";
     pub(crate) const JOB_RUN: &str = "job.run";
     pub(crate) const JOB_ENABLE: &str = "job.enable";
     pub(crate) const JOB_DISABLE: &str = "job.disable";
     pub(crate) const CONFIG_RELOAD: &str = "config.reload";
     pub(crate) const HEALTH: &str = "health";
-    pub(crate) const LIMITS: &str = "limits";
     pub(crate) const PR_FOLLOW: &str = "pr.follow";
     pub(crate) const PR_UNFOLLOW: &str = "pr.unfollow";
     pub(crate) const PR_LIST: &str = "pr.list";
     pub(crate) const LEAD_START: &str = "lead.start";
     pub(crate) const LEAD_STOP: &str = "lead.stop";
-    pub(crate) const LEAD_STATUS: &str = "lead.status";
     pub(crate) const LEAD_SEND: &str = "lead.send";
     pub(crate) const LEAD_RECEIPT: &str = "lead.receipt";
     pub(crate) const LEAD_INBOX: &str = "lead.inbox";
@@ -46,11 +43,8 @@ pub(crate) mod method {
     pub(crate) const LEAD_ACCEPT_MODEL: &str = "lead.accept_model";
     pub(crate) const LEAD_ANSWER: &str = "lead.answer";
     pub(crate) const LEAD_EVENTS: &str = "lead.events";
-    pub(crate) const DISCORD_STATUS: &str = "discord.status";
     pub(crate) const DISCORD_RESET: &str = "discord.reset";
-    pub(crate) const TELEGRAM_STATUS: &str = "telegram.status";
     pub(crate) const TELEGRAM_RESET: &str = "telegram.reset";
-    pub(crate) const SLACK_STATUS: &str = "slack.status";
     pub(crate) const SLACK_RESET: &str = "slack.reset";
     pub(crate) const SLACK_UPLOAD: &str = "slack.upload";
     /// The orderly stop the restart option of `cataly update` asks for.
@@ -61,9 +55,7 @@ pub(crate) mod method {
     /// The caller's authority as the hub assigned it (DESIGN 8): `owner`, `lead`, `lane` or
     /// `unplaced`. Commands that act locally with the owner's authority ask it first.
     pub(crate) const WHOAMI: &str = "whoami";
-    /// Workers (docs/design/workers.md 4.3): the list for anyone; doctor, remove and update for
-    /// the owner.
-    pub(crate) const WORKER_LIST: &str = "worker.list";
+    /// Worker operations reserved for the owner (docs/design/workers.md 4.3).
     pub(crate) const WORKER_DOCTOR: &str = "worker.doctor";
     pub(crate) const WORKER_REMOVE: &str = "worker.remove";
     pub(crate) const WORKER_UPDATE: &str = "worker.update";
@@ -200,6 +192,40 @@ pub(crate) struct Stopping {
     pub(crate) voice_wind_down_s: Option<u64>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum StatusArea {
+    #[default]
+    Hub,
+    Lead,
+    Lanes,
+    Discord,
+    Telegram,
+    Slack,
+    Voice,
+    Workers,
+    Jobs,
+    Stats,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct StatusParams {
+    pub(crate) area: StatusArea,
+    pub(crate) key: Option<String>,
+    pub(crate) all: bool,
+    pub(crate) summary: bool,
+    pub(crate) dialog: Option<String>,
+    pub(crate) offset: usize,
+    pub(crate) revision: Option<String>,
+}
+
+/// `status workers` reply.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct WorkerList {
+    pub(crate) workers: Vec<crate::worker::link::View>,
+}
+
 /// `status` reply.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Status {
@@ -240,6 +266,9 @@ pub(crate) struct Status {
     /// The lead's model and phase; `None` when the config has no `[lead]`.
     #[serde(default)]
     pub(crate) lead: Option<String>,
+    /// The owner panel's people section, requested for text status only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) summary: Option<String>,
     /// The sessions this hub brought back at start (DESIGN decision 9); `None` while recovering.
     #[serde(default)]
     pub(crate) resumed: Option<Resumed>,
@@ -325,7 +354,7 @@ pub(crate) enum LeadStart {
     NotRunning,
 }
 
-/// Entries kept in the hub's per-session maps (`stats`): each is bounded by the sessions in use, so
+/// Entries kept in the hub's per-session maps (`status stats`): bounded by the sessions in use, so
 /// a count that grows with sessions started is retained memory.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 pub(crate) struct Retained {
@@ -337,7 +366,7 @@ pub(crate) struct Retained {
     pub(crate) lane_spend: usize,
 }
 
-/// `stats` reply.
+/// `status stats` reply.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Stats {
     pub(crate) rss_bytes: Option<u64>,
@@ -536,6 +565,25 @@ pub(crate) struct EventsParams {
     pub(crate) limit: Option<u32>,
 }
 
+/// Exact event lookup. Offsets count UTF-8 bytes and must fall on a character boundary.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct EventBodyParams {
+    pub(crate) id: i64,
+    #[serde(default)]
+    pub(crate) offset: usize,
+    #[serde(default)]
+    pub(crate) revision: Option<String>,
+}
+
+/// One bounded text page, with the UTF-8 byte offset of the next page if any.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct TextPage {
+    pub(crate) text: String,
+    pub(crate) revision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) next: Option<usize>,
+}
+
 /// `events.since` reply.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Events {
@@ -563,7 +611,7 @@ pub(crate) struct Mutation {
     pub(crate) request_id: Option<String>,
 }
 
-/// One job in `job.list`. The flags mirror independent stored facts.
+/// One job in `status jobs`. The flags mirror independent stored facts.
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct JobView {
@@ -603,7 +651,7 @@ pub(crate) struct RunView {
     pub(crate) note: String,
 }
 
-/// `job.list` reply.
+/// `status jobs` reply.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct JobList {
     pub(crate) jobs: Vec<JobView>,
@@ -651,49 +699,6 @@ pub(crate) struct PrView {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct PrList {
     pub(crate) prs: Vec<PrView>,
-}
-
-/// `limits` parameters.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub(crate) struct LimitsParams {
-    /// Bypass the cache.
-    #[serde(default)]
-    pub(crate) refresh: bool,
-}
-
-/// `limits` reply: the account-limits view (WS req. 37-38).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct Limits {
-    pub(crate) accounts: Vec<LimitAccount>,
-    /// The answer is older than the cache period, dated in the future, or the fetch failed.
-    pub(crate) stale: bool,
-    pub(crate) fetched_ms: Option<i64>,
-    pub(crate) error: Option<String>,
-    pub(crate) warn_percent: Option<u8>,
-    /// Accounts OMP lists without usage data, and disabled credentials.
-    pub(crate) without_usage: usize,
-    pub(crate) disabled: usize,
-}
-
-/// One account in the limits view.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct LimitAccount {
-    pub(crate) provider: String,
-    pub(crate) account: usize,
-    pub(crate) windows: Vec<LimitWindow>,
-    /// For example "no five-hour window reported".
-    pub(crate) notes: Vec<String>,
-}
-
-/// One window of one account.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct LimitWindow {
-    pub(crate) id: String,
-    pub(crate) label: String,
-    pub(crate) used_percent: Option<f64>,
-    pub(crate) reset_ms: Option<i64>,
-    /// Headroom to the configured warning percentage, when set.
-    pub(crate) headroom_percent: Option<f64>,
 }
 
 /// One line read from a newline-delimited stream.

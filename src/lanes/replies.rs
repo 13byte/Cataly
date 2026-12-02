@@ -36,7 +36,7 @@ impl Reply {
         let deadline =
             jiff::Timestamp::from_millisecond(episode.deadline_ms).map_err(|e| e.to_string())?;
         let text = format!(
-            "recovering: retry attempt {} of ≤5, next retry in {} s, episode ends by {deadline}; the work and worktree are kept. Watch cataly lane status {key} and the lane's thread",
+            "recovering: retry attempt {} of ≤5, next retry in {} s, episode ends by {deadline}; the work and worktree are kept. Watch cataly status lanes {key} and the lane's thread",
             episode.retries,
             delay.as_millis().div_ceil(1000)
         );

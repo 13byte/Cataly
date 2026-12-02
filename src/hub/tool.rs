@@ -33,7 +33,7 @@ pub(crate) fn definition() -> Value {
     once your reply is posted, even while lanes work: tell the owner what it interrupts), lead.restart (message; \
     after your reply), config.reload (message), job.enable|job.disable (name, message), pr.follow|pr.unfollow (pr, \
     name?: the pr job, message), voice.restart (message), voice.reply (voice, text, \
-    title?: the subject; the voice request is the owner's word), model.set (model?, fallback?, fallback_on?, \
+    title?: the subject; the voice request is the owner's word), model.set (model, \
     message), worker.add (host, name?, host_key?, repo?, lanes?, tailscale?, message), omp.reset (reset?: without it \
     lists the saved resets; with it spends that one, once per owner message, only when the owner named it; message). \
     secret.show (text, message: the owner's message asking to see it unmasked; it goes to him alone by direct \
@@ -43,7 +43,8 @@ pub(crate) fn definition() -> Value {
     kickoff? (with thread_from: one line posted first in the new thread), cwd?, model?, origin?, look_only?, \
     worktree? {path, branch, base} (the lane works there), worker? (a configured worker from lane.workers, only on \
     evidence: the owner named it or a platform only it has, or the repository is listed for it), \
-    expires_hours? (worker-offline wait), message?: owner's word to bypass the session or worker cap), lane.list (all?), lane.board (key?), \
+    expires_hours? (worker-offline wait), message?: owner's word to bypass the session or worker cap), \
+    lane.status (key? for one lane, all? to include closed lanes; includes live state, last report and delivery doubt), \
     work.stop (key, message: the owner's request, reason?), lane.submit (key, evidence?), \
     lane.close (key, note?, message?: close on owner's word despite unsent work or failing checks), \
     lane.reopen (key, note?, message?: restart now even while live, keeping the session and work), \

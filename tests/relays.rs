@@ -52,7 +52,7 @@ fn relay_hub(tg: Option<&FakeTelegram>, slack: Option<&FakeSlack>, extra: &str) 
 }
 
 fn status(hub: &TestHub, relay: &str) -> Value {
-    hub.json(&[relay, "status", "--json"])
+    hub.json(&["status", relay, "--json"])
 }
 
 /// Waits until the named relays are healthy and the lead is live.
@@ -232,7 +232,7 @@ fn telegram_and_slack_requests_are_answered_in_place_with_seen_marks() {
     );
     // Its answer replies to the edited message.
     tg.wait(WAIT, |f| (tg_replies_to(f, 11).len() == 2).then_some(()));
-    let stats = hub.json(&["stats", "--json"]);
+    let stats = hub.json(&["status", "stats", "--json"]);
     for key in [
         "telegram_wake_latency",
         "slack_wake_latency",

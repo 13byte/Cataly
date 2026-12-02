@@ -822,11 +822,7 @@ async fn gather(ctx: &Ctx, config: &Config, jobs: &[JobView], people: &PeopleFn)
         disk_free_gb: sample.disk_free_gb,
         sessions: people.models.len(),
     };
-    let read = ctx
-        .omp
-        .usage
-        .read(ctx.omp.path().as_deref(), config.limits.cache, false)
-        .await;
+    let read = ctx.omp.usage.read(ctx.omp.path().as_deref(), false).await;
     let limits = read.snapshot.map(|s| worst_per_provider(&s.usage.limits));
     let unanswered = match ctx.store.read(Reads::owed_reply_count).await {
         Ok(count) => Some(count),

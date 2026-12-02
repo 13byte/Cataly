@@ -152,7 +152,7 @@ limits of 30 minutes and 3 USD. Without a key, text chat still works. Use
 
 | Command | What it does |
 | --- | --- |
-| `cataly status` | The hub and its sessions at a glance. |
+| `cataly status [area]` | The hub at a glance; choose `lead`, `lanes`, a messenger, `voice`, `jobs`, `workers`, or `stats` for detail. |
 | `cataly health` | What still needs fixing, and how. |
 | `cataly update` | Stops the hub in order (a working session is never cut off), installs the new version, starts it again and resumes the sessions that were running (one you paused stays paused). If the new version does not answer, it goes back. |
 | `cataly rollback` | Steps back to the previous version (`install.sh` installs). |

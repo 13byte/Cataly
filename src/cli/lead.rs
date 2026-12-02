@@ -15,7 +15,7 @@ const LIFECYCLE_TIMEOUT: Duration = Duration::from_secs(75);
 /// A Slack upload: ticket and completion calls plus the 60 s transfer.
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(150);
 
-fn text(v: &Value, key: &str) -> String {
+pub(super) fn text(v: &Value, key: &str) -> String {
     match v.get(key) {
         Some(Value::String(s)) => s.clone(),
         Some(Value::Null) | None => "-".into(),
@@ -23,7 +23,7 @@ fn text(v: &Value, key: &str) -> String {
     }
 }
 
-fn print_view(v: &Value) {
+pub(super) fn print_view(v: &Value) {
     let held = v.get("phase").and_then(Value::as_str) == Some("held");
     let reason = v
         .get("reason")
@@ -79,7 +79,7 @@ fn print_view(v: &Value) {
         ));
         if let Some((f, limit)) = fallback {
             let back = if limit {
-                "OMP returns when the limit's cooldown ends"
+                "OMP controls the return under your retry settings"
             } else {
                 "back at its next turn"
             };
@@ -143,7 +143,7 @@ fn simple(hub: &mut Client, name: &str, params: Value, as_json: bool) -> Result<
     })
 }
 
-fn print_relay(relay: &str, v: &Value) {
+pub(super) fn print_relay(relay: &str, v: &Value) {
     let h = v.get("health").cloned().unwrap_or(Value::Null);
     let reason = h
         .get("reason")
@@ -218,17 +218,13 @@ pub(super) fn relay_verbs(
     let [relay, verb] = p.spec.path else {
         return None;
     };
-    let (status, reset) = match *relay {
-        "discord" => (method::DISCORD_STATUS, method::DISCORD_RESET),
-        "telegram" => (method::TELEGRAM_STATUS, method::TELEGRAM_RESET),
-        "slack" => (method::SLACK_STATUS, method::SLACK_RESET),
+    let reset = match *relay {
+        "discord" => method::DISCORD_RESET,
+        "telegram" => method::TELEGRAM_RESET,
+        "slack" => method::SLACK_RESET,
         _ => return None,
     };
     let result = match *verb {
-        "status" => hub
-            .call(status, json!({}), CALL_TIMEOUT)
-            .map_err(Failure::from)
-            .and_then(|v| show(v, as_json, |v: Value| print_relay(relay, &v))),
         "reset" => simple(hub, reset, json!({}), as_json),
         "upload" if *relay == "slack" => {
             let file = p.args.get(1).map(|f| {
@@ -270,10 +266,6 @@ pub(super) fn verbs(p: &Parsed, hub: &mut Client, as_json: bool) -> Option<Resul
                 .map_err(Failure::from)
                 .and_then(|v| show(v, as_json, |v: Value| print_view(&v)))
         }
-        ["lead", "status"] => hub
-            .call(method::LEAD_STATUS, json!({}), CALL_TIMEOUT)
-            .map_err(Failure::from)
-            .and_then(|v| show(v, as_json, |v: Value| print_view(&v))),
         ["lead", "send"] => send(p, hub, as_json),
         ["lead", "inbox"] => hub
             .call(method::LEAD_INBOX, json!({}), CALL_TIMEOUT)

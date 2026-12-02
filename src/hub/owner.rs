@@ -303,27 +303,13 @@ async fn voice_reply(hub: &Hub, input: &Value) -> Result<String, String> {
     call(hub, method::VOICE_REPLY, params).await
 }
 
-/// `model.set`: the lead's model and the fallback, written as `cataly setup` writes them, then
-/// the config reloaded.
+/// `model.set`: write the lead's model as `cataly setup` does, then reload the config.
 async fn model(hub: &Hub, input: &Value) -> Result<String, String> {
-    let mut values = Vec::new();
-    for (flag, value) in [
-        ("--lead-model", p::MODEL.text(input)),
-        ("--fallback-chain", p::FALLBACK.text(input)),
-        ("--fallback-on", p::FALLBACK_ON.text(input)),
-    ] {
-        if let Some(v) = value {
-            values.push((flag, v));
-        }
-    }
-    if values.is_empty() {
-        return Err("model, fallback or fallback_on is required".into());
-    }
-    crate::cli::setup::set_managed(&hub.paths, &values)?;
+    crate::cli::setup::set_model(&hub.paths, p::MODEL.some(input)?)?;
     call(hub, method::CONFIG_RELOAD, json!({})).await?;
     Ok(
         "written to the config and reloaded. A new lead model applies from the lead's next start \
-         (lead.restart); a fallback from the next hub start (hub.restart)."
+         (lead.restart)."
             .into(),
     )
 }

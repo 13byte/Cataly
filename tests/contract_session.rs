@@ -416,12 +416,15 @@ fn effective_settings(sandbox: &Sandbox, overlay: &Path) -> Value {
             global.push_str(": yes\n");
         }
     }
+    global.push_str("retry:\n  modelFallback: false\n  fallbackOn: except-usage-limit\n");
     std::fs::write(agent.join("config.yml"), global).unwrap();
     let probe = sandbox.root.join("settings-probe.ts");
     std::fs::write(&probe, SETTINGS_PROBE).unwrap();
     let out = sandbox.root.join("settings-probe.json");
     let _ = std::fs::remove_file(&out);
-    let keys = PathBuf::from(serde_json::to_string(&RESET_KEYS).unwrap());
+    let mut keys = RESET_KEYS.to_vec();
+    keys.extend(["retry.modelFallback", "retry.fallbackOn"]);
+    let keys = PathBuf::from(serde_json::to_string(&keys).unwrap());
     let omp = sandbox.omp_with(
         false,
         &[
@@ -455,7 +458,7 @@ fn lead_end_to_end_and_resume() {
         .as_str()
         .unwrap()
         .to_string();
-    let rss = hub.json(&["stats", "--json"])["rss_bytes"]
+    let rss = hub.json(&["status", "stats", "--json"])["rss_bytes"]
         .as_u64()
         .unwrap();
     // Wakes of an idle lead: each message waits until the previous turn ended and settled.
@@ -473,7 +476,7 @@ fn lead_end_to_end_and_resume() {
         );
     }
     wait_lead(&hub, |v| v["sent"] == 0 && v["waiting"] == 0);
-    let stats = hub.json(&["stats", "--json"]);
+    let stats = hub.json(&["status", "stats", "--json"]);
     eprintln!(
         "MEASURE rss_lead_attached={rss} wake={} confirm={} agent_start={} store_commit={}",
         stats["wake_latency"],
@@ -483,12 +486,12 @@ fn lead_end_to_end_and_resume() {
     );
     assert_eq!(stats["wake_latency"]["count"], wakes, "{stats}");
     assert_eq!(stats["confirm_latency"]["count"], wakes, "{stats}");
-    // The overlay pins the safety settings (check 9: modelFallback on, no auto-redeem).
+    // Safety pins override global settings; retry policy remains the owner's.
     let overlay: Value = serde_json::from_str(
         &std::fs::read_to_string(hub.state().join("omp-overlay.yml")).unwrap(),
     )
     .unwrap();
-    assert_eq!(overlay["retry"]["modelFallback"], true);
+    assert!(overlay.get("retry").is_none(), "{overlay}");
     let effective = effective_settings(&sandbox, &hub.state().join("omp-overlay.yml"));
     for key in RESET_KEYS {
         assert_eq!(
@@ -497,6 +500,11 @@ fn lead_end_to_end_and_resume() {
             "{key} over a global yes: {effective}"
         );
     }
+    assert_eq!(effective["retry.modelFallback"][0], false, "{effective}");
+    assert_eq!(
+        effective["retry.fallbackOn"][0], "except-usage-limit",
+        "{effective}"
+    );
     assert_eq!(
         overlay["goal"]["enabled"], false,
         "the lead holds no standing goal (OPC-36)"
@@ -801,21 +809,20 @@ fn lead_falls_back_along_the_owner_chain() {
         return;
     }
     let sandbox = Sandbox::new("fallback");
-    let mut hub = lead_hub(
-        &sandbox,
-        "fake/limited",
-        "[fallback]\non = \"usage-limit\"\n[fallback.chains]\ndefault = [\"fake/backup\"]\n",
-    );
+    std::fs::write(
+        sandbox.root.join("agent/config.yml"),
+        "retry:\n  modelFallback: true\n  fallbackOn: usage-limit\n\
+         \x20 fallbackRevertPolicy: cooldown-expiry\n  fallbackChains:\n    default: [fake/backup]\n",
+    )
+    .unwrap();
+    let mut hub = lead_hub(&sandbox, "fake/limited", "");
     hub.start();
     wait_lead(&hub, |v| v["phase"] == "live");
     let overlay: Value = serde_json::from_str(
         &std::fs::read_to_string(hub.state().join("omp-overlay.yml")).unwrap(),
     )
     .unwrap();
-    assert_eq!(
-        overlay["retry"]["fallbackChains"]["default"][0],
-        "fake/backup"
-    );
+    assert!(overlay.get("retry").is_none(), "{overlay}");
     assert!(hub.cli(&["lead", "send", "hello"]).status.success());
     let kinds = hub.until(Duration::from_secs(60), || {
         let kinds = hub.event_kinds();
@@ -869,11 +876,13 @@ fn a_refusal_fallback_ends_at_the_next_turn() {
         sandbox.model.port
     );
     std::fs::write(sandbox.root.join("agent/models.yml"), models).unwrap();
-    let mut hub = lead_hub(
-        &sandbox,
-        "claudish/claude",
-        "[fallback.chains]\ndefault = [\"fake/backup\"]\n",
-    );
+    std::fs::write(
+        sandbox.root.join("agent/config.yml"),
+        "retry:\n  modelFallback: true\n  fallbackOn: any\n\
+         \x20 fallbackRevertPolicy: cooldown-expiry\n  fallbackChains:\n    default: [fake/backup]\n",
+    )
+    .unwrap();
+    let mut hub = lead_hub(&sandbox, "claudish/claude", "");
     hub.start();
     let settled =
         |v: &Value| v["sent"] == 0 && v["waiting"] == 0 && v["session"]["status"] == "idle";
@@ -1186,14 +1195,14 @@ fn lead_sleeps_and_wakes_against_stock_omp() {
         });
         let pid = awake["session"]["pid"].as_u64().unwrap();
         let omp_awake = rss_of(pid).unwrap_or(0);
-        let hub_awake = hub.json(&["stats", "--json"])["rss_bytes"].clone();
+        let hub_awake = hub.json(&["status", "stats", "--json"])["rss_bytes"].clone();
         let slept = wait_lead(&hub, |v| v["phase"] == "asleep");
         assert_eq!(slept["asleep"]["session_id"], session, "{slept}");
         hub.until(Duration::from_secs(30), || {
             rss_of(pid).is_none().then_some(())
         });
         std::thread::sleep(Duration::from_secs(1));
-        let hub_asleep = hub.json(&["stats", "--json"])["rss_bytes"].clone();
+        let hub_asleep = hub.json(&["status", "stats", "--json"])["rss_bytes"].clone();
         eprintln!(
             "MEASURE cycle={n} omp_awake_rss={omp_awake} hub_awake_rss={hub_awake} hub_asleep_rss={hub_asleep}"
         );
@@ -1353,7 +1362,7 @@ fn lead_follows_the_owners_omp_approval_settings_in_stock_omp() {
     let model = &lead_box.model;
     // The bash form, as the owner's lead wrote it: refused by the hub without a dialog.
     for line in [
-        format!("{LEAD_TOOL} lane.list 2>&1; echo ---; {LEAD_TOOL} jobs 2>&1"),
+        format!("{LEAD_TOOL} lane.status 2>&1; echo ---; {LEAD_TOOL} jobs 2>&1"),
         format!("{LEAD_TOOL} lane.open --help 2>&1 | head -30"),
         format!("{LEAD_TOOL} --help 2>&1 | head -60"),
     ] {

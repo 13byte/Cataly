@@ -84,7 +84,7 @@ fn settled(hub: &TestHub) {
         let lead = hub.json(&["lead", "status", "--json"]);
         let relays: Vec<Value> = RELAYS
             .iter()
-            .map(|r| hub.json(&[r, "status", "--json"]))
+            .map(|r| hub.json(&["status", r, "--json"]))
             .collect();
         let quiet = relays
             .iter()
@@ -173,7 +173,7 @@ fn telegram_and_slack_requests_against_stock_omp() {
         settled(&hub);
     }
     for relay in ["telegram", "slack"] {
-        let s = hub.json(&[relay, "status", "--json"]);
+        let s = hub.json(&["status", relay, "--json"]);
         assert_eq!(s["counts"]["owed_settled"], rounds + 1, "{relay}: {s}");
     }
     // A seen mark and a done mark per request.
@@ -187,7 +187,7 @@ fn telegram_and_slack_requests_against_stock_omp() {
     assert_eq!(tg.calls("setMessageReaction").len(), marks);
     assert_eq!(slack.calls("reactions.add").len(), marks);
     std::thread::sleep(Duration::from_secs(10));
-    let stats = hub.json(&["stats", "--json"]);
+    let stats = hub.json(&["status", "stats", "--json"]);
     eprintln!(
         "MEASURE telegram_wake={} slack_wake={} telegram_receive_lag={} rss_three_relays_idle={}",
         stats["telegram_wake_latency"],

@@ -287,7 +287,7 @@ fn in_doubt_deliveries_allow_lifecycle_settlement_but_keep_worktrees() {
     });
     for key in keys {
         let tree = work.join(key);
-        let status = hub.json(&["lane", "status", key, "--json"]);
+        let status = hub.json(&["status", "lanes", key, "--json"]);
         match key {
             "stop" => {
                 lane(&hub, key, &json!({"key":key,"reason":"owner stop"})).unwrap();
@@ -309,7 +309,13 @@ fn in_doubt_deliveries_allow_lifecycle_settlement_but_keep_worktrees() {
             let rec = record(&hub, key);
             (rec["state"] == "closed").then_some(rec)
         });
-        assert!(status.as_str().unwrap().contains("in doubt"), "{status}");
+        assert!(
+            status[0]["delivery_doubt"]
+                .as_str()
+                .unwrap()
+                .contains("in doubt"),
+            "{status}"
+        );
         assert!(tree.exists());
         assert!(after["receipt"].to_string().contains("in doubt"), "{after}");
         let count: i64 = db(&hub)

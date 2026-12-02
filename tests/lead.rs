@@ -409,10 +409,10 @@ fn a_session_child_is_refused_owner_methods_and_a_plain_shell_is_the_owner() {
         "child",
         Some(&format!(
             "{bin} config reload; echo \"reload=$?\"\n\
-             {bin} job enable x --ack; echo \"enable=$?\"\n\
+             {bin} job run x; echo \"run=$?\"\n\
              {bin} setup --yes --backup off; echo \"setup=$?\"\n\
              {bin} status --json > /dev/null; echo \"status=$?\"\n\
-             env -u CATALY_LAUNCH {bin} voice restart; echo \"untokened=$?\"\n\
+             env -u CATALY_LAUNCH {bin} discord reset; echo \"untokened=$?\"\n\
              echo done\n"
         )),
     );
@@ -431,7 +431,7 @@ fn a_session_child_is_refused_owner_methods_and_a_plain_shell_is_the_owner() {
             .ok()
             .filter(|t| t.contains("done"))
     });
-    for refused in ["reload=1", "enable=1", "setup=1", "untokened=1"] {
+    for refused in ["reload=1", "run=1", "setup=1", "untokened=1"] {
         assert!(text.contains(refused), "{refused}: {text}");
     }
     assert!(text.contains("status=0"), "{text}");
@@ -650,16 +650,16 @@ fn a_delivery_in_doubt_does_not_keep_the_lead_awake() {
     assert!(hub.stop().success());
 }
 
-/// Opens a lane with one command check through the CLI.
-fn open_lane(hub: &TestHub, key: &str) -> std::process::Output {
+/// Opens a lane with one command check through the owner protocol.
+fn open_lane(hub: &TestHub, key: &str) -> Result<Value, String> {
     let params = serde_json::json!({
+        "op": "open",
         "key": key,
         "title": "Work",
         "brief": "Do the work.",
         "checks": [{ "kind": "command", "argv": ["true"] }],
-    })
-    .to_string();
-    hub.cli(&["lane", "open", "--json", "--params", &params])
+    });
+    hub.call("lane", params)
 }
 
 /// HOST req. 89 with the lead's slot reserved: the session cap never refuses the lead, here with two
@@ -679,13 +679,12 @@ fn the_lead_starts_while_lanes_fill_the_session_cap() {
             .then_some(())
     });
     for key in ["fill-1", "fill-2"] {
-        let opened = open_lane(&hub, key);
-        assert!(opened.status.success(), "{opened:?}");
+        open_lane(&hub, key).unwrap();
     }
     let config = std::fs::read_to_string(hub.config_path()).unwrap();
     hub.write_config(&config.replace("cap = 3", "cap = 2"));
     assert!(hub.cli(&["config", "reload"]).status.success());
-    let lanes = hub.json(&["lane", "list", "--json"]);
+    let lanes = hub.json(&["status", "lanes", "--json"]);
     let running = lanes
         .as_array()
         .unwrap()
@@ -716,16 +715,13 @@ fn a_lane_is_refused_when_the_lead_and_lanes_reach_the_session_cap() {
             .then_some(())
     });
     assert!(lead_view(&hub)["session"].is_null());
-    let first = open_lane(&hub, "slot-1");
-    assert!(first.status.success(), "{first:?}");
+    open_lane(&hub, "slot-1").unwrap();
     // The fake logs probe processes too; refusing the lane must add no process at all.
     let starts = omp_starts(&hub);
 
-    let second = open_lane(&hub, "slot-2");
-    assert!(!second.status.success(), "{second:?}");
-    let error = String::from_utf8_lossy(&second.stderr);
+    let error = open_lane(&hub, "slot-2").unwrap_err();
     assert!(error.contains("the session cap of 2 is reached"), "{error}");
-    let lanes = hub.json(&["lane", "list", "--json"]);
+    let lanes = hub.json(&["status", "lanes", "--json"]);
     assert_eq!(lanes.as_array().unwrap().len(), 1, "{lanes}");
     assert_eq!(omp_starts(&hub), starts, "the lane must not spawn");
     assert!(hub.stop().success());
@@ -743,11 +739,10 @@ fn an_open_lane_keeps_the_lead_awake() {
     );
     hub.start();
     let first = live(&hub, &Value::Null);
-    let opened = open_lane(&hub, "awake-1");
-    assert!(opened.status.success(), "{opened:?}");
+    open_lane(&hub, "awake-1").unwrap();
     // Observe the lane itself, not a notification sent to the lead.
     hub.until(Duration::from_secs(20), || {
-        hub.json(&["lane", "list", "--json"])
+        hub.json(&["status", "lanes", "--json"])
             .as_array()
             .is_some_and(|lanes| {
                 lanes
@@ -768,25 +763,23 @@ fn the_lead_gets_the_proof_and_end_without_a_lane_start_notice() {
     let file = &first["session"]["session_file"];
     let key = "proof-1";
     let params = serde_json::json!({
+        "op": "open",
         "key": key,
         "title": "Work",
         "brief": "Do the work.",
         "cwd": hub.root.join("work"),
         "checks": [{ "kind": "command", "argv": ["printf", "lead-proof-tail"] }],
-    })
-    .to_string();
-    let opened = hub.cli(&["lane", "open", "--json", "--params", &params]);
-    assert!(opened.status.success(), "{opened:?}");
+    });
+    hub.call("lane", params).unwrap();
 
     // The note alone is longer than the event log's preview. The proof result must still get to
     // the lead, not just the beginning of the note.
     let submission = serde_json::json!({
+        "op": "submit",
         "key": key,
         "evidence": "long submission context ".repeat(24),
-    })
-    .to_string();
-    let submitted = hub.cli(&["lane", "submit", "--json", "--params", &submission]);
-    assert!(submitted.status.success(), "{submitted:?}");
+    });
+    hub.call("lane", submission).unwrap();
 
     hub.until(Duration::from_secs(20), || {
         (user_entries(file, "[event work.ended]") == 1).then_some(())
@@ -2394,7 +2387,7 @@ fn a_rate_limit_fallback_keeps_its_cooldown() {
         "{status}"
     );
     assert!(
-        status.contains("; OMP returns when the limit's cooldown ends"),
+        status.contains("; OMP controls the return under your retry settings"),
         "{status}"
     );
     let fell = hub.until(Duration::from_secs(10), || {
@@ -2406,7 +2399,7 @@ fn a_rate_limit_fallback_keeps_its_cooldown() {
         fell["text"]
             .as_str()
             .unwrap()
-            .starts_with("lead session fell back from fake/primary to fake/backup until the limit's cooldown ends: "),
+            .starts_with("lead session fell back from fake/primary to fake/backup until OMP returns under your retry settings: "),
         "{fell}"
     );
     assert!(hub.cli(&["lead", "send", "NEXT-TURN"]).status.success());

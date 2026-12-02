@@ -3,7 +3,7 @@
 //! (`--backup-repo owner/name` names another). Setup reads the `gh` login and the repository's
 //! visibility; an existing public repository is refused, and an absent one is created private
 //! (`gh repo create --private`) once the owner said yes to the setup. Applying makes the state
-//! folder a git working tree with a `.gitignore` that keeps token files, secrets and the live
+//! folder a git working tree with a `.gitignore` that keeps token files, secrets, logs and the live
 //! database files out, sets the remote and adds the backup job, which copies the config file in and
 //! snapshots the store.
 
@@ -23,9 +23,9 @@ const GH_TIMEOUT: Duration = Duration::from_secs(60);
 const GIT_TIMEOUT: Duration = Duration::from_secs(60);
 const OUTPUT_CAP: u64 = 1024 * 1024;
 
-/// Ignored in the home: token files and secrets, and the live store with its side files. The store
-/// snapshot the job writes is let back in.
-const IGNORE: [&str; 12] = [
+/// Ignored in the home: token files and secrets, logs, and the live store with its side files.
+/// The store snapshot the job writes is let back in.
+const IGNORE: [&str; 13] = [
     "*token*",
     "*secret*",
     "*.pem",
@@ -38,6 +38,7 @@ const IGNORE: [&str; 12] = [
     "*.tmp",
     "*.lock",
     "*.sock",
+    "/logs/",
 ];
 const IGNORE_HEAD: &str =
     "# Cataly home backup: never token files, secrets or live database files.";
