@@ -221,16 +221,11 @@ fn write_batch(
         many => {
             write!(
                 out,
-                "{head} {} messages arrived while you were busy:",
+                "{head} {} messages queued during your turn, oldest first:",
                 many.len()
             )?;
             for (n, (sender, at_ms, body)) in many.iter().enumerate() {
-                write!(
-                    out,
-                    "\n\n{}. from {sender} at {}:\n{body}",
-                    n + 1,
-                    Clock(*at_ms),
-                )?;
+                write!(out, "\n\n({}) {sender}, {}:\n{body}", n + 1, Clock(*at_ms))?;
             }
             Ok(())
         }
@@ -1336,9 +1331,9 @@ mod tests {
             "[cataly:ab] from owner\nhi"
         );
         let two = batch_text("ab", &[("owner", 0, "one"), ("lane x", 60_000, "two")]);
-        assert!(two.starts_with("[cataly:ab] 2 messages arrived while you were busy:"));
-        assert!(two.contains("\n\n1. from owner at 00:00 UTC:\none"));
-        assert!(two.contains("\n\n2. from lane x at 00:01 UTC:\ntwo"));
+        assert!(two.starts_with("[cataly:ab] 2 messages queued during your turn, oldest first:"));
+        assert!(two.contains("\n\n(1) owner, 00:00 UTC:\none"));
+        assert!(two.contains("\n\n(2) lane x, 00:01 UTC:\ntwo"));
         assert!(valid_request_id("discord:123.4_x-y") && !valid_request_id("-x"));
         assert_eq!(preview("a\nb"), "a\\nb");
     }
@@ -1490,7 +1485,7 @@ mod tests {
         let prompt = fake.wait_seen("prompt", 1).await;
         let text = prompt["message"].as_str().unwrap();
         assert!(
-            text.contains("2 messages arrived") && text.contains("fyi") && text.contains("hello")
+            text.contains("2 messages queued") && text.contains("fyi") && text.contains("hello")
         );
         let receipt = mailbox.receipt(Some("r1".into()), id.unwrap()).await;
         assert_eq!(receipt.state, ReceiptState::Sent);
@@ -1535,7 +1530,7 @@ mod tests {
             .as_str()
             .unwrap()
             .to_string();
-        assert!(text.contains("2 messages arrived"), "{text}");
+        assert!(text.contains("2 messages queued"), "{text}");
         // Quota-blocked: only owner messages go.
         mailbox.flush(Some(&*session), false).await.unwrap();
         mailbox
@@ -1944,11 +1939,11 @@ mod tests {
         assert!(steers[0].ends_with("from owner\none"), "{steers:?}");
         let second = &steers[1];
         assert!(
-            second.contains("2 messages arrived while you were busy:"),
+            second.contains("2 messages queued during your turn, oldest first:"),
             "{second}"
         );
         let at = |part: &str| second.find(part).unwrap_or_else(|| panic!("{part}"));
-        assert!(at("1. from owner at ") < at("\ntwo") && at("\ntwo") < at("2. from lane ci at "));
+        assert!(at("(1) owner, ") < at("\ntwo") && at("\ntwo") < at("(2) lane ci, "));
         assert!(second.ends_with("\nthree"), "{second}");
         assert_ne!(delivery_id(&steers[0]), delivery_id(second));
         assert_eq!(confirmed, 2);

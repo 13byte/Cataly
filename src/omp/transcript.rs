@@ -1577,7 +1577,7 @@ mod tests {
             said("thinking", "toolUse", true),
             r#"{"type":"custom_message","customType":"other","content":"[d y] request from the owner","display":true}"#.to_string(),
             user(&format!(
-                "[cataly:5] 2 messages arrived while you were busy:\n\n1. from owner at 10:01 UTC:\n{}\n\n2. from owner at 10:02 UTC:\n{}",
+                "[cataly:5] 2 messages queued during your turn, oldest first:\n\n(1) owner, 10:01 UTC:\n{}\n\n(2) owner, 10:02 UTC:\n{}",
                 request("e", "five"),
                 request("f", "six")
             )),
