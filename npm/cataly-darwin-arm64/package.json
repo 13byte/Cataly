@@ -3,7 +3,7 @@
 	"version": "0.0.0-source",
 	"description": "The Cataly binary and OMP extension for macOS arm64; install the cataly package",
 	"license": "MIT",
-	"homepage": "https://github.com/vntrevx/Cataly",
+	"homepage": "https://cataly.dev/",
 	"os": ["darwin"],
 	"cpu": ["arm64"],
 	"files": ["cataly", "cataly.ts", "LICENSE", "THIRD-PARTY-NOTICES.txt"],

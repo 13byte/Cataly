@@ -3,7 +3,7 @@
 	"version": "0.0.0-source",
 	"description": "The Cataly binary and OMP extension for Linux x64; install the cataly package",
 	"license": "MIT",
-	"homepage": "https://github.com/vntrevx/Cataly",
+	"homepage": "https://cataly.dev/",
 	"os": ["linux"],
 	"cpu": ["x64"],
 	"libc": ["glibc"],

@@ -24,6 +24,7 @@
 </p>
 
 <p align="center">
+  <a href="https://cataly.dev/"><strong>Website</strong></a> ·
   <a href="#erste-schritte"><strong>Erste Schritte</strong></a> ·
   <a href="#so-funktioniert-es"><strong>So funktioniert es</strong></a> ·
   <a href="#im-alltag"><strong>Im Alltag</strong></a> ·
