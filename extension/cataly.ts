@@ -219,8 +219,9 @@ export class Bridge {
 		this.thinkingStart = lastThinking(ctx)?.id;
 		if (reason === "fork" || reason === "session_branch") return;
 		const branch = safe(() => ctx.sessionManager.getBranch()) ?? [];
-		// Fresh sessions have no mode to restore. The standalone bridge loads only OMP's session reader when needed.
-		const journal = branch.length ? await import("@oh-my-pi/pi-coding-agent/session/session-context") : undefined;
+		// Fresh sessions have no mode to restore. The standalone bridge loads only OMP's session reader when needed;
+		// an OMP without that module leaves `saved_auto` unknown instead of stopping the bridge.
+		const journal = branch.length ? await import("@oh-my-pi/pi-coding-agent/session/session-context").catch(() => undefined) : undefined;
 		const saved = safe(() => journal?.buildSessionContext(branch, branch.at(-1)?.id).configuredThinkingLevel);
 		this.thinkingJournal = { launch: reason === undefined && Boolean(this.token), saved_auto: saved === undefined ? undefined : saved === "auto" };
 	}

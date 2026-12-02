@@ -810,6 +810,10 @@ also applies on restart. A bare model clears Cataly's saved thinking override. O
 for a new conversation and restores the recorded level when it resumes an existing one. Reopen
 Models if the process restarts or the selected conversation changes.
 
+The lead's model changes three ways: Models changes the running lead and saves `[lead]`;
+`cataly lead model` changes only the running lead; the owner's `model.set` only saves
+`[lead] model` for the next start.
+
 **📡 Watched channels** opens a private channel picker (text and forum channels, up to 25) with
 the watched channels already chosen. On submit the hub first asks Discord, once per newly picked
 channel and within 2 s in all, whether the bot may view it and read its history; if not, the
