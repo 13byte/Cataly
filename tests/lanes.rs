@@ -1570,10 +1570,10 @@ fn a_long_turn_with_changing_files_is_not_stuck_until_the_files_stop() {
     hub.stop();
 }
 
-/// Oversight timings for a long-turn stuck test: `busy` and `quiet` 3 s, no reminder or stall in
-/// the test's time.
+/// Oversight timings for a long-turn stuck test: `busy` 3 s and `quiet` 5 s (room for a loaded CI
+/// host between two tool calls), no reminder or stall in the test's time.
 const LONG_TURN: &str = "[lanes.oversight]\nfirst_reminder = \"1m\"\nsecond_reminder = \"2m\"\n\
-                         stall = \"10m\"\nbusy = \"3s\"\nquiet = \"3s\"\nsweep = \"1s\"\n";
+                         stall = \"10m\"\nbusy = \"3s\"\nquiet = \"5s\"\nsweep = \"1s\"\n";
 
 fn stuck_alerts(hub: &TestHub) -> usize {
     events_of(hub, "lane.alert")
@@ -1593,7 +1593,7 @@ fn a_long_turn_with_tool_calls_is_not_stuck_until_they_stop() {
     std::fs::write(data(&hub).join("hold"), "Lane instructions").unwrap();
     std::fs::write(data(&hub).join("tools"), "").unwrap();
     open(&hub, "c-1", &json!({}));
-    // Ten seconds of tool calls in the long turn, past `busy` and `quiet` three times over.
+    // Ten seconds of tool calls in the long turn, past `busy` three times and `quiet` twice over.
     std::thread::sleep(Duration::from_secs(10));
     assert_eq!(
         stuck_alerts(&hub),

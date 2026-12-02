@@ -56,9 +56,10 @@
   turn has run past `[lanes.oversight] busy` and shows none of them, no report with new evidence
   and no file or commit change for `quiet`. Before, a lane that deployed, ran tests or waited on a
   service for twenty minutes, reporting progress as it went, was called stuck at `busy` when its
-  work left no file change in its worktrees (or it had none, like a lane in a home folder). A
-  running turn's latest work also holds off the stall alert. A turn that shows no work at all, such
-  as one hanging in a single tool call, is still called stuck as before.
+  work left no file change in its worktrees (or it had none, like a lane in a home folder). The
+  stall alert is unchanged: a lane that keeps working without new evidence is still reported
+  stalled after `busy` plus `stall`. A turn that shows no work at all, such as one hanging in a
+  single tool call, is still called stuck as before.
 - A question the lead records with no room or thread now goes to its request's room, or to the
   lane it names (`source: "lane:<key>"`): that lane's thread, else the room it started from. In a
   lead turn that lane events woke, OMP's questions and approval requests go to that lane's thread

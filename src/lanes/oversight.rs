@@ -60,16 +60,16 @@ fn ms(d: Duration) -> i64 {
 }
 
 /// The lane's own turns, which hold off the stall but not the stuck verdict: a running turn counts
-/// until the busy threshold (then the stuck verdict speaks) or its latest work, whichever is later,
-/// else the last turn. Once a reminder went out a turn may only answer it, so the last turn before
-/// it stands.
+/// until the busy threshold (then the stuck verdict speaks), else the last turn. A turn's tool calls
+/// and reports do not count further: a lane that keeps working without evidence still stalls. Once
+/// a reminder went out a turn may only answer it, so the last turn before it stands.
 fn own(w: &Watch, f: &Facts<'_>, o: &Oversight) -> i64 {
     if w.reminders > 0 {
         return w.own_ms;
     }
-    let turn = f.working_since.map_or(0, |since| {
-        f.now.min(since.saturating_add(ms(o.busy)).max(f.worked_ms))
-    });
+    let turn = f
+        .working_since
+        .map_or(0, |since| f.now.min(since.saturating_add(ms(o.busy))));
     w.active_ms.max(turn)
 }
 
@@ -1016,8 +1016,9 @@ mod tests {
     }
 
     /// A running turn that keeps working (tool calls or model turns OMP finished, lane reports) is
-    /// neither stuck nor stalled once past `busy`: `quiet` and `stall` count from its latest work. A
-    /// turn without work for `quiet` past `busy` is still stuck.
+    /// not stuck once past `busy`: `quiet` counts from its latest work. A turn without work for
+    /// `quiet` past `busy` is still stuck, and a turn that keeps working without evidence still
+    /// stalls at `busy` plus `stall`.
     #[test]
     fn a_working_turn_is_not_stuck_until_its_work_stops() {
         let w = Watch::default();
@@ -1043,18 +1044,14 @@ mod tests {
             decide(&w, &no_work, &o()).stuck,
             "a turn with no work is stuck at busy"
         );
-        // The stall waits for the running turn's latest work as well, not only for `busy`.
+        // Work does not hold off the stall: a lane looping without evidence still gets that alert.
         let long = Facts {
             idle: false,
             working_since: Some(10_000),
-            worked_ms: 60_000,
+            worked_ms: 69_000,
             ..facts(70)
         };
-        assert!(!decide(&w, &long, &o()).stall);
-        let quiet = Facts {
-            now: 100_000,
-            ..long
-        };
-        assert!(decide(&w, &quiet, &o()).stall);
+        assert!(decide(&w, &long, &o()).stall);
+        assert!(!decide(&w, &long, &o()).stuck);
     }
 }
