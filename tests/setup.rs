@@ -190,8 +190,8 @@ fn first_run_at_a_terminal_then_a_second_run_changes_nothing() {
 
     let text = read(&hub.config_path());
     assert!(text.starts_with("# mine\n"), "{text}");
-    let lead = fake.calls("POST", "/guilds/")[0].path.clone();
-    assert!(lead.contains(GUILD), "{lead}");
+    let first_create = fake.calls("POST", "/guilds/")[0].path.clone();
+    assert!(first_create.contains(GUILD), "{first_create}");
     for line in [
         format!("guild = \"{GUILD}\""),
         format!("owner = \"{APP_OWNER}\""),

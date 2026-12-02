@@ -804,11 +804,22 @@ impl Discord {
                 self.category = Some(id);
                 Ok(id)
             }
-            Err(e) if e.status == Some(403) => Err(format!(
-                "the bot may not create channels ({e}): give it Manage Channels by opening {}, \
-                 or create the category {CATEGORY} yourself, then run setup again",
-                self.found.invite.as_deref().unwrap_or(INVITE)
-            )),
+            Err(e) if e.status == Some(403) => {
+                let missing: Vec<String> = [
+                    (LEAD, self.lead.is_none()),
+                    (OPS, self.ops.is_none() && self.ops_set),
+                ]
+                .into_iter()
+                .filter(|(_, missing)| *missing)
+                .map(|(name, _)| format!("#{name}"))
+                .collect();
+                Err(format!(
+                    "the bot may not create channels ({e}): give it Manage Channels by opening {}, \
+                     or create {} yourself (setup then needs no category), then run setup again",
+                    self.found.invite.as_deref().unwrap_or(INVITE),
+                    missing.join(" and ")
+                ))
+            }
             Err(e) if e.uncertain => Err(format!(
                 "Discord did not confirm the category {CATEGORY} ({e}); run setup again, it finds the category if it was made"
             )),
