@@ -158,5 +158,7 @@ firewall. See [`DESIGN.md` 9.2](DESIGN.md#92-accidental-spend-guards-fallback-al
 Cataly is licensed under AGPL-3.0-only (see `LICENSE` and `NOTICE`); vntrevx also offers it
 under commercial licences. So that this stays possible, every contribution needs the
 [Contributor Licence Agreement](CLA.md). Accept it by ticking "I accept the CLA in CLA.md" in
-the pull request template, or by writing the sentence in `CLA.md` in your pull request. Pull
+the pull request template, or by writing the sentence in `CLA.md` in your pull request. The
+`provenance` check (`scripts/provenance-check.sh`) fails until you do, and also refuses history or
+names from projects Cataly takes nothing from ([`docs/provenance.md`](docs/provenance.md)). Pull
 requests without it are not merged.
