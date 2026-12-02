@@ -38,6 +38,10 @@
 
 ### Fixes
 
+- `cataly setup --lead-model`, the owner's `model.set` and the ops panel's Models now change
+  `[lead] model` through one writer. Setup and `model.set` keep the file's comments and spelling
+  and an existing `[lead] thinking`, and they work on a lead written as an inline table or with
+  dotted keys; before, such a file got a second `[lead]` table and the change was refused.
 - A message to the lead or a lane that is in the middle of a turn now reaches it at its next tool
   step instead of when the turn ends. Before, a lane that worked for hours in one turn got the
   lead's messages only at the end, all at once, and after 6 hours the hub wrongly called a message

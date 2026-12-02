@@ -361,6 +361,10 @@ fn set_value(
     if section == "fallback.chains" {
         return Ok(set_rendered(text, section, key, &list(&comma_list(v))));
     }
+    if section == "lead" && key == "model" {
+        return file::set_lead_model(text, v.trim(), file::Thinking::Keep)
+            .map_err(|e| Failure::Refused(format!("{flag}: {e}")));
+    }
     Ok(set_key(text, section, key, v.trim()))
 }
 
@@ -635,7 +639,7 @@ fn decide(
     }
     let (mut text, voice) =
         super::setup_voice::decide(p, paths, planned, text, discord.as_ref(), &mut items)?;
-    text = lead(planned, text, &mut items);
+    text = lead(planned, text, &mut items)?;
     items.push(eval_item(planned));
     let (text, home) = backup(p, paths, planned, text, &mut items)?;
     let text = jobs(planned, text, discord.is_some(), &mut items);
@@ -652,16 +656,17 @@ fn decide(
 }
 
 /// The lead's model: the flag, else the config's, else the one OMP starts with.
-fn lead(planned: &Config, mut text: String, items: &mut Vec<Item>) -> String {
+fn lead(planned: &Config, mut text: String, items: &mut Vec<Item>) -> Result<String, Failure> {
     if let Some(l) = &planned.lead {
         items.push(Item::new("lead", l.model.clone(), false));
-        return text;
+        return Ok(text);
     }
     let offered = crate::omp::resolve(&planned.omp.path)
         .and_then(|omp| block_on(crate::omp::usage::default_model(&omp)));
     match offered {
         Some(model) => {
-            text = set_key(&text, "lead", "model", &model);
+            text = file::set_lead_model(&text, &model, file::Thinking::Keep)
+                .map_err(Failure::Refused)?;
             items.push(Item::new(
                 "lead",
                 format!("{model} (OMP's default model)"),
@@ -674,7 +679,7 @@ fn lead(planned: &Config, mut text: String, items: &mut Vec<Item>) -> String {
             false,
         )),
     }
-    text
+    Ok(text)
 }
 
 /// Browser and computer use (OMP's `eval`, `[lead] eval` and `[lanes] eval`): what setup shows.
