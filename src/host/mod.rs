@@ -311,6 +311,10 @@ pub(crate) struct Snapshot {
     /// behind the running turn, from there (`host::inbox`).
     #[serde(skip)]
     pub(crate) turn_ended_ms: Option<i64>,
+    /// When the main agent last finished a step of work: a tool call or a model turn
+    /// (`tool_execution_end`, `turn_end`). Oversight counts it as activity of the running turn.
+    #[serde(skip)]
+    pub(crate) worked_ms: Option<i64>,
     /// A model run streams now (OMP's `isStreaming`): a steer reaches it at its next tool boundary.
     /// A turn that only waits for background work does not stream.
     #[serde(skip)]

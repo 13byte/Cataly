@@ -338,6 +338,8 @@ struct State {
     turn_started_ms: Option<i64>,
     /// When the bridge last reported a turn over.
     turn_ended_ms: Option<i64>,
+    /// When the bridge last reported a tool call or a model turn finished.
+    worked_ms: Option<i64>,
     /// `agent_start` events seen, so a wake's reply can tell whether its turn already began.
     turns: u64,
     wake_written: Option<std::time::Instant>,
@@ -486,6 +488,7 @@ impl Port {
                 requested_model: spec.model.clone(),
                 turn_started_ms: None,
                 turn_ended_ms: None,
+                worked_ms: None,
                 streaming: false,
                 reason: None,
                 quota_blocked: None,
@@ -565,6 +568,7 @@ impl Port {
             requested_model: self.requested_model.clone(),
             turn_started_ms: st.turn_started_ms,
             turn_ended_ms: st.turn_ended_ms,
+            worked_ms: st.worked_ms,
             // The bridge steers only a turn OMP streams: between its start and its end.
             streaming: !st.idle && st.turn_started_ms.is_some(),
             reason: st.fault.clone().or_else(|| st.held.clone()).or_else(|| {
@@ -868,6 +872,8 @@ impl Port {
                 }
             }
             "message_end" => self.message(&mut st, params),
+            // A finished step of work, for oversight (`Snapshot::worked_ms`).
+            "tool_execution_end" | "turn_end" => st.worked_ms = Some(now_ms()),
             "tool_approval_requested" | "plan_review_requested" => {
                 // Belongs to the person at the terminal: blocks, never answerable here (HOST req. 96).
                 let id = text_of(params, "call").unwrap_or(kind).to_string();

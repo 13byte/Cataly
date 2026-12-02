@@ -558,7 +558,7 @@ order: `first_reminder` < `second_reminder` < `stall`.
 | `second_reminder` | duration | `"20m"` | 1s–24h | Second reminder. |
 | `stall` | duration | `"40m"` | 1s–24h | The lane is reported stalled: this long without a report with new evidence, a commit or changed file in its worktrees, or a turn of its own (a running turn counts up to `busy`; turns that only answer reminders do not). |
 | `busy` | duration | `"20m"` | 1s–24h | A lane working without a break this long… |
-| `quiet` | duration | `"20m"` | 1s–24h | …and without progress this long (a report with new evidence, a commit or a changed file in its worktrees) is judged stuck. |
+| `quiet` | duration | `"20m"` | 1s–24h | …and without progress this long (a report with new evidence, a commit or a changed file in its worktrees) and without work in its turn this long (a tool call or model turn OMP finished, a report of any kind) is judged stuck. |
 | `sweep` | duration | `"5m"` | 1s–24h | How often oversight looks. |
 | `thread_quiet` | duration | `"20m"` | 1s–24h | A progress report posts to the thread only after this quiet time. |
 

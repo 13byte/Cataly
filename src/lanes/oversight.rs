@@ -47,6 +47,9 @@ pub(crate) struct Facts<'a> {
     pub(crate) activity_ms: i64,
     pub(crate) idle: bool,
     pub(crate) working_since: Option<i64>,
+    /// The running turn's latest sign of work: a tool call or model turn OMP finished, or a lane
+    /// report; 0 when it showed none.
+    pub(crate) worked_ms: i64,
     pub(crate) last_kind: Option<&'a str>,
     /// The work sample is complete (only asked when the other stuck conditions hold).
     pub(crate) sample_complete: bool,
@@ -57,8 +60,9 @@ fn ms(d: Duration) -> i64 {
 }
 
 /// The lane's own turns, which hold off the stall but not the stuck verdict: a running turn counts
-/// until the busy threshold (then the stuck verdict speaks), else the last turn. Once a reminder
-/// went out a turn may only answer it, so the last turn before it stands.
+/// until the busy threshold (then the stuck verdict speaks), else the last turn. A turn's tool calls
+/// and reports do not count further: a lane that keeps working without evidence still stalls. Once
+/// a reminder went out a turn may only answer it, so the last turn before it stands.
 fn own(w: &Watch, f: &Facts<'_>, o: &Oversight) -> i64 {
     if w.reminders > 0 {
         return w.own_ms;
@@ -67,6 +71,16 @@ fn own(w: &Watch, f: &Facts<'_>, o: &Oversight) -> i64 {
         .working_since
         .map_or(0, |since| f.now.min(since.saturating_add(ms(o.busy))));
     w.active_ms.max(turn)
+}
+
+/// The running turn's latest work (`Facts::worked_ms`): the latest tool call or model turn OMP
+/// finished, or report the lane made, once the turn started; 0 outside a turn or with none.
+fn turn_work(since: Option<i64>, worked: Option<i64>, last: Option<&ReportRow>) -> i64 {
+    let Some(since) = since else {
+        return 0;
+    };
+    let at = worked.unwrap_or(0).max(last.map_or(0, |r| r.at_ms));
+    if at >= since { at } else { 0 }
 }
 
 /// COORD req. 8-10 and WS req. 22 for a lane that is running or rejected.
@@ -101,13 +115,16 @@ pub(crate) fn decide(w: &super::record::Watch, f: &Facts<'_>, o: &Oversight) -> 
             next(at, &mut due);
         }
     }
+    // A turn that keeps working (tool calls, model turns, reports) is not stuck: only `quiet`
+    // without any of them, past `busy`, is.
     if !w.stuck
         && !f.last_kind.is_some_and(|k| OBSTACLE.contains(&k))
         && let Some(since) = f.working_since
     {
         let at = since
             .saturating_add(ms(o.busy))
-            .max(progress.saturating_add(ms(o.quiet)));
+            .max(progress.saturating_add(ms(o.quiet)))
+            .max(f.worked_ms.saturating_add(ms(o.quiet)));
         if f.now >= at {
             due.stuck = f.sample_complete;
         } else {
@@ -519,6 +536,7 @@ impl<R: Runtime> Lanes<R> {
             activity_ms: activity,
             idle: snap.status == Status::Idle,
             working_since,
+            worked_ms: turn_work(working_since, snap.worked_ms, last.as_ref()),
             last_kind: last.as_ref().map(|r| r.kind.as_str()),
             sample_complete: true,
         };
@@ -543,18 +561,8 @@ impl<R: Runtime> Lanes<R> {
             self.stall(rec, &watch, since, now, last.as_ref()).await;
         }
         if due.stuck {
-            let turn = (now - working_since.unwrap_or(now)) / 60_000;
-            let detail = format!(
-                "busy on one turn for {turn} min, past the busy threshold, with no new evidence and \
-                 no file or commit change; session {}",
-                rec.session_id.as_deref().unwrap_or("unknown")
-            );
-            let alert = super::alerts::Alert {
-                said: Some(super::alerts::stuck(&rec.key, turn)),
-                ..super::alerts::Alert::new("stuck", &detail, true)
-            };
-            self.raise(&rec.key, alert).await;
-            self.keep(&rec.key, |r| r.watch.stuck = true).await;
+            self.stuck(rec, (now - working_since.unwrap_or(now)) / 60_000)
+                .await;
         }
         due.next_ms
     }
@@ -628,6 +636,22 @@ impl<R: Runtime> Lanes<R> {
             }
         })
         .await;
+    }
+
+    /// The stuck alert: one turn has run `turn` minutes, past `busy`, and nothing in it moved for
+    /// `quiet`: no new evidence, no file or commit change, no tool call or report.
+    async fn stuck(&self, rec: &Record, turn: i64) {
+        let detail = format!(
+            "busy on one turn for {turn} min, past the busy threshold, with no new evidence, no \
+             file or commit change and no tool call or report for `quiet`; session {}",
+            rec.session_id.as_deref().unwrap_or("unknown")
+        );
+        let alert = super::alerts::Alert {
+            said: Some(super::alerts::stuck(&rec.key, turn)),
+            ..super::alerts::Alert::new("stuck", &detail, true)
+        };
+        self.raise(&rec.key, alert).await;
+        self.keep(&rec.key, |r| r.watch.stuck = true).await;
     }
 
     /// The stall alert: nothing moved since `since`, not a report, a commit, a changed file or a
@@ -876,6 +900,7 @@ mod tests {
             activity_ms: 0,
             idle: true,
             working_since: None,
+            worked_ms: 0,
             last_kind: None,
             sample_complete: true,
         }
@@ -988,5 +1013,45 @@ mod tests {
         };
         assert!(decide(&reminded, &facts(45), &o()).stall);
         assert!(decide(&Watch::default(), &facts(40), &o()).stall);
+    }
+
+    /// A running turn that keeps working (tool calls or model turns OMP finished, lane reports) is
+    /// not stuck once past `busy`: `quiet` counts from its latest work. A turn without work for
+    /// `quiet` past `busy` is still stuck, and a turn that keeps working without evidence still
+    /// stalls at `busy` plus `stall`.
+    #[test]
+    fn a_working_turn_is_not_stuck_until_its_work_stops() {
+        let w = Watch::default();
+        let working = Facts {
+            idle: false,
+            working_since: Some(0),
+            worked_ms: 15_000,
+            ..facts(25)
+        };
+        let due = decide(&w, &working, &o());
+        assert!(!due.stuck, "a turn that worked 10 s ago was called stuck");
+        assert_eq!(due.next_ms, Some(35_000));
+        let stopped = Facts {
+            now: 35_000,
+            ..working
+        };
+        assert!(decide(&w, &stopped, &o()).stuck);
+        let no_work = Facts {
+            worked_ms: 0,
+            ..working
+        };
+        assert!(
+            decide(&w, &no_work, &o()).stuck,
+            "a turn with no work is stuck at busy"
+        );
+        // Work does not hold off the stall: a lane looping without evidence still gets that alert.
+        let long = Facts {
+            idle: false,
+            working_since: Some(10_000),
+            worked_ms: 69_000,
+            ..facts(70)
+        };
+        assert!(decide(&w, &long, &o()).stall);
+        assert!(!decide(&w, &long, &o()).stuck);
     }
 }
