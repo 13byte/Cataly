@@ -902,8 +902,10 @@ impl Discord {
                 Ok(id)
             }
             Err(e) if e.status == Some(403) => Err(format!(
-                "the bot may not create channels ({e}): give it Manage Channels by opening {}, \
-                 or create #{name} yourself, then run setup again",
+                "the bot may not create channels in the category {} ({e}): give it Manage Channels \
+                 in that category's permissions, or in the server's by opening {}, or create \
+                 #{name} yourself, then run setup again",
+                self.category_name(),
                 self.found.invite.as_deref().unwrap_or(INVITE)
             )),
             Err(e) if e.uncertain => Err(format!(

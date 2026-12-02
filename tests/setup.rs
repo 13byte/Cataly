@@ -961,6 +961,32 @@ fn a_channel_made_again_goes_in_the_category_the_owner_renamed() {
     assert!(text.contains(&format!("channel = \"{made}\"")), "{text}");
 }
 
+/// The renamed category takes the bot's Manage Channels: the channel cannot be made there, and
+/// setup stops naming that category instead of making a `Cataly` one beside it.
+#[test]
+fn a_renamed_category_closed_to_the_bot_stops_setup_without_a_second_one() {
+    let (hub, fake, flags) = scripted();
+    let (ok, first, stderr) = run_with(&hub, &flags, &[]);
+    assert!(ok, "{stderr}");
+    let category = first["discord"]["category"]["id"].as_str().unwrap();
+    let ops = first["discord"]["channels"][1]["id"].as_str().unwrap();
+    fake.named(category, "Team", 4, GUILD);
+    fake.deny(category, 50013);
+    fake.delete_channel(ops);
+    let before = read(&hub.config_path());
+    let made = fake.calls("POST", "/guilds/").len();
+    let (ok, _, stderr) = run_with(&hub, &flags, &[]);
+    assert!(!ok);
+    assert!(
+        stderr.contains("may not create channels in the category Team")
+            && stderr.contains("create #cataly-ops yourself"),
+        "{stderr}"
+    );
+    let posts = fake.calls("POST", "/guilds/").split_off(made);
+    assert!(posts.iter().all(|p| p.body["type"] != 4), "{posts:?}");
+    assert_eq!(read(&hub.config_path()), before);
+}
+
 /// The channel still there sits outside any category: the one made again goes in the category
 /// named `Cataly`, as on a first run, not in another category of the server.
 #[test]
