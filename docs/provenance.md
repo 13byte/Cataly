@@ -11,9 +11,10 @@ the code. This page records where the code comes from.
   was audited to remove code, identifiers, file layouts and sentences taken from elsewhere. The
   code, its structure and its names were then written from the specs by agents that had not seen
   the earlier product's code.
-- **Reused: only the owner's own Rust.** The only earlier material in Cataly is Rust the owner
-  wrote himself: 12 files, 4,215 lines, from commit `bcacce5` of the earlier product's repository.
-  Each file passed four checks before it was used:
+- **Reused: only the owner's own material.** The only earlier material in Cataly is the owner's
+  own: Rust he wrote himself, 12 files, 4,215 lines, from commit `bcacce5` of the earlier
+  product's repository, and the portrait `docs/cataly-portrait.webp`, which he added to that
+  repository himself. Each Rust file passed four checks before it was used:
   1. every line is attributed to the owner in that repository's history;
   2. the file is not a translation of code from a third-party project;
   3. it carries no name, comment or data layout from a third-party project;
@@ -24,6 +25,10 @@ the code. This page records where the code comes from.
   earlier product was based on is included in Cataly.
 - **Dependencies.** Other people's code enters only as declared dependencies, each listed in
   `docs/third-party.md` with its licence and source.
+- **Front page written anew.** On 2026-12-02 the README files and their diagrams
+  (`docs/flow*.svg`) were replaced. The earlier front page had kept text and diagrams from the
+  earlier product that another contributor wrote; the new text, example and diagrams share no
+  wording or layout with them.
 
 | Reused file | Now in |
 | --- | --- |
@@ -64,3 +69,9 @@ For everyone who contributes:
    version, licence and source; `cargo deny check licenses` checks it against `deny.toml`.
 4. **Sign the CLA.** Every contribution comes under the [Contributor Licence Agreement](../CLA.md),
    so that the commercial licence stays possible.
+5. **Pass the provenance check.** `scripts/provenance-check.sh` runs on every pull request and
+   every push to `main` (the `provenance` workflow). It refuses a branch grown from another
+   project's history, an added line that names a project Cataly takes nothing from, and a pull
+   request whose author has not accepted the CLA. Commits by someone else in the owner's pull
+   request need a `CLA accepted: <their commit e-mail>` line in its text, added only once that
+   person has accepted the CLA.

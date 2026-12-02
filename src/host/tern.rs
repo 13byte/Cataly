@@ -392,14 +392,6 @@ fn goal_from(v: Option<&Value>) -> Option<Goal> {
     })
 }
 
-/// The delivery ID a batch carries in its first-line marker, `[cataly:<id>]`.
-fn delivery_id(text: &str) -> Option<&str> {
-    text.strip_prefix("[cataly:")?
-        .split_once(']')
-        .map(|(id, _)| id)
-        .filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric()))
-}
-
 impl Port {
     fn new(
         spec: &StartSpec,
@@ -442,8 +434,10 @@ impl Port {
                 requested_model: spec.model.clone(),
                 turn_started_ms: None,
                 turn_ended_ms: None,
+                streaming: false,
                 reason: None,
                 quota_blocked: None,
+                fallback: None,
                 dialogs: Vec::new(),
                 recent: RecentOutput::default(),
                 view: 0,
@@ -515,11 +509,14 @@ impl Port {
             requested_model: self.requested_model.clone(),
             turn_started_ms: st.turn_started_ms,
             turn_ended_ms: st.turn_ended_ms,
+            // The bridge steers only a turn OMP streams: between its start and its end.
+            streaming: !st.idle && st.turn_started_ms.is_some(),
             reason: st.fault.clone().or_else(|| st.held.clone()).or_else(|| {
                 st.lost
                     .then(|| "lost: the bridge was silent for 45 s".to_string())
             }),
             quota_blocked: None,
+            fallback: None,
             dialogs: st.dialogs.clone(),
             recent: st.ring.recent(),
             view: self.view,
@@ -1200,7 +1197,8 @@ impl Control for Session {
         if d.steer && idle {
             return DeliverOutcome::Refused("no running turn to steer".into());
         }
-        let id = delivery_id(&d.text).map_or_else(|| super::random_hex(8), str::to_string);
+        let id =
+            super::inbox::delivery_id(&d.text).map_or_else(|| super::random_hex(8), str::to_string);
         let text = match self.port.fit(d.text, &id) {
             Ok(text) => text,
             Err(e) => return DeliverOutcome::Refused(format!("spill file: {e}")),

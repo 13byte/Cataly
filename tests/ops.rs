@@ -339,7 +339,7 @@ fn the_first_panel_shows_the_people_the_hub_wires_late() {
 }
 
 /// Each shown worker has its own details button, the rest one select. Only the owner's press or
-/// choice is answered, from what the hub already knows: no worker is contacted for it.
+/// choice is answered, from what the hub knows; the owner's also starts the worker's check.
 #[test]
 fn worker_details_answer_the_owner_only() {
     let fake = FakeDiscord::start();
@@ -398,7 +398,7 @@ fn worker_details_answer_the_owner_only() {
         .as_str()
         .unwrap();
     assert!(
-        facts.starts_with("상태: ⚪ 쉬는 중\nCataly: 모름\n"),
+        facts.starts_with("상태: ") && facts.contains("\nCataly: 모름\n"),
         "{facts}"
     );
     let picker = press(&fake, OWNER, &message, "ops:workers");
@@ -410,6 +410,54 @@ fn worker_details_answer_the_owner_only() {
         .collect();
     assert_eq!(values, ["w5", "w6"]);
     assert_eq!(heading(&pick(OWNER, &["w6"])), "## 🛰️ w6");
-    assert!(!hub.root.join("bin/ssh-data/log").exists());
+    // The owner's press checked w1: the fake `ssh` was asked to reach it.
+    hub.until(WAIT, || {
+        std::fs::read_to_string(hub.root.join("bin/ssh-data/log"))
+            .unwrap_or_default()
+            .contains("dev@w1:22")
+            .then_some(())
+    });
+    assert!(hub.stop().success());
+}
+
+/// While the lead runs on a fallback, the panel's lead line names the configured model, then the
+/// fallback and why.
+#[test]
+fn the_panel_names_the_lead_fallback_and_why() {
+    let fake = FakeDiscord::start();
+    let mut hub = hub(&fake, "ko");
+    for f in ["rpc", "turns"] {
+        hub.fixture("omp", f, Some(""));
+    }
+    hub.fixture(
+        "omp",
+        "fallback",
+        Some("Refusal (cyber): Cyber safeguards flagged this message."),
+    );
+    let work = hub.root.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let config = std::fs::read_to_string(hub.config_path()).unwrap();
+    hub.write_config(&format!(
+        "{config}\n[lead]\nmodel = \"fake/primary\"\ncwd = \"{}\"\n",
+        work.display()
+    ));
+    hub.start();
+    hub.until(WAIT, || {
+        let v = hub.json(&["lead", "status", "--json"]);
+        (v["phase"] == "live" && v["session"]["status"] == "idle").then_some(())
+    });
+    assert!(
+        hub.cli(&["lead", "send", "FALLBACK please"])
+            .status
+            .success()
+    );
+    // The panel is checked every 30 s and edited at most once a minute.
+    let want = "리드: 대기 · primary (대체 중: backup, Refusal (cyber))\\n";
+    fake.wait(Duration::from_secs(120), |f| {
+        f.seen().into_iter().find(|s| {
+            s.path.starts_with(&format!("/channels/{OPS}/messages"))
+                && s.body.to_string().contains(want)
+        })
+    });
     assert!(hub.stop().success());
 }

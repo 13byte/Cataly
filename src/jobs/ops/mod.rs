@@ -1031,7 +1031,7 @@ impl Jobs {
         }
     }
 
-    /// Every worker as the panel shows it, from the hub's own state: nothing is asked of a worker.
+    /// Every worker as the panel shows it, from the hub's own state.
     async fn workers(&self) -> Vec<render::WorkerLine> {
         match self.ctx.ops.people.get() {
             Some(people) => people().await.workers,
@@ -1039,16 +1039,30 @@ impl Jobs {
         }
     }
 
-    /// One worker's details, by its name in the config.
+    /// One worker's details, by its name in the config, from what the hub knows now; the press also
+    /// starts its light check, and the panel is drawn again once that ends.
     async fn worker_details(&self, name: &str) -> Value {
         let lang = self.ctx.config().hub.language;
         match self.workers().await.iter().find(|w| w.view.name == name) {
-            Some(w) => render::worker_details(w, lang),
+            Some(w) => render::worker_details(w, lang, self.check_worker(name)),
             None => render::private(match lang {
                 Language::Korean => "그 워커는 이제 설정에 없어요.",
                 Language::English => "That worker is no longer configured.",
             }),
         }
+    }
+
+    /// Starts `name`'s light check for the owner's press; whether one started.
+    fn check_worker(&self, name: &str) -> bool {
+        let Some(check) = crate::worker::link::registry().and_then(|w| w.check_now(name)) else {
+            return false;
+        };
+        let ctx = Arc::clone(&self.ctx);
+        tokio::spawn(async move {
+            let _ = check.await;
+            ctx.ops.wake.notify_one();
+        });
+        true
     }
 
     /// The owner submitted the watched-channel picker (the caller checked the owner and the

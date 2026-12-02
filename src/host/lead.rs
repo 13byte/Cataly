@@ -1695,24 +1695,9 @@ impl<R: Runtime> Lead<R> {
                 | SessionEvent::Quiet
                 | SessionEvent::LinkRestored
                 | SessionEvent::Message { .. } => self.wake.notify_one(),
-                SessionEvent::Fallback { from, to, reason } => self.emit(
-                    Emit::new(EventKind::ModelFallback, Severity::Info, false, "lead")
-                        .with("role", "lead")
-                        .with("from", from)
-                        .with("to", to)
-                        .with("reason", reason),
-                ),
-                SessionEvent::FallbackRecovered { model } => self.emit(
-                    Emit::new(EventKind::ModelRestored, Severity::Info, false, "lead")
-                        .with("role", "lead")
-                        .with("model", model),
-                ),
-                SessionEvent::ModelUnexpected { model, requested } => self.emit(
-                    Emit::new(EventKind::ModelUnexpected, Severity::Warning, true, "lead")
-                        .with("role", "lead")
-                        .with("model", model)
-                        .with("requested", requested),
-                ),
+                event @ (SessionEvent::Fallback { .. }
+                | SessionEvent::FallbackRecovered { .. }
+                | SessionEvent::ModelUnexpected { .. }) => self.model_event(event),
                 SessionEvent::SpendOffer { title, count } => self.emit(
                     Emit::new(EventKind::SpendOffer, Severity::Warning, true, "lead")
                         .with("role", "lead")
@@ -1748,6 +1733,45 @@ impl<R: Runtime> Lead<R> {
                 | SessionEvent::LinkLost
                 | SessionEvent::InterruptUnconfirmed => {}
             }
+        }
+    }
+
+    /// The owner's events for the session's model: a fallback and why, until when it lasts, the
+    /// return to the requested model, or a model nobody asked for.
+    fn model_event(&self, event: SessionEvent) {
+        match event {
+            SessionEvent::Fallback {
+                from,
+                to,
+                reason,
+                limit,
+            } => self.emit(
+                Emit::new(EventKind::ModelFallback, Severity::Info, false, "lead")
+                    .with("role", "lead")
+                    .with("from", from)
+                    .with("to", to)
+                    .with("reason", reason)
+                    .with(
+                        "until",
+                        if limit {
+                            "until the limit's cooldown ends"
+                        } else {
+                            "until its next turn"
+                        },
+                    ),
+            ),
+            SessionEvent::FallbackRecovered { model } => self.emit(
+                Emit::new(EventKind::ModelRestored, Severity::Info, false, "lead")
+                    .with("role", "lead")
+                    .with("model", model),
+            ),
+            SessionEvent::ModelUnexpected { model, requested } => self.emit(
+                Emit::new(EventKind::ModelUnexpected, Severity::Warning, true, "lead")
+                    .with("role", "lead")
+                    .with("model", model)
+                    .with("requested", requested),
+            ),
+            _ => {}
         }
     }
 

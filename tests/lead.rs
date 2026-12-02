@@ -2131,3 +2131,167 @@ fn a_wake_resumes_the_target_it_chose_without_a_second_lookup() {
     assert_eq!(lead_episode(&db).0, "bound");
     assert!(hub.stop().success());
 }
+
+/// A lead on the fake OMP whose messages containing FALLBACK fail with `reason` and move to
+/// `fake/backup` (`omp-data/fallback`), live and idle after one such message.
+fn fallen_back(reason: &str) -> (TestHub, Value) {
+    let mut hub = TestHub::new("");
+    let omp = hub.install_fake("omp");
+    for f in ["rpc", "turns"] {
+        hub.fixture("omp", f, Some(""));
+    }
+    hub.fixture("omp", "fallback", Some(reason));
+    let work = hub.root.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    hub.write_config(&format!(
+        "[omp]\npath = \"{}\"\n[lead]\nmodel = \"fake/primary\"\ncwd = \"{}\"\n",
+        omp.display(),
+        work.display()
+    ));
+    hub.start();
+    live(&hub, &Value::Null);
+    assert!(
+        hub.cli(&["lead", "send", "FALLBACK please"])
+            .status
+            .success()
+    );
+    let fallen = settled(&hub, |v| v["session"]["fallback"].is_object());
+    assert_eq!(fallen["session"]["model"], "fake/backup", "{fallen}");
+    assert_eq!(fallen["session"]["requested_model"], "fake/primary");
+    (hub, fallen)
+}
+
+/// The lead's view once its inbox is empty, its session idle and `also` holds.
+fn settled(hub: &TestHub, also: impl Fn(&Value) -> bool) -> Value {
+    hub.until(Duration::from_secs(20), || {
+        let v = lead_view(hub);
+        (v["sent"] == 0 && v["waiting"] == 0 && v["session"]["status"] == "idle" && also(&v))
+            .then_some(v)
+    })
+}
+
+/// The models (`provider/id`) that answered the user entries containing `marker`, in order.
+fn answered_by(file: &Value, marker: &str) -> Vec<String> {
+    let text = std::fs::read_to_string(file.as_str().unwrap()).unwrap();
+    let mut asked = false;
+    let mut models = Vec::new();
+    for entry in text
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+    {
+        let message = &entry["message"];
+        if message["role"] == "user" {
+            asked = entry.to_string().contains(marker);
+        } else if asked && message["role"] == "assistant" {
+            asked = false;
+            models.push(format!(
+                "{}/{}",
+                message["provider"].as_str().unwrap(),
+                message["model"].as_str().unwrap()
+            ));
+        }
+    }
+    models
+}
+
+/// A refusal of one message moves the lead to the fallback, which stock OMP keeps for good. The
+/// owner is told why and that it ends at the next turn; `lead status` names the configured model
+/// with the fallback. The next owner message runs on the configured model, and the owner is told.
+#[test]
+fn a_refusal_fallback_ends_at_the_next_turn() {
+    let (mut hub, fallen) = fallen_back("Refusal (cyber): Cyber safeguards flagged this message.");
+    let file = fallen["session"]["session_file"].clone();
+    // The fake wrote the move as stock OMP 19.4 does.
+    let entries = std::fs::read_to_string(file.as_str().unwrap()).unwrap();
+    assert!(
+        entries
+            .lines()
+            .any(|l| l.contains("\"type\":\"model_change\"")
+                && l.contains("\"role\":\"fallback\"")
+                && l.contains("\"trigger\":\"request-error\"")),
+        "{entries}"
+    );
+    assert_eq!(fallen["session"]["fallback"]["limit"], false, "{fallen}");
+    let status = String::from_utf8(hub.cli(&["lead", "status"]).stdout).unwrap();
+    assert!(
+        status.contains("on fake/primary (on fallback: fake/backup, Refusal (cyber)), status idle"),
+        "{status}"
+    );
+    assert!(
+        status.contains("fallback Request failed: Refusal (cyber): Cyber safeguards flagged this message.; back at its next turn"),
+        "{status}"
+    );
+    let fell = hub.until(Duration::from_secs(10), || {
+        hub.events()
+            .into_iter()
+            .find(|e| e["kind"] == "session.fallback")
+    });
+    assert_eq!(
+        fell["text"],
+        "lead session fell back from fake/primary to fake/backup until its next turn: \
+         Request failed: Refusal (cyber): Cyber safeguards flagged this message."
+    );
+    assert!(hub.cli(&["lead", "send", "NEXT-TURN"]).status.success());
+    let back = settled(&hub, |v| {
+        answered_by(&v["session"]["session_file"], "NEXT-TURN").len() == 1
+    });
+    assert_eq!(back["session"]["model"], "fake/primary", "{back}");
+    assert!(back["session"]["fallback"].is_null(), "{back}");
+    assert_eq!(answered_by(&file, "FALLBACK please"), ["fake/backup"]);
+    assert_eq!(answered_by(&file, "NEXT-TURN"), ["fake/primary"]);
+    let restored: Vec<Value> = hub
+        .events()
+        .into_iter()
+        .filter(|e| e["kind"] == "session.fallback_recovered")
+        .collect();
+    assert_eq!(restored.len(), 1, "{restored:?}");
+    assert_eq!(restored[0]["text"], "lead session is back on fake/primary");
+    assert!(hub.stop().success());
+}
+
+/// A rate limit makes the configured model unavailable: the fallback stays for the next turn, as
+/// OMP's cooldown holds it, and no model change is sent.
+#[test]
+fn a_rate_limit_fallback_keeps_its_cooldown() {
+    let (mut hub, fallen) = fallen_back(
+        "429 rate_limit_error: This request would exceed your account's rate limit. Please try again later.",
+    );
+    let file = fallen["session"]["session_file"].clone();
+    assert_eq!(fallen["session"]["fallback"]["limit"], true, "{fallen}");
+    let status = String::from_utf8(hub.cli(&["lead", "status"]).stdout).unwrap();
+    assert!(
+        status.contains(
+            "on fake/primary (on fallback: fake/backup, usage or rate limit), status idle"
+        ),
+        "{status}"
+    );
+    assert!(
+        status.contains("; OMP returns when the limit's cooldown ends"),
+        "{status}"
+    );
+    let fell = hub.until(Duration::from_secs(10), || {
+        hub.events()
+            .into_iter()
+            .find(|e| e["kind"] == "session.fallback")
+    });
+    assert!(
+        fell["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("lead session fell back from fake/primary to fake/backup until the limit's cooldown ends: "),
+        "{fell}"
+    );
+    assert!(hub.cli(&["lead", "send", "NEXT-TURN"]).status.success());
+    let kept = settled(&hub, |v| {
+        answered_by(&v["session"]["session_file"], "NEXT-TURN").len() == 1
+    });
+    assert_eq!(kept["session"]["model"], "fake/backup", "{kept}");
+    assert_eq!(answered_by(&file, "NEXT-TURN"), ["fake/backup"]);
+    assert!(
+        !hub.event_kinds()
+            .iter()
+            .any(|k| k == "session.fallback_recovered"),
+        "no return before the cooldown"
+    );
+    assert!(hub.stop().success());
+}

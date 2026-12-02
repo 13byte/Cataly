@@ -35,11 +35,18 @@ Tailscale claims cite their public documentation (Sources at the end). Estimates
 ### 2.1 One process model, one runtime
 
 - Hub side: one `ssh` client child per worker in use, closed after 5 minutes with no remote lane and no
-  pending operation; its memory is measured in phase 1. Worker side: one `cataly worker serve` per hub
-  connection, plus the OMP children of its lanes. Nothing else. Cancelling a request releases its
-  pending-operation count. A cancelled spawn drops its unclaimed channel, even if it arrives later,
-  ending the child's input; cancellation is not a reap acknowledgement, so attempt reconciliation
-  still applies (2.4).
+  pending operation; its memory is measured in phase 1. A worker no lane keeps connected gets a light
+  check every `check` interval (10 minutes by default, jittered, one worker at a time): the hub
+  connects, reads `hello` and `status` (load, free memory, disk), records them and closes the
+  connection again unless a lane or an operation took it meanwhile. A live connection is never checked
+  over a second one: `status` goes over it, and the check does not count as use. A check starts no OMP
+  session (`hello`'s `omp --version` is its only OMP call) and waits out the minute after a failed
+  connection. The owner's details button on the panel asks for one at once (not within 30 s of the
+  last). A worker's first check in a hub run comes its interval after the last one, or within 30 s
+  when that is past. Worker side: one `cataly worker serve` per hub connection, plus the OMP children
+  of its lanes. Nothing else. Cancelling a request releases its pending-operation count. A cancelled
+  spawn drops its unclaimed channel, even if it arrives later, ending the child's input; cancellation
+  is not a reap acknowledgement, so attempt reconciliation still applies (2.4).
 - Remote lanes are **headless** only. Tern lanes need a terminal on the hub's screen; a remote tern lane
   is refused by name.
 - The `Headless` runtime stays one implementation. What changes is where its child lives: `command::attach`
@@ -282,6 +289,7 @@ there reads as missing, as `stat` does not tell the reason.
 | Case | Behaviour |
 | --- | --- |
 | Worker disappears mid-lane | 45 s heartbeat → its lanes are `lost` ("linux-box unreachable"); deliveries in flight follow 9.3; one urgent `worker.offline` event; reconnect with backoff 1 s doubling to 60 s while any lane is lost on it |
+| Connection ends while idle | No lane and no operation on it for 10 s: the worker stays `idle`, no event; its check is due at once and decides. A failed check makes it `offline` (one `worker.offline` event) |
 | Worker reboots | Same as a drop. The OMP children are gone; worktrees and session files are on its disk; after sshd is up the hub reconnects and resumes |
 | Hub restarts | Its `ssh` children end, so `serve` closes the OMP children; hub start recovers remote lanes like local ones |
 | Host key changed | `ssh` refuses. The worker becomes `refused: host key changed`, lanes stay lost, the owner is told once. Fix: `worker init` again on the worker, `worker add … --host-key SHA256:…` on the hub. Never auto-accepted |

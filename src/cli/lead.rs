@@ -50,13 +50,41 @@ fn print_view(v: &Value) {
         None => out::line(&format!("lead     {}{reason}", text(v, "phase"))),
     }
     if let Some(s) = v.get("session").filter(|s| s.is_object()) {
+        // On a fallback the configured model leads, then the fallback and its cause.
+        let fallback = s
+            .get("fallback")
+            .filter(|f| f.is_object())
+            .map(|f| (f, f.get("limit") == Some(&Value::Bool(true))));
+        let model = match fallback {
+            Some((f, limit)) => {
+                let reason = text(f, "reason");
+                let cause = if limit {
+                    "usage or rate limit"
+                } else {
+                    crate::host::fallback_cause(&reason)
+                };
+                format!(
+                    "{} (on fallback: {}, {cause})",
+                    text(s, "requested_model"),
+                    text(f, "model")
+                )
+            }
+            None => text(s, "model"),
+        };
         out::line(&format!(
-            "session  {} {} on {}, status {}",
+            "session  {} {} on {model}, status {}",
             text(s, "session_id"),
             text(s, "session_file"),
-            text(s, "model"),
             text(s, "status")
         ));
+        if let Some((f, limit)) = fallback {
+            let back = if limit {
+                "OMP returns when the limit's cooldown ends"
+            } else {
+                "back at its next turn"
+            };
+            out::line(&format!("fallback {}; {back}", text(f, "reason")));
+        }
         if let Some(q) = s.get("quota_blocked").and_then(Value::as_str) {
             out::line(&format!("quota    blocked: {q}"));
         }

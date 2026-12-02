@@ -1,7 +1,10 @@
 //! An in-process fake of OMP's rpc-ui side for unit tests: answers `get_state` from a mutable state,
 //! runs a prompt as one complete turn (and appends its user entry to a session file), and lets a
-//! test push any frame or end the stream. Its bridge answers the hub's read-only `model.resolve`
-//! as OMP's resolver does for a catalogue without literal colon IDs.
+//! test push any frame or end the stream. Like OMP (`docs/rpc.md`, "While streaming"), a steer or
+//! follow-up to a streaming session is queued and listed in `get_state`'s `queuedMessages` until it
+//! is taken in: [`Fake::boundary`] takes the oldest steer in, as OMP does at a tool boundary. Its
+//! bridge answers the hub's read-only `model.resolve` as OMP's resolver does for a catalogue without
+//! literal colon IDs.
 
 #![allow(
     clippy::unwrap_used,
@@ -49,6 +52,14 @@ pub(crate) struct FakeState {
     pub(crate) hold_states: bool,
     /// The replies kept back, each answering the state when it was asked.
     pub(crate) held: Vec<Value>,
+    /// The turn ended and only background work is pending (`awaitingAsyncWork`): not streaming,
+    /// not settled.
+    pub(crate) awaiting: bool,
+    /// OMP's steering and follow-up queues, oldest first.
+    pub(crate) steering: Vec<String>,
+    pub(crate) follow_ups: Vec<String>,
+    /// Answer steering and follow-ups at all (false: the line is read and nothing comes back).
+    pub(crate) answer_queued: bool,
 }
 
 pub(crate) struct Fake {
@@ -94,6 +105,10 @@ impl Fake {
             goal: None,
             hold_states: false,
             held: Vec::new(),
+            awaiting: false,
+            steering: Vec::new(),
+            follow_ups: Vec::new(),
+            answer_queued: true,
             thinking: None,
             resolution_version: Some(super::model::VERSION),
             refuse_model: false,
@@ -165,6 +180,24 @@ impl Fake {
     /// Ends OMP's output, as an exited child would.
     pub(crate) fn exit(&self) {
         let _ = self.push.send(None);
+    }
+
+    /// A tool boundary of the streaming turn: OMP takes the oldest queued steer in, appends its user
+    /// entry (with `write_entries`) and sends its `message_end`. Returns its text.
+    pub(crate) fn boundary(&self) -> Option<String> {
+        let text = {
+            let mut st = self.state.lock().unwrap();
+            if st.steering.is_empty() {
+                return None;
+            }
+            let text = st.steering.remove(0);
+            if st.write_entries {
+                append_user(&st.file, &text);
+            }
+            text
+        };
+        self.push(user_end(&text));
+        Some(text)
     }
 
     pub(crate) fn seen(&self, kind: &str) -> Vec<Value> {
@@ -247,10 +280,12 @@ fn answer(command: &Value, state: &Arc<Mutex<FakeState>>) -> Vec<Value> {
     let mut st = state.lock().unwrap();
     match kind {
         "get_state" => {
+            let queued = st.steering.len() + st.follow_ups.len();
             let mut data = json!({
                 "sessionId": st.session_id, "sessionFile": st.file.display().to_string(),
-                "isStreaming": st.streaming, "isCompacting": false, "queuedMessageCount": 0,
-                "isSettled": !st.streaming,
+                "isStreaming": st.streaming, "isCompacting": false, "queuedMessageCount": queued,
+                "queuedMessages": {"steering": st.steering, "followUp": st.follow_ups},
+                "isSettled": !st.streaming && !st.awaiting && queued == 0,
                 "goal": st.goal.map(|g| json!({"goal": {"status": g, "objective": "o"}})),
                 "model": {"provider": st.model.0, "id": st.model.1},
                 "thinkingLevel": st.thinking,
@@ -268,22 +303,41 @@ fn answer(command: &Value, state: &Arc<Mutex<FakeState>>) -> Vec<Value> {
         "prompt" => {
             let text = command["message"].as_str().unwrap_or_default().to_string();
             if st.write_entries {
-                use std::io::Write as _;
-                let entry = json!({"type": "message", "message": {"role": "user", "content": [{"type": "text", "text": text}]}});
-                let mut f = std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&st.file)
-                    .unwrap();
-                writeln!(f, "{entry}").unwrap();
+                append_user(&st.file, &text);
             }
             vec![
                 response(id, kind, json!({})),
                 json!({"type": "agent_start"}),
-                json!({"type": "message_end", "message": {"role": "user", "content": [{"type": "text", "text": text}]}}),
+                user_end(&text),
                 json!({"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "ok"}]}}),
                 json!({"type": "agent_end", "isTerminal": true}),
                 json!({"type": "prompt_result", "id": id, "agentInvoked": true, "status": "completed", "sessionSettled": true}),
+                json!({"type": "session_settled"}),
+            ]
+        }
+        "steer" | "follow_up" if !st.answer_queued => Vec::new(),
+        // A streaming run queues it; with nothing streaming OMP starts a run for it at once.
+        "steer" | "follow_up" if st.streaming => {
+            let text = command["message"].as_str().unwrap_or_default().to_string();
+            if kind == "steer" {
+                st.steering.push(text);
+            } else {
+                st.follow_ups.push(text);
+            }
+            vec![response(id, kind, json!({}))]
+        }
+        "steer" | "follow_up" => {
+            let text = command["message"].as_str().unwrap_or_default().to_string();
+            if st.write_entries {
+                append_user(&st.file, &text);
+            }
+            st.awaiting = false;
+            vec![
+                response(id, kind, json!({})),
+                json!({"type": "agent_start"}),
+                user_end(&text),
+                json!({"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "ok"}]}}),
+                json!({"type": "agent_end", "isTerminal": true}),
                 json!({"type": "session_settled"}),
             ]
         }
@@ -307,6 +361,23 @@ fn answer(command: &Value, state: &Arc<Mutex<FakeState>>) -> Vec<Value> {
         "extension_ui_response" => Vec::new(),
         _ => vec![response(id, kind, json!({}))],
     }
+}
+
+/// Appends a user entry with `text` to the session file, as OMP does when it takes input in.
+fn append_user(file: &std::path::Path, text: &str) {
+    use std::io::Write as _;
+    let entry = json!({"type": "message", "message": {"role": "user", "content": [{"type": "text", "text": text}]}});
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(file)
+        .unwrap();
+    writeln!(f, "{entry}").unwrap();
+}
+
+/// The `message_end` OMP sends for user input it took in.
+fn user_end(text: &str) -> Value {
+    json!({"type": "message_end", "message": {"role": "user", "content": [{"type": "text", "text": text}]}})
 }
 
 /// The session's bridge: connected with the fake's capability, answering each `model.resolve`
@@ -360,6 +431,10 @@ pub(crate) fn bridged(handle: &str) -> Arc<Links> {
         refuse_model: false,
         hold_states: false,
         held: Vec::new(),
+        awaiting: false,
+        steering: Vec::new(),
+        follow_ups: Vec::new(),
+        answer_queued: true,
     };
     bridge(&links, handle, Arc::new(Mutex::new(state)));
     links

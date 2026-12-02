@@ -17,6 +17,11 @@
 #                               prompt_result and session_settled. omp-data/slow makes the turn take 2 s
 #                               in the background (get_state then reports streaming, and a prompt or
 #                               follow-up meanwhile waits for the turn end, as OMP's follow-up does);
+#                               a steer while a turn runs (slow or held) waits in OMP's steering queue
+#                               and is taken in at the turn's next tool boundary (every 0.1 s): its
+#                               user entry and message_end, oldest first, one per boundary, the rest
+#                               before the turn ends, as OMP 19.x does; get_state lists both queues
+#                               in queuedMessages and counts them in queuedMessageCount;
 #                               omp-data/followup (a JSON string) adds a background result after the
 #                               answer and a second turn ending with that text; omp-data/awaiting
 #                               ends the turn after its answer as OMP (19.1.1 on) does while a
@@ -41,11 +46,19 @@
 #                               stock OMP 19.4 asks before an eval cell under `tools.approval.eval:
 #                               prompt`, ended the same way;
 #                               with omp-data/limit (a text) a message containing that text ends its
-#                               turn with no answer and a usage-limit error in prompt_result.
+#                               turn with no answer and a usage-limit error in prompt_result;
+#                               with omp-data/fallback (a reason) a message containing FALLBACK fails
+#                               on the session's model with that reason and runs on fake/backup, as
+#                               stock OMP 19.4's retry fallback does: the model_change entry, then
+#                               model_changed and retry_fallback_applied; the session keeps
+#                               fake/backup until a set_model (stock OMP keeps a refusal's fallback
+#                               for good, a limit's until its cooldown ends). Each final answer is
+#                               written with the model that gave it.
 #                               Every prompt, follow-up and steer line is appended to omp-data/prompts.
 #                               Every dialog response is appended to omp-data/responses.
 #                               omp-data/steer-result: refuse rejects steering; unknown emits a broken
 #                               frame after receiving it, leaving the outcome uncertain.
+#                               omp-data/no-boundary: a running turn takes no steer in until it ends.
 #                               omp-data/goal-refuse makes every goal create fail, as OMP refusing it.
 #   with omp-data/slow-start     the first rpc-ui start answers nothing until its input closes, then
 #                               exits 1 (a start slower than the probe allows, as after an OMP update
@@ -134,6 +147,44 @@ while alive():
             send(0, "bridge.reply", reply)
 '
 
+# OMP takes the oldest steer it holds in: its user entry appended to the session file, then its
+# message_end. Fails when it holds none.
+take() {
+    for next in "$dir"/steer-"$id".[0-9]*; do
+        [ -f "$next" ] || return 1
+        msg=$(sed -nE 's/.*"message":("([^"\\]|\\.)*").*/\1/p' "$next")
+        rm -f "$next"
+        printf '{"type":"message","message":{"role":"user","content":[{"type":"text","text":%s}]}}\n' "$msg" >> "$file"
+        printf '{"type":"message_end","message":{"role":"user","content":[{"type":"text","text":%s}]}}\n' "$msg"
+        return 0
+    done
+    return 1
+}
+
+# A tool boundary of the running turn: one steer is taken in (none with omp-data/no-boundary).
+boundary() {
+    [ -f "$dir/no-boundary" ] || take || :
+}
+
+# The steers the running turn still holds are taken in before it ends (OMP polls its steering queue
+# at the stop boundary and runs on).
+steered() {
+    while take; do :; done
+}
+
+# The running turn's request failed with the reason in omp-data/fallback: as stock OMP 19.4 does,
+# the session moves to the fallback chain's next model, writes the move, reports it and goes on.
+fallen() {
+    reason=$(cat "$dir/fallback")
+    from=$model${thinking:+:$thinking}
+    model=fake/backup
+    printf '{"type":"model_change","model":"%s","role":"fallback","resolvedModelIsFallback":true,"fallback":{"from":"%s","trigger":"request-error","reason":"%s"}}\n' \
+        "$model" "$from" "$reason" >> "$file"
+    echo '{"type":"model_changed"}'
+    printf '{"type":"retry_fallback_applied","from":"%s","to":"%s","role":"default","reason":"Request failed: %s"}\n' \
+        "$from" "$model" "$reason"
+}
+
 # One turn of the `turns` fixture for the command line $1 with ID $2.
 turn() {
     [ -f "$dir/noentry" ] && return
@@ -150,6 +201,7 @@ turn() {
     fi
     printf '{"type":"message","message":{"role":"user","content":[{"type":"text","text":%s}]}}\n' "$msg" >> "$file"
     echo '{"type":"agent_start"}'
+    [ -f "$dir/fallback" ] && printf '%s' "$msg" | grep -q FALLBACK && fallen
     if [ -f "$dir/ask" ] && printf '%s' "$msg" | grep -q ASK; then
         asked=$2
         if [ -f "$dir/ask.json" ]; then
@@ -201,9 +253,11 @@ turn() {
                     rm -f "$dir/hold-idle" "$dir/busy" "$dir/held-$id"
                     echo '{"type":"session_settled"}'
                 fi
+                boundary
                 sleep 0.1
             done
             [ -f "$dir/release" ] || exit 0
+            steered
             # Stock OMP stops streaming before it emits agent_end.
             rm -f "$dir/held-$id"
             if [ -f "$dir/hold-busy" ]; then
@@ -217,7 +271,14 @@ turn() {
     if [ -f "$dir/slow" ]; then
         touch "$dir/busy"
         (
-            sleep 2
+            # Twenty steps of 0.1 s, each ending at a tool boundary.
+            n=0
+            while [ $n -lt 20 ]; do
+                sleep 0.1
+                boundary
+                n=$((n + 1))
+            done
+            steered
             busy_end "$answer" "$2"
         ) &
         return
@@ -272,7 +333,8 @@ finish() {
 
 # The answer $1 (a JSON string) written to the session file, then the turn's end events.
 finish_quiet() {
-    printf '{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":%s}],"stopReason":"stop"}}\n' "$1" >> "$file"
+    printf '{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":%s}],"provider":"%s","model":"%s","stopReason":"stop"}}\n' \
+        "$1" "${model%%/*}" "${model#*/}" >> "$file"
     printf '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":%s}],"stopReason":"stop"}}\n' "$1"
     echo '{"type":"agent_end"}'
 }
@@ -324,7 +386,8 @@ rpc() {
         id=probe-session
         file=
     fi
-    rm -f "$dir/held-$id"
+    # What an earlier process of this session held died with it.
+    rm -f "$dir/held-$id" "$dir"/steer-"$id".*
     echo $$ >> "$dir/pids"
     printf '%s\n' "$*" >> "$dir/argv"
     if [ -n "$file" ]; then
@@ -374,6 +437,7 @@ rpc() {
         ) &
     fi
     state=$(printf '%s,"isStreaming":false,"isCompacting":false,"queuedMessageCount":0,"isSettled":true,"goal":null' "$state")
+    steers=0
     echo '{"type":"ready","protocolVersion":1,"supportedProtocolVersions":[1]}'
     while IFS= read -r line; do
         cid=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
@@ -391,7 +455,16 @@ rpc() {
             current=$(printf '%s,"model":{"provider":"%s","id":"%s"}' "$current" "${model%%/*}" "${model#*/}")
             settled=true
             [ -f "$dir/unsettled" ] && settled=false
-            data=$(printf '{%s}' "$current" | sed "s/\"isStreaming\":false/\"isStreaming\":$streaming/; s/\"isSettled\":true/\"isSettled\":$settled/; s/\"goal\":null/\"goal\":$goal/") ;;
+            # OMP's queues, as queue-chip texts (the message texts), oldest first.
+            steering=$(for next in "$dir"/steer-"$id".[0-9]*; do
+                [ -f "$next" ] && sed -nE 's/.*"message":("([^"\\]|\\.)*").*/\1/p' "$next"
+            done | paste -sd, -)
+            followup=$([ -f "$dir/queued" ] && sed -nE 's/.*"message":("([^"\\]|\\.)*").*/\1/p' "$dir/queued" | paste -sd, -)
+            count=$(ls "$dir" | grep -c "^steer-$id\.[0-9]")
+            [ -f "$dir/queued" ] && count=$((count + $(wc -l < "$dir/queued")))
+            [ "$count" -gt 0 ] && settled=false
+            data=$(printf '{%s}' "$current" | sed "s/\"isStreaming\":false/\"isStreaming\":$streaming/; s/\"isSettled\":true/\"isSettled\":$settled/; s/\"goal\":null/\"goal\":$goal/; s/\"queuedMessageCount\":0/\"queuedMessageCount\":$count/")
+            data=$(printf '%s,"queuedMessages":{"steering":[%s],"followUp":[%s]}}' "${data%\}}" "$steering" "$followup") ;;
         set_model)
             model=$(printf '%s' "$line" | sed -n 's/.*"provider":"\([^"]*\)".*/\1/p')/$(printf '%s' "$line" | sed -n 's/.*"modelId":"\([^"]*\)".*/\1/p')
             data='{}' ;;
@@ -430,8 +503,20 @@ rpc() {
         fi
         printf '{"type":"response","id":"%s","command":"%s","success":%s,"data":%s}\n' "$cid" "$kind" "$ok" "$data"
         case "$kind" in
-        prompt | follow_up | steer)
+        prompt | follow_up)
             [ "$ok" = true ] && [ -f "$dir/turns" ] && turn "$line" "$cid" ;;
+        steer)
+            # A running turn holds the steer for its next tool boundary; with none running, OMP
+            # starts a run for it at once.
+            if [ "$ok" = true ] && [ -f "$dir/turns" ]; then
+                if [ -f "$dir/busy" ] || [ -f "$dir/held-$id" ]; then
+                    steers=$((steers + 1))
+                    printf '%s\n' "$line" > "$dir/steer.tmp.$$"
+                    mv "$dir/steer.tmp.$$" "$dir/steer-$id.$(printf %06d "$steers")"
+                else
+                    turn "$line" "$cid"
+                fi
+            fi ;;
         esac
     done
 }

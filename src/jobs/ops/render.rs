@@ -117,7 +117,10 @@ pub(crate) enum LeadState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct People {
     pub(crate) lead: LeadState,
+    /// The lead's configured model while it runs on a fallback, else the model it runs.
     pub(crate) model: Option<String>,
+    /// The fallback the lead runs on instead of its configured model.
+    pub(crate) fallback: Option<crate::host::OnFallback>,
     pub(crate) running: usize,
     pub(crate) waiting: usize,
     /// The model (`provider/id`, or the requested selector until OMP names one) of every live
@@ -137,6 +140,9 @@ pub(crate) struct WorkerLine {
     pub(crate) lost: usize,
 }
 
+/// Characters of a fallback's cause on the panel.
+const FALLBACK_CAUSE: usize = 40;
+
 /// Workers with their own line and details button on the panel; the rest share one.
 pub(crate) const WORKERS_SHOWN: usize = 4;
 
@@ -145,6 +151,7 @@ impl Default for People {
         Self {
             lead: LeadState::Off,
             model: None,
+            fallback: None,
             running: 0,
             waiting: 0,
             models: Vec::new(),
@@ -154,12 +161,15 @@ impl Default for People {
 }
 
 /// A worker's state in a few words. One that is not connected while its lost lanes wait for it is
-/// reconnecting.
+/// reconnecting; an idle one whose check answered is reachable.
 fn worker_state(w: &WorkerLine, lang: Language) -> &'static str {
     use crate::worker::link::State;
     match w.view.state {
         State::Online => t(lang, "🟢 연결됨", "🟢 online"),
         State::Idle | State::Offline if w.lost > 0 => t(lang, "🟡 다시 연결 중", "🟡 reconnecting"),
+        State::Idle if w.view.checked_ms.is_some() => {
+            t(lang, "⚪ 쉬는 중 (연결 가능)", "⚪ idle (reachable)")
+        }
         State::Idle => t(lang, "⚪ 쉬는 중", "⚪ idle"),
         State::Offline => t(lang, "🔴 연결 끊김", "🔴 offline"),
         State::Refused => t(lang, "⛔ 연결 거부", "⛔ refused"),
@@ -167,9 +177,26 @@ fn worker_state(w: &WorkerLine, lang: Language) -> &'static str {
     }
 }
 
-/// `🛰️ linux-box 🟢 연결됨 · Cataly 0.2.9 · 레인 1/2`: its name, state, Cataly version (when
-/// known) and lanes.
+/// `15% · 메모리 여유 60% · 디스크 여유 120 GB`: a worker's load and the rest, worded and rounded
+/// as the host's own figures; `?` for one it could not read.
+fn resources_text(r: &crate::worker::link::Resources, lang: Language) -> String {
+    let share = |n: Option<u32>| n.map_or_else(|| "?".to_string(), |n| percent(f64::from(n), 5.0));
+    let disk = r
+        .disk_free_gb
+        .map_or_else(|| "?".to_string(), |d| format!("{d} GB"));
+    format!(
+        "{} · {} {} · {} {disk}",
+        share(r.load),
+        t(lang, "메모리 여유", "memory free"),
+        share(r.memory_free),
+        t(lang, "디스크 여유", "disk free"),
+    )
+}
+
+/// `🛰️ linux-box 🟢 연결됨 · Cataly 0.2.9 · 레인 1/2 · 부하 15% · …`: its name, state, Cataly
+/// version (when known), lanes, and its load, memory and disk while it is reachable.
 fn worker_line(w: &WorkerLine, lang: Language) -> String {
+    use crate::worker::link::State;
     let mut line = format!("🛰️ {} {}", plain(&w.view.display), worker_state(w, lang));
     if let Some(v) = &w.view.version {
         let _ = write!(line, " · Cataly {}", plain(v));
@@ -178,6 +205,16 @@ fn worker_line(w: &WorkerLine, lang: Language) -> String {
         Language::Korean => write!(line, " · 레인 {}/{}", w.lanes, w.view.lanes_max),
         Language::English => write!(line, " · lanes {}/{}", w.lanes, w.view.lanes_max),
     };
+    if let Some(r) = &w.view.resources
+        && matches!(w.view.state, State::Online | State::Idle)
+    {
+        let _ = write!(
+            line,
+            " · {} {}",
+            t(lang, "부하", "load"),
+            resources_text(r, lang)
+        );
+    }
     line
 }
 
@@ -357,9 +394,10 @@ impl Panel {
         self.reasons().first().map_or(Level::Fine, |(l, _)| *l)
     }
 
-    /// The panel without the numbers that move on their own: load, free memory and disk, usage
-    /// shares and reset times. A usage share keeps the side of [`HIGH_LIMIT`] it is on, which
-    /// names a reason; states, reasons, colour and counts stay as they are.
+    /// The panel without the numbers that move on their own: load, free memory and disk (the
+    /// host's and each worker's), usage shares and reset times. A usage share keeps the side of
+    /// [`HIGH_LIMIT`] it is on, which names a reason; states, reasons, colour and counts stay as
+    /// they are.
     pub(crate) fn steady(&self) -> Self {
         let mut p = self.clone();
         let host = &mut p.host;
@@ -381,9 +419,19 @@ impl Panel {
                 *r = 0;
             }
         }
-        // A connected worker is seen now, on every pass.
+        // A connected worker is seen now, on every pass; a worker's figures and check times move.
         for w in &mut p.people.workers {
             w.view.seen_ms = None;
+            w.view.checked_ms = w.view.checked_ms.map(|_| 0);
+            if let Some(r) = &mut w.view.resources {
+                for n in [&mut r.load, &mut r.memory_free, &mut r.disk_free_gb]
+                    .into_iter()
+                    .flatten()
+                {
+                    *n = 0;
+                }
+                r.at_ms = 0;
+            }
         }
         p
     }
@@ -644,17 +692,28 @@ fn people_value(p: &People, lang: Language) -> String {
         LeadState::Asleep => t(lang, "쉬는 중", "asleep"),
         LeadState::Off => t(lang, "꺼짐", "off"),
     };
+    let name = |m: &str| plain(m.rsplit('/').next().unwrap_or(m));
     let model = p
         .model
         .as_deref()
-        .map_or_default(|m| format!(" · {}", plain(m.rsplit('/').next().unwrap_or(m))));
+        .map_or_default(|m| format!(" · {}", name(m)));
+    // The configured model leads; the fallback and its cause follow.
+    let fallback = p.fallback.as_ref().map_or_default(|f| {
+        let cause = if f.limit {
+            t(lang, "한도", "limit").to_string()
+        } else {
+            plain(&cut(crate::host::fallback_cause(&f.reason), FALLBACK_CAUSE))
+        };
+        let on = t(lang, "대체 중", "on fallback");
+        format!(" ({on}: {}, {cause})", name(&f.model))
+    });
     match lang {
         Language::Korean => format!(
-            "리드: {lead}{model}\n레인: 실행 {} · 대기 {}",
+            "리드: {lead}{model}{fallback}\n레인: 실행 {} · 대기 {}",
             p.running, p.waiting
         ),
         Language::English => format!(
-            "Lead: {lead}{model}\nLanes: {} running · {} waiting",
+            "Lead: {lead}{model}{fallback}\nLanes: {} running · {} waiting",
             p.running, p.waiting
         ),
     }
@@ -974,9 +1033,10 @@ pub(crate) fn usage_table(
     }})
 }
 
-/// A worker's details for its button, from what the hub already knows of it (its last `hello`, its
-/// record and its lanes); nothing is asked of the worker. Ephemeral, as the usage table is.
-pub(crate) fn worker_details(w: &WorkerLine, lang: Language) -> Value {
+/// A worker's details for its button, from what the hub knows of it (its last `hello`, `status`
+/// and check, its record and its lanes); `checking` when the press started a check, whose result
+/// the panel shows. Ephemeral, as the usage table is.
+pub(crate) fn worker_details(w: &WorkerLine, lang: Language, checking: bool) -> Value {
     use crate::worker::link::Outcome;
     let v = &w.view;
     let known =
@@ -1029,12 +1089,7 @@ pub(crate) fn worker_details(w: &WorkerLine, lang: Language) -> Value {
         };
     }
     lines.push(count);
-    lines.push(format!(
-        "{} {}",
-        t(lang, "마지막 연결:", "Last seen:"),
-        v.seen_ms
-            .map_or_else(|| t(lang, "없음", "never").to_string(), |at| when(at, 'R'))
-    ));
+    worker_times(v, lang, &mut lines);
     let tailscale = if v.tailscale {
         t(lang, "사용", "on")
     } else {
@@ -1044,6 +1099,16 @@ pub(crate) fn worker_details(w: &WorkerLine, lang: Language) -> Value {
         Language::Korean => format!("저장소 {}개 · Tailscale {tailscale}", v.repos.len()),
         Language::English => format!("Repositories: {} · Tailscale {tailscale}", v.repos.len()),
     });
+    if checking {
+        lines.push(
+            t(
+                lang,
+                "🔄 지금 확인하고 있어요. 끝나면 상황판에 반영돼요.",
+                "🔄 Checking it now; the panel shows the result.",
+            )
+            .to_string(),
+        );
+    }
     let mut text = lines.join("\n");
     fit_texts(&mut [&mut head, &mut text], TEXT_TOTAL_MAX);
     json!({ "type": 4, "data": {
@@ -1055,6 +1120,33 @@ pub(crate) fn worker_details(w: &WorkerLine, lang: Language) -> Value {
             text_display(&text),
         ]}],
     }})
+}
+
+/// A worker's load, memory and disk from its last `status`, and when the hub last reached and
+/// checked it, as lines of its details.
+fn worker_times(v: &crate::worker::link::View, lang: Language, lines: &mut Vec<String>) {
+    if let Some(r) = &v.resources {
+        let meter = r
+            .load
+            .map_or_else(String::new, |l| format!("{} ", bar(f64::from(l))));
+        lines.push(format!(
+            "{} {meter}{} · {}",
+            t(lang, "부하:", "Load:"),
+            resources_text(r, lang),
+            when(r.at_ms, 'R')
+        ));
+    }
+    let never = || t(lang, "없음", "never").to_string();
+    lines.push(format!(
+        "{} {}",
+        t(lang, "마지막 연결:", "Last seen:"),
+        v.seen_ms.map_or_else(never, |at| when(at, 'R'))
+    ));
+    lines.push(format!(
+        "{} {}",
+        t(lang, "마지막 확인:", "Last checked:"),
+        v.checked_ms.map_or_else(never, |at| when(at, 'R'))
+    ));
 }
 
 /// The select of the workers the panel only counts, for their details; ephemeral. Discord shows
@@ -1452,6 +1544,7 @@ pub(crate) mod tests {
             people: People {
                 lead: LeadState::Working,
                 model: Some("anthropic/claude-opus-5-5".into()),
+                fallback: None,
                 running: 2,
                 waiting: 1,
                 models: vec![
@@ -1504,6 +1597,8 @@ pub(crate) mod tests {
                 repos: vec!["github.com/vntrevx/cataly".into()],
                 tailscale: false,
                 update: None,
+                checked_ms: None,
+                resources: None,
             },
             lanes,
             lost,
@@ -1587,6 +1682,62 @@ pub(crate) mod tests {
         assert_eq!(seen.steady(), p.steady());
     }
 
+    /// An idle worker whose check answered is reachable, with its load, memory and disk rounded as
+    /// the host's own; an offline one shows no figures. The figures and the check time move on
+    /// their own; the first check, which names the worker reachable, is a change.
+    #[test]
+    fn checked_workers_show_reachable_with_their_figures() {
+        use crate::worker::link::{Resources, State};
+        let mut p = sample();
+        let figures = Resources {
+            load: Some(13),
+            memory_free: Some(61),
+            disk_free_gb: Some(120),
+            at_ms: 1_795_660_200_000,
+        };
+        let mut idle = worker("cue", State::Idle, 0, 0);
+        idle.view.checked_ms = Some(1_795_660_200_000);
+        idle.view.resources = Some(figures);
+        let mut gone = worker("gone", State::Offline, 0, 0);
+        gone.view.checked_ms = Some(1_795_660_200_000);
+        gone.view.resources = Some(figures);
+        let never = worker("new", State::Idle, 0, 0);
+        p.people.workers = vec![idle, gone, never];
+        let lines = |lang| {
+            worker_sections(&panel(&p, lang, "x"))
+                .into_iter()
+                .map(|(text, _)| text)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            lines(Language::Korean),
+            [
+                "🛰️ cue ⚪ 쉬는 중 (연결 가능) · Cataly 0.2.9 · 레인 0/2 · 부하 15% · 메모리 여유 60% \
+                 · 디스크 여유 120 GB",
+                "🛰️ gone 🔴 연결 끊김 · Cataly 0.2.9 · 레인 0/2",
+                "🛰️ new ⚪ 쉬는 중 · Cataly 0.2.9 · 레인 0/2",
+            ]
+        );
+        assert_eq!(
+            lines(Language::English)[0],
+            "🛰️ cue ⚪ idle (reachable) · Cataly 0.2.9 · lanes 0/2 · load 15% · memory free 60% · \
+             disk free 120 GB"
+        );
+        let mut later = p.clone();
+        let w = &mut later.people.workers[0].view;
+        w.checked_ms = Some(1_795_660_800_000);
+        w.resources = Some(Resources {
+            load: Some(80),
+            memory_free: Some(30),
+            disk_free_gb: Some(90),
+            at_ms: 1_795_660_800_000,
+        });
+        assert_eq!(later.steady(), p.steady());
+        let mut first = p.clone();
+        first.people.workers[2].view.checked_ms = Some(1);
+        assert_ne!(first.steady(), p.steady());
+    }
+
     /// The details name each fact the hub knows of the worker, and an installed update that waits
     /// for it to be idle, in the owner's language.
     #[test]
@@ -1603,7 +1754,7 @@ pub(crate) mod tests {
                 to: "0.2.9".into(),
             },
         });
-        let body = worker_details(&w, Language::Korean);
+        let body = worker_details(&w, Language::Korean, false);
         assert_eq!(body["type"], 4);
         assert_eq!(body["data"]["flags"], EPHEMERAL | COMPONENTS_V2);
         assert_eq!(
@@ -1618,6 +1769,7 @@ pub(crate) mod tests {
              OMP: omp/19.1.1\n\
              레인: 2/2 (다시 연결을 기다리는 레인 1)\n\
              마지막 연결: <t:1795660000:R>\n\
+             마지막 확인: 없음\n\
              저장소 1개 · Tailscale 사용"
         );
         w.view.update = Some(Update {
@@ -1632,7 +1784,7 @@ pub(crate) mod tests {
         fresh.view.version = None;
         fresh.view.seen_ms = None;
         assert_eq!(
-            texts(&worker_details(&fresh, Language::English)["data"]),
+            texts(&worker_details(&fresh, Language::English, false)["data"]),
             "## 🛰️ box\n\
              State: 🟢 online\n\
              Cataly: unknown\n\
@@ -1642,11 +1794,48 @@ pub(crate) mod tests {
              OMP: omp/19.1.1\n\
              Lanes: 0/2\n\
              Last seen: never\n\
+             Last checked: never\n\
              Repositories: 1 · Tailscale off"
         );
-        let ko = texts(&worker_details(&w, Language::Korean)["data"]);
+        let ko = texts(&worker_details(&w, Language::Korean, false)["data"]);
         assert!(ko.contains("\n⏳ 0.3.0 설치됨, 쉴 때 적용돼요\n"), "{ko}");
         assert!(!ko.contains("최근 업데이트"), "{ko}");
+    }
+
+    /// A checked worker's details show its figures with the load bar and when they were read, when
+    /// it was last checked, and that the press started a new check.
+    #[test]
+    fn worker_details_show_the_last_check_and_a_new_one() {
+        use crate::worker::link::{Resources, State};
+        let mut w = worker("cue", State::Idle, 0, 0);
+        w.view.checked_ms = Some(1_795_660_200_000);
+        w.view.resources = Some(Resources {
+            load: Some(13),
+            memory_free: Some(61),
+            disk_free_gb: None,
+            at_ms: 1_795_660_200_000,
+        });
+        let ko = texts(&worker_details(&w, Language::Korean, true)["data"]);
+        assert!(ko.contains("\n상태: ⚪ 쉬는 중 (연결 가능)\n"), "{ko}");
+        assert!(
+            ko.contains(
+                "\n레인: 0/2\n\
+                 부하: `▰▱▱▱▱▱▱▱` 15% · 메모리 여유 60% · 디스크 여유 ? · <t:1795660200:R>\n\
+                 마지막 연결: <t:1795660000:R>\n\
+                 마지막 확인: <t:1795660200:R>\n"
+            ),
+            "{ko}"
+        );
+        assert!(
+            ko.ends_with("\n🔄 지금 확인하고 있어요. 끝나면 상황판에 반영돼요."),
+            "{ko}"
+        );
+        let en = texts(&worker_details(&w, Language::English, false)["data"]);
+        assert!(
+            en.contains("\nLoad: `▰▱▱▱▱▱▱▱` 15% · memory free 60% · disk free ? · "),
+            "{en}"
+        );
+        assert!(!en.contains("🔄"), "{en}");
     }
 
     /// The workers the panel only counts are chosen from one select: 25 at most, the rest named.
@@ -1836,6 +2025,43 @@ pub(crate) mod tests {
         assert_eq!(buttons(&muted)[2], ("알림 다시 켜기", MUTE, 3));
     }
 
+    /// On a fallback the lead's line names the configured model, then the fallback and its cause
+    /// in a few words; a usage or rate limit is named as one.
+    #[test]
+    fn the_lead_line_names_a_fallback_and_why() {
+        let mut p = sample();
+        p.people.lead = LeadState::Idle;
+        p.people.fallback = Some(crate::host::OnFallback {
+            model: "inferhub/cb/deepseek-v4.1-flash".into(),
+            reason: "Request failed: Refusal (cyber): Cyber safeguards flagged this message."
+                .into(),
+            limit: false,
+        });
+        for (lang, want) in [
+            (
+                Language::Korean,
+                "리드: 대기 · claude-opus-5-5 (대체 중: deepseek-v4.1-flash, Refusal (cyber))\n",
+            ),
+            (
+                Language::English,
+                "Lead: idle · claude-opus-5-5 (on fallback: deepseek-v4.1-flash, Refusal (cyber))\n",
+            ),
+        ] {
+            let text = texts(&panel(&p, lang, "x"));
+            assert!(text.contains(want), "{want} in {text}");
+        }
+        p.people.fallback = Some(crate::host::OnFallback {
+            model: "openai-codex/gpt-6-astra".into(),
+            reason: "Request failed: 429 {\"type\":\"rate_limit_error\"}".into(),
+            limit: true,
+        });
+        let text = texts(&panel(&p, Language::Korean, "x"));
+        assert!(
+            text.contains("리드: 대기 · claude-opus-5-5 (대체 중: gpt-6-astra, 한도)\n"),
+            "{text}"
+        );
+    }
+
     /// The reasons go on the line under the headline, the most serious first.
     #[test]
     fn the_headline_names_what_needs_the_owner() {
@@ -1926,6 +2152,13 @@ pub(crate) mod tests {
                 let mut w = worker(&name, crate::worker::link::State::Online, 8, 1);
                 w.view.display = "d".repeat(200);
                 w.view.reason = Some("r".repeat(2000));
+                w.view.checked_ms = Some(1_795_660_200_000);
+                w.view.resources = Some(crate::worker::link::Resources {
+                    load: Some(u32::MAX),
+                    memory_free: Some(100),
+                    disk_free_gb: Some(u32::MAX),
+                    at_ms: 1_795_660_200_000,
+                });
                 w
             })
             .collect();
@@ -1959,7 +2192,7 @@ pub(crate) mod tests {
                 .collect();
             assert!(ids.contains(&WORKERS), "{ids:?}");
             assert!(ids.iter().all(|id| id.len() <= 100), "{ids:?}");
-            let details = worker_details(&big.people.workers[0], lang);
+            let details = worker_details(&big.people.workers[0], lang, true);
             assert!(total(&details["data"]) <= TEXT_TOTAL_MAX);
             assert!(components(&details["data"]).len() <= 40);
             let picker = worker_picker(&big.people.workers[WORKERS_SHOWN..], lang);
@@ -1969,7 +2202,12 @@ pub(crate) mod tests {
             assert!(total(&table["data"]) <= TEXT_TOTAL_MAX);
             assert_eq!(table["data"]["flags"], EPHEMERAL | COMPONENTS_V2);
         }
-        // A total over 6000 shortens the longest values until it fits.
+    }
+
+    /// An embed whose total is over 6000 shortens its longest values until it fits; an alert's
+    /// title stays within its limit.
+    #[test]
+    fn embeds_stay_within_discord_limits() {
         let fat = json!({ "title": "t", "description": "d".repeat(3000), "fields": [
             { "name": "a", "value": "a".repeat(1024) }, { "name": "b", "value": "b".repeat(1024) },
             { "name": "c", "value": "c".repeat(1024) }, { "name": "d", "value": "d".repeat(1024) }] });

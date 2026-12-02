@@ -733,7 +733,9 @@ fn answer_later(
             }
             ("bridge.tool", _) => {
                 let pair = lane.as_ref().map(|(h, s)| (h.as_str(), s.as_str()));
-                tool(&hub, pair, &request.params).await
+                // Boxed so this reply's future stays under clippy's large_futures bound next to the
+                // lane and model arms; one allocation per tool call, not per token.
+                Box::pin(tool(&hub, pair, &request.params)).await
             }
             (_, Some(_)) => json!({}),
             (_, None) => {

@@ -2,9 +2,14 @@
 //! `cataly worker add` writes a section; `cataly worker remove` takes it out.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use super::{ConfigError, Section};
 use crate::worker::enrol::{Destination, name_ok};
+
+/// How often an idle worker gets its light check (`check`), by default and at the most often.
+const CHECK: Duration = Duration::from_mins(10);
+const CHECK_MIN: Duration = Duration::from_mins(1);
 
 /// One worker.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,6 +25,9 @@ pub(crate) struct WorkerSettings {
     pub(crate) repos: Vec<String>,
     /// Remote lanes at once.
     pub(crate) lanes: u32,
+    /// How often the hub checks the worker while no lane keeps it connected: `hello` and `status`
+    /// over a connection it closes again.
+    pub(crate) check: Duration,
 }
 
 /// A normalised Git origin: `host/owner/name`, from an HTTPS, SSH or scp-like URL.
@@ -126,6 +134,9 @@ pub(super) fn parse(
             .integer(errors, "lanes", 1, i64::from(crate::worker::LANES_MAX))
             .and_then(|n| u32::try_from(n).ok())
             .unwrap_or(1);
+        let check = s
+            .duration(errors, "check", CHECK_MIN, super::DAY)
+            .unwrap_or(CHECK);
         s.finish(errors);
         out.insert(
             name.clone(),
@@ -136,6 +147,7 @@ pub(super) fn parse(
                 tailscale,
                 repos,
                 lanes,
+                check,
             },
         );
     }
@@ -184,16 +196,20 @@ mod tests {
     fn a_worker_section_parses_and_is_checked() {
         let c = crate::config::parse(
             "[workers.linux-box]\ndestination = \"dev@100.101.102.103\"\nport = 2222\nname = \"linux-box\"\n\
-             tailscale = true\nrepos = [\"https://github.com/vntrevx/cataly-core.git\"]\nlanes = 2\n",
+             tailscale = true\nrepos = [\"https://github.com/vntrevx/cataly-core.git\"]\nlanes = 2\n\
+             check = \"30m\"\n",
         )
         .unwrap();
         let w = c.workers.get("linux-box").unwrap();
         assert_eq!((w.port, w.lanes, w.tailscale), (2222, 2, true));
+        assert_eq!(w.check, Duration::from_mins(30));
         assert_eq!(w.repos, ["github.com/vntrevx/cataly-core"]);
         let c = crate::config::parse("[workers.b]\ndestination = \"dev@b\"\n").unwrap();
         assert_eq!((c.workers["b"].port, c.workers["b"].lanes), (22, 1));
+        assert_eq!(c.workers["b"].check, CHECK);
         let errors = crate::config::parse(
-            "[workers.b]\ndestination = \"-oProxyCommand=x\"\nlanes = 9\nrepos = [\"nope\"]\nextra = 1\n",
+            "[workers.b]\ndestination = \"-oProxyCommand=x\"\nlanes = 9\nrepos = [\"nope\"]\nextra = 1\n\
+             check = \"30s\"\n",
         )
         .unwrap_err();
         let paths: Vec<&str> = errors.iter().map(|e| e.path.as_str()).collect();
@@ -202,6 +218,7 @@ mod tests {
             "workers.b.lanes",
             "workers.b.repos[0]",
             "workers.b.extra",
+            "workers.b.check",
         ] {
             assert!(paths.contains(&p), "{p}: {paths:?}");
         }

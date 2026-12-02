@@ -1,0 +1,40 @@
+name: provenance
+
+# Keeps what enters Cataly within docs/provenance.md ("How new code stays clean"): no history from
+# another project, no names or record keys of a project Cataly takes nothing from, and the CLA for
+# every contribution. The logic is scripts/provenance-check.sh. A pull request runs it again when
+# its text changes, so ticking the CLA box clears the check. A dispatch (ci watch sends one after
+# its merges) checks the newest commit of the ref against its first parent.
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: provenance-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  provenance:
+    name: provenance
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: History, names and CLA
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          CATALY_PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          CATALY_PR_BODY: ${{ github.event.pull_request.body }}
+        run: sh scripts/provenance-check.sh "$BASE" "$HEAD_SHA"

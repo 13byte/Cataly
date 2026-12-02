@@ -1,0 +1,8 @@
+[Unit]
+Description=Keep 30 GiB free for the Cataly cue runners (scripts/cue/disk-guard.sh)
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh /usr/local/lib/cataly-ci/disk-guard.sh
+Nice=10
+IOSchedulingClass=idle

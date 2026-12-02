@@ -6,7 +6,9 @@
 //! `CALL <tool> <json arguments>` calls that tool once (call ID `call_named_<request number>`, so
 //! every call is its own), `RETURN <text>` returns scripted text, otherwise answers `ok`. `ASK`
 //! calls the `ask` tool with one question whose recommended choice is the second. The model ID
-//! `limited` answers 429 with a usage-limit error.
+//! `limited` answers 429 with a usage-limit error. On the Anthropic messages API (`api:
+//! anthropic-messages`) it answers `ok`, or refuses a text containing `REFUSE` as Claude's
+//! safeguards do (`stop_reason: refusal`, category `cyber`).
 
 use std::convert::Infallible;
 use std::pin::Pin;
@@ -150,30 +152,46 @@ type Records = (
 );
 
 /// The messages transport used by the reasoning-capable fake; stock OMP consumes these SSE frames.
-async fn anthropic_response(tx: &mpsc::Sender<Bytes>, model: &str) {
-    let events = [
-        (
-            "message_start",
-            json!({"type":"message_start","message":{"id":"fake-message","type":"message","role":"assistant","model":model,"content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":10,"output_tokens":0}}}),
-        ),
-        (
-            "content_block_start",
-            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
-        ),
-        (
-            "content_block_delta",
-            json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}),
-        ),
-        (
-            "content_block_stop",
-            json!({"type":"content_block_stop","index":0}),
-        ),
-        (
-            "message_delta",
-            json!({"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":2}}),
-        ),
-        ("message_stop", json!({"type":"message_stop"})),
-    ];
+/// A refusal ends the message without content, as Claude's safeguards do.
+async fn anthropic_response(tx: &mpsc::Sender<Bytes>, model: &str, refuse: bool) {
+    let start = (
+        "message_start",
+        json!({"type":"message_start","message":{"id":"fake-message","type":"message","role":"assistant","model":model,"content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":10,"output_tokens":0}}}),
+    );
+    let stop = ("message_stop", json!({"type":"message_stop"}));
+    let events = if refuse {
+        vec![
+            start,
+            (
+                "message_delta",
+                json!({"type":"message_delta","delta":{"stop_reason":"refusal","stop_sequence":null,
+                    "stop_details":{"type":"refusal","category":"cyber","explanation":"Fake safeguards flagged this message."}},
+                    "usage":{"output_tokens":0}}),
+            ),
+            stop,
+        ]
+    } else {
+        vec![
+            start,
+            (
+                "content_block_start",
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+            ),
+            (
+                "content_block_delta",
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}),
+            ),
+            (
+                "content_block_stop",
+                json!({"type":"content_block_stop","index":0}),
+            ),
+            (
+                "message_delta",
+                json!({"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":2}}),
+            ),
+            stop,
+        ]
+    };
     for (event, data) in events {
         if tx
             .send(Bytes::from(format!("event: {event}\ndata: {data}\n\n")))
@@ -220,7 +238,7 @@ async fn answer(
         .is_some_and(|m| m.last().is_some_and(|l| l["role"] == "tool"));
     tokio::spawn(async move {
         if messages_api {
-            return anthropic_response(&tx, &model).await;
+            return anthropic_response(&tx, &model, text.contains("REFUSE")).await;
         }
         let role = json!({"role": "assistant", "content": ""});
         let _ = tx.send(chunk(&model, &role, None)).await;

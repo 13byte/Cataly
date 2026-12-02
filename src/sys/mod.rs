@@ -80,6 +80,14 @@ pub(crate) fn now_ms() -> i64 {
     jiff::Timestamp::now().as_millisecond()
 }
 
+/// A random fraction in [0, 1) from the system generator, for jitter.
+pub(crate) fn random_fraction() -> f64 {
+    use ring::rand::SecureRandom as _;
+    let mut b = [0u8; 4];
+    let _ = ring::rand::SystemRandom::new().fill(&mut b);
+    f64::from(u32::from_le_bytes(b)) / (f64::from(u32::MAX) + 1.0)
+}
+
 /// The XDG homes the hub's own paths come from, as `lookup` gives them, skipping unset, empty and
 /// relative values as path resolution does; the service and OMP children inherit these.
 pub(crate) fn xdg_homes<V: AsRef<std::ffi::OsStr>>(

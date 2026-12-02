@@ -1,19 +1,18 @@
 <p align="center">
-  <img src="docs/cataly-portrait.webp" width="320" alt="은빛 머리와 붉은 광륜이 있는 Cataly 캐릭터 초상">
+  <img src="docs/cataly-portrait.webp" width="320" alt="Cataly 초상">
 </p>
 
 <h1 align="center">Cataly</h1>
 
 <p align="center">
-  <strong>의도를 이해하고 맥락을 읽어 끝까지 해냅니다.</strong>
+  <strong>채팅으로 맡기면 작업은 내 컴퓨터에서 돌고, 증거와 함께 돌아옵니다.</strong>
 </p>
 
 <p align="center">
-  Cataly는 개발 업무를 함께하는 AI 동료입니다.
-  단계별 지시 대신 목표와 지켜야 할 조건을 알려주세요.
-  Discord, Telegram, Slack 방에서 요청을 받아 내 컴퓨터의
-  <a href="https://omp.sh">OMP</a> 코딩 세션에서 작업하고,
-  직접 확인할 수 있는 결과를 돌려줍니다.
+  Cataly는 Discord, Telegram, Slack 방을 내 컴퓨터의
+  <a href="https://omp.sh">OMP</a> 코딩 세션과 이어 줍니다.
+  필요한 것과 바뀌면 안 되는 것을 말하면, 추적하는 세션에 작업을 맡기고
+  작업이 끝났음을 보여 주는 검사 결과로 답합니다.
 </p>
 
 <p align="center">
@@ -35,46 +34,26 @@
   <a href="README.de.md">Deutsch</a> · <a href="README.it.md">Italiano</a> · <a href="README.zh.md">中文</a>
 </p>
 
-## 목표부터 알려주세요
+## 요청 하나가 끝날 때까지
 
-<table width="100%"><tr><td>
+> **나:** 큰 계정에서 야간 내보내기가 시간 초과로 끝나. 느린 부분을 찾아 고쳐 줘.
+> CSV 형식은 지금 그대로 둬야 해. 고치기 전후 시간을 담아 PR을 열어 줘.
 
-**요청 예시**
+- **내가 정하는 것.** 원하는 결과(끝까지 도는 내보내기)와 한계(같은 CSV)가
+  Cataly가 바꿔도 되는 범위를 정합니다.
+- **일하는 쪽.** 레인, 곧 자기 worktree에서 도는 별도 OMP 세션이 시간 초과를
+  재현하고, 고치고, 측정합니다.
+- **받는 것.** PR, 측정 시간, 실행한 테스트, 그리고 확인하지 못한 것의 목록.
 
-*로그인 테스트가 간헐적으로 실패하는 이유를 찾아줘. 공개 API는 그대로 두고,
-관련 테스트를 돌린 다음 원인과 검증 결과를 담아 PR을 열어줘.*
-
-</td></tr></table>
-
-<table>
-  <tr>
-    <td width="33%" valign="top">
-      <h4>의도를 이해합니다</h4>
-      간헐적 실패는 증상입니다. 공개 API를 유지하면서 검토할 수 있는 수정안을
-      만드는 것이 목표입니다. 목표가 조사 범위를 결정합니다.
-    </td>
-    <td width="33%" valign="top">
-      <h4>맥락을 읽습니다</h4>
-      대화, 저장소 관례, 제약, 사용자가 밝힌 선호를 함께 고려합니다. 일상적인
-      판단은 Cataly가 맡고, 실질적인 절충이나 권한 판단이 필요할 때는 묻습니다.
-    </td>
-    <td width="33%" valign="top">
-      <h4>끝까지 해냅니다</h4>
-      패치가 끝이 아닙니다. 합의한 결과를 확인하고, 근거를 보고하고,
-      아직 확인하지 못한 것은 그렇다고 말합니다.
-    </td>
-  </tr>
-</table>
-
-차이는 또 하나의 채팅 화면이 아닙니다. 요청과 작업 세션, 그리고 끝났다는 근거를
-하나로 잇는 데 있습니다.
+채팅은 요청하는 곳일 뿐입니다. 요청마다 그 일을 하는 세션, 그리고 끝을 확인하는
+검사와 이어져 있습니다.
 
 ## 작동 방식
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/how-it-works.ko-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="docs/how-it-works.ko-light.svg">
-  <img src="docs/how-it-works.ko-light.svg" width="100%" alt="작동 흐름: 요청을 받고, 리드가 작업을 맡기고, 레인이 작업하고 보고하며, 완료를 검증한 뒤 확인할 수 있는 결과와 근거를 돌려줍니다.">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/flow.ko-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/flow.ko-light.svg">
+  <img src="docs/flow.ko-light.svg" width="100%" alt="다이어그램: 채팅 방의 요청이 내 컴퓨터의 Cataly 허브로 가고, 리드 세션이 병렬로 일하는 레인에 작업을 맡기며, 결과는 완료 검사를 거쳐 방으로 돌아옵니다.">
 </picture>
 
 1. **요청을 받습니다.** 홈 방(설정 후 `#cataly`)에 글을 쓰면, 내 컴퓨터에서 도는
