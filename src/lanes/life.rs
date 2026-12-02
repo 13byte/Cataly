@@ -57,6 +57,32 @@ async fn idle_after_readback<S: Control>(session: &S) -> bool {
     matches!(fresh, Ok(Ok(s)) if s.status == Status::Idle)
 }
 
+/// A lane's running turn as its watch follows it: when it started and the lane's last words in it
+/// so far.
+#[derive(Default)]
+struct Spoken(Option<(i64, Option<String>)>);
+
+impl Spoken {
+    /// Follows a session event; at the end of a turn that said something, once, its start and its
+    /// last words. A turn whose start this watch did not see is not followed.
+    fn follow(&mut self, event: &SessionEvent) -> Option<(i64, String)> {
+        match event {
+            SessionEvent::TurnStarted => self.0 = Some((now_ms(), None)),
+            SessionEvent::Message { role, text, .. } if role == "assistant" => {
+                if let Some((_, words)) = &mut self.0 {
+                    *words = Some(text.clone());
+                }
+            }
+            SessionEvent::TurnEnded { .. } | SessionEvent::Quiet if event.ends_turn() => {
+                let (from, words) = self.0.take()?;
+                return Some((from, words?));
+            }
+            _ => {}
+        }
+        None
+    }
+}
+
 /// Runs a goal operation; when OMP refuses it (no goal, already in that state), the readback
 /// decides. `Ok` only when the goal reads back in one of `ok`.
 pub(super) async fn goal_to<S: Control>(
@@ -209,13 +235,7 @@ impl<R: Runtime> Lanes<R> {
         rec.held_by = None;
         rec.hold_reason = None;
         rec.start_note = None;
-        let now = now_ms();
-        rec.watch = Watch {
-            round_ms: now,
-            active_ms: now,
-            thread_post_ms: rec.watch.thread_post_ms,
-            ..Watch::default()
-        };
+        rec.watch = Watch::default();
         self.save(
             &rec,
             Some(rev),
@@ -394,8 +414,7 @@ impl<R: Runtime> Lanes<R> {
                     .into(),
             );
         }
-        let home = std::env::var("HOME").ok();
-        let evidence = super::evidence::thread_text(evidence, home.as_deref());
+        let evidence = super::evidence::thread_text(evidence);
         let _turn = self.turn(key).await?;
         let (mut rec, rev) = self.load(key).await?;
         if !matches!(rec.state, State::Running | State::Rejected) || rec.intent.is_some() {
@@ -411,9 +430,6 @@ impl<R: Runtime> Lanes<R> {
         });
         rec.objection.clear();
         rec.state = State::Claimed;
-        rec.watch.round_ms = now;
-        rec.watch.reminders = 0;
-        rec.watch.alerted = false;
         self.save(&rec, Some(rev), Some("claimed completion".into()))
             .await?;
         let at = crate::jobs::instant_text(close_at);
@@ -804,7 +820,8 @@ impl<R: Runtime> Lanes<R> {
 
     /// Follows one lane session: lost on an exit not asked for (LANE req. 67), the held-lane turn
     /// notice once per active stretch (LANE req. 47), inbox flushes at turn end, shortly after a user
-    /// message and on a beat while a written batch is unconfirmed, oversight wakes.
+    /// message and on a beat while a written batch is unconfirmed, oversight wakes, and the lane's
+    /// last words of a turn that made no report go to its thread ([`Lanes::turn_words`]).
     pub(super) async fn watch(self: Arc<Self>, key: String, session: Arc<R::Session>) {
         let mut events = session.subscribe();
         // A batch behind a busy turn waits past its turn end (PATCH-01 rule 10) with no event to
@@ -814,6 +831,7 @@ impl<R: Runtime> Lanes<R> {
         let mut beat = std::pin::pin!(tokio::time::sleep(CONFIRM_BEAT));
         let mut armed = true;
         let mut rechecks = crate::host::inbox::Rechecks::default();
+        let mut spoken = Spoken::default();
         loop {
             let got = tokio::select! {
                 got = events.recv() => got,
@@ -844,12 +862,14 @@ impl<R: Runtime> Lanes<R> {
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
             };
             rechecks.follow(&event);
+            if let Some((from, words)) = spoken.follow(&event) {
+                let (lanes, key) = (Arc::clone(&self), key.clone());
+                tokio::spawn(async move { lanes.turn_words(&key, from, &words).await });
+            }
             match event {
                 SessionEvent::TurnStarted => {
-                    let now = now_ms();
                     let mut tell = false;
                     self.keep(&key, |r| {
-                        r.watch.active_ms = now;
                         if r.state == State::Held && !r.watch.active_noticed && r.intent.is_none() {
                             r.watch.active_noticed = true;
                             tell = true;
@@ -865,14 +885,9 @@ impl<R: Runtime> Lanes<R> {
                 | SessionEvent::Quiet
                 | SessionEvent::Settled { .. } => {
                     let idle = idle_after_readback(&*session).await;
-                    let now = now_ms();
-                    self.keep(&key, |r| {
-                        r.watch.active_ms = now;
-                        if idle {
-                            r.watch.active_noticed = false;
-                        }
-                    })
-                    .await;
+                    if idle {
+                        self.keep(&key, |r| r.watch.active_noticed = false).await;
+                    }
                     self.flush_inbox(&key, &session, false).await;
                     self.nudge.notify_one();
                 }
@@ -955,5 +970,54 @@ impl<R: Runtime> Lanes<R> {
             self.worker_note(&rec, &worker, false).await;
             self.nudge.notify_one();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn said(role: &str, text: &str) -> SessionEvent {
+        SessionEvent::Message {
+            role: role.into(),
+            text: text.into(),
+            truncated: false,
+        }
+    }
+
+    const ENDED: SessionEvent = SessionEvent::TurnEnded {
+        will_continue: false,
+        awaiting: false,
+    };
+
+    /// A turn's last assistant words come out once, at its end; a turn that goes on, a user's
+    /// message, a silent turn and words outside a turn give nothing.
+    #[test]
+    fn a_turn_gives_its_last_words_once_at_its_end() {
+        let mut spoken = Spoken::default();
+        assert_eq!(spoken.follow(&said("assistant", "before any turn")), None);
+        assert_eq!(spoken.follow(&ENDED), None);
+        assert_eq!(spoken.follow(&SessionEvent::TurnStarted), None);
+        assert_eq!(spoken.follow(&said("assistant", "first")), None);
+        assert_eq!(spoken.follow(&said("assistant", "last")), None);
+        assert_eq!(spoken.follow(&said("user", "a steer")), None);
+        let going_on = SessionEvent::TurnEnded {
+            will_continue: true,
+            awaiting: false,
+        };
+        assert_eq!(spoken.follow(&going_on), None);
+        let (from, words) = spoken.follow(&SessionEvent::Quiet).unwrap();
+        assert!(from > 0);
+        assert_eq!(words, "last");
+        assert_eq!(spoken.follow(&ENDED), None, "once");
+        spoken.follow(&SessionEvent::TurnStarted);
+        assert_eq!(spoken.follow(&ENDED), None, "a silent turn");
+        spoken.follow(&SessionEvent::TurnStarted);
+        spoken.follow(&said("assistant", "waiting on a job"));
+        let awaiting = SessionEvent::TurnEnded {
+            will_continue: true,
+            awaiting: true,
+        };
+        assert_eq!(spoken.follow(&awaiting).unwrap().1, "waiting on a job");
     }
 }

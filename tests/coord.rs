@@ -123,8 +123,8 @@ fn legacy_predecessor_launch_stays_held_and_can_be_cancelled() {
 }
 
 /// Review, merge, event commands, the planner, work items, published files, learned rules, slots,
-/// transcription, the Slack member role and the load notices are gone: their ops are unknown, and
-/// their settings still pass `config check` with one warning each.
+/// transcription, the Slack member role, the load notices and lane oversight are gone: their ops
+/// are unknown, and their settings still pass `config check` with one warning each.
 #[test]
 fn removed_features_settings_are_accepted_and_ignored() {
     let (mut hub, _) = coord_hub(
@@ -138,7 +138,9 @@ fn removed_features_settings_are_accepted_and_ignored() {
          [transcribe]\ncommand = [\"/bin/echo\"]\nmax_mib = 25\n\
          [slack]\nrole = \"member\"\n\
          [jobs.host]\nkind = \"pressure\"\nenabled = false\nalert_load = 150\nready_load = 80\n\
-         max_sessions = 20\nmin_free_memory = 0\nmin_free_disk_gb = 0\n",
+         max_sessions = 20\nmin_free_memory = 0\nmin_free_disk_gb = 0\n\
+         [lanes.oversight]\nenabled = false\nfirst_reminder = \"10m\"\nsecond_reminder = \"20m\"\n\
+         stall = \"40m\"\nbusy = \"20m\"\nquiet = 20\nsweep = \"5m\"\nthread_quiet = \"20m\"\n",
     );
     let check = hub.cli(&["config", "check"]);
     assert!(check.status.success(), "{check:?}");
@@ -158,6 +160,14 @@ fn removed_features_settings_are_accepted_and_ignored() {
         "jobs.host.alert_load",
         "jobs.host.ready_load",
         "jobs.host.max_sessions",
+        "lanes.oversight.enabled",
+        "lanes.oversight.first_reminder",
+        "lanes.oversight.second_reminder",
+        "lanes.oversight.stall",
+        "lanes.oversight.busy",
+        "lanes.oversight.quiet",
+        "lanes.oversight.sweep",
+        "lanes.oversight.thread_quiet",
     ] {
         assert_eq!(
             said.matches(&format!("warning: {key} belongs to a removed feature"))

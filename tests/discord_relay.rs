@@ -1144,6 +1144,12 @@ fn a_lane_thread_keeps_the_leads_answer_in_the_channel() {
         "answer.json",
         Some(&json!("lead answer").to_string()),
     );
+    // The lane's last words of a turn reach its thread: they differ from the lead's answer.
+    hub.fixture(
+        "omp",
+        "lane-answer.json",
+        Some(&json!("lane words").to_string()),
+    );
     hub.start();
     ready(&hub);
     let source = "800000000000000181";
@@ -1506,6 +1512,11 @@ fn lane_thread_to_lead(fake: &FakeDiscord, source: &str) -> (TestHub, String, u6
         "omp",
         "answer.json",
         Some(&json!("lead answer").to_string()),
+    );
+    hub.fixture(
+        "omp",
+        "lane-answer.json",
+        Some(&json!("lane words").to_string()),
     );
     hub.start();
     ready(&hub);

@@ -482,8 +482,6 @@ struct State {
     turn_started_ms: Option<i64>,
     /// When a readback last showed a turn over.
     turn_ended_ms: Option<i64>,
-    /// When OMP last reported a tool call or a model turn finished.
-    worked_ms: Option<i64>,
     /// A turn completed since the last idle readback (HOST req. 25).
     turn_done: bool,
     quota_blocked: Option<String>,
@@ -1146,7 +1144,6 @@ fn placeholder(spec: &StartSpec, now: i64) -> Snapshot {
         requested_model: spec.model.clone(),
         turn_started_ms: None,
         turn_ended_ms: None,
-        worked_ms: None,
         streaming: false,
         reason: None,
         quota_blocked: spec.quota_blocked.clone(),
@@ -1208,7 +1205,6 @@ impl Inner {
             requested_model: self.requested_model.clone(),
             turn_started_ms: st.turn_started_ms,
             turn_ended_ms: st.turn_ended_ms,
-            worked_ms: st.worked_ms,
             streaming: st.fresh && latest.is_some_and(|s| s.streaming),
             reason: st.fault.clone().or_else(|| st.held.clone()),
             quota_blocked: st.quota_blocked.clone(),
@@ -1619,12 +1615,6 @@ impl Inner {
                 self.queue_readback();
             }
             "message_end" => self.on_message(frame),
-            // A finished step of work, for oversight (`Snapshot::worked_ms`).
-            "tool_execution_end" | "turn_end" => {
-                let mut st = self.lock();
-                st.worked_ms = Some(now_ms());
-                self.publish(&mut st);
-            }
             "command_output" => {
                 if let Some(entry) = dialogs::entry_of(frame) {
                     let mut st = self.lock();

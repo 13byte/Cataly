@@ -1,6 +1,6 @@
 //! `[lanes]` (LANE req. 2, 15, 18, 56, 72; WS req. 12-28; COORD req. 6-12; EVR req. 19): defaults
-//! for opening lanes, the start deadline and objection window, ceilings, the oversight timings,
-//! thread posting policy. Retired per-lane shell settings remain accepted and ignored.
+//! for opening lanes, the start deadline and objection window, ceilings and thread posting policy.
+//! Retired per-lane shell settings and oversight timings remain accepted and ignored.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -12,34 +12,17 @@ use crate::omp::transcript::model_selector;
 const SECOND: Duration = Duration::from_secs(1);
 const DAY: Duration = Duration::from_hours(24);
 
-/// Oversight timings (COORD req. 8-10, WS req. 22). Different timings are configuration only (C6).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Oversight {
-    pub(crate) enabled: bool,
-    pub(crate) first_reminder: Duration,
-    pub(crate) second_reminder: Duration,
-    pub(crate) stall: Duration,
-    pub(crate) busy: Duration,
-    pub(crate) quiet: Duration,
-    pub(crate) sweep: Duration,
-    /// A progress report posts to the thread only after this quiet time (WS req. 14, C7).
-    pub(crate) thread_quiet: Duration,
-}
-
-impl Default for Oversight {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            first_reminder: Duration::from_mins(10),
-            second_reminder: Duration::from_mins(20),
-            stall: Duration::from_mins(40),
-            busy: Duration::from_mins(20),
-            quiet: Duration::from_mins(20),
-            sweep: Duration::from_mins(5),
-            thread_quiet: Duration::from_mins(20),
-        }
-    }
-}
+/// The removed oversight's keys under `[lanes.oversight]`, kept accepted after its removal.
+const OVERSIGHT_RETIRED: [&str; 8] = [
+    "enabled",
+    "first_reminder",
+    "second_reminder",
+    "stall",
+    "busy",
+    "quiet",
+    "sweep",
+    "thread_quiet",
+];
 
 /// Default ceilings; `None` is no ceiling (WS req. 24).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -59,7 +42,6 @@ pub(crate) struct LaneSettings {
     pub(crate) start_budget: Duration,
     pub(crate) objection: Duration,
     pub(crate) ceilings: Ceilings,
-    pub(crate) oversight: Oversight,
     /// Report kinds that post to the lane's thread automatically (EVR req. 19).
     pub(crate) post_kinds: Vec<String>,
     /// Raw report text may be posted (else only owner summaries).
@@ -86,7 +68,6 @@ impl Default for LaneSettings {
             start_budget: Duration::from_secs(180),
             objection: Duration::from_mins(5),
             ceilings: Ceilings::default(),
-            oversight: Oversight::default(),
             post_kinds: KINDS.iter().map(|k| (*k).to_string()).collect(),
             post_raw: true,
             thread_member: true,
@@ -172,7 +153,9 @@ pub(super) fn parse(
     }
     lanes.eval = super::session::eval(errors, &mut s);
     if let Some(mut o) = s.table(errors, "oversight") {
-        parse_oversight(errors, &mut o, &mut lanes.oversight);
+        for key in OVERSIGHT_RETIRED {
+            o.retired(key, retired);
+        }
         o.finish(errors);
     }
     if let Some(mut ids) = s.table(errors, "identities") {
@@ -193,49 +176,33 @@ pub(super) fn parse(
     s.finish(errors);
 }
 
-fn parse_oversight(errors: &mut Vec<ConfigError>, o: &mut Section<'_>, ov: &mut Oversight) {
-    if let Some(b) = o.bool(errors, "enabled") {
-        ov.enabled = b;
-    }
-    for (key, slot) in [
-        ("first_reminder", &mut ov.first_reminder),
-        ("second_reminder", &mut ov.second_reminder),
-        ("stall", &mut ov.stall),
-        ("busy", &mut ov.busy),
-        ("quiet", &mut ov.quiet),
-        ("sweep", &mut ov.sweep),
-        ("thread_quiet", &mut ov.thread_quiet),
-    ] {
-        if let Some(d) = o.duration(errors, key, SECOND, DAY) {
-            *slot = d;
-        }
-    }
-    if ov.second_reminder <= ov.first_reminder || ov.stall <= ov.second_reminder {
-        errors.push(o.error(
-            "stall",
-            "the reminders and the stall alert must come in this order",
-        ));
-    }
-}
-
 #[cfg(test)]
 mod tests {
     #[test]
     fn lanes_section_parses_and_names_errors() {
         let config = crate::config::parse(
             "[lanes]\nmodel = \"p/m\"\nobjection = \"2s\"\nceiling_cost = 1.5\n\
-             [lanes.oversight]\nfirst_reminder = \"1s\"\nsecond_reminder = \"2s\"\nstall = \"4s\"\n\
+             [lanes.oversight]\nenabled = false\nfirst_reminder = \"1s\"\nstall = \"4s\"\nthread_quiet = 3\n\
              [lanes.shell]\ndeny = [\"git push\"]\n[[lanes.shell.allow]]\nlanes = \"web-*\"\npatterns = [\"git push origin x\"]\n",
         )
         .unwrap();
         assert_eq!(config.lanes.model.as_deref(), Some("p/m"));
         assert_eq!(config.lanes.ceilings.cost, Some(1.5));
-        assert_eq!(config.retired, ["lanes.shell"]);
+        assert_eq!(
+            config.retired,
+            [
+                "lanes.oversight.enabled",
+                "lanes.oversight.first_reminder",
+                "lanes.oversight.stall",
+                "lanes.oversight.thread_quiet",
+                "lanes.shell"
+            ]
+        );
         assert_eq!(config.lanes.eval, crate::omp::tools::Eval::Ask);
         let deny = crate::config::parse("[lanes]\neval = \"deny\"\n").unwrap();
         assert_eq!(deny.lanes.eval, crate::omp::tools::Eval::Deny);
         let errors = crate::config::parse(
-            "[lanes]\nmodel = \"bad\"\nceiling_cost = -1\nbogus = 1\neval = \"allow\"\n[lanes.shell]\ndeny = [\"(\"]\n",
+            "[lanes]\nmodel = \"bad\"\nceiling_cost = -1\nbogus = 1\neval = \"allow\"\n[lanes.oversight]\nnudge = \"1m\"\n[lanes.shell]\ndeny = [\"(\"]\n",
         )
         .unwrap_err();
         let paths: Vec<&str> = errors.iter().map(|e| e.path.as_str()).collect();
@@ -244,6 +211,7 @@ mod tests {
             "lanes.ceiling_cost",
             "lanes.bogus",
             "lanes.eval",
+            "lanes.oversight.nudge",
         ] {
             assert!(paths.contains(&p), "{p}: {paths:?}");
         }

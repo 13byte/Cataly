@@ -83,44 +83,29 @@ pub(crate) struct Grant {
     pub(crate) used: bool,
 }
 
-/// Oversight's memory of one run (COORD req. 7-12, WS req. 11-28).
+/// The lane pass's memory of one run (WS req. 18, 24-27, LANE req. 47).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Watch {
-    /// Start of the current progress round.
+    /// No longer used; written for one version so 0.2.10 still reads the record after a rollback.
     pub(crate) round_ms: i64,
+    /// As `round_ms`.
     pub(crate) reminders: u8,
+    /// As `round_ms`.
     pub(crate) alerted: bool,
+    /// As `round_ms`.
     pub(crate) stuck: bool,
-    /// Latest moment the agent was seen working.
+    /// As `round_ms`.
     pub(crate) active_ms: i64,
     pub(crate) ceiling: Option<String>,
     pub(crate) ceiling_warned: Vec<String>,
     pub(crate) dialogs: Vec<String>,
     /// A held lane started a turn and the lead heard it for this active stretch (LANE req. 47).
     pub(crate) active_noticed: bool,
+    /// As `round_ms`.
     pub(crate) thread_post_ms: Option<i64>,
     /// Why the owner's or the lead's messages wait undelivered, once the lead heard it.
     #[serde(default)]
     pub(crate) held_back: Option<String>,
-    /// The lane's last turn before the round's first reminder: turns after it may only answer it.
-    #[serde(default)]
-    pub(crate) own_ms: i64,
-    /// The SHA-256 of the lane's work as last sampled (commits and working trees), and when (WS
-    /// req. 20-21).
-    #[serde(default)]
-    pub(crate) work: Option<String>,
-    #[serde(default)]
-    pub(crate) sampled_ms: i64,
-}
-
-impl Watch {
-    /// New evidence or new work starts a new progress round (COORD req. 7).
-    pub(crate) fn new_round(&mut self, now: i64) {
-        self.round_ms = now;
-        self.reminders = 0;
-        self.alerted = false;
-        self.stuck = false;
-    }
 }
 
 /// The lane record, stored as JSON (LANE req. 28, "State that must survive a restart").

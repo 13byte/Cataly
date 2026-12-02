@@ -886,11 +886,15 @@ fn a_worker_lane_runs_from_a_thread_and_checks_there() {
         "1",
         "the worktree holds the pushed commit, not the edit"
     );
-    // The thread under the owner's message, its kickoff naming the machine and the commit.
+    // The thread under the owner's message, its kickoff naming the machine and the commit. The
+    // lane's last words of its first turn may reach the thread too.
     let thread = asked.to_string();
-    let kickoff = fake.wait(WAIT, |f| f.bot_messages(&thread).first().cloned());
+    let kickoff = fake.wait(WAIT, |f| {
+        f.bot_messages(&thread)
+            .into_iter()
+            .find(|m| m["content"].as_str().unwrap().starts_with("Testing on box"))
+    });
     let first = kickoff["content"].as_str().unwrap();
-    assert!(first.starts_with("Testing on box"), "{first}");
     let os = if cfg!(target_os = "macos") {
         "macOS"
     } else {

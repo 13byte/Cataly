@@ -519,7 +519,7 @@ Defaults for lanes (worker sessions the lead opens) and the rules they run under
 | `post_kinds` | list of strings | all five | `progress`, `stuck`, `waiting`, `stopped`, `finished` | Report kinds posted to the lane's thread automatically. |
 | `post_raw` | boolean | `true` | | Post the lane's own report text (else only summaries). |
 | `thread_member` | boolean | `true` | | Add you to lane threads the hub creates. |
-| `owner_alerts` | boolean | `true` | | Post every lane alert to you as well as to the lead: in the lane's own thread, or in the room the lane started from when it has no thread. Your home room gets one only when the lane has neither (or started from Telegram or Slack) or that post fails. Alerts are worded in your `[hub] language`. With `false` only urgent ones still reach you (a held start or turn, a reached ceiling, a dialog waiting, a delivery in doubt, a stall or stuck lane), so you learn of a held lane even while no lead runs; the rest (a goal OMP refused, a report or kickoff not posted, a lane restored and the like) reach only the lead, which decides what to pass on. A report, kickoff or recovery result that could not be posted in the lane's thread is told in your home room. To silence stall and stuck alerts too, use `[lanes.oversight] enabled = false`. Lane recaps still come to you. |
+| `owner_alerts` | boolean | `true` | | Post every lane alert to you as well as to the lead: in the lane's own thread, or in the room the lane started from when it has no thread. Your home room gets one only when the lane has neither (or started from Telegram or Slack) or that post fails. Alerts are worded in your `[hub] language`. With `false` only urgent ones still reach you (a held start or turn, a reached ceiling, a dialog waiting, a delivery in doubt), so you learn of a held lane even while no lead runs; the rest (a goal OMP refused, a report or kickoff not posted, a lane restored and the like) reach only the lead, which decides what to pass on. A report, kickoff or recovery result that could not be posted in the lane's thread is told in your home room. Lane recaps still come to you. |
 | `identities.<owner/name>` | string | none | an email address | The commit identity the policy check expects in that repository. |
 | `eval` | string | `"ask"` | `ask`, `deny` | The lanes' OMP `eval` tool (browser and computer use). `ask`: offered, and every cell waits for your approval on a card in the lane's thread; the lead cannot approve it. `deny`: hidden and refused. Look-only lanes always deny. Applies after a hub restart. See [`[sessions]`](#sessions). |
 
@@ -541,19 +541,15 @@ ignored output included) is kept and named in the close receipt, as is one whose
 Cataly never deletes kept files or caches by itself: disposing of them is your explicit action,
 for example removing the worktree with git once you have looked at it.
 
-`[lanes.oversight]`: when the hub nudges a lane. The reminders and the stall alert must come in
-order: `first_reminder` < `second_reminder` < `stall`.
+A lane's report is posted in its thread (as `post_kinds` and `post_raw` allow) as soon as the lane
+makes it. When one of the lane's turns ends without a report, the hub posts what the lane last
+said in that turn to its thread, once; home folder paths show as `~` and secret-shaped text is
+masked, as in the hub's other posts. A turn that made a report posts only the report.
 
-| Key | Type | Default | Allowed | What it does |
-|---|---|---|---|---|
-| `enabled` | boolean | `true` | | Turns the reminders, the stall alert and the stuck alert on. Closing after the objection window, dialog notices, ceilings and held messages run either way. |
-| `first_reminder` | duration | `"10m"` | 1s–24h | First reminder to a silent lane. |
-| `second_reminder` | duration | `"20m"` | 1s–24h | Second reminder. |
-| `stall` | duration | `"40m"` | 1s–24h | The lane is reported stalled: this long without a report with new evidence, a commit or changed file in its worktrees, or a turn of its own (a running turn counts up to `busy`; turns that only answer reminders do not). |
-| `busy` | duration | `"20m"` | 1s–24h | A lane working without a break this long… |
-| `quiet` | duration | `"20m"` | 1s–24h | …and without progress this long (a report with new evidence, a commit or a changed file in its worktrees) and without work in its turn this long (a tool call or model turn OMP finished, a report of any kind) is judged stuck. |
-| `sweep` | duration | `"5m"` | 1s–24h | How often oversight looks. |
-| `thread_quiet` | duration | `"20m"` | 1s–24h | A progress report posts to the thread only after this quiet time. |
+No longer used: `[lanes.oversight]` (`enabled`, `first_reminder`, `second_reminder`, `stall`,
+`busy`, `quiet`, `sweep` and `thread_quiet`) belonged to the removed reminders and stall and stuck
+alerts. The keys are still accepted and ignored; `cataly config check` warns once for each, and
+they can be deleted.
 
 `[lanes.shell]` (`deny` and `allow`) is retired. It is accepted and ignored, even with old invalid
 patterns; `cataly config check` warns once. The built-in spending rule still applies to every

@@ -32,6 +32,17 @@
 - Slack works only as the app's bot user. `[slack] role` is ignored, and the Slack token file
   needs `api=xoxb-…` (a member's `api=xoxp-…` token is refused). `cataly setup --slack-role` is
   gone.
+- The hub no longer reminds lanes or tells you a lane is stalled or stuck. Instead, when a lane's
+  turn ends without a report, what the lane last said in that turn is posted to its thread, once.
+  A turn that made a report posts only the report.
+- A lane's progress report is posted to its thread right away, like its other reports, instead of
+  after 20 quiet minutes.
+- `[lanes.oversight]` no longer does anything: `enabled`, `first_reminder`, `second_reminder`,
+  `stall`, `busy`, `quiet`, `sweep` and `thread_quiet` are accepted and ignored, and
+  `cataly config check` warns once for each. Closing a claim after its window, dialog notices,
+  ceilings and held messages work as before.
+- Your home folder now shows as `~` everywhere Cataly masks secrets (replies, posts and logs).
+  Lane thread posts and claim evidence now mask secrets too.
 
 ### Models
 
@@ -79,27 +90,8 @@
   you. A report, kickoff or recovery result that could not be posted in the thread is still told
   in your home room.
 - Lane alerts read as one or two plain sentences in your `[hub] language`, like the hub's other
-  notices: for example `lane-alerts: 41분째 보고도 작업 변화도 없습니다. 마지막 보고(3분 전): …`
-  instead of `lane lane-alerts stall: no new evidence for 41 min (since 2026-12-01T08:51:59Z);
-  reminders sent 0; …`. A quoted report is cut at a sentence or a word, with "…". Times,
-  counters, the session and the reasons stay out of your copy; the lead still gets them.
-- A lane busy working is no longer called stalled or stuck. Besides a report with new evidence, a
-  new commit or a changed file in the lane's worktrees now starts a new progress round, for the
-  stall alert and for the stuck alert alike: a lane editing files in one long turn is not stuck;
-  one whose turn runs past `[lanes.oversight] busy` while nothing changes for `quiet` still is.
-  The lane's own turns also hold off the stall alert: a running turn up to `busy`, else its last
-  turn. Turns that only answer the hub's reminders do not count, so a lane that stays idle is
-  still reported stalled after `stall` (40 minutes by default).
-- A lane working in one long turn is no longer called stuck while the turn still works. Each tool
-  call or model turn OMP finishes in it, and each report the lane makes in it (also a progress
-  report with no new evidence), now counts as the turn's work: the stuck alert comes only when the
-  turn has run past `[lanes.oversight] busy` and shows none of them, no report with new evidence
-  and no file or commit change for `quiet`. Before, a lane that deployed, ran tests or waited on a
-  service for twenty minutes, reporting progress as it went, was called stuck at `busy` when its
-  work left no file change in its worktrees (or it had none, like a lane in a home folder). The
-  stall alert is unchanged: a lane that keeps working without new evidence is still reported
-  stalled after `busy` plus `stall`. A turn that shows no work at all, such as one hanging in a
-  single tool call, is still called stuck as before.
+  notices: for example `lane-alerts: 확인 창의 답을 기다리고 있습니다.` Times, counters, the
+  session and the reasons stay out of your copy; the lead still gets them.
 - A question the lead records with no room or thread now goes to its request's room, or to the
   lane it names (`source: "lane:<key>"`): that lane's thread, else the room it started from. In a
   lead turn that lane events woke, OMP's questions and approval requests go to that lane's thread
