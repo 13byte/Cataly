@@ -107,16 +107,12 @@ In a fork, no workflow runs (each would spend the fork owner's Actions minutes, 
 times the rate) unless the fork sets the repository variable `FORK_CI` to `on`. A pull request
 from a fork into `vntrevx/Cataly` still runs the full CI here, in this repository.
 
-### Reruns and merges
+### Reruns
 
-`.github/workflows/ci-watch.yml` (logic in `scripts/ci-watch.sh`) runs when a ci or provenance run
-finishes, when a pull request is labelled, every 15 minutes and on dispatch, on the cue runners
-while `CUE_RUNNER` is `on`. For each open pull request it runs the failed jobs of a failed ci run
-again until the run's third attempt; a third failure stays for a person to read. A pull request
-with the label `automerge` is merged with a merge commit once GitHub reports every check passed,
-pinned to the commit that passed. That merge is made with the workflow token, which starts no push
-run, so ci and provenance are then dispatched on `main`. Only people who can label pull requests
-can ask for a merge; the workflow never runs pull request code.
+`.github/workflows/ci-watch.yml` (logic in `scripts/ci-watch.sh`) runs when a ci run finishes,
+every 15 minutes and on dispatch, on the cue runners while `CUE_RUNNER` is `on`. For each open pull
+request it runs the failed jobs of a failed ci run again until the run's third attempt; a third
+failure stays for a person to read. It never merges, and it never runs pull request code.
 
 ### Following OMP releases
 
