@@ -113,6 +113,16 @@ fn record(hub: &TestHub, key: &str) -> Value {
         .unwrap_or(Value::Null)
 }
 
+/// The serialized record older hubs read, rather than the projection returned by `lane list`.
+fn stored_record(hub: &TestHub, key: &str) -> Value {
+    let raw: String = recovery::db(hub)
+        .query_row("SELECT record FROM lanes WHERE key = ?1", [key], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    serde_json::from_str(&raw).unwrap()
+}
+
 fn events_of(hub: &TestHub, kind: &str) -> Vec<Value> {
     hub.events()
         .into_iter()
@@ -1260,12 +1270,7 @@ fn shell_keeps_rule_zero_without_lane_grants() {
     start(&mut hub);
     open(&hub, "s-1", &json!({}));
     let rec = record(&hub, "s-1");
-    let stored: String = recovery::db(&hub)
-        .query_row("SELECT record FROM lanes WHERE key = 's-1'", [], |row| {
-            row.get(0)
-        })
-        .unwrap();
-    let stored: Value = serde_json::from_str(&stored).unwrap();
+    let stored = stored_record(&hub, "s-1");
     for field in ["deny", "allow", "grants", "last_block", "ceilings", "watch"] {
         assert!(
             stored.get(field).is_some(),
@@ -1363,7 +1368,7 @@ fn retired_lane_settings_leave_claims_closing_without_ceilings() {
     assert_eq!(open(&hub, "f-1", &json!({}))["outcome"], "started");
     let argv = std::fs::read_to_string(data(&hub).join("argv")).unwrap();
     assert!(!argv.contains("--max-cost"), "{argv}");
-    let running = record(&hub, "f-1");
+    let running = stored_record(&hub, "f-1");
     assert_eq!(
         running["ceilings"],
         json!({"cost": null, "minutes": null, "tokens": null})

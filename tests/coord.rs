@@ -127,15 +127,15 @@ fn legacy_predecessor_launch_stays_held_and_can_be_cancelled() {
 #[test]
 fn removed_features_settings_are_accepted_and_ignored() {
     let (mut hub, _) = coord_hub(
-        "[coord]\nboard = [\"discord:600000000000000101\"]\n\
+        "max = 1\nstart_budget = \"180s\"\nceiling_minutes = 20\n\
+         ceiling_tokens = 3000\nceiling_cost = 2.0\n\
+         [coord]\nboard = [\"discord:600000000000000101\"]\n\
          [coord.review]\ncommand = [\"/bin/echo\", \"VERDICT: approve\"]\n\
          [coord.events]\nfinished = [\"/bin/echo\", \"{key}\"]\n\
          [coord.planner]\nenabled = true\nmax_open = 2\nnotes_hour = 8\ndecision_label = \"x\"\n\
          interval = \"10m\"\nmax_starts = 3\nimport_label = \"cataly\"\n\
          [coord.slots]\ncount = 2\nload = 80\nsizes = { build = 1 }\n\
          [[coord.publish]]\ndir = \"/srv/pub\"\nurl = \"https://x.test/p\"\n\
-         [lanes]\nmax = 1\nstart_budget = \"180s\"\nceiling_minutes = 20\n\
-         ceiling_tokens = 3000\nceiling_cost = 2.0\n\
          [lanes.identities]\n\"o/r\" = \"owner@example.com\"\n\
          [lanes.shell]\ndeny = [\"(\"]\nallow = 3\n\
          [transcribe]\ncommand = [\"/bin/echo\"]\nmax_mib = 25\n\
