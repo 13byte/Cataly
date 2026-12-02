@@ -87,7 +87,7 @@ turned on, you can also talk to the lead in a Discord voice channel.
   room as buttons, and you can also answer in plain text.
 - Installing starts nothing and writes no configuration. `cataly setup` shows a
   summary and changes nothing until you say yes.
-- Voice is off until you turn it on, and uses your own OpenAI key.
+- Voice calls use your OpenAI key. Setup shows the daily limits before you apply.
 
 ## Get started
 
@@ -139,8 +139,10 @@ your home room `#cataly`, the status room `#cataly-ops`, the lead's model,
 approval buttons, the default jobs, and a user service (a systemd user unit on
 Linux, a launchd agent on macOS) that starts the hub. Then write in `#cataly`.
 
-`cataly setup --voice on` adds Discord voice calls with sensible defaults; calls
-cost money on your OpenAI key, capped at 30 minutes and 3 USD a day.
+On a new Discord setup, Cataly enables voice if you supply a private OpenAI key
+file (`secrets/voice-key`, mode `600`). Calls use that key, with default daily
+limits of 30 minutes and 3 USD. Without a key, text chat still works. Use
+`--voice off` to skip calls or `cataly setup --voice on` to add them later.
 
 ## Everyday use
 

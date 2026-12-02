@@ -86,7 +86,7 @@ Then the defaults, each applied only where the config says nothing yet:
 | Home backup | to `<gh login>/cataly-home`, private, created if absent, when `gh` is logged in (see [Home backup](#home-backup)) | `--backup on\|off`, `--backup-repo owner/name` |
 | Jobs | `[jobs.health]` and `[jobs.pressure]` with their defaults, notices to `#cataly-ops`, unless a job of that kind exists | |
 | Service | the user service, enabled and started (see [`cataly service enable`](#cataly-service-enable)); only for an installed release, and not once you turned it off (`[setup] service = false`) | `--service on\|off` |
-| Voice | off. `--voice on` turns on the [Discord voice assistant](#voice) and fills in every `[voice]` key the file does not set (see below); `--voice off` sets `enabled = false` and keeps the rest | `--voice on\|off`, `--voice-channel <id\|name>`, `--voice-daily-minutes <n>`, `--voice-cap-usd <usd>`, `--voice-key-file <path>` |
+| Voice | on for a first Discord setup with a private OpenAI key file; otherwise text chat works without voice. Existing installations keep their setting. `--voice off` saves the opt-out and keeps the other keys. See [Voice](#voice). | `--voice on\|off`, `--voice-channel <id\|name>`, `--voice-daily-minutes <n>`, `--voice-cap-usd <usd>`, `--voice-key-file <path>` |
 
 Setup then shows one short summary (a `+` marks what this run changes; it also shows whether
 browser and computer use are on, from `[lead] eval` and `[lanes] eval`) and asks once; nothing
@@ -441,8 +441,9 @@ it waits for you. Silence closes only the paid provider session: while you remai
 the bot stays connected so your next speech can wake it. Holds and minute and spending caps still
 govern whether a paid session can start.
 
-`cataly setup --voice on` writes `enabled = true` and fills in what the file does not set; keys you
-set are kept, and a later run changes only what a voice flag names:
+When the key is ready, the first Discord setup previews the call costs and enables voice when
+you apply the changes. `cataly setup --voice on` does the same for an existing installation.
+Both fill only missing keys; a later run changes only what a voice flag names:
 
 - `voice_channel`: the voice channel `--voice-channel <id|name>` names (a name that does not exist
   is created), else the server's only voice channel, else the one named `General` or `일반`, else a
@@ -459,9 +460,9 @@ set are kept, and a later run changes only what a voice flag names:
   `--voice-cap-usd` say.
 - `key_file`: the file `--voice-key-file` names, else `secrets/voice-key` when it exists. Cataly
   does not look for a key OMP stores: OMP keeps provider keys in its own credential store and has
-  no public command that names a key file without reading the key. Without a key file setup stops
-  before it enables anything and asks you to save your OpenAI API key in `secrets/voice-key`
-  (`chmod 600`).
+  no public command that names a key file without reading the key. If the default key is missing,
+  first setup leaves voice off and finishes the rest. Save the key (`chmod 600`), then run
+  `cataly setup --voice on`. Explicitly enabling voice without a private key stops setup.
 
 The summary says plainly that calls cost money on your OpenAI key and shows the caps. On yes setup
 creates the voice channel if one is to be made, checks that voice would start with what it wrote,

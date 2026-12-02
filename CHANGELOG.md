@@ -4,6 +4,9 @@
 
 ### Upgrade notes
 
+- A new Discord setup enables voice when your private OpenAI key file is ready. Setup shows the
+  call costs before you apply. Without a key you still get text chat. Existing installations
+  keep their voice settings, and `--voice off` keeps calls off even if a key is present.
 - Cataly is now licensed under the MIT License. Releases up to 0.2.10 stay available under
   AGPL-3.0-only. Contributions are licensed under MIT as well; the contributor licence agreement
   (`CLA.md`) and its pull request check are gone.
