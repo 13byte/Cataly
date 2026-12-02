@@ -1,8 +1,8 @@
 //! The shared relay pipeline (DESIGN 5.1): after a relay's owner gate has queued a message durably,
 //! this hands it to the lead through the lead's inbox (owner messages, `owner: true`, the relay
-//! message ID as request ID), adds the seen mark in parallel (DESIGN 12.2 C9), records the owed
-//! reply, finishes the queue item in one transaction once the session file confirms the hand-off
-//! (DISC-IN req. 49), gives up a hand-off still in doubt after the inbox's one resend while the room
+//! message ID as request ID), records the owed reply, finishes the queue item in one transaction
+//! once the session file confirms the hand-off (DISC-IN req. 49), gives up a hand-off still in
+//! doubt after the inbox's one resend while the room
 //! goes on (the lead hears of it once), holds the room when the hand-off failed and tells the owner
 //! (DESIGN 9.3), and posts the lead's final answer as a linked reply in parts from a durable outbox
 //! (DISC-OUT req. 20-29, DESIGN 12.2 A16). Answers and later turns have credential-shaped strings
@@ -12,7 +12,6 @@ use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
@@ -31,7 +30,6 @@ use crate::omp::transcript::{self, Reply};
 use crate::store::Store;
 use crate::store::relay::{
     Arrived, HandoffRow, OWED_WINDOW_MS, PartRow, QueueKey, QueueRow, RelayDone, RelayWrite,
-    done_mark,
 };
 use crate::sys::latency::Latency;
 use crate::sys::{now_ms, secrets};
@@ -287,14 +285,6 @@ pub(crate) struct Pipeline<R: Relay, T: Runtime> {
     later: Mutex<LaterTurns>,
     /// Request positions retained only while their answer or later turns are being read.
     reply_offsets: Arc<Mutex<transcript::ReplyOffsets>>,
-    /// A failed seen mark is logged once per run (MSG-04).
-    seen_failed: AtomicBool,
-    /// A failed done mark is logged once per run (MSG-04).
-    done_failed: AtomicBool,
-    /// Requests whose done mark is being added, so it is added once.
-    marking: Mutex<HashSet<Key>>,
-    /// The done marks owed from before this run were looked for.
-    swept: AtomicBool,
     /// Live messages not handed off yet.
     live: Mutex<LiveMessages>,
     /// Frame read time of a wake still waiting for its turn to start.
@@ -334,10 +324,6 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
             lookups: Mutex::default(),
             later: Mutex::default(),
             reply_offsets: Arc::default(),
-            seen_failed: AtomicBool::new(false),
-            done_failed: AtomicBool::new(false),
-            marking: Mutex::default(),
-            swept: AtomicBool::new(false),
             live: Mutex::default(),
             wake: Mutex::new(None),
             wake_latency: shared.wake_latency.clone(),
@@ -707,92 +693,8 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
         }
     }
 
-    /// Adds the seen mark in the background and records it (MSG-04, DISC-OUT req. 30).
-    pub(crate) fn mark_seen(self: &Arc<Self>, room: &str, message: &str) {
-        let me = Arc::clone(self);
-        let (room, message) = (room.to_string(), message.to_string());
-        tokio::spawn(async move {
-            let marked = me
-                .store
-                .read({
-                    let (room, message) = (room.clone(), message.clone());
-                    move |r| r.read_marked(R::NAME, &room, &message)
-                })
-                .await
-                .unwrap_or(false);
-            if marked {
-                return;
-            }
-            match me.relay.seen(&room, &message).await {
-                Ok(()) => {
-                    let write = RelayWrite::ReadMark {
-                        relay: R::NAME.into(),
-                        room,
-                        message,
-                    };
-                    if let Err(e) = me.store.relay(write).await {
-                        log::warn("read mark not recorded", &[("error", &e)]);
-                    }
-                }
-                Err(e) => {
-                    if !me.seen_failed.swap(true, Ordering::AcqRel) {
-                        log::warn("seen mark failed", &[("relay", &R::NAME), ("error", &e)]);
-                    }
-                }
-            }
-        });
-    }
-
-    fn marking(&self) -> MutexGuard<'_, HashSet<Key>> {
-        self.marking.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Replaces the seen mark with the done mark in the background once the answer to a request
-    /// was posted, and records it (MSG-04, DISC-OUT req. 30): after the answer, never holding it
-    /// up, and once per request, also across a restart, which repeats both steps when a stop came
-    /// before the record. A failure is logged once per run and recorded all the same, so it is
-    /// never tried again.
-    fn mark_done(self: &Arc<Self>, room: &str, message: &str) {
-        let key = (room.to_string(), message.to_string());
-        if !self.marking().insert(key.clone()) {
-            return;
-        }
-        let me = Arc::clone(self);
-        tokio::spawn(async move {
-            let (room, message) = &key;
-            let mark = done_mark(message);
-            let marked = {
-                let (room, mark) = (room.clone(), mark.clone());
-                me.store
-                    .read(move |r| r.read_marked(R::NAME, &room, &mark))
-                    .await
-                    .unwrap_or(false)
-            };
-            if !marked {
-                // Debug builds only: the crash test of a restart between the answer and its mark.
-                #[cfg(debug_assertions)]
-                crate::sys::fault::point("answer_before_done");
-                if let Err(e) = me.relay.done(room, message).await
-                    && !me.done_failed.swap(true, Ordering::AcqRel)
-                {
-                    log::warn("done mark failed", &[("relay", &R::NAME), ("error", &e)]);
-                }
-                let write = RelayWrite::ReadMark {
-                    relay: R::NAME.into(),
-                    room: room.clone(),
-                    message: mark,
-                };
-                if let Err(e) = me.store.relay(write).await {
-                    log::warn("done mark not recorded", &[("error", &e)]);
-                }
-            }
-            me.marking().remove(&key);
-        });
-    }
-
-    /// A queued message taken by another route (an answer to a question): finished, marked seen.
+    /// A queued message taken by another route (an answer to a question): finished.
     pub(crate) async fn taken(self: &Arc<Self>, row: &QueueRow) -> Result<(), String> {
-        self.mark_seen(&row.room, &row.message);
         self.finish(&row.room, &row.message, None).await
     }
 
@@ -908,7 +810,6 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
         };
         if let Some(key) = lane {
             self.store.relay(handed).await.map_err(|e| e.to_string())?;
-            self.mark_seen(&row.room, &row.message);
             let message = Message {
                 sender: "owner".into(),
                 text,
@@ -1000,11 +901,9 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
                 Err(e) => {
                     // No inbox entry tells the lead of this one: the relay does. The hand-off reads
                     // in doubt before the notice and its queue item goes after it, so a stop in
-                    // between neither hands it again nor loses the notice (see `hand_off`). The
-                    // seen mark shows the owner it was read.
+                    // between neither hands it again nor loses the notice (see `hand_off`).
                     let why = format!("the lead's transcript could not be searched ({e})");
                     self.store.relay(handed).await.map_err(|e| e.to_string())?;
-                    self.mark_seen(&row.room, &row.message);
                     self.store
                         .relay(RelayWrite::Doubt {
                             relay: R::NAME.into(),
@@ -1025,7 +924,6 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
                 Ok(None) => return Ok(Step::Deferred),
                 Ok(Some(true)) => {
                     self.store.relay(handed).await.map_err(|e| e.to_string())?;
-                    self.mark_seen(&row.room, &row.message);
                     self.finish(&row.room, &row.message, Some("delivered"))
                         .await?;
                     return Ok(Step::Done);
@@ -1033,7 +931,6 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
                 Ok(Some(false)) => {}
             }
         }
-        self.mark_seen(&row.room, &row.message);
         let (recorded, step) = tokio::join!(
             self.store.relay(handed),
             self.to_lead(row, text, request_id, read_at)
@@ -1325,21 +1222,8 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
     /// Reads finished answers from the lead's session file and posts them (DISC-OUT req. 21-28),
     /// and after each answer the final text of every later turn OMP started by itself.
     /// `turn_over` is true when the lead's last turn ended and nothing started since, which the
-    /// idle readback may not show yet. The first call of a run adds the done marks that a stop
-    /// left owed on answers posted within the owed window.
+    /// idle readback may not show yet.
     pub(crate) async fn answers(self: &Arc<Self>, turn_over: bool) -> Result<(), String> {
-        if !self.swept.load(Ordering::Acquire) {
-            let since = now_ms() - OWED_WINDOW_MS;
-            let owed = self
-                .store
-                .read(move |r| r.done_owed(R::NAME, since))
-                .await
-                .map_err(|e| e.to_string())?;
-            for h in owed {
-                self.mark_done(&h.room, &h.message);
-            }
-            self.swept.store(true, Ordering::Release);
-        }
         let open = self
             .store
             .read(|r| r.answers_open(R::NAME))
@@ -1765,7 +1649,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
     /// it (`NotFound`) keep waiting, and a request queued behind it keeps the window after the turn
     /// ends to reach the transcript (DISC-OUT req. 21-22). A request a later one joined in its turn
     /// is answered by that turn's final message, posted as the later one's reply: it is settled as
-    /// posted with its done mark, so nothing reminds the lead of it.
+    /// posted, so nothing reminds the lead of it.
     async fn settle_reply(
         self: &Arc<Self>,
         h: &HandoffRow,
@@ -1817,7 +1701,6 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
                     .relay(answer("posted"))
                     .await
                     .map_err(|e| e.to_string())?;
-                self.mark_done(&h.room, &h.message);
             }
             // With the lead idle that long, `Pending` is a turn that ended without an answer and
             // `NotFound` a request that never reached this transcript (another session file, or
@@ -2230,8 +2113,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
     }
 
     /// Posts the pending parts of one answer to `h` in order: the answer itself (`source` is its
-    /// message) or a follow-up (its own source); `false` when it stopped on a failure. The
-    /// answer's last part confirmed adds the done mark.
+    /// message) or a follow-up (its own source); `false` when it stopped on a failure.
     async fn post_parts(self: &Arc<Self>, h: &HandoffRow, source: &str) -> Result<bool, String> {
         let parts = self.parts_of(&h.room, source).await?;
         if !parts.iter().any(|p| p.state == "pending") {
@@ -2265,9 +2147,6 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
                         })
                         .await
                         .map_err(|e| e.to_string())?;
-                    if answered(&parts, part.idx) {
-                        self.mark_done(&h.room, &h.message);
-                    }
                 }
                 PartOutcome::SourceGone => {
                     log::info(
@@ -2368,14 +2247,6 @@ fn keep_only(stuck: &Mutex<HashSet<String>>, still: &HashSet<&str>) {
         .retain(|m| still.contains(m.as_str()));
 }
 
-/// Whether the answer is posted once its parts up to `idx` are: none of the answer's parts after it
-/// is still pending. A later turn's parts follow the answer and never hold up its done mark.
-fn answered(parts: &[PartRow], idx: i64) -> bool {
-    !parts
-        .iter()
-        .any(|p| p.idx > idx && p.state == "pending" && p.turn == 0)
-}
-
 /// With `[lead] lane_threads = "lead"`, the line added to the lead's request in a lane's thread:
 /// the lane that owns it, or why none does (the claimants).
 fn lane_line(owner: Result<String, String>) -> String {
@@ -2403,27 +2274,6 @@ mod tests {
         assert_eq!(stuck.lock().unwrap().len(), 1);
         keep_only(&stuck, &HashSet::new());
         assert!(stuck.lock().unwrap().is_empty());
-    }
-
-    fn part(idx: i64, turn: i64) -> PartRow {
-        PartRow {
-            idx,
-            text: String::new(),
-            nonce: format!("n{idx}"),
-            destination: None,
-            state: "pending".into(),
-            uncertain: false,
-            turn,
-            files: None,
-        }
-    }
-
-    #[test]
-    fn the_done_mark_never_waits_behind_a_later_turn() {
-        let parts = [part(0, 0), part(1, 0), part(2, 1), part(3, 2)];
-        assert!(!answered(&parts, 0), "the answer's second part is pending");
-        assert!(answered(&parts, 1), "only later turns are still to post");
-        assert!(answered(&parts, 2));
     }
 
     fn key(message: &str) -> Key {

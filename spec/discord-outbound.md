@@ -26,11 +26,11 @@ decision to write to Discord has been made.
 | DISC-OUT-05 | Refuse text containing a shell command-substitution marker | posting | DROP | Symptom fix for text built in a shell; a structured tool call cannot have that problem. |
 | DISC-OUT-06 | Resolve a destination by ID or by unique channel name | sessions | SIMPLIFY | Keep exact ID and unique-name lookup; one code path. |
 | DISC-OUT-07 | Post a session's final answer as the reply to the owner's message, exactly once | lead, lanes | KEEP | The main answer path; must be idempotent across crashes. |
-| DISC-OUT-08 | Read receipt reaction on admitted owner messages; general reactions | daemon, sessions | KEEP | Owner relies on it to know a message was taken. |
+| DISC-OUT-08 | Read receipt reaction on admitted owner messages; general reactions | daemon, sessions | KEEP | Owner relies on it to know a message was taken. Removed in 0.2.11 (owner, 2026-12-02): typing while the lead works replaces the read receipt (req. 30). |
 | DISC-OUT-09 | Track what the owner is owed and remind the lead before it stops | lead | SIMPLIFY | Mostly structural once the daemon posts the answer itself; keep a small fallback. |
 | DISC-OUT-10 | Durable record of confirmed replies, linkable to reports | lead, reports | MERGE into DISC-OUT-07 | The reply outbox already holds the confirmed IDs; no second log. |
-| DISC-OUT-11 | Create threads (text, from a message, forum posts with tags); change title, tags, archive | lead | KEEP | Work is organised in threads. |
-| DISC-OUT-12 | Mark a thread done or working through a title prefix | lead | KEEP | Cheap, visible progress signal. |
+| DISC-OUT-11 | Create threads (text, from a message, forum posts with tags); change title, tags, archive | lead | KEEP | Work is organised in threads. Changed in 0.2.11: a lane's thread is a post in the work-session forum (the watched forum with a status tag); nothing is archived. |
+| DISC-OUT-12 | Mark a thread done or working through a title prefix | lead | KEEP | Cheap, visible progress signal. Changed in 0.2.11: the status is the forum post's tag and the ops panel's lanes line, never a title prefix. |
 | DISC-OUT-13 | Crash-safe, once-only thread creation for a lane, bound to the owner's original message | lanes | SIMPLIFY | Keep write-ahead idempotency; drop separate lock files and CLI layering. |
 | DISC-OUT-14 | Ledger of threads the bot started so replies in them are watched (Slack) | Slack | MERGE into the Slack spec | Discord threads are discovered natively; this is Slack-only. |
 | DISC-OUT-15 | Turn an OMP form into a Discord-safe question, or refuse | questions | KEEP | Without it the owner cannot answer away from the terminal. |
@@ -251,13 +251,21 @@ Totals: KEEP 12, SIMPLIFY 8, MERGE 4, DROP 4.
     channel; emoji are URL-encoded in the reaction route. Adding a reaction to an owner request
     counts as its read mark.
 
+    Changed in 0.2.11: 30 and 31 no longer apply. No reaction is added, replaced or removed on
+    any message. While a lead turn runs, typing shows where the answer would go (req. 25),
+    renewed every 8 s, for at most 30 minutes of one turn, and it stops when the turn ends or the
+    lead's session faults or stops. After a rollback to 0.2.10 that version must not add a check
+    mark to an answer posted since, so the daemon still records the done mark of each posted
+    answer for one version, without any reaction.
+
 ### Owner obligations (DISC-OUT-09)
 
 32. Every owner request admitted to the lead creates an obligation keyed by channel and message,
     holding the admission time and the first 500 UTF-16 units of the text. Duplicates are ignored.
 33. An obligation is settled when both a read mark (30/31) and a confirmed linked reply (16, 25 or 29)
     for that exact message exist, each no earlier than its admission. Posting in the channel, a
-    reaction on another message, or an unlinked post do not settle it.
+    reaction on another message, or an unlinked post do not settle it. Changed in 0.2.11: the
+    confirmed linked reply alone settles it.
 34. Obligations admitted more than 30 minutes ago are no longer reported, so a restart after a long
     outage does not dredge up old work. Keep at most the 200 newest obligations.
 35. When the lead session is about to stop (stop hook of the extension API) and open obligations
@@ -306,21 +314,30 @@ Totals: KEEP 12, SIMPLIFY 8, MERGE 4, DROP 4.
     (the title if no text) and the applied tags in one request; remaining parts follow in the new
     thread. If the forum has the "require tag" flag and no tag is given, refuse before any request;
     the product never picks a tag itself. Tags are given by exact name or ID and each must match
-    exactly one available tag; the error lists the forum's tag names.
+    exactly one available tag; the error lists the forum's tag names. Changed in 0.2.11: in the
+    work-session forum (the watched forum with a status tag) the daemon applies the status tag of
+    rule 51 itself.
 50. Changing a thread may set title, replace the full tag set, archive or unarchive; at least one
     change is required.
 51. Thread status "done" puts a check mark and a space in front of the current title; "working"
     removes any such prefixes. The title is fetched from Discord each time; no saved copy is ever
     written back. If the change would exceed 100 characters or empty the title, refuse instead of
-    truncating. An unchanged title causes no write.
+    truncating. An unchanged title causes no write. Changed in 0.2.11: no title carries a status;
+    one status is made from the stored lane state (in progress, needs you, done) and shown as the
+    tag of the lane's post in the work-session forum, read fresh each time, replacing the other
+    status tags and keeping the owner's own; outside that forum the ops panel's lanes line shows
+    it. A status word an earlier version put in front of a title comes off at the next change.
+    Nothing is archived.
 52. Only the lead may set thread status, and "done" is refused while any open lane is bound to that
-    thread.
+    thread. Changed in 0.2.11: the daemon sets it from lane state, with the same refusal.
 53. A lane may create or change a thread only through a request bound to the owner's original
     message (the source): it must be an owner message in the current intake scope, and the target
     must be that message's channel (its parent for creation; the source's own thread for changes).
     A source inside a followed thread under a listed channel gets a thread without a starter
     message in that listed channel, since Discord nests no threads; a forum or media parent gets a
-    post whose starter message is the title (req. 49). A creating open may carry one
+    post whose starter message is the title (req. 49). Changed in 0.2.11: with the work-session
+    forum watched, the lane's thread is a post there whatever the source's channel, starting with
+    a link to the source message and tagged in progress. A creating open may carry one
     kickoff line from the lead, posted once as the new thread's first message after the lane starts.
 54. Lane thread operations are journaled before the request is sent: source, lane, parent, a
     fingerprint of the requested operation, time, state (pending, created, confirmed), and any

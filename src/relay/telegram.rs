@@ -1,5 +1,5 @@
 //! Telegram (TELE-01 to TELE-10, TELE-15): a bot that takes the owner's messages from his DM or one
-//! group and forum topic by long polling, marks them seen, and posts answers as replies in place.
+//! group and forum topic by long polling and posts answers as replies in place.
 //!
 //! - Start (TELE req. 16-17): the token must name a bot with a positive ID and no webhook may be set
 //!   (it is never changed); the poll state must be writable; state is bound to (bot, owner). Telegram
@@ -359,25 +359,6 @@ fn message_id(key: &str) -> Option<i64> {
     key.split('.').next()?.parse().ok()
 }
 
-impl TelegramRelay {
-    /// Sets the bot's one reaction on a new message to `emoji`, replacing the one before; edits
-    /// get none (MSG req. 6). Setting the same reaction again changes nothing.
-    async fn react(&self, room: &str, message: &str, emoji: &str) -> Result<(), String> {
-        if message.contains('.') {
-            return Ok(());
-        }
-        let (chat, _) = room_of(room).ok_or("bad room")?;
-        let id = message_id(message).ok_or("bad message")?;
-        let body = json!({"chat_id": chat, "message_id": id,
-            "reaction": [{"type": "emoji", "emoji": emoji}]});
-        self.api
-            .call("setMessageReaction", &body, Kind::Idempotent, Policy::CHAT)
-            .await
-            .map(drop)
-            .map_err(|e| e.to_string())
-    }
-}
-
 impl Relay for TelegramRelay {
     const NAME: &'static str = NAME;
     const REPEATABLE: bool = false;
@@ -422,16 +403,6 @@ impl Relay for TelegramRelay {
             Err(e) if e.uncertain => PartOutcome::Uncertain(e.to_string()),
             Err(e) => PartOutcome::Rejected(e.to_string()),
         }
-    }
-
-    async fn seen(&self, room: &str, message: &str) -> Result<(), String> {
-        self.react(room, message, "\u{1F440}").await
-    }
-
-    /// ✅ is not among the reactions bots may set, so the done mark is 👌 (U+1F44C), which
-    /// replaces 👀: a bot sets one reaction per message (MSG-04).
-    async fn done(&self, room: &str, message: &str) -> Result<(), String> {
-        self.react(room, message, "\u{1F44C}").await
     }
 
     fn typing(&self, _room: &str) -> impl Future<Output = Result<(), String>> + Send {

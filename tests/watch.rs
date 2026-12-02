@@ -187,8 +187,9 @@ fn owner_adds_a_channel_then_drops_one() {
     let text = config_text(&hub);
     assert!(text.contains(&format!("channels = [\"{NEW}\"]")), "{text}");
     assert!(text.contains(&format!("home = \"{NEW}\"")), "{text}");
-    // CH talked with other people: it leaves `others` in the same write instead of refusing.
-    assert!(text.contains("others = []"), "{text}");
+    // `others` belongs to a removed feature: the picker leaves it as it was, and the file stays
+    // valid.
+    assert!(text.contains(&format!("others = [\"{CH}\"]")), "{text}");
     let (dropped, kept) = (fresh(2), fresh(3));
     fake.say(FakeDiscord::message(
         CH,

@@ -178,61 +178,6 @@ pub(crate) async fn build(
 }
 
 impl<T: crate::host::Runtime> super::intake::Intake<T> {
-    /// Keeps the unanswered entries of a conversation room (OJ req. 54): a message from anyone but
-    /// the owner and the bot opens one; a message from either closes every earlier one.
-    pub(super) async fn track_others(
-        &self,
-        raw: &Value,
-        room: Snowflake,
-        message: Snowflake,
-        passed: bool,
-    ) {
-        use crate::store::lead::{LeadWrite, OtherRow};
-        let author = raw.get("author");
-        let id = author
-            .and_then(|a| a.get("id"))
-            .and_then(Value::as_str)
-            .and_then(Snowflake::parse);
-        let at_ms = snowflake_ms(&message.to_string()).unwrap_or_else(crate::sys::now_ms);
-        let write = if id == Some(self.owner) || id == Some(self.bot) {
-            LeadWrite::OthersAnswered {
-                relay: super::intake::NAME.into(),
-                room: room.to_string(),
-                at_ms,
-            }
-        } else if passed && author.and_then(|a| a.get("bot")).and_then(Value::as_bool) != Some(true)
-        {
-            let name = author
-                .and_then(|a| {
-                    a.get("global_name")
-                        .and_then(Value::as_str)
-                        .or_else(|| a.get("username").and_then(Value::as_str))
-                })
-                .unwrap_or("someone");
-            LeadWrite::Other {
-                relay: super::intake::NAME.into(),
-                row: OtherRow {
-                    room: room.to_string(),
-                    message: message.to_string(),
-                    author: name.to_string(),
-                    text: raw
-                        .get("content")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .chars()
-                        .take(TEXT_CUT)
-                        .collect(),
-                    at_ms,
-                },
-            }
-        } else {
-            return;
-        };
-        if let Err(e) = self.store.lead(write).await {
-            crate::log::warn("unanswered entry not recorded", &[("error", &e)]);
-        }
-    }
-
     /// An owner reply to a message bound to an open ledger question records the answer before the
     /// hand-off, and the hand-off says which question it answered (EVR req. 37).
     pub(super) async fn ledger_answer(

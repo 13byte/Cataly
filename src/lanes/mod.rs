@@ -39,7 +39,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedMutexGuard, RwLock, watch};
 
-use crate::config::Config;
+use crate::config::{Config, Language};
 use crate::host::inbox::{HUB_SENDER, LEAD, Mailbox, Message, Note, Receipt, ReceiptState};
 use crate::host::lead::{Events, Factory};
 use crate::host::{Control, Runtime, Status};
@@ -73,6 +73,48 @@ pub(crate) enum Posted {
     Uncertain(String),
 }
 
+/// Where a lane stands as its thread and the ops panel show it, made from the stored lane state
+/// alone (DESIGN 12.2 C17).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ThreadStatus {
+    Working,
+    NeedsYou,
+    Done,
+}
+
+impl ThreadStatus {
+    pub(crate) const ALL: [Self; 3] = [Self::Working, Self::NeedsYou, Self::Done];
+
+    pub(crate) fn of(state: State) -> Self {
+        match state {
+            State::Running | State::Rejected | State::Starting => Self::Working,
+            State::Held | State::Claimed | State::Closing => Self::NeedsYou,
+            State::Closed => Self::Done,
+        }
+    }
+
+    /// The status in the owner's language: a forum tag's name and the panel's word.
+    pub(crate) fn word(self, lang: Language) -> &'static str {
+        match (self, lang) {
+            (Self::Working, Language::Korean) => "진행",
+            (Self::Working, Language::English) => "In progress",
+            (Self::NeedsYou, Language::Korean) => "확인 필요",
+            (Self::NeedsYou, Language::English) => "Needs you",
+            (Self::Done, Language::Korean) => "끝남",
+            (Self::Done, Language::English) => "Done",
+        }
+    }
+
+    /// The status a forum tag of this name stands for, in either language.
+    pub(crate) fn named(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|s| {
+            [Language::Korean, Language::English]
+                .into_iter()
+                .any(|l| s.word(l) == name)
+        })
+    }
+}
+
 /// What lanes need from the relay for their threads (DISC-OUT-11 to 13, EVR-14).
 pub(crate) trait Threads: Send + Sync {
     /// Posts `text` once (the seed makes the nonce) into a thread, with `files` attached to its
@@ -84,14 +126,15 @@ pub(crate) trait Threads: Send + Sync {
         seed: &'a str,
         files: &'a [attach::File],
     ) -> BoxFut<'a, Posted>;
-    /// Puts the status word in front of the thread's title, read fresh; archives when asked.
+    /// Shows the lane's status on its thread, read fresh: a forum post's tag; a thread elsewhere
+    /// keeps its title. A thread is never archived.
     fn status<'a>(
         &'a self,
         thread: &'a str,
-        word: &'a str,
-        archive: bool,
+        status: ThreadStatus,
     ) -> BoxFut<'a, Result<(), String>>;
-    /// Creates a public thread from an owner message after checking its source (DISC-IN-22).
+    /// Creates a public thread from an owner message after checking its source (DISC-IN-22): a
+    /// post in the work-session forum with the working status, else a thread on the message.
     /// `Err((uncertain, why))`.
     fn create<'a>(
         &'a self,
@@ -1429,7 +1472,6 @@ impl<R: Runtime> Lanes<R> {
             .lanes(journal("pending", None))
             .await
             .map_err(|e| e.to_string())?;
-        let title = format!("[working] {title}");
         let cut: String = title.chars().take(100).collect();
         match self.env.threads.create(room, message, &cut).await {
             Ok(thread) => {
@@ -1970,9 +2012,9 @@ impl<R: Runtime> Lanes<R> {
         )
     }
 
-    /// The thread title word from lane state (DESIGN 12.2 C17). A closed lane leaves the thread
-    /// alone while another lane on it is open: `done` and the archive would end that lane's thread
-    /// (LANE req. 42). That check and the change run under `closing`, like the thread-finished hook.
+    /// The thread's status from lane state (DESIGN 12.2 C17). A closed lane leaves the thread
+    /// alone while another lane on it is open: done would end that lane's thread (LANE req. 42).
+    /// That check and the change run under `closing`.
     async fn status_word(&self, rec: &Record) {
         let Some(full) = rec.thread.as_deref() else {
             return;
@@ -1995,10 +2037,10 @@ impl<R: Runtime> Lanes<R> {
         } else {
             (None, 0)
         };
-        let Some((word, archive)) = thread_word(rec.state, rec.outcome.as_deref(), others) else {
+        let Some(status) = thread_status(rec.state, others) else {
             return;
         };
-        if let Err(e) = self.env.threads.status(thread, word, archive).await {
+        if let Err(e) = self.env.threads.status(thread, status).await {
             log::info(
                 "thread status not set",
                 &[("lane", &rec.key), ("error", &e)],
@@ -2056,16 +2098,11 @@ impl<R: Runtime> Lanes<R> {
     }
 }
 
-/// The thread title word for a lane in `state` and whether to archive the thread (DESIGN 12.2
-/// C17); `others` is how many other lanes on the thread are open. `None` for a closed lane that
-/// shares its thread with an open one: `done` is refused while a lane is open.
-fn thread_word(state: State, outcome: Option<&str>, others: usize) -> Option<(&'static str, bool)> {
-    match state {
-        State::Running | State::Rejected | State::Starting => Some(("working", false)),
-        State::Held | State::Claimed | State::Closing => Some(("waiting", false)),
-        State::Closed if others > 0 => None,
-        State::Closed => Some(("done", outcome == Some("completed"))),
-    }
+/// The thread status for a lane in `state` (DESIGN 12.2 C17); `others` is how many other lanes on
+/// the thread are open. `None` for a closed lane that shares its thread with an open one: done is
+/// refused while a lane is open.
+fn thread_status(state: State, others: usize) -> Option<ThreadStatus> {
+    (state != State::Closed || others == 0).then(|| ThreadStatus::of(state))
 }
 
 /// The turn lock of `key`. Locks that nobody holds or waits for are dropped first (a new one is
@@ -2133,10 +2170,10 @@ mod tests {
         rec.handle = Some("handle".into());
         rec.session_id = Some("session".into());
         let (_, config) = watch::channel(Arc::new(config));
-        let threads = Arc::new(crate::relay::discord::threads::DiscordThreads {
-            config: config.clone(),
-            rest: Arc::new(|_| panic!("registration does not contact Discord")),
-        });
+        let threads = Arc::new(crate::relay::discord::threads::DiscordThreads::new(
+            config.clone(),
+            Arc::new(|_| panic!("registration does not contact Discord")),
+        ));
         let lanes = Lanes::new(Env {
             config,
             omp: Omp::new(),
@@ -2251,30 +2288,28 @@ mod tests {
         assert!(again.try_lock().is_ok());
     }
 
-    /// A closed lane marks its thread done (and archives it when completed) only when no other
-    /// lane on the thread is open (DESIGN C17, LANE req. 42).
+    /// A closed lane marks its thread done only when no other lane on the thread is open (DESIGN
+    /// C17, LANE req. 42).
     #[test]
     fn a_closed_lane_leaves_a_shared_thread_open() {
+        assert_eq!(thread_status(State::Closed, 0), Some(ThreadStatus::Done));
+        assert_eq!(thread_status(State::Closed, 1), None);
         assert_eq!(
-            thread_word(State::Closed, Some("completed"), 0),
-            Some(("done", true))
+            thread_status(State::Running, 1),
+            Some(ThreadStatus::Working)
         );
-        assert_eq!(
-            thread_word(State::Closed, Some("abandoned"), 0),
-            Some(("done", false))
-        );
-        for outcome in ["completed", "abandoned", "parked"] {
-            assert_eq!(
-                thread_word(State::Closed, Some(outcome), 1),
-                None,
-                "{outcome}"
-            );
+        assert_eq!(thread_status(State::Held, 1), Some(ThreadStatus::NeedsYou));
+    }
+
+    /// A forum tag is found by its name in either language.
+    #[test]
+    fn thread_statuses_are_named_in_either_language() {
+        for status in ThreadStatus::ALL {
+            for lang in [Language::Korean, Language::English] {
+                assert_eq!(ThreadStatus::named(status.word(lang)), Some(status));
+            }
         }
-        assert_eq!(
-            thread_word(State::Running, None, 1),
-            Some(("working", false))
-        );
-        assert_eq!(thread_word(State::Held, None, 1), Some(("waiting", false)));
+        assert_eq!(ThreadStatus::named("bug"), None);
     }
 
     /// Two flushes of one lane's inbox at once (a turn end and the confirmation beat, a lead's

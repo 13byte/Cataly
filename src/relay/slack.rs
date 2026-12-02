@@ -21,11 +21,9 @@
 //! - Posts (SLACK req. 45-47): a post answers in the request's thread and records that thread; the
 //!   answer must carry the channel and a `digits.digits` timestamp, else it is uncertain. Uploads
 //!   allocate a ticket whose URL must be https on exactly `files.slack.com` under Slack's upload path
-//!   before any byte is sent. The seen mark is the `eyes` reaction, replaced by `white_check_mark`
-//!   once the answer is posted (SLACK req. 48).
+//!   before any byte is sent.
 
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -640,41 +638,6 @@ pub(crate) struct SlackRelay {
     pub(crate) api: Arc<Api>,
     store: Store,
     checks: Checks,
-    shared: Arc<Shared>,
-    /// Cleared when the app lacks the reactions scope (SLACK req. 48).
-    receipts: AtomicBool,
-}
-
-impl SlackRelay {
-    /// Adds (`reactions.add`) or removes (`reactions.remove`) the reaction `name` on an admitted
-    /// message when the app has the reactions scope (SLACK req. 48); one already there, or already
-    /// gone, counts as done.
-    async fn react(
-        &self,
-        method: &str,
-        room: &str,
-        message: &str,
-        name: &str,
-    ) -> Result<(), String> {
-        if !self.receipts.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        let (channel, _) = room_of(room).ok_or("bad room")?;
-        let body = json!({"channel": channel, "timestamp": message, "name": name});
-        match self.api.call(method, &body, Kind::Idempotent, false).await {
-            Ok(_) => Ok(()),
-            Err(e) if e.why == "already_reacted" || e.why == "no_reaction" => Ok(()),
-            Err(e) if e.why == "missing_scope" || e.why == "not_allowed_token_type" => {
-                self.receipts.store(false, Ordering::Release);
-                self.shared.set(|h| {
-                    h.last_error = Some("seen marks skipped: the app lacks reactions:write".into());
-                });
-                log::warn("Slack seen marks skipped: no reactions scope", &[]);
-                Ok(())
-            }
-            Err(e) => Err(e.to_string()),
-        }
-    }
 }
 
 impl Relay for SlackRelay {
@@ -766,19 +729,6 @@ impl Relay for SlackRelay {
             Err(e) if e.uncertain => PartOutcome::Uncertain(e.to_string()),
             Err(e) => PartOutcome::Rejected(e.to_string()),
         }
-    }
-
-    async fn seen(&self, room: &str, message: &str) -> Result<(), String> {
-        self.react("reactions.add", room, message, "eyes").await
-    }
-
-    /// `white_check_mark` first, then the eyes go, so the request never shows neither.
-    async fn done(&self, room: &str, message: &str) -> Result<(), String> {
-        self.react("reactions.add", room, message, "white_check_mark")
-            .await?;
-        self.react("reactions.remove", room, message, "eyes")
-            .await
-            .map_err(|e| format!("the seen mark was not removed: {e}"))
     }
 
     fn typing(&self, _room: &str) -> impl Future<Output = Result<(), String>> + Send {
@@ -884,8 +834,6 @@ async fn start<T: Runtime>(
         api: Arc::clone(&api),
         store: env.store.clone(),
         checks: config.outgoing.clone(),
-        shared: Arc::clone(&shared),
-        receipts: AtomicBool::new(true),
     });
     let pipeline = Arc::new(Pipeline::new(relay, env.parts(&shutdown), &shared));
     let round = Arc::new(Round::new(
@@ -1336,10 +1284,10 @@ mod tests {
             state_dir: dir.to_path_buf(),
             make: make(),
         });
-        let threads = Arc::new(crate::relay::discord::threads::DiscordThreads {
-            config: config.clone(),
-            rest: Arc::new(|_| panic!("socket tests must not call Discord")),
-        });
+        let threads = Arc::new(crate::relay::discord::threads::DiscordThreads::new(
+            config.clone(),
+            Arc::new(|_| panic!("socket tests must not call Discord")),
+        ));
         let live = Arc::clone(&lead);
         let lanes = crate::lanes::Lanes::new(crate::lanes::Env {
             config: config.clone(),
@@ -1366,8 +1314,6 @@ mod tests {
             api: Arc::clone(&api),
             store: store.clone(),
             checks: Checks::default(),
-            shared: Arc::clone(&shared),
-            receipts: AtomicBool::new(true),
         });
         let pipeline = Arc::new(Pipeline::new(
             relay,

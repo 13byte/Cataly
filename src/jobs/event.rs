@@ -87,8 +87,6 @@ pub(crate) enum EventKind {
     BridgeRefused,
     /// The owner returned after a long silence (OJ-20, OJ-21).
     Digest,
-    /// A message from someone else waited past the alert age (OJ-22).
-    Unanswered,
     /// A stream job's output line matched (WS-02).
     StreamLine,
     StreamEnded,
@@ -130,7 +128,7 @@ type KindRow = (
     &'static str,
 );
 
-const KINDS: [KindRow; 69] = [
+const KINDS: [KindRow; 68] = [
     (
         EventKind::HubStarted,
         "hub.started",
@@ -435,12 +433,6 @@ const KINDS: [KindRow; 69] = [
         "owner.digest",
         &["since", "rooms", "events"],
         "the owner is back after a while: digest since {since} ({rooms} room(s), {events} event(s))",
-    ),
-    (
-        EventKind::Unanswered,
-        "owner.unanswered",
-        &["room", "author", "age", "excerpt", "link"],
-        "{author} has waited {age} for an answer in {room}: {excerpt} ({link})",
     ),
     (
         EventKind::StreamLine,

@@ -1,5 +1,5 @@
 //! Store rows of the relays (DESIGN 5.1, 7.3 "Relays" and "Owner"): the account binding, read
-//! positions, the arrival queue, hand-offs, read marks, owed replies, the reply outbox and open
+//! positions, the arrival queue, hand-offs, owed replies, the reply outbox and open
 //! questions. Each write is one savepoint in the writer's transaction, so a hand-off's queue removal,
 //! position move and receipt commit together (DISC-IN req. 49, MSG-03).
 
@@ -10,21 +10,13 @@ use crate::host::inbox;
 
 /// The whole arrival queue of one relay is capped at 256 MiB (DISC-IN req. 24).
 pub(crate) const QUEUE_CAP_BYTES: i64 = 256 * 1024 * 1024;
-/// Hand-offs, read marks and reply receipts are kept at least this long (DISC-IN req. 52,
+/// Hand-offs and reply receipts are kept at least this long (DISC-IN req. 52,
 /// DISC-OUT req. 29).
 const KEEP_MS: i64 = 7 * 24 * 3600 * 1000;
 /// Owed replies kept (DISC-OUT req. 34).
 const OWED_KEEP: i64 = 200;
 /// Owed replies older than this are no longer reported (DISC-OUT req. 34).
 pub(crate) const OWED_WINDOW_MS: i64 = 30 * 60 * 1000;
-/// A request's done mark is recorded as a read mark under the request's message with this suffix,
-/// which no platform's message ID carries (MSG-04).
-const DONE_MARK: &str = ":done";
-
-/// The read-mark key of the done mark of the request `message`.
-pub(crate) fn done_mark(message: &str) -> String {
-    format!("{message}{DONE_MARK}")
-}
 
 /// A room's read position.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -194,11 +186,6 @@ pub(crate) enum RelayWrite {
         relay: String,
         flag: String,
         on: bool,
-    },
-    ReadMark {
-        relay: String,
-        room: String,
-        message: String,
     },
     /// Stores the parts of an answer before the first post; nothing when parts already exist.
     /// `to` names the room the parts go to, stored as the first part's destination until a post
@@ -380,7 +367,7 @@ fn advance(
     .map(drop)
 }
 
-/// Settles an owed reply once both its read mark and a confirmed linked reply exist (DISC-OUT req. 33).
+/// Settles an owed reply once a confirmed linked reply exists (DISC-OUT req. 33).
 fn settle(
     tx: &Transaction<'_>,
     relay: &str,
@@ -391,11 +378,27 @@ fn settle(
     tx.execute(
         "UPDATE owed_replies SET settled_ms = ?4 WHERE relay = ?1 AND room = ?2 AND message = ?3 \
          AND settled_ms IS NULL \
-         AND EXISTS (SELECT 1 FROM read_marks m WHERE m.relay = ?1 AND m.room = ?2 AND m.message = ?3 \
-                     AND m.at_ms >= owed_replies.admitted_ms) \
          AND EXISTS (SELECT 1 FROM outbox_parts p WHERE p.relay = ?1 AND p.room = ?2 AND p.source = ?3 \
                      AND p.idx = 0 AND p.state = 'confirmed' AND p.linked = 1 \
                      AND p.updated_ms >= owed_replies.admitted_ms)",
+        params![relay, room, message, now],
+    )
+    .map(drop)
+}
+
+/// Records that the request `message` needs no done mark. Only version 0.2.10, after a rollback,
+/// reads this row: without it, that version would add its ✅ to every answer of the last half hour
+/// on its first round. Written for this one version.
+fn no_done_mark(
+    tx: &Transaction<'_>,
+    relay: &str,
+    room: &str,
+    message: &str,
+    now: i64,
+) -> rusqlite::Result<()> {
+    tx.execute(
+        "INSERT OR IGNORE INTO read_marks (relay, room, message, at_ms) \
+         VALUES (?1, ?2, ?3 || ':done', ?4)",
         params![relay, room, message, now],
     )
     .map(drop)
@@ -528,10 +531,9 @@ pub(super) fn write(
         | RelayWrite::Hold { .. }
         | RelayWrite::ReleaseDoubts
         | RelayWrite::Flag { .. } => write_queue(tx, change, now),
-        RelayWrite::ReadMark { .. }
-        | RelayWrite::Outbox { .. }
-        | RelayWrite::PartState { .. }
-        | RelayWrite::PartDone { .. } => write_replies(tx, change, now),
+        RelayWrite::Outbox { .. } | RelayWrite::PartState { .. } | RelayWrite::PartDone { .. } => {
+            write_replies(tx, change, now)
+        }
         RelayWrite::Answer { .. } | RelayWrite::Question { .. } | RelayWrite::Continue { .. } => {
             write_marks(tx, change, now)
         }
@@ -753,17 +755,6 @@ fn write_replies(
     now: i64,
 ) -> rusqlite::Result<RelayDone> {
     match change {
-        RelayWrite::ReadMark {
-            relay,
-            room,
-            message,
-        } => {
-            tx.execute(
-                "INSERT OR IGNORE INTO read_marks (relay, room, message, at_ms) VALUES (?1, ?2, ?3, ?4)",
-                params![relay, room, message, now],
-            )?;
-            settle(tx, relay, room, message, now).map(|()| RelayDone::Done)
-        }
         RelayWrite::Outbox {
             relay,
             room,
@@ -841,6 +832,7 @@ fn write_replies(
                  AND room = ?2 AND source = ?3 AND state = 'pending')",
                 params![relay, room, source, now],
             )?;
+            no_done_mark(tx, relay, room, source, now)?;
             settle(tx, relay, room, source, now).map(|()| RelayDone::Done)
         }
         _ => Ok(RelayDone::Done),
@@ -874,6 +866,7 @@ fn write_marks(tx: &Transaction<'_>, change: &RelayWrite, now: i64) -> rusqlite:
                      AND message = ?3 AND settled_ms IS NULL",
                     params![relay, room, message, now],
                 )?;
+                no_done_mark(tx, relay, room, message, now)?;
             }
             Ok(RelayDone::Done)
         }
@@ -961,6 +954,7 @@ pub(super) fn maintain(tx: &Transaction<'_>, now: i64) -> rusqlite::Result<()> {
          AND o.state = 'pending')",
         [old],
     )?;
+    // Read marks: earlier versions' and the rows of `no_done_mark`.
     tx.execute("DELETE FROM read_marks WHERE at_ms < ?1", [old])?;
     tx.execute(
         "DELETE FROM owed_replies WHERE rowid NOT IN (SELECT rowid FROM owed_replies \
@@ -1199,40 +1193,6 @@ impl Reads {
         .collect()
     }
 
-    pub(crate) fn read_marked(
-        &self,
-        relay: &str,
-        room: &str,
-        message: &str,
-    ) -> rusqlite::Result<bool> {
-        self.0.query_row(
-            "SELECT EXISTS (SELECT 1 FROM read_marks WHERE relay = ?1 AND room = ?2 AND message = ?3)",
-            params![relay, room, message],
-            |r| r.get(0),
-        )
-    }
-
-    /// Hand-offs whose answer was posted since `since_ms` and whose done mark is not recorded. The
-    /// answer is posted once its own parts are, whatever later turn still waits to follow it.
-    pub(crate) fn done_owed(
-        &self,
-        relay: &str,
-        since_ms: i64,
-    ) -> rusqlite::Result<Vec<HandoffRow>> {
-        let mut stmt = self.0.prepare(&format!(
-            "SELECT {HANDOFF_COLUMNS} FROM handoffs h WHERE relay = ?1 AND updated_ms >= ?2 \
-             AND (answer = 'posted' OR (answer = 'posting' \
-             AND EXISTS (SELECT 1 FROM outbox_parts o WHERE o.relay = h.relay AND o.room = h.room \
-             AND o.source = h.message AND o.turn = 0 AND o.state = 'confirmed') \
-             AND NOT EXISTS (SELECT 1 FROM outbox_parts o WHERE o.relay = h.relay AND o.room = h.room \
-             AND o.source = h.message AND o.turn = 0 AND o.state = 'pending'))) \
-             AND NOT EXISTS (SELECT 1 FROM read_marks m WHERE m.relay = h.relay \
-             AND m.room = h.room AND m.message = h.message || ?3) ORDER BY created_ms, seq"
-        ))?;
-        stmt.query_map(params![relay, since_ms, DONE_MARK], handoff_from_row)?
-            .collect()
-    }
-
     /// Owed replies admitted since `since_ms`, newest first.
     pub(crate) fn owed(&self, relay: &str, since_ms: i64) -> rusqlite::Result<Vec<OwedRow>> {
         let mut stmt = self.0.prepare(
@@ -1434,7 +1394,7 @@ mod tests {
         );
     }
 
-    /// Settling needs the read mark and a confirmed linked first part (DISC-OUT req. 33).
+    /// Settling needs a confirmed linked first part (DISC-OUT req. 33).
     #[tokio::test]
     async fn owed_replies_settle() {
         let (store, _w, _dir) = open_temp("relay-settle");
@@ -1462,6 +1422,8 @@ mod tests {
         })
         .await
         .unwrap();
+        let owed = store.read(|q| q.owed("discord", 0)).await.unwrap();
+        assert_eq!(owed[0].settled_ms, None, "nothing is posted yet");
         r(RelayWrite::PartDone {
             relay: "discord".into(),
             room: "c".into(),
@@ -1473,16 +1435,20 @@ mod tests {
         .await
         .unwrap();
         let owed = store.read(|q| q.owed("discord", 0)).await.unwrap();
-        assert_eq!(owed[0].settled_ms, None);
-        r(RelayWrite::ReadMark {
-            relay: "discord".into(),
-            room: "c".into(),
-            message: "12".into(),
-        })
-        .await
-        .unwrap();
-        let owed = store.read(|q| q.owed("discord", 0)).await.unwrap();
         assert!(owed[0].settled_ms.is_some());
+        // The row 0.2.10 would read after a rollback: this answer needs no ✅ from it.
+        let marked: bool = store
+            .read(|q| {
+                q.0.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM read_marks WHERE relay = 'discord' \
+                     AND room = 'c' AND message = '12:done')",
+                    [],
+                    |r| r.get(0),
+                )
+            })
+            .await
+            .unwrap();
+        assert!(marked);
         let h = store
             .read(|q| q.handoff("discord", "c", "12"))
             .await
@@ -1544,16 +1510,6 @@ mod tests {
         })
         .await
         .unwrap();
-        let owed = || async {
-            store
-                .read(|q| q.done_owed("discord", 0))
-                .await
-                .unwrap()
-                .into_iter()
-                .map(|h| h.message)
-                .collect::<Vec<_>>()
-        };
-        assert!(owed().await.is_empty(), "the answer is not posted yet");
         r(RelayWrite::PartDone {
             relay: "discord".into(),
             room: "c".into(),
@@ -1581,11 +1537,6 @@ mod tests {
             answer().await,
             "posting",
             "posting again for the later turn"
-        );
-        assert_eq!(
-            owed().await,
-            ["12"],
-            "a later turn still to post never holds up the answer's done mark"
         );
         let parts = store.read(|q| q.parts("discord", "c", "12")).await.unwrap();
         let kept: Vec<(i64, i64, &str)> = parts

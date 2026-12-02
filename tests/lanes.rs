@@ -29,12 +29,14 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use support::TestHub;
-use support::discord::FakeDiscord;
+use support::discord::{FakeDiscord, GUILD};
 
 const WAIT: Duration = Duration::from_secs(30);
 const OWNER: &str = "400000000000000001";
 const CH: &str = "600000000000000001";
 const THREAD: &str = "600000000000000009";
+/// The work-session forum.
+const FORUM: &str = "600000000000000015";
 
 /// Lane settings; `extra` adds config lines.
 fn lane_hub(extra: &str) -> (TestHub, PathBuf) {
@@ -2673,17 +2675,23 @@ fn holds(file: &Value, text: &str) -> bool {
         .is_some_and(|t| t.contains(text))
 }
 
-/// Two lanes on one thread: the first completed close leaves the thread open for the other lane
-/// (no `[done]`, no archive); the last one marks it done and archives it (LANE req. 42, DESIGN C17).
+/// Two lanes on one post in the work-session forum: its status is the post's tag, and the status
+/// word an earlier version put in its title comes off with the first change. The first completed
+/// close leaves the tag alone for the other lane; the last one tags it done. The post is never
+/// archived (LANE req. 42, DESIGN C17).
 #[test]
-fn a_completed_lane_leaves_a_thread_another_lane_uses_open() {
+fn a_completed_lane_leaves_a_post_another_lane_uses_open() {
     let fake = FakeDiscord::start();
     let (mut hub, work) = lane_hub("");
     let token = hub.private_file("token", "fake-token");
     fake.channel(CH, 0, None);
-    fake.named_thread(THREAD, CH, "Shared work");
+    fake.forum(FORUM, "cataly-work", &["진행", "확인 필요", "끝남"]);
+    fake.named_thread(THREAD, FORUM, "[working] Shared work");
     let config = std::fs::read_to_string(hub.config_path()).unwrap();
-    hub.write_config(&format!("{config}{}", fake.config(&token, OWNER, &[CH])));
+    hub.write_config(&format!(
+        "{config}{}guild = \"{GUILD}\"\n",
+        fake.config(&token, OWNER, &[CH, FORUM])
+    ));
     start(&mut hub);
     for key in ["shared-a", "shared-b"] {
         open(
@@ -2692,48 +2700,37 @@ fn a_completed_lane_leaves_a_thread_another_lane_uses_open() {
             &json!({ "thread": format!("discord:{THREAD}"), "cwd": work }),
         );
     }
-    let ending = |f: &FakeDiscord| {
-        f.calls("PATCH", &format!("/channels/{THREAD}"))
-            .into_iter()
-            .filter(|c| {
-                c.body["archived"] == true
-                    || c.body["name"]
-                        .as_str()
-                        .is_some_and(|n| n.starts_with("[done]"))
-            })
-            .collect::<Vec<_>>()
-    };
-    // Status words reach the thread.
-    fake.wait(WAIT, |f| {
-        f.calls("PATCH", &format!("/channels/{THREAD}"))
-            .into_iter()
-            .find(|c| c.body["name"] == "[working] Shared work")
-    });
+    let edits = |f: &FakeDiscord| f.calls("PATCH", &format!("/channels/{THREAD}"));
+    let (working, done) = (format!("{FORUM}1"), format!("{FORUM}3"));
+    // The working tag, and the old status word off the title.
+    let first = fake.wait(WAIT, |f| edits(f).into_iter().next());
+    assert_eq!(
+        first.body,
+        json!({ "name": "Shared work", "applied_tags": [working] })
+    );
     lane(&hub, "close", &json!({ "key": "shared-a", "note": "done" })).unwrap();
     let a = record(&hub, "shared-a");
     assert_eq!(
         (a["state"].as_str(), a["outcome"].as_str()),
         (Some("closed"), Some("completed"))
     );
-    assert!(
-        a["receipt"]
-            .to_string()
-            .contains("thread left open: 1 other"),
-        "{a}"
-    );
-    assert!(ending(&fake).is_empty(), "{:?}", ending(&fake));
-    // The last lane on the thread ends it.
+    let tagged_done = |f: &FakeDiscord| {
+        edits(f)
+            .iter()
+            .any(|c| c.body["applied_tags"].to_string().contains(&done))
+    };
+    assert!(!tagged_done(&fake), "{:?}", edits(&fake));
+    // The last lane on the post ends it.
     lane(&hub, "close", &json!({ "key": "shared-b", "note": "done" })).unwrap();
-    let done = fake.wait(WAIT, |f| {
-        let e = ending(f);
-        (!e.is_empty()).then_some(e)
-    });
-    assert_eq!(
-        done[0].body["name"], "[done] Shared work",
-        "{:?}",
-        done[0].body
+    fake.wait(WAIT, |f| tagged_done(f).then_some(()));
+    let last = edits(&fake).pop().unwrap();
+    assert_eq!(last.body, json!({ "applied_tags": [done] }));
+    assert!(
+        edits(&fake)
+            .iter()
+            .all(|c| c.body.get("archived").is_none()),
+        "never archived"
     );
-    assert_eq!(done[0].body["archived"], true, "{:?}", done[0].body);
     hub.stop();
 }
 
@@ -2797,7 +2794,10 @@ fn the_lead_delegates_to_a_lane_in_a_thread_and_a_split_opens_another() {
     let thread_a = asked.to_string();
     let made = fake.calls("POST", &format!("/channels/{CH}/messages/{asked}/threads"));
     assert_eq!(made.len(), 1, "one thread under the owner's message");
-    assert_eq!(made[0].body["name"], "[working] Fix login");
+    assert_eq!(
+        made[0].body["name"], "Fix login",
+        "no status word in the title"
+    );
     let a = record(&hub, "login-fix");
     assert_eq!(a["thread"], format!("discord:{thread_a}"), "{a}");
     let wt_a_real = std::fs::canonicalize(&wt_a).unwrap();
@@ -2893,7 +2893,7 @@ fn the_lead_delegates_to_a_lane_in_a_thread_and_a_split_opens_another() {
     assert_ne!(thread_b, thread_a);
     let beside = fake.calls("POST", &format!("/channels/{CH}/threads"));
     assert_eq!(beside.len(), 1);
-    assert_eq!(beside[0].body["name"], "[working] Check sessions");
+    assert_eq!(beside[0].body["name"], "Check sessions");
     assert_eq!(
         hub_posts(&fake, &thread_b)[0]["content"],
         "Checking sessions; done when the check true passes."
@@ -2914,7 +2914,8 @@ fn the_lead_delegates_to_a_lane_in_a_thread_and_a_split_opens_another() {
     });
     assert!(!holds(&a["session_file"], "look at token expiry first"));
     assert!(!holds(&lead_file, "look at token expiry first"));
-    // The lead closes the first lane: its thread is marked done and archived.
+    // The lead closes the first lane: outside the work-session forum its thread shows no status
+    // (the ops panel does) and stays as it is, never archived.
     let mut n = 0;
     hub.until(WAIT, || {
         n += 1;
@@ -2922,19 +2923,94 @@ fn the_lead_delegates_to_a_lane_in_a_thread_and_a_split_opens_another() {
         let (text, err) = lead_tool(&mut b, &s, &format!("c{n}"), close);
         (!err).then_some(text)
     });
-    let done = fake.wait(WAIT, |f| {
-        f.calls("PATCH", &format!("/channels/{thread_a}"))
-            .into_iter()
-            .find(|c| c.body["name"] == "[done] Fix login")
+    hub.until(WAIT, || {
+        (record(&hub, "login-fix")["state"] == "closed").then_some(())
     });
-    assert_eq!(done.body["archived"], true, "{:?}", done.body);
-    assert!(
-        fake.calls("PATCH", &format!("/channels/{thread_b}"))
-            .iter()
-            .all(|c| c.body.get("archived").is_none()),
-        "the second lane's thread stays open"
-    );
+    for thread in [&thread_a, &thread_b] {
+        assert!(
+            fake.calls("PATCH", &format!("/channels/{thread}"))
+                .is_empty(),
+            "{thread} is left as it is"
+        );
+    }
     drop((b, lb));
+    hub.stop();
+}
+
+/// With the work-session forum watched, a lane the lead opens from an owner message is a post in
+/// that forum, wherever the message was: titled without a status word, starting with a link to the
+/// message and tagged in progress; its close tags it done and archives nothing.
+#[test]
+fn a_lane_from_an_owner_message_is_a_tagged_post_in_the_work_forum() {
+    let fake = FakeDiscord::start();
+    let (mut hub, work) = lane_hub("");
+    let token = hub.private_file("token", "fake-token");
+    fake.channel(CH, 0, None);
+    fake.forum(FORUM, "cataly-work", &["In progress", "Needs you", "Done"]);
+    let config = std::fs::read_to_string(hub.config_path()).unwrap();
+    hub.write_config(&format!(
+        "{config}[lead]\nmodel = \"fake/primary\"\ncwd = \"{}\"\n{}guild = \"{GUILD}\"\n",
+        work.display(),
+        fake.config(&token, OWNER, &[CH, FORUM])
+    ));
+    start(&mut hub);
+    hub.until(WAIT, || {
+        (hub.json(&["discord", "status", "--json"])["healthy"] == true).then_some(())
+    });
+    let (mut b, meta) = lead_bridge(&hub);
+    let s = meta["session"].clone();
+    let lead_file = hub.json(&["lead", "status", "--json"])["session"]["session_file"].clone();
+    std::fs::write(data(&hub).join("hold"), "tidy the docs").unwrap();
+    let asked = 800_000_000_000_000_201u64;
+    fake.say(FakeDiscord::message(CH, asked, OWNER, "tidy the docs"));
+    hub.until(WAIT, || holds(&lead_file, "tidy the docs").then_some(()));
+    let open = json!({
+        "op": "lane.open", "key": "docs-tidy", "title": "Tidy docs",
+        "brief": "Tidy the docs.", "checks": [{ "kind": "command", "argv": ["true"] }],
+        "thread_from": format!("discord:{CH}/{asked}"),
+        "kickoff": "Tidying the docs.", "cwd": work,
+    });
+    let (text, err) = lead_tool(&mut b, &s, "l1", open);
+    assert!(!err && text.contains("started"), "{text}");
+    std::fs::write(data(&hub).join("release"), "").unwrap();
+    assert!(
+        fake.calls("POST", &format!("/channels/{CH}/messages/{asked}/threads"))
+            .is_empty(),
+        "no thread on the message"
+    );
+    let made = fake.calls("POST", &format!("/channels/{FORUM}/threads"));
+    assert_eq!(made.len(), 1, "one post in the forum");
+    assert_eq!(made[0].body["name"], "Tidy docs");
+    assert_eq!(made[0].body["applied_tags"], json!([format!("{FORUM}1")]));
+    assert_eq!(
+        made[0].body["message"]["content"],
+        format!("https://discord.com/channels/{GUILD}/{CH}/{asked}")
+    );
+    let rec = record(&hub, "docs-tidy");
+    let post = rec["thread"]
+        .as_str()
+        .and_then(|t| t.strip_prefix("discord:"))
+        .unwrap()
+        .to_string();
+    assert_eq!(fake.channel_now(&post).unwrap()["parent_id"], FORUM);
+    let mut n = 0;
+    hub.until(WAIT, || {
+        n += 1;
+        let close = json!({ "op": "lane.close", "key": "docs-tidy", "note": "tidied" });
+        let (text, err) = lead_tool(&mut b, &s, &format!("c{n}"), close);
+        (!err).then_some(text)
+    });
+    hub.until(WAIT, || {
+        (fake.channel_now(&post).unwrap()["applied_tags"] == json!([format!("{FORUM}3")]))
+            .then_some(())
+    });
+    assert!(
+        fake.calls("PATCH", &format!("/channels/{post}"))
+            .iter()
+            .all(|c| c.body.get("archived").is_none() && c.body.get("name").is_none()),
+        "only the tag changes"
+    );
+    drop(b);
     hub.stop();
 }
 

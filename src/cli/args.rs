@@ -197,7 +197,7 @@ pub(crate) const COMMANDS: [Spec; 59] = [
             "--voice-key-file",
         ],
         summary: "the whole setup in one run: asks for the Discord bot token, then fills in defaults \
-                  (owner, #cataly and #cataly-ops, lead model, remote approvals, bot avatar and banner, \
+                  (owner, #cataly, #cataly-ops and the #cataly-work forum, lead model, remote approvals, bot avatar and banner, \
                   home backup, health and pressure jobs, user service), shows a short summary and asks \
                   once; again later it changes only what a flag names. --yes answers in scripts; \
                   --owner <id|app>, --guild <id>, --lead-model <provider/id>, --approvals/--backup/--service \

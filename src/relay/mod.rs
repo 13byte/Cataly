@@ -1,7 +1,7 @@
 //! Relays (DESIGN 5.1): one trait per chat platform and one shared pipeline. A relay normalises what
 //! it receives into an [`Inbound`] owner message (MSG-01) after its owner gate (MSG-02); everything
 //! after that is shared ([`pipeline`], [`intake`]): the durable arrival queue, hand-off to the lead
-//! through its inbox, the read mark, the owed reply, the answer posted as a reply in parts, the
+//! through its inbox, the owed reply, the answer posted as a reply in parts, the
 //! optional channel facts and earlier-conversation lines ([`context`]), and fencing a room when a
 //! hand-off failed; one in doubt is given up, the lead told, and the room goes on (DESIGN 9.3).
 //! Discord, Telegram and Slack implement the same [`Relay`] trait.
@@ -133,13 +133,6 @@ pub(crate) trait Relay: Send + Sync + 'static {
     ) -> impl Future<Output = PartOutcome> + Send {
         async { PartOutcome::Rejected(format!("{} takes no files", Self::NAME)) }
     }
-
-    /// Adds the seen mark to an admitted message (MSG-04).
-    fn seen(&self, room: &str, message: &str) -> impl Future<Output = Result<(), String>> + Send;
-
-    /// Replaces the seen mark with the done mark once the request's answer was posted (MSG-04):
-    /// the done mark first, then the seen mark removed, so the request never shows neither.
-    fn done(&self, room: &str, message: &str) -> impl Future<Output = Result<(), String>> + Send;
 
     /// Shows that an answer is being written; relays without such a signal say so.
     fn typing(&self, room: &str) -> impl Future<Output = Result<(), String>> + Send;

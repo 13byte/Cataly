@@ -872,10 +872,10 @@ fn lanes(
         bridge_link: Arc::new(crate::omp::extension::check),
         lead_live: Arc::new(move || lead.snapshot().is_some()),
         lead_nudge: Arc::new(move || nudged.nudge()),
-        threads: Arc::new(crate::relay::discord::threads::DiscordThreads {
-            config: config.clone(),
-            rest: Arc::new(move |config: &Config| rest.ctx().discord(config)),
-        }),
+        threads: Arc::new(crate::relay::discord::threads::DiscordThreads::new(
+            config.clone(),
+            Arc::new(move |config: &Config| rest.ctx().discord(config)),
+        )),
     })
 }
 
@@ -952,26 +952,12 @@ fn ops_people(
     }));
 }
 
-/// Events to the lead, owed-reply reminders and the unanswered watch, each a supervised task.
+/// Events to the lead, a supervised task.
 fn spawn_lead_tasks(hub: &Arc<Hub>, supervisor: &Supervisor, shutdown: &watch::Receiver<bool>) {
-    {
-        let (hub, stop) = (Arc::clone(hub), shutdown.clone());
-        supervisor.spawn("to-lead", move || {
-            to_lead::route(Arc::clone(&hub), stop.clone())
-        });
-    }
-    {
-        let (hub, stop) = (Arc::clone(hub), shutdown.clone());
-        supervisor.spawn("reminders", move || {
-            to_lead::remind(Arc::clone(&hub), stop.clone())
-        });
-    }
-    {
-        let (hub, stop) = (Arc::clone(hub), shutdown.clone());
-        supervisor.spawn("unanswered", move || {
-            to_lead::others(Arc::clone(&hub), stop.clone())
-        });
-    }
+    let (hub, stop) = (Arc::clone(hub), shutdown.clone());
+    supervisor.spawn("to-lead", move || {
+        to_lead::route(Arc::clone(&hub), stop.clone())
+    });
 }
 
 /// Events of the lead and the relays, recorded one at a time in the order they were emitted (a task

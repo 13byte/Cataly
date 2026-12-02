@@ -46,7 +46,7 @@ limits view and health report of the watch-schedule area (WS-xx), on dialogs and
 | OJ-19 | Mail watch: report each new mail from a sender once | owner | SIMPLIFY | Generic new-items job over an owner command. |
 | OJ-20 | Away digest of chats, PRs, session history and alerts | owner | SIMPLIFY | Built from daemon records and bot-readable rooms. |
 | OJ-21 | Detect the owner's return after a long silence | digest | KEEP | Trigger for OJ-20. |
-| OJ-22 | Track messages from others left unanswered | owner | SIMPLIFY | Keep; only in rooms the bot can read. |
+| OJ-22 | Track messages from others left unanswered | owner | SIMPLIFY | Keep; only in rooms the bot can read. Removed in 0.2.11 (owner, 2026-12-02): another person's message is data; its settings are accepted and ignored. |
 | OJ-23 | Read group DMs and search mentions with the owner's personal account | owner | DROP | Self-bot use breaks Discord's terms; account risk. |
 | OJ-24 | Post as the owner with his personal account | lead | DROP | Same risk; the product speaks only as its bot. |
 | OJ-25 | Bot send helper with per-channel lock and spacing | lead | MERGE into discord outbound | The daemon is the only sender and serialises. |
@@ -228,6 +228,9 @@ limits view and health report of the watch-schedule area (WS-xx), on dialogs and
 
 ### J. Unanswered messages (OJ-22)
 
+Removed in 0.2.11 (owner, 2026-12-02): 53 and 54 no longer apply. Nothing tracks or reports other people's
+messages; `[discord] others`, `others_alert` and `others_drop` are accepted, warned about once and ignored.
+
 53. Settings: rooms the bot can read that hold conversations with other people, alert age (default 120 minutes),
     drop age (24 hours).
 54. A message from anyone other than the owner and the bot opens an entry. A message from the owner or the bot in
@@ -242,7 +245,9 @@ limits view and health report of the watch-schedule area (WS-xx), on dialogs and
 56. When the daemon creates a work thread it may add the owner as a thread member, so the thread shows in his
     sidebar (on by default).
 57. While the lead works on an owner request from a Discord room, the daemon sends the typing signal there every
-    8 s, starting at turn start and stopping at turn end, an error, or after 10 minutes.
+    8 s, starting at turn start and stopping at turn end, an error, or after 10 minutes. Changed in 0.2.11: it also
+    stops when the lead's session faults or stops, and it lasts at most 30 minutes of one turn (the owed-reply
+    window).
 
 ## Third-party interfaces used
 

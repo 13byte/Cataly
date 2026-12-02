@@ -16,7 +16,7 @@ use super::gateway::{self, Gateway, Handler, WsUrl};
 use super::questions::Cards;
 use super::tap::{DISPATCHES, Seen, Tap};
 use super::types::{self, Gate};
-use super::{DONE, Rest, RestError, SEEN, Snowflake, nonce};
+use super::{Rest, RestError, Snowflake, nonce};
 use crate::config::{Config, DiscordSettings};
 use crate::host::lead::{Events, Lead};
 use crate::host::{Runtime, SessionEvent};
@@ -45,6 +45,8 @@ const TICK: Duration = Duration::from_secs(3);
 const IDLE_TICK: Duration = Duration::from_secs(30);
 /// Typing lasts about 10 s on Discord; it is renewed while a turn runs.
 const TYPING_EVERY: Duration = Duration::from_secs(8);
+/// Typing shows for one turn at most as long as an owner message counts as owed (DISC-OUT req. 34).
+const TYPING_MAX: Duration = Duration::from_mins(30);
 /// Catch-up retry backoff (DISC-IN req. 34).
 const CATCH_UP_FIRST: Duration = Duration::from_secs(2);
 const CATCH_UP_MAX: Duration = Duration::from_secs(30);
@@ -156,29 +158,6 @@ impl Relay for DiscordRelay {
         self.rest
             .reply_part(channel, None, &text, nonce, &uploads)
             .await
-    }
-
-    async fn seen(&self, room: &str, message: &str) -> Result<(), String> {
-        self.rest
-            .react(id(room)?, id(message)?, SEEN)
-            .await
-            .map_err(|e| e.to_string())
-    }
-
-    /// ✅ first, then the 👀 goes, so the request never shows neither.
-    async fn done(&self, room: &str, message: &str) -> Result<(), String> {
-        let (channel, message) = (id(room)?, id(message)?);
-        self.rest
-            .react(channel, message, DONE)
-            .await
-            .map_err(|e| e.to_string())?;
-        // Debug builds only: the crash test of a stop between the two steps.
-        #[cfg(debug_assertions)]
-        crate::sys::fault::point("done_before_unseen");
-        self.rest
-            .unreact(channel, message, SEEN)
-            .await
-            .map_err(|e| format!("the seen mark was not removed: {e}"))
     }
 
     async fn typing(&self, room: &str) -> Result<(), String> {
@@ -638,18 +617,16 @@ impl<T: Runtime> Intake<T> {
         self.settings.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Whether `new` differs from the running settings in the watched channels, home and `others`
-    /// only.
+    /// Whether `new` differs from the running settings in the watched channels and home only.
     fn rooms_only(&self, new: &DiscordSettings) -> bool {
         let now = self.settings();
         let mut same = new.clone();
         same.channels.clone_from(&now.channels);
         same.home = now.home;
-        same.others.clone_from(&now.others);
         same == *now
     }
 
-    /// Applies a new list of watched channels (and `others`) on the running connection (the ops
+    /// Applies a new list of watched channels on the running connection (the ops
     /// panel's picker or `config reload`). An added channel is checked like a listed one at start
     /// and read from the moment the config was applied (or its newest message, if older), so a
     /// message sent while this runs is caught up; its threads are followed from the next listing,
@@ -657,8 +634,7 @@ impl<T: Runtime> Intake<T> {
     /// so its queued messages are dropped. One the bot cannot read leaves scope alone.
     async fn rewatch(&self, new: &DiscordSettings) -> Result<(), Stop> {
         let unchanged = {
-            let mut now = self.settings();
-            now.others.clone_from(&new.others);
+            let now = self.settings();
             now.channels == new.channels && now.home == new.home
         };
         if unchanged {
@@ -832,9 +808,13 @@ impl<T: Runtime> Intake<T> {
                 *self.typed.lock().unwrap_or_else(PoisonError::into_inner) = None;
                 self.wake.notify_one();
             }
-            SessionEvent::DialogOpened { .. }
-            | SessionEvent::DialogClosed { .. }
-            | SessionEvent::Stopped { .. } => {
+            // The session failed or stopped: no turn runs any more, so typing stops with it.
+            SessionEvent::Fault { .. } | SessionEvent::Stopped { .. } => {
+                self.turn_running.store(false, Ordering::Release);
+                *self.typed.lock().unwrap_or_else(PoisonError::into_inner) = None;
+                self.wake.notify_one();
+            }
+            SessionEvent::DialogOpened { .. } | SessionEvent::DialogClosed { .. } => {
                 self.wake.notify_one();
             }
             _ => {}
@@ -864,17 +844,16 @@ impl<T: Runtime> Intake<T> {
         self.typing().await;
     }
 
-    /// Renews the typing indicator while a lead turn runs (DESIGN 12.2 C4).
+    /// Renews the typing indicator while a lead turn runs (DESIGN 12.2 C4), for at most
+    /// [`TYPING_MAX`] of one turn.
     async fn typing(self: &Arc<Self>) {
-        if !self.turn_running.load(Ordering::Acquire) {
-            return;
-        }
-        let due = self
-            .typed
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_none_or(|t| t.elapsed() >= TYPING_EVERY);
-        if !due {
+        let typed = *self.typed.lock().unwrap_or_else(PoisonError::into_inner);
+        if !typing_due(
+            Instant::now(),
+            self.turn_running.load(Ordering::Acquire),
+            self.lead.turn_started(),
+            typed,
+        ) {
             return;
         }
         let Some((room, message)) = self.pipeline.typing_room().await else {
@@ -1199,11 +1178,6 @@ impl<T: Runtime> Intake<T> {
             return true;
         };
         let gate = types::gate(raw, self.owner);
-        let others = self.settings().others.contains(&room);
-        if others {
-            self.track_others(raw, room, message, gate == Gate::Pass)
-                .await;
-        }
         match gate {
             Gate::Pass => {
                 if read_at.is_some() && self.scope().catching_up.contains_key(&room) {
@@ -1564,5 +1538,61 @@ impl<T: Runtime> Handler for Arc<Intake<T>> {
             }
             None => h.state = "connected".into(),
         });
+    }
+}
+
+/// Whether typing shows again at `now`: a turn runs, it started less than [`TYPING_MAX`] ago, and
+/// the last typing (`typed`) is [`TYPING_EVERY`] old or there was none.
+fn typing_due(
+    now: Instant,
+    running: bool,
+    started: Option<Instant>,
+    typed: Option<Instant>,
+) -> bool {
+    running
+        && started.is_none_or(|s| now.saturating_duration_since(s) < TYPING_MAX)
+        && typed.is_none_or(|t| now.saturating_duration_since(t) >= TYPING_EVERY)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Typing is renewed every few seconds while a turn runs, and stops once that turn has run
+    /// for 30 minutes or when no turn runs.
+    #[test]
+    fn typing_is_renewed_during_a_turn_for_at_most_thirty_minutes() {
+        let start = Instant::now();
+        let at = |d: Duration| start + d;
+        let started = Some(start);
+        assert!(typing_due(start, true, started, None));
+        assert!(!typing_due(
+            at(Duration::from_secs(5)),
+            true,
+            started,
+            Some(start)
+        ));
+        assert!(typing_due(
+            at(Duration::from_secs(8)),
+            true,
+            started,
+            Some(start)
+        ));
+        let late = at(Duration::from_mins(29) + Duration::from_secs(59));
+        assert!(typing_due(
+            late,
+            true,
+            started,
+            Some(at(Duration::from_mins(29)))
+        ));
+        let capped = at(Duration::from_mins(30));
+        assert!(!typing_due(
+            capped,
+            true,
+            started,
+            Some(at(Duration::from_mins(29)))
+        ));
+        assert!(!typing_due(capped, true, started, None));
+        assert!(!typing_due(start, false, started, None));
     }
 }

@@ -175,12 +175,6 @@ pub(crate) struct DiscordSettings {
     pub(crate) profile: bool,
     /// The owner counts as back when his message comes this long after his previous one (OJ req. 50).
     pub(crate) away: Duration,
-    /// Watched rooms that hold conversations with other people (OJ req. 53); a subset of `channels`.
-    pub(crate) others: Vec<Snowflake>,
-    /// A message from someone else unanswered this long is reported once (default 120 minutes).
-    pub(crate) others_alert: Duration,
-    /// Entries older than this are dropped silently (default 24 hours).
-    pub(crate) others_drop: Duration,
 }
 
 /// Most watched Discord channels (DISC-IN req. 5).
@@ -200,9 +194,6 @@ impl Default for DiscordSettings {
             form_default_after: Duration::from_mins(3),
             profile: true,
             away: Duration::from_hours(3),
-            others: Vec::new(),
-            others_alert: Duration::from_mins(120),
-            others_drop: Duration::from_hours(24),
         }
     }
 }
@@ -678,7 +669,7 @@ fn sections(errors: &mut Vec<ConfigError>, root: &mut Section<'_>, config: &mut 
                 Err(e) => errors.push(d.error("api_base", &e)),
             }
         }
-        discord_intake(errors, &mut d, &mut config.discord);
+        discord_intake(errors, &mut d, &mut config.discord, &mut config.retired);
         d.finish(errors);
     }
     if let Some(mut o) = root.table(errors, "outgoing") {
@@ -951,8 +942,14 @@ fn templates(
 }
 
 /// Parses `30s`, `5m`, `2h`, `1d` and sums like `1h30m`.
-/// The intake keys of `[discord]`.
-fn discord_intake(errors: &mut Vec<ConfigError>, d: &mut Section<'_>, out: &mut DiscordSettings) {
+/// The intake keys of `[discord]`; `others`, `others_alert` and `others_drop` belong to a removed
+/// feature.
+fn discord_intake(
+    errors: &mut Vec<ConfigError>,
+    d: &mut Section<'_>,
+    out: &mut DiscordSettings,
+    retired: &mut Vec<String>,
+) {
     if let Some(owner) = d.string(errors, "owner") {
         out.owner = Snowflake::parse(owner);
         if out.owner.is_none() {
@@ -1002,33 +999,8 @@ fn discord_intake(errors: &mut Vec<ConfigError>, d: &mut Section<'_>, out: &mut 
     ) {
         out.away = away;
     }
-    if let Some(list) = d.strings(errors, "others") {
-        for text in &list {
-            match Snowflake::parse(text).filter(|id| out.channels.contains(id)) {
-                Some(id) if !out.others.contains(&id) => out.others.push(id),
-                Some(_) => {}
-                None => errors.push(d.error(
-                    "others",
-                    &format!("'{text}' is not one of the watched channels"),
-                )),
-            }
-        }
-    }
-    if let Some(alert) = d.duration(
-        errors,
-        "others_alert",
-        Duration::from_secs(1),
-        Duration::from_hours(168),
-    ) {
-        out.others_alert = alert;
-    }
-    if let Some(drop) = d.duration(
-        errors,
-        "others_drop",
-        Duration::from_secs(1),
-        Duration::from_hours(720),
-    ) {
-        out.others_drop = drop;
+    for key in ["others", "others_alert", "others_drop"] {
+        d.retired(key, retired);
     }
     if out.channels.is_empty() != out.owner.is_none() {
         errors.push(d.error(
@@ -1389,6 +1361,26 @@ dry_run = true
         );
         assert!(errors("[jobs.\"bad name\"]\nkind = \"once\"\n")[0].starts_with("jobs.bad name"));
         assert!(errors("not toml =")[0].starts_with("(file)"));
+    }
+
+    /// `others`, `others_alert` and `others_drop` belong to a removed feature: accepted, named,
+    /// ignored.
+    #[test]
+    fn the_removed_others_keys() {
+        let c = parse(
+            "[discord]\nowner = \"100000000000000001\"\n\
+             channels = [\"100000000000000002\"]\nothers = [\"100000000000000002\"]\n\
+             others_alert = \"2h\"\nothers_drop = \"1d\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            c.retired,
+            [
+                "discord.others",
+                "discord.others_alert",
+                "discord.others_drop"
+            ]
+        );
     }
 
     #[test]

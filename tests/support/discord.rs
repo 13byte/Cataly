@@ -1,7 +1,8 @@
 //! A fake Discord on loopback only (DISC-OUT-27): the REST calls Cataly makes (bot and application
 //! identity, the Gateway URL, channels, history, single messages, active threads, message create and
-//! edit, reactions, typing, interaction callbacks and edits of their originals, and the bot account
-//! with its avatar and banner, intent flags, guilds and channel creation for setup) and a Gateway
+//! edit, pins, typing, interaction callbacks and edits of their originals, thread and forum-post
+//! edits with their tags, and the bot account with its avatar and banner, intent flags, guilds and
+//! channel creation for setup, forums with their tags among it) and a Gateway
 //! WebSocket server. It records
 //! every request, deduplicates creates by their enforced nonce as Discord does, keeps a history per
 //! channel, answers a reply with message type 19 and its reference, and lets a test script the next
@@ -122,6 +123,8 @@ struct State {
     everyone: Option<u64>,
     /// A thread start is made at once but its reply waits while this is set.
     hold_thread_starts: bool,
+    /// Setup: forums cannot be made (a server without them).
+    no_forums: bool,
 }
 
 pub struct FakeDiscord {
@@ -540,6 +543,30 @@ impl FakeDiscord {
             .push(json!({ "id": id, "name": name, "owner": false, "permissions": "0" }));
     }
 
+    /// Forums cannot be made from now on, as in a server without them.
+    pub fn refuse_forums(&self) {
+        self.state.lock().unwrap().no_forums = true;
+    }
+
+    /// A channel or thread as Discord would answer for it now.
+    pub fn channel_now(&self, id: &str) -> Option<Value> {
+        self.state.lock().unwrap().channels.get(id).cloned()
+    }
+
+    /// A forum of the fake guild with tags of these names (IDs `<forum>1`, `<forum>2`, ...).
+    pub fn forum(&self, id: &str, name: &str, tags: &[&str]) {
+        let tags: Vec<Value> = tags
+            .iter()
+            .enumerate()
+            .map(|(i, tag)| json!({ "id": format!("{id}{}", i + 1), "name": tag }))
+            .collect();
+        self.state.lock().unwrap().channels.insert(
+            id.into(),
+            json!({ "id": id, "name": name, "type": 15, "guild_id": GUILD, "flags": 0,
+                "available_tags": tags }),
+        );
+    }
+
     /// A named channel of a server, as the channel list shows it.
     pub fn named(&self, id: &str, name: &str, kind: u64, guild: &str) {
         self.state.lock().unwrap().channels.insert(
@@ -833,6 +860,11 @@ fn setup_route(
                 .collect();
             reply(200, &Value::Array(list))
         }
+        ("POST", ["guilds", _, "channels"]) if s.no_forums && body["type"] == 15 => {
+            let why =
+                json!({ "message": "Cannot execute action on this channel type", "code": 50024 });
+            reply(400, &why)
+        }
         ("POST", ["guilds", guild, "channels"]) => {
             s.next_id += 1;
             let id = s.next_id.to_string();
@@ -840,6 +872,15 @@ fn setup_route(
                 "topic": body["topic"], "guild_id": guild });
             if let Some(parent) = body.get("parent_id") {
                 channel["parent_id"] = parent.clone();
+            }
+            // A forum's tags get their IDs.
+            if let Some(tags) = body["available_tags"].as_array() {
+                let mut made = Vec::new();
+                for t in tags {
+                    s.next_id += 1;
+                    made.push(json!({ "id": s.next_id.to_string(), "name": t["name"] }));
+                }
+                channel["available_tags"] = Value::Array(made);
             }
             s.channels.insert(id, channel.clone());
             reply(201, &channel)
@@ -1003,13 +1044,9 @@ fn respond(
         }
         ("PATCH", ["channels", id, "messages", mid]) => edit_message(&mut s, id, mid, body),
         ("DELETE", ["channels", id, "messages", mid]) => delete_message(&mut s, id, mid),
-        (
-            "PUT",
-            ["channels", _, "messages", _, "reactions", _, "@me"]
-            | ["channels", _, "messages", "pins", _],
-        )
-        | ("DELETE", ["channels", _, "messages", _, "reactions", _, "@me"])
-        | ("POST", ["channels", _, "typing"]) => reply(204, &Value::Null),
+        ("PUT", ["channels", _, "messages", "pins", _]) | ("POST", ["channels", _, "typing"]) => {
+            reply(204, &Value::Null)
+        }
         ("POST", ["interactions", id, token, "callback"]) => callback(&mut s, id, token, body),
         _ => reply(404, &json!({ "message": "Unknown", "code": 0 })),
     };
@@ -1079,8 +1116,11 @@ fn start_thread(
         }
         None => (800_000_000_000_001_000u64 + s.threads.len() as u64).to_string(),
     };
-    let thread = json!({ "id": id, "type": 11, "parent_id": parent, "guild_id": GUILD,
+    let mut thread = json!({ "id": id, "type": 11, "parent_id": parent, "guild_id": GUILD,
         "name": body["name"], "thread_metadata": { "archived": false } });
+    if let Some(tags) = body.get("applied_tags") {
+        thread["applied_tags"] = tags.clone();
+    }
     if let Some(m) = message
         && let Some(source) = s
             .history
@@ -1094,13 +1134,13 @@ fn start_thread(
     reply(201, &thread)
 }
 
-/// A channel edit: a thread's name or archived flag.
+/// A channel edit: a thread's name, archived flag or tags.
 fn patch_channel(s: &mut State, id: &str, body: &Value) -> Response<Full<Bytes>> {
     let channel = s
         .channels
         .entry(id.to_string())
         .or_insert_with(|| json!({ "id": id, "type": 11, "guild_id": GUILD }));
-    for key in ["name", "archived"] {
+    for key in ["name", "archived", "applied_tags"] {
         if let Some(v) = body.get(key) {
             if key == "archived" {
                 channel["thread_metadata"] = json!({ "archived": v });
