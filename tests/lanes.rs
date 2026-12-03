@@ -1589,7 +1589,7 @@ fn a_report_post_cut_short_by_a_crash_shows_once() {
     let reply = b.lane_tool(
         "c1",
         &rec["session_id"],
-        json!({ "op": "report", "kind": "progress", "text": "mid crash" }),
+        json!({ "op": "report", "text": "mid crash" }),
     );
     assert_eq!(reply["error"], false, "{reply}");
     let shown = |fake: &FakeDiscord| {
