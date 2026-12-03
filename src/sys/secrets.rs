@@ -215,12 +215,16 @@ fn match_at(bytes: &[u8], at: usize) -> Option<(usize, usize)> {
     discord(bytes, at).or_else(|| telegram(bytes, at))
 }
 
+/// A private key block from its header through its end line; a block whose end was cut off (a
+/// clipped message) is masked through the end of the text.
 fn pem(bytes: &[u8], at: usize) -> Option<(usize, usize)> {
     let header_end = at + find(bytes.get(at..)?, b"\n").unwrap_or(bytes.len() - at);
     find(bytes.get(at..header_end)?, PEM_TAIL)?;
-    let end_marker = at + find(bytes.get(at..)?, PEM_END)?;
-    let tail = end_marker + find(bytes.get(end_marker..)?, PEM_TAIL)? + PEM_TAIL.len();
-    Some((at, tail))
+    let tail = find(bytes.get(at..)?, PEM_END).and_then(|end| {
+        let end_marker = at + end;
+        Some(end_marker + find(bytes.get(end_marker..)?, PEM_TAIL)? + PEM_TAIL.len())
+    });
+    Some((at, tail.unwrap_or(bytes.len())))
 }
 
 fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
@@ -284,6 +288,16 @@ mod tests {
             "QUJD".repeat(16)
         );
         assert_eq!(mask(&pem), "a\n[masked]\nb");
+    }
+
+    /// A private key whose end line was cut off (a clipped message) is masked through the end.
+    #[test]
+    fn masks_a_key_block_without_its_end() {
+        let cut = format!(
+            "see\n-----BEGIN OPENSSH PRIVATE KEY-----\n{}",
+            "QUJD".repeat(64)
+        );
+        assert_eq!(mask(&cut), "see\n[masked]");
     }
 
     #[test]

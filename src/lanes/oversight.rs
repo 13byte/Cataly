@@ -96,14 +96,24 @@ impl<R: Runtime> Lanes<R> {
             evidence: stored,
         };
         let at = row.at_ms;
-        if uploads.is_empty() {
-            self.relay(rec, &row).await;
-        } else {
-            // An upload can outlast the tool's answer deadline: the post goes on its own task and
-            // its outcome lands in the report's relay state (EVR req. 66).
-            let (lanes, rec) = (Arc::clone(self), rec.clone());
-            tokio::spawn(async move { lanes.relay(&rec, &row).await });
-        }
+        // The post can outlast the tool's answer deadline (Discord retries, uploads): it goes on its
+        // own task after the lane's previous report post, and its outcome lands in the report's
+        // relay state (EVR req. 66).
+        let (done, posted) = tokio::sync::watch::channel(false);
+        let before = self
+            .posts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(rec.key.clone(), posted);
+        let (lanes, rec) = (Arc::clone(self), rec.clone());
+        tokio::spawn(async move {
+            if let Some(mut before) = before {
+                // A sender dropped without finishing (a panicked post) also lets the next one go.
+                let _ = before.wait_for(|finished| *finished).await;
+            }
+            lanes.relay(&rec, &row).await;
+            let _ = done.send(true);
+        });
         let attached = match (total, new_items) {
             (0, _) => "nothing attached".to_string(),
             (_, 0) => "all attached items were seen before".to_string(),
@@ -117,6 +127,33 @@ impl<R: Runtime> Lanes<R> {
             "report {id} recorded at {}; {attached}{files}",
             crate::jobs::instant_text(at)
         ))
+    }
+
+    /// At hub start: the newest report of the lane's run, when it is a progress report not yet
+    /// posted (0.2.10 held one back until the thread was quiet, or a post was cut short), goes to
+    /// the thread once, under the post key it always had.
+    pub(super) async fn unposted_progress(&self, key: &str) {
+        let Ok((rec, _)) = self.load(key).await else {
+            return;
+        };
+        if !rec.open() {
+            return;
+        }
+        let (k, run) = (rec.key.clone(), rec.run_id.clone());
+        let Ok(last) = self
+            .env
+            .store
+            .read(move |r| r.reports(&k, Some(&run), 1))
+            .await
+        else {
+            return;
+        };
+        if let Some(row) = last
+            .into_iter()
+            .find(|r| r.kind == "progress" && r.relay == "not posted")
+        {
+            self.relay(&rec, &row).await;
+        }
     }
 
     /// Posts a report to the lane's thread by policy (EVR req. 19-24); each report at most once.
@@ -182,9 +219,10 @@ impl<R: Runtime> Lanes<R> {
         }
     }
 
-    /// A turn of the lane that started at `from` ended without a report: its last words go to its
-    /// thread once, masked as the hub's other posts. A report in the turn already spoke for it.
-    pub(super) async fn turn_words(&self, key: &str, from: i64, words: &str) {
+    /// A turn of the lane ended without a report: its last words go to its thread once, masked as
+    /// the hub's other posts. A report recorded in the turn already spoke for it; one of a later
+    /// turn does not.
+    pub(super) async fn turn_words(&self, key: &str, turn: super::life::Turn) {
         let Ok((rec, _)) = self.load(key).await else {
             return;
         };
@@ -197,19 +235,19 @@ impl<R: Runtime> Lanes<R> {
             return;
         };
         let (k, run) = (rec.key.clone(), rec.run_id.clone());
+        let (after, until) = (turn.after, turn.until);
         // An unreadable ledger counts as a report: a post twice is worse than none.
         let reported = self
             .env
             .store
-            .read(move |r| r.reports(&k, Some(&run), 1))
+            .read(move |r| r.reported_between(&k, &run, after, until))
             .await
-            .ok()
-            .is_none_or(|last| last.iter().any(|r| r.at_ms >= from));
+            .unwrap_or(true);
         if reported {
             return;
         }
-        let text = crate::sys::secrets::mask(words);
-        let seed = format!("lane-turn:{key}:{}:{from}", rec.run_id);
+        let text = crate::sys::secrets::mask(&turn.words);
+        let seed = format!("lane-turn:{key}:{}:{until}", rec.run_id);
         if let Posted::Rejected(why) | Posted::Uncertain(why) =
             self.env.threads.post(thread, &text, &seed, &[]).await
         {

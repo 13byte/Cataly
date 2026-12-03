@@ -1083,8 +1083,18 @@ fn pause_resume_and_a_held_lane_that_turns() {
 /// its budget keeps them out, and the lead hears the real reason.
 #[test]
 fn a_lane_waiting_with_its_own_paused_goal_gets_the_answer() {
+    waiting_lane_gets_the_answer("");
+}
+
+/// The same with the retired oversight switch off: held-message delivery never depended on it.
+#[test]
+fn a_waiting_lane_gets_the_answer_with_oversight_switched_off() {
+    waiting_lane_gets_the_answer("[lanes.oversight]\nenabled = false\n");
+}
+
+fn waiting_lane_gets_the_answer(config: &str) {
     let fake = FakeDiscord::start();
-    let (mut hub, work) = lane_hub("");
+    let (mut hub, work) = lane_hub(config);
     let token = hub.private_file("token", "fake-token");
     fake.channel(CH, 0, None);
     fake.thread(THREAD, CH);
@@ -1409,6 +1419,9 @@ fn reports_reach_the_thread_at_once() {
         "blocked on {}/notes.txt and /etc/hosts, see https://ci.example/run?id=7",
         hub.root.join("home").display()
     );
+    // Discord holds its answer to the first post: every report still answers at once, and the
+    // later posts wait their turn behind it.
+    let first_post = fake.hold_create(THREAD);
     for (n, (kind, text)) in [
         ("progress", "halfway"),
         ("stuck", stuck.as_str()),
@@ -1424,28 +1437,27 @@ fn reports_reach_the_thread_at_once() {
             json!({ "op": "report", "kind": kind, "text": text }),
         );
         assert_eq!(reply["error"], false, "{reply}");
-        assert_eq!(
-            updates().len(),
-            n + 1,
-            "report {n} is posted before its answer"
-        );
     }
+    assert!(updates().len() <= 1, "{:?}", updates());
+    drop(first_post);
+    hub.until(WAIT, || (updates().len() == 4).then_some(()));
     let all = updates();
     assert_eq!(all[0], "Lane update: halfway");
     assert_eq!(
         all[1],
         "Lane update: blocked on ~/notes.txt and [path removed], see https://ci.example/run"
     );
+    assert_eq!(all[2], "Lane update: almost");
     assert_eq!(all[3], "Lane update: all done");
-    let reports = lane(&hub, "reports", &json!({ "key": "t-1" })).unwrap();
-    assert!(
+    hub.until(WAIT, || {
+        let reports = lane(&hub, "reports", &json!({ "key": "t-1" })).unwrap();
         reports
             .as_array()
             .unwrap()
             .iter()
-            .all(|r| r["relay"] == "posted"),
-        "{reports}"
-    );
+            .all(|r| r["relay"] == "posted")
+            .then_some(())
+    });
     assert_eq!(updates().len(), 4, "each report posts once");
     hub.stop();
 }
@@ -1484,8 +1496,8 @@ fn a_turn_without_a_report_posts_its_last_words_once() {
     )
     .unwrap();
     let held = data(&hub).join(format!("held-{}", rec["session_id"].as_str().unwrap()));
+    // The report comes right after the turn starts, whether or not the hub has read the start yet.
     hub.until(WAIT, || held.exists().then_some(()));
-    std::thread::sleep(Duration::from_millis(500));
     let reply = b.lane_tool(
         "r1",
         &rec["session_id"],
@@ -1518,6 +1530,86 @@ fn a_turn_without_a_report_posts_its_last_words_once() {
         "{all:?}"
     );
     assert_eq!(all.iter().filter(|p| *p == first).count(), 1, "{all:?}");
+    hub.stop();
+}
+
+/// A progress report 0.2.10 held back until the thread was quiet, still unposted at an update,
+/// posts once when the hub starts again; a later start does not post it again.
+#[test]
+fn a_progress_report_held_back_before_an_update_posts_once() {
+    let fake = FakeDiscord::start();
+    let (mut hub, work) = thread_lane(&fake);
+    open(
+        &hub,
+        "t-4",
+        &json!({ "thread": format!("discord:{THREAD}"), "cwd": work }),
+    );
+    let rec = record(&hub, "t-4");
+    hub.stop();
+    let db = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
+    db.execute(
+        "INSERT INTO reports (key, number, run_id, at_ms, kind, text, summary, evidence, \
+         new_items, relay) VALUES ('t-4', 1, ?1, 1, 'progress', 'held back', NULL, '{}', 0, \
+         'not posted')",
+        [rec["run_id"].as_str().unwrap()],
+    )
+    .unwrap();
+    drop(db);
+    let posted = |fake: &FakeDiscord| {
+        thread_posts(fake)
+            .iter()
+            .filter(|p| *p == "Lane update: held back")
+            .count()
+    };
+    start(&mut hub);
+    hub.until(WAIT, || {
+        let reports = lane(&hub, "reports", &json!({ "key": "t-4" })).unwrap();
+        (reports[0]["relay"] == "posted").then_some(())
+    });
+    assert_eq!(posted(&fake), 1);
+    hub.stop();
+    start(&mut hub);
+    hub.until(WAIT, || (record(&hub, "t-4")["live"] == true).then_some(()));
+    assert_eq!(posted(&fake), 1, "{:?}", thread_posts(&fake));
+    hub.stop();
+}
+
+/// The hub dies after Discord created a report's post but before its answer came back: the
+/// restart tries the post again under its key, and the thread still shows it once.
+#[test]
+fn a_report_post_cut_short_by_a_crash_shows_once() {
+    let fake = FakeDiscord::start();
+    let (mut hub, work) = thread_lane(&fake);
+    open(
+        &hub,
+        "t-5",
+        &json!({ "thread": format!("discord:{THREAD}"), "cwd": work }),
+    );
+    let rec = record(&hub, "t-5");
+    let (mut b, _) = hello(&hub, &rec);
+    let answer = fake.hold_create(THREAD);
+    let reply = b.lane_tool(
+        "c1",
+        &rec["session_id"],
+        json!({ "op": "report", "kind": "progress", "text": "mid crash" }),
+    );
+    assert_eq!(reply["error"], false, "{reply}");
+    let shown = |fake: &FakeDiscord| {
+        thread_posts(fake)
+            .iter()
+            .filter(|p| *p == "Lane update: mid crash")
+            .count()
+    };
+    hub.until(WAIT, || (shown(&fake) == 1).then_some(()));
+    hub.crash();
+    drop(b);
+    drop(answer);
+    start(&mut hub);
+    hub.until(WAIT, || {
+        let reports = lane(&hub, "reports", &json!({ "key": "t-5" })).unwrap();
+        (reports[0]["relay"] == "posted").then_some(())
+    });
+    assert_eq!(shown(&fake), 1, "{:?}", thread_posts(&fake));
     hub.stop();
 }
 

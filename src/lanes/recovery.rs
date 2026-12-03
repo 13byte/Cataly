@@ -134,6 +134,8 @@ impl<R: Runtime> Lanes<R> {
         for row in rows {
             let line = self.recover_one(&row.key).await;
             lines.push(format!("{}: {line}", row.key));
+            let (this, key) = (Arc::clone(self), row.key.clone());
+            tokio::spawn(async move { this.unposted_progress(&key).await });
         }
         if !lines.is_empty() {
             self.emit(
