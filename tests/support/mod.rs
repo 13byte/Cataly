@@ -286,7 +286,8 @@ impl TestHub {
         serde_json::from_str(&self.try_request(line).expect("no reply")).unwrap()
     }
 
-    /// Calls the owner protocol, including operations that wait for a session to start.
+    /// Calls the owner protocol, including operations that wait for a session to start. A hub that
+    /// closes the connection without a reply (a crash point fired) is an error, as the CLI reports it.
     pub fn call(&self, method: &str, params: Value) -> Result<Value, String> {
         let mut stream = UnixStream::connect(self.socket()).unwrap();
         stream
@@ -299,7 +300,16 @@ impl TestHub {
         request["params"] = params;
         writeln!(stream, "{request}").unwrap();
         let mut line = String::new();
-        BufReader::new(stream).read_line(&mut line).unwrap();
+        match BufReader::new(stream).read_line(&mut line) {
+            Ok(0) => return Err("the hub closed the connection without a reply".into()),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {
+                return Err(format!(
+                    "the hub closed the connection without a reply: {e}"
+                ));
+            }
+            Err(e) => panic!("no reply from the hub: {e}"),
+        }
         let response: Value = serde_json::from_str(&line).unwrap();
         match response.get("ok") {
             Some(value) => Ok(value.clone()),
