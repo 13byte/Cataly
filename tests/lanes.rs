@@ -2592,7 +2592,8 @@ fn the_leads_shell_veto_refuses_spend_and_requires_direct_tool_calls() {
     // `lead.rs` checks that), so rule 0 no longer refuses it (it did before 0.2.9).
     assert_eq!(shell(&mut b, "cataly lead send hello")["allow"], true);
     // The lead's own tool named in bash (the owner's line) is refused with a pointer to the direct
-    // call, which is the only form OMP offers (DESIGN 12.2 A13).
+    // call, which is the only form OMP offers (DESIGN 12.2 A13). This bridge did not announce the
+    // renamed tools, so the pointer names the tool it registered, for either spelling of the line.
     for line in [
         "cataly work.status 2>&1; echo ---; cataly jobs",
         "cataly_lead lane.status 2>&1; echo ---; cataly_lead jobs",
@@ -2603,7 +2604,7 @@ fn the_leads_shell_veto_refuses_spend_and_requires_direct_tool_calls() {
             own["reason"]
                 .as_str()
                 .unwrap()
-                .contains("Call cataly directly as a tool call"),
+                .contains("Call cataly_lead directly as a tool call"),
             "{line}: {own}"
         );
     }

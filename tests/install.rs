@@ -927,7 +927,7 @@ fn restart_holds_while_a_session_is_busy() {
     let said = String::from_utf8_lossy(&out.stderr);
     assert!(
         said.starts_with(
-            "cataly: 보류: 업데이트가 작업 중인 세션을 기다리고 있습니다 (리드가 대화 상자의 답을 \
+            "cataly: 보류: 업데이트가 작업 중인 세션을 기다리고 있습니다 (Cataly가 대화 상자의 답을 \
              기다리는 중)."
         ) && said.contains("작업이 끝나면 다시 실행해주세요"),
         "{}",
@@ -936,7 +936,7 @@ fn restart_holds_while_a_session_is_busy() {
     assert_eq!(
         String::from_utf8_lossy(&out.stdout)
             .lines()
-            .filter(|l| l.starts_with("작업 중인 세션을 기다리는 중입니다 (리드가 대화 상자의"))
+            .filter(|l| l.starts_with("작업 중인 세션을 기다리는 중입니다 (Cataly가 대화 상자의"))
             .count(),
         1,
         "one waiting line: {}",

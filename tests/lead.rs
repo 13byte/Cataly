@@ -1970,7 +1970,7 @@ fn a_lead_whose_bridge_never_connects_is_bound_working_and_told_once() {
         (!n.is_empty()).then_some(n)
     });
     let text = notices[0]["text"].as_str().unwrap();
-    for part in ["`cataly update`", "`cataly lead status`"] {
+    for part in ["`cataly update`", "`cataly chat status`"] {
         assert!(text.contains(part), "{part}: {text}");
     }
     let file = started["session"]["session_file"].clone();
@@ -2273,7 +2273,7 @@ fn a_refusal_fallback_ends_at_the_next_turn() {
     });
     assert_eq!(
         fell["text"],
-        "lead session fell back from fake/primary to fake/backup until its next turn: \
+        "Cataly session fell back from fake/primary to fake/backup until its next turn: \
          Request failed: Refusal (cyber): Cyber safeguards flagged this message."
     );
     assert!(hub.cli(&["lead", "send", "NEXT-TURN"]).status.success());
@@ -2290,7 +2290,10 @@ fn a_refusal_fallback_ends_at_the_next_turn() {
         .filter(|e| e["kind"] == "session.fallback_recovered")
         .collect();
     assert_eq!(restored.len(), 1, "{restored:?}");
-    assert_eq!(restored[0]["text"], "lead session is back on fake/primary");
+    assert_eq!(
+        restored[0]["text"],
+        "Cataly session is back on fake/primary"
+    );
     assert!(hub.stop().success());
 }
 
@@ -2379,7 +2382,7 @@ fn a_rate_limit_fallback_keeps_its_cooldown() {
         fell["text"]
             .as_str()
             .unwrap()
-            .starts_with("lead session fell back from fake/primary to fake/backup until OMP returns under your retry settings: "),
+            .starts_with("Cataly session fell back from fake/primary to fake/backup until OMP returns under your retry settings: "),
         "{fell}"
     );
     assert!(hub.cli(&["lead", "send", "NEXT-TURN"]).status.success());

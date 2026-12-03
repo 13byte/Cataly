@@ -1121,7 +1121,7 @@ fn the_panel_names_the_lead_fallback_and_why() {
             .success()
     );
     // The panel is checked every 30 s and edited at most once a minute.
-    let want = "리드: 대기 · primary (대체 중: backup, Refusal (cyber))\\n";
+    let want = "Cataly: 대기 · primary (대체 중: backup, Refusal (cyber))\\n";
     fake.wait(Duration::from_secs(120), |f| {
         f.seen().into_iter().find(|s| {
             s.path.starts_with(&format!("/channels/{OPS}/messages"))
