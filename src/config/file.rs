@@ -221,10 +221,42 @@ pub(crate) fn remove_section(text: &str, section: &str) -> String {
     }
 }
 
+/// Removes the one-line `key = …` from `[section]`; every other byte is kept. The text comes back
+/// unchanged when the section does not set the key.
+pub(crate) fn remove_key(text: &str, section: &str, key: &str) -> String {
+    let header = format!("[{section}]");
+    let mut inside = false;
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        let bare = line.split('#').next().unwrap_or_default().trim();
+        if bare.starts_with('[') {
+            inside = bare == header;
+        }
+        let names_key = line
+            .trim_start()
+            .strip_prefix(key)
+            .is_some_and(|rest| rest.trim_start().starts_with('='));
+        if !(inside && names_key) {
+            out.push_str(line);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config;
+
+    #[test]
+    fn remove_key_drops_one_line_of_one_section() {
+        let text = "[a]\nx = 1\nxy = 2\n[voice]\n# keep\nx = 3\nx_more = 4\n";
+        assert_eq!(
+            remove_key(text, "voice", "x"),
+            "[a]\nx = 1\nxy = 2\n[voice]\n# keep\nx_more = 4\n"
+        );
+        assert_eq!(remove_key(text, "voice", "absent"), text);
+    }
 
     /// A 0.2.3 config with the retired `hold` still loads; the key is named for one notice.
     #[test]

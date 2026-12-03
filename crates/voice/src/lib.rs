@@ -28,7 +28,7 @@ pub use host::{
     GatewayEvent, Io, LedgerError, Passed, Posted, Reply, StatusPart, StatusRead, VoiceHost,
 };
 pub use ledger::{Caps, Day, Spend};
-pub use settings::{Prices, Settings, Transport};
+pub use settings::{LivePrices, Prices, Provider, Settings, Transport};
 pub use tools::REPORT_MAX;
 
 /// Bytes of one second of provider audio.

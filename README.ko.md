@@ -84,7 +84,7 @@
   글로 답해도 됩니다.
 - 설치만으로는 아무것도 실행하거나 설정하지 않습니다. `cataly setup`은 요약을
   보여주고, 사용자가 승인하기 전에는 아무것도 바꾸지 않습니다.
-- 음성은 켜기 전까지 꺼져 있고, 사용자의 OpenAI 키를 씁니다.
+- 음성은 켜기 전까지 꺼져 있고, 사용자의 OpenAI 또는 Gemini 키를 씁니다.
 
 ## 시작하기
 
@@ -135,7 +135,8 @@ cataly setup
 서비스(Linux는 systemd, macOS는 launchd 에이전트)입니다. 끝나면 `#cataly`에 글을 쓰세요.
 
 `cataly setup --voice on`은 알맞은 기본값으로 Discord 음성 통화를 켭니다. 통화 요금은 사용자의
-OpenAI 키로 청구되며, 하루 30분, 3 USD로 제한됩니다.
+OpenAI 키로 청구되며, 하루 30분, 3 USD로 제한됩니다. `--voice-provider gemini`를 더하면 Gemini
+키로 Google의 Gemini Live를 통해 대화합니다.
 
 ## 평소 사용
 

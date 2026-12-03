@@ -43,7 +43,7 @@ use std::time::{Duration, Instant};
 
 use cataly_voice::settings::starting;
 use cataly_voice::{
-    CallAudio, Day, Io, LedgerError, Passed, Posted, Prices, Reply, Settings, StatusPart,
+    CallAudio, Day, Io, LedgerError, Passed, Posted, Prices, Provider, Reply, Settings, StatusPart,
     StatusRead, Transport, VoiceHost,
 };
 use http_body_util::{BodyExt, Full};
@@ -153,7 +153,13 @@ impl VoiceHost for LiveHost {
         Self::tls(host, port).await
     }
 
-    async fn post_json(&self, url: &str, key: &str, body: Vec<u8>, deadline: Duration) -> Posted {
+    async fn post_json(
+        &self,
+        url: &str,
+        (header, value): (&'static str, &str),
+        body: Vec<u8>,
+        deadline: Duration,
+    ) -> Posted {
         if let Err(e) = self.budget() {
             return Posted::Failed(e);
         }
@@ -173,7 +179,7 @@ impl VoiceHost for LiveHost {
             tokio::spawn(conn);
             let req = hyper::Request::post(path)
                 .header("host", authority)
-                .header("authorization", format!("Bearer {key}"))
+                .header(header, value)
                 .header("content-type", "application/json")
                 .body(Full::new(Bytes::from(body)))
                 .map_err(|e| e.to_string())?;
@@ -349,19 +355,21 @@ fn settings(g: &Gate, transport: Transport) -> Settings {
         voice_channel: 3,
         text_channel: TEXT,
         speech_model: name("CATALY_LIVE_VOICE_SPEECH_MODEL", starting::SPEECH_MODEL),
-        backend_model: name("CATALY_LIVE_VOICE_BACKEND_MODEL", starting::BACKEND_MODEL),
         summary_model: name("CATALY_LIVE_VOICE_SUMMARY_MODEL", starting::SUMMARY_MODEL),
         voice: name("CATALY_LIVE_VOICE_VOICE", starting::VOICE),
-        backend_prices: prices(
-            "CATALY_LIVE_VOICE_BACKEND_USD_PER_MTOK",
-            starting::BACKEND_PRICES,
-        ),
         summary_prices: prices(
             "CATALY_LIVE_VOICE_SUMMARY_USD_PER_MTOK",
             starting::SUMMARY_PRICES,
         ),
         search_price: starting::SEARCH_PRICE,
-        reasoning_effort: "low".into(),
+        provider: Provider::OpenAi {
+            backend_model: name("CATALY_LIVE_VOICE_BACKEND_MODEL", starting::BACKEND_MODEL),
+            backend_prices: prices(
+                "CATALY_LIVE_VOICE_BACKEND_USD_PER_MTOK",
+                starting::BACKEND_PRICES,
+            ),
+            reasoning_effort: "low".into(),
+        },
         preferences: String::new(),
         zone: "UTC".into(),
         daily_cap: Duration::from_mins(5),

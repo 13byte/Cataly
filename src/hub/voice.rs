@@ -345,7 +345,10 @@ impl<R: Runtime> Voice<R> {
         self.set("running", None);
         log::info(
             "voice started",
-            &[("transport", &on.settings.transport.name())],
+            &[
+                ("provider", &on.settings.provider.name()),
+                ("transport", &on.settings.transport.name()),
+            ],
         );
         let run = cataly_voice::run(
             on.settings.clone(),
@@ -471,6 +474,7 @@ impl<R: Runtime> Voice<R> {
         put("gateway", json!(lock(&self.gate).up));
         let config = Arc::clone(&self.config.borrow());
         if let VoiceConfig::On(on) = &config.voice {
+            put("provider", json!(on.settings.provider.name()));
             put("transport", json!(on.settings.transport.name()));
             match self.host.held().await {
                 Ok(h) => put("held", json!(h)),

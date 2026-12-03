@@ -46,6 +46,70 @@ pub struct Prices {
     pub output: f64,
 }
 
+/// Per-million-token prices of a Gemini Live session in USD, by modality. Gemini bills the speech
+/// model's own tokens: what it hears and says as audio, and the text around it (instructions, tool
+/// results, transcripts it reads back, thinking).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct LivePrices {
+    /// Text (and any other non-audio) input tokens.
+    pub text_input: f64,
+    /// Audio input tokens.
+    pub audio_input: f64,
+    /// Text output tokens, thinking included.
+    pub text_output: f64,
+    /// Audio output tokens.
+    pub audio_output: f64,
+}
+
+/// Who runs the realtime session, with what only that provider needs.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Provider {
+    /// `OpenAI` GPT-Live: the speech model delegates facts, status and work to a Responses backend
+    /// model that calls the tools.
+    OpenAi {
+        /// The delegated backend model.
+        backend_model: String,
+        /// Backend token prices.
+        backend_prices: Prices,
+        /// Backend reasoning effort.
+        reasoning_effort: String,
+    },
+    /// Google Gemini Live: the speech model calls the tools itself and bills its own tokens.
+    Gemini {
+        /// The speech model's token prices.
+        live_prices: LivePrices,
+    },
+}
+
+impl Provider {
+    /// The configured name.
+    #[must_use]
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::OpenAi { .. } => "openai",
+            Self::Gemini { .. } => "gemini",
+        }
+    }
+
+    /// The provider's API, used when the config names none.
+    #[must_use]
+    pub fn default_api_base(&self) -> &'static str {
+        match self {
+            Self::OpenAi { .. } => defaults::API_BASE,
+            Self::Gemini { .. } => defaults::GEMINI_API_BASE,
+        }
+    }
+
+    /// The HTTP header that carries the provider key, with its value.
+    #[must_use]
+    pub fn auth(&self, key: &str) -> (&'static str, String) {
+        match self {
+            Self::OpenAi { .. } => ("authorization", format!("Bearer {key}")),
+            Self::Gemini { .. } => ("x-goog-api-key", key.to_string()),
+        }
+    }
+}
+
 /// Validated voice settings.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Settings {
@@ -59,20 +123,16 @@ pub struct Settings {
     pub text_channel: u64,
     /// The realtime speech model.
     pub speech_model: String,
-    /// The delegated backend model.
-    pub backend_model: String,
     /// The end-of-session summary model.
     pub summary_model: String,
     /// The output voice.
     pub voice: String,
-    /// Backend token prices.
-    pub backend_prices: Prices,
     /// Summary token prices.
     pub summary_prices: Prices,
     /// USD per completed web search (may be 0).
     pub search_price: f64,
-    /// Backend reasoning effort.
-    pub reasoning_effort: String,
+    /// Who runs the realtime session.
+    pub provider: Provider,
     /// The owner's conversation preferences, appended to the instructions.
     pub preferences: String,
     /// IANA zone name of the ledger's days; resolved by the host.
@@ -81,17 +141,18 @@ pub struct Settings {
     pub daily_cap: Duration,
     /// Speech over all days; zero means off.
     pub total_cap: Duration,
-    /// Estimated backend spending per day in USD.
+    /// Estimated spending per day in USD.
     pub spending_cap_usd: f64,
     /// Silence after which a session closes.
     pub idle_close: Duration,
     /// Owner level that counts as speech, in dBFS.
     pub wake_dbfs: f64,
-    /// USD per minute of speech, for the summary's estimate only.
+    /// USD per minute of speech, for the summary's estimate only (`OpenAI`, which bills time).
     pub speech_price_per_minute: Option<f64>,
-    /// The realtime transport.
+    /// The realtime transport. Gemini Live runs over WebSocket only.
     pub transport: Transport,
-    /// `https://api.openai.com`, or a loopback `http://` URL in tests.
+    /// The provider's API (`https://api.openai.com`, `https://generativelanguage.googleapis.com`),
+    /// or a loopback `http://` URL in tests.
     pub api_base: String,
 }
 
@@ -110,14 +171,17 @@ pub mod defaults {
     pub const IDLE_CLOSE: Duration = Duration::from_secs(120);
     /// Owner level that counts as speech.
     pub const WAKE_DBFS: f64 = -45.0;
-    /// The provider.
+    /// The `OpenAI` API.
     pub const API_BASE: &str = "https://api.openai.com";
+    /// The Gemini API.
+    pub const GEMINI_API_BASE: &str = "https://generativelanguage.googleapis.com";
 }
 
 /// Starting values for the required models, voice and prices: what `cataly setup --voice on`
 /// writes where the config names none, and what the gated live test runs with unless told
 /// otherwise. The prices only feed the spending cap's estimate; the owner checks them against
-/// `OpenAI`'s current price list, since the cap is only as good as they are.
+/// the provider's current price list, since the cap is only as good as they are. The top level
+/// holds `OpenAI`'s values, [`gemini`] Gemini's.
 pub mod starting {
     use super::Prices;
     /// Realtime speech model.
@@ -141,6 +205,34 @@ pub mod starting {
     pub const SEARCH_PRICE: f64 = 0.01;
     /// USD per minute of speech.
     pub const SPEECH_PRICE_PER_MINUTE: f64 = 0.06;
+
+    /// Gemini's starting values (Gemini API pricing of December 2026).
+    pub mod gemini {
+        use super::super::{LivePrices, Prices};
+        /// Realtime speech model.
+        pub const SPEECH_MODEL: &str = "gemini-4-live";
+        /// Model that summarises.
+        pub const SUMMARY_MODEL: &str = "gemini-3.5-flash-lite";
+        /// Voice name.
+        pub const VOICE: &str = "Kore";
+        /// USD per million tokens of the speech model.
+        pub const LIVE_PRICES: LivePrices = LivePrices {
+            text_input: 0.75,
+            audio_input: 3.0,
+            text_output: 4.5,
+            audio_output: 12.0,
+        };
+        /// USD per million tokens of the summary model; it has no prompt cache, so cached and
+        /// written tokens cost what input does.
+        pub const SUMMARY_PRICES: Prices = Prices {
+            input: 0.3,
+            cached_input: 0.3,
+            cache_write: 0.3,
+            output: 2.5,
+        };
+        /// USD per Google Search query the model runs.
+        pub const SEARCH_PRICE: f64 = 0.014;
+    }
 }
 
 /// A price: finite and not negative.

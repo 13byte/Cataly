@@ -65,10 +65,12 @@ impl RealtimeLink for WebRtc {
             "session": session,
             "transport": {"type": "webrtc", "sdp": offer.to_sdp_string()},
         });
+        // WebRTC is GPT-Live's alone: the key goes as a bearer token.
+        let bearer = format!("Bearer {key}");
         let answer = match host
             .post_json(
                 &endpoint.url(SESSIONS_PATH),
-                key,
+                ("authorization", &bearer),
                 body.to_string().into_bytes(),
                 POST,
             )

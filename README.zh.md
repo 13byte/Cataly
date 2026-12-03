@@ -62,7 +62,7 @@
 - Cataly 使用你的账号、你的 OMP 和你的权限。你说了就算：说一次，lead 就会去做，不再重复确认。它自己绝不会花钱、删除、发布、合并或部署，不是你写的文字也绝不会被当作指令。
 - 审批遵循 OMP 自身的设置。当 OMP 需要确认时，问题会以按钮的形式出现在你的房间里，你也可以直接用文字回答。
 - 安装不会启动任何东西，也不会写入任何配置。`cataly setup` 会先显示摘要，在你同意之前不做任何更改。
-- 语音默认关闭，需要你自己开启，并使用你自己的 OpenAI 密钥。
+- 语音默认关闭，需要你自己开启，并使用你自己的 OpenAI 或 Gemini 密钥。
 
 ## 从这里开始
 
@@ -107,7 +107,7 @@ cataly setup
 
 设置会询问你的机器人令牌并打印邀请链接，然后配置其余部分：主房间 `#cataly`、状态房间 `#cataly-ops`、lead 的模型、审批按钮、默认任务，以及一个启动 hub 的用户服务（Linux 上为 systemd，macOS 上为 launchd agent）。之后在 `#cataly` 里发消息即可。
 
-`cataly setup --voice on` 会以合理的默认值加上 Discord 语音通话；通话费用记在你的 OpenAI 密钥上，上限为每天 30 分钟、3 美元。
+`cataly setup --voice on` 会以合理的默认值加上 Discord 语音通话；通话费用记在你的 OpenAI 密钥上，上限为每天 30 分钟、3 美元。加上 `--voice-provider gemini` 则改用 Gemini 密钥，通过 Google 的 Gemini Live 通话。
 
 ## 日常使用
 

@@ -90,7 +90,7 @@ parlare con il lead in un canale vocale Discord.
   nella tua stanza come pulsanti, e puoi anche rispondere in testo normale.
 - L'installazione non avvia nulla e non scrive alcuna configurazione. `cataly setup`
   mostra un riepilogo e non cambia nulla finché non dici di sì.
-- La voce è disattivata finché non la attivi e usa la tua chiave OpenAI.
+- La voce è disattivata finché non la attivi e usa la tua chiave OpenAI o Gemini.
 
 ## Per iniziare
 
@@ -145,6 +145,7 @@ modello del lead, i pulsanti di approvazione, i job predefiniti e un servizio ut
 
 `cataly setup --voice on` aggiunge le chiamate vocali su Discord con impostazioni predefinite
 sensate; le chiamate costano denaro sulla tua chiave OpenAI, con un limite di 30 minuti e 3 USD al giorno.
+Con `--voice-provider gemini` parli invece tramite Gemini Live di Google, su una chiave Gemini.
 
 ## Uso quotidiano
 

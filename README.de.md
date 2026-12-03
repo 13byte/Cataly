@@ -92,7 +92,7 @@ Lead sprechen.
   Buttons in deinen Raum, und du kannst auch in normalem Text antworten.
 - Die Installation startet nichts und schreibt keine Konfiguration. `cataly setup`
   zeigt eine Zusammenfassung und ändert nichts, bis du zustimmst.
-- Sprache ist aus, bis du sie einschaltest, und nutzt deinen eigenen OpenAI-Schlüssel.
+- Sprache ist aus, bis du sie einschaltest, und nutzt deinen eigenen OpenAI- oder Gemini-Schlüssel.
 
 ## Erste Schritte
 
@@ -146,7 +146,8 @@ Modell des Leads, Freigabe-Buttons, die Standard-Jobs und einen Benutzerdienst
 (systemd unter Linux, ein launchd-Agent unter macOS), der den Hub startet. Danach schreib in `#cataly`.
 
 `cataly setup --voice on` fügt Discord-Sprachanrufe mit sinnvollen Vorgaben hinzu; Anrufe kosten
-Geld über deinen OpenAI-Schlüssel, begrenzt auf 30 Minuten und 3 USD am Tag.
+Geld über deinen OpenAI-Schlüssel, begrenzt auf 30 Minuten und 3 USD am Tag. Mit
+`--voice-provider gemini` sprichst du stattdessen über Googles Gemini Live mit einem Gemini-Schlüssel.
 
 ## Im Alltag
 

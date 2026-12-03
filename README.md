@@ -87,7 +87,7 @@ turned on, you can also talk to the lead in a Discord voice channel.
   room as buttons, and you can also answer in plain text.
 - Installing starts nothing and writes no configuration. `cataly setup` shows a
   summary and changes nothing until you say yes.
-- Voice is off until you turn it on, and uses your own OpenAI key.
+- Voice is off until you turn it on, and uses your own OpenAI or Gemini key.
 
 ## Get started
 
@@ -140,7 +140,8 @@ approval buttons, the default jobs, and a user service (a systemd user unit on
 Linux, a launchd agent on macOS) that starts the hub. Then write in `#cataly`.
 
 `cataly setup --voice on` adds Discord voice calls with sensible defaults; calls
-cost money on your OpenAI key, capped at 30 minutes and 3 USD a day.
+cost money on your OpenAI key, capped at 30 minutes and 3 USD a day. Add
+`--voice-provider gemini` to talk through Google's Gemini Live on a Gemini key instead.
 
 ## Everyday use
 

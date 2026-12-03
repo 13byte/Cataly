@@ -21,7 +21,7 @@ mod voice_host;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use cataly_voice::{CallAudio, Control, Passed, Prices, Reply, Settings, Transport};
+use cataly_voice::{CallAudio, Control, Passed, Prices, Provider, Reply, Settings, Transport};
 use realtime::Script;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
@@ -42,13 +42,15 @@ fn settings(base: &str, transport: Transport) -> Settings {
         voice_channel: 111,
         text_channel: TEXT,
         speech_model: "gpt-live-1".into(),
-        backend_model: "gpt-5.6-luna".into(),
         summary_model: "gpt-6-luna".into(),
         voice: "marin".into(),
-        backend_prices: prices,
         summary_prices: prices,
         search_price: 0.01,
-        reasoning_effort: "low".into(),
+        provider: Provider::OpenAi {
+            backend_model: "gpt-5.6-luna".into(),
+            backend_prices: prices,
+            reasoning_effort: "low".into(),
+        },
         preferences: String::new(),
         zone: "UTC".into(),
         daily_cap: Duration::from_mins(30),
