@@ -784,6 +784,9 @@ impl<R: Runtime> Lanes<R> {
         rec.receipt = intent.receipt.clone();
         rec.intent = None;
         rec.prev = None;
+        // The thread shows the end while the close is still recorded: a hub that stops in between
+        // finishes the close again at its start, and sets the same tag again.
+        self.status_word(&rec).await;
         self.save(
             &rec,
             Some(rev),
@@ -794,7 +797,6 @@ impl<R: Runtime> Lanes<R> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&rec.key);
-        self.status_word(&rec).await;
         self.emit(
             Emit::new(EventKind::LaneClosed, Severity::Info, true, &rec.key)
                 .with("lane", &rec.key)

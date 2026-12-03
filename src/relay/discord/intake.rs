@@ -16,10 +16,10 @@ use super::gateway::{self, Gateway, Handler, WsUrl};
 use super::questions::Cards;
 use super::tap::{DISPATCHES, Seen, Tap};
 use super::types::{self, Gate};
-use super::{DONE, Rest, RestError, SEEN, Snowflake, nonce};
+use super::{DONE, Rest, RestError, SEEN, SEEN_BEFORE, Snowflake, nonce};
 use crate::config::{Config, DiscordSettings};
 use crate::host::lead::{Events, Lead};
-use crate::host::{Runtime, SessionEvent};
+use crate::host::{Runtime, SessionEvent, Status};
 use crate::jobs::event::{Emit, EventKind, Severity};
 use crate::log;
 pub(crate) use crate::relay::intake::Shared;
@@ -76,7 +76,14 @@ pub(crate) struct DiscordRelay {
     pub(crate) checks: Checks,
     /// `[discord] follow_threads`: only then may an answer go into a thread started from its request.
     pub(crate) follow_threads: bool,
+    /// Read for when a request's seen mark was recorded.
+    pub(crate) store: Store,
+    /// Seen marks recorded before this time were 0.2.10's 👀, taken off with the ⏳.
+    pub(crate) eyes_until_ms: i64,
 }
+
+/// The meta key holding when a hub first marked requests with ⏳ rather than 0.2.10's 👀.
+const HOURGLASS_SINCE: &str = "discord_hourglass_since_ms";
 
 fn id(text: &str) -> Result<Snowflake, String> {
     Snowflake::parse(text).ok_or_else(|| format!("'{text}' is not a Discord ID"))
@@ -167,20 +174,34 @@ impl Relay for DiscordRelay {
             .map_err(|e| e.to_string())
     }
 
-    /// Add ✅ before removing ⏳ so the request always has a mark.
+    /// Add ✅ before removing ⏳ so the request always has a mark. A request 0.2.10 marked loses its
+    /// 👀 too.
     async fn done(&self, room: &str, message: &str) -> Result<(), String> {
-        let (channel, message) = (id(room)?, id(message)?);
+        let (channel, message_id) = (id(room)?, id(message)?);
         self.rest
-            .react(channel, message, DONE)
+            .react(channel, message_id, DONE)
             .await
             .map_err(|e| e.to_string())?;
         // Debug builds only: the crash test of a stop between the two steps.
         #[cfg(debug_assertions)]
         crate::sys::fault::point("done_before_unseen");
         self.rest
-            .unreact(channel, message, SEEN)
+            .unreact(channel, message_id, SEEN)
             .await
-            .map_err(|e| format!("the seen mark was not removed: {e}"))
+            .map_err(|e| format!("the seen mark was not removed: {e}"))?;
+        let (room, message, until) = (room.to_string(), message.to_string(), self.eyes_until_ms);
+        let eyes = self
+            .store
+            .read(move |r| r.read_marked_before(NAME, &room, &message, until))
+            .await
+            .map_err(|e| e.to_string())?;
+        if eyes {
+            self.rest
+                .unreact(channel, message_id, SEEN_BEFORE)
+                .await
+                .map_err(|e| format!("0.2.10's seen mark was not removed: {e}"))?;
+        }
+        Ok(())
     }
 
     async fn typing(&self, room: &str) -> Result<(), String> {
@@ -444,6 +465,27 @@ fn str_field<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
     v.get(key).and_then(Value::as_str)
 }
 
+/// When a hub first marked requests with ⏳, written on that first start and kept: a request whose
+/// seen mark was recorded before it carries 0.2.10's 👀.
+async fn hourglass_since(store: &Store) -> Result<i64, String> {
+    let kept = store
+        .read(|r| r.meta(HOURGLASS_SINCE))
+        .await
+        .map_err(|e| e.to_string())?;
+    if let Some(ms) = kept.and_then(|v| v.parse().ok()) {
+        return Ok(ms);
+    }
+    let now = now_ms();
+    store
+        .lead(crate::store::lead::LeadWrite::Meta {
+            key: HOURGLASS_SINCE.into(),
+            value: now.to_string(),
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(now)
+}
+
 impl<T: Runtime> Intake<T> {
     /// Start-up checks (DISC-IN req. 1-3, 5, 11; DISC-OUT req. 85) and the first-run baseline.
     async fn start(
@@ -472,6 +514,7 @@ impl<T: Runtime> Intake<T> {
                 "intake state belongs to bot {account} and owner {was}; `cataly discord reset` starts afresh"
             )));
         }
+        let eyes_until_ms = hourglass_since(&env.store).await.map_err(Stop::Retry)?;
         let (scope, unreadable) = listed(&rest, &settings.channels).await?;
         let gateway_url = if settings.api_base.is_some() {
             let url = rest
@@ -489,6 +532,8 @@ impl<T: Runtime> Intake<T> {
                 bot,
                 checks: config.outgoing.clone(),
                 follow_threads: settings.follow_threads,
+                store: env.store.clone(),
+                eyes_until_ms,
             }),
             crate::relay::pipeline::Parts {
                 store: env.store.clone(),
@@ -769,6 +814,12 @@ impl<T: Runtime> Intake<T> {
         loop {
             self.round().await;
             let tick = if self.busy().await { TICK } else { IDLE_TICK };
+            // The next typing renewal is waited for itself, not found by the next tick. A renewal
+            // still due after the round found no room to show in: the tick looks again.
+            let tick = match self.typing_wait() {
+                Some(wait) if !wait.is_zero() => wait.min(tick),
+                _ => tick,
+            };
             // The stop first: a wake-up ready beside it starts no new round.
             tokio::select! {
                 biased;
@@ -778,7 +829,14 @@ impl<T: Runtime> Intake<T> {
                 () = self.lanes.approvals.notified() => {}
                 event = events.recv() => match event {
                     Ok(event) => self.on_event(&event).await,
-                    Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    // Events were missed, a turn's end among them perhaps: the session says
+                    // whether a turn runs.
+                    Err(broadcast::error::RecvError::Lagged(_)) => self.turn_running.store(
+                        self.lead
+                            .snapshot()
+                            .is_some_and(|s| s.status == Status::Working),
+                        Ordering::Release,
+                    ),
                     Err(broadcast::error::RecvError::Closed) => events = self.lead.follow(),
                 },
                 () = tokio::time::sleep(tick) => {}
@@ -804,8 +862,9 @@ impl<T: Runtime> Intake<T> {
     }
 
     /// Whether the round should come back soon: queue, answers, typing or catch-up work is open.
+    /// A turn past [`TYPING_MAX`] shows no typing, so it alone keeps no fast round.
     async fn busy(&self) -> bool {
-        self.turn_running.load(Ordering::Acquire)
+        self.typing_wait().is_some()
             || self
                 .store
                 .read(|r| {
@@ -867,16 +926,21 @@ impl<T: Runtime> Intake<T> {
         self.typing().await;
     }
 
-    /// Renews the typing indicator while a lead turn runs (DESIGN 12.2 C4), for at most
-    /// [`TYPING_MAX`] of one turn.
-    async fn typing(self: &Arc<Self>) {
-        let typed = *self.typed.lock().unwrap_or_else(PoisonError::into_inner);
-        if !typing_due(
+    /// How long until typing shows again: `None` when no turn runs or the turn is past
+    /// [`TYPING_MAX`].
+    fn typing_wait(&self) -> Option<Duration> {
+        typing_wait(
             Instant::now(),
             self.turn_running.load(Ordering::Acquire),
             self.lead.turn_started(),
-            typed,
-        ) {
+            *self.typed.lock().unwrap_or_else(PoisonError::into_inner),
+        )
+    }
+
+    /// Renews the typing indicator while a lead turn runs (DESIGN 12.2 C4), for at most
+    /// [`TYPING_MAX`] of one turn.
+    async fn typing(self: &Arc<Self>) {
+        if self.typing_wait() != Some(Duration::ZERO) {
             return;
         }
         let Some((room, message)) = self.pipeline.typing_room().await else {
@@ -1564,58 +1628,59 @@ impl<T: Runtime> Handler for Arc<Intake<T>> {
     }
 }
 
-/// Whether typing shows again at `now`: a turn runs, it started less than [`TYPING_MAX`] ago, and
-/// the last typing (`typed`) is [`TYPING_EVERY`] old or there was none.
-fn typing_due(
+/// How long from `now` until typing shows again: zero when it is due, `None` when no turn runs or
+/// the turn (started at `started`) reaches [`TYPING_MAX`] before the next renewal. A renewal comes
+/// [`TYPING_EVERY`] after the last typing (`typed`); with none, at once.
+fn typing_wait(
     now: Instant,
     running: bool,
     started: Option<Instant>,
     typed: Option<Instant>,
-) -> bool {
-    running
-        && started.is_none_or(|s| now.saturating_duration_since(s) < TYPING_MAX)
-        && typed.is_none_or(|t| now.saturating_duration_since(t) >= TYPING_EVERY)
+) -> Option<Duration> {
+    let next = typed.map_or(now, |t| (t + TYPING_EVERY).max(now));
+    let capped = started.is_some_and(|s| next.saturating_duration_since(s) >= TYPING_MAX);
+    (running && !capped).then(|| next.saturating_duration_since(now))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Typing is renewed every few seconds while a turn runs, and stops once that turn has run
-    /// for 30 minutes or when no turn runs.
+    /// Typing is renewed exactly every 8 s while a turn runs, and stops once that turn has run for
+    /// 30 minutes or when no turn runs.
     #[test]
     fn typing_is_renewed_during_a_turn_for_at_most_thirty_minutes() {
         let start = Instant::now();
-        let at = |d: Duration| start + d;
+        let secs = Duration::from_secs;
+        let at = |m: u64, s: u64| start + Duration::from_mins(m) + secs(s);
         let started = Some(start);
-        assert!(typing_due(start, true, started, None));
-        assert!(!typing_due(
-            at(Duration::from_secs(5)),
-            true,
-            started,
-            Some(start)
-        ));
-        assert!(typing_due(
-            at(Duration::from_secs(8)),
-            true,
-            started,
-            Some(start)
-        ));
-        let late = at(Duration::from_mins(29) + Duration::from_secs(59));
-        assert!(typing_due(
-            late,
-            true,
-            started,
-            Some(at(Duration::from_mins(29)))
-        ));
-        let capped = at(Duration::from_mins(30));
-        assert!(!typing_due(
-            capped,
-            true,
-            started,
-            Some(at(Duration::from_mins(29)))
-        ));
-        assert!(!typing_due(capped, true, started, None));
-        assert!(!typing_due(start, false, started, None));
+        assert_eq!(
+            typing_wait(start, true, started, None),
+            Some(Duration::ZERO)
+        );
+        // The wait runs to the renewal itself, not to the next 3 s round.
+        assert_eq!(
+            typing_wait(at(0, 5), true, started, Some(start)),
+            Some(secs(3))
+        );
+        assert_eq!(
+            typing_wait(at(0, 8), true, started, Some(start)),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(
+            typing_wait(at(0, 11), true, started, Some(start)),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(
+            typing_wait(at(29, 51), true, started, Some(at(29, 43))),
+            Some(Duration::ZERO)
+        );
+        // A renewal that would fall at 30 minutes or later is not waited for.
+        assert_eq!(
+            typing_wait(at(29, 53), true, started, Some(at(29, 52))),
+            None
+        );
+        assert_eq!(typing_wait(at(30, 0), true, started, None), None);
+        assert_eq!(typing_wait(start, false, started, None), None);
     }
 }
