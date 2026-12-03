@@ -425,11 +425,11 @@ impl Relay for TelegramRelay {
     }
 
     async fn seen(&self, room: &str, message: &str) -> Result<(), String> {
-        self.react(room, message, "\u{1F440}").await
+        self.react(room, message, "\u{270D}").await
     }
 
-    /// ✅ is not among the reactions bots may set, so the done mark is 👌 (U+1F44C), which
-    /// replaces 👀: a bot sets one reaction per message (MSG-04).
+    /// ⏳ and ✅ are not among the reactions bots may set, so receipt is ✍ (U+270D) and the done
+    /// mark is 👌 (U+1F44C), which replaces it: a bot sets one reaction per message (MSG-04).
     async fn done(&self, room: &str, message: &str) -> Result<(), String> {
         self.react(room, message, "\u{1F44C}").await
     }

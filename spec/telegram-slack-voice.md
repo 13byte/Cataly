@@ -125,7 +125,7 @@ Totals: KEEP 36, SIMPLIFY 12, MERGE 3, DROP 11 (62 capabilities).
    past an unsaved position.
 6. MSG-04 Each admitted new message (not edits) gets a receipt reaction in parallel with
    hand-off. Once the answer is posted, Slack adds `white_check_mark` (✅), then removes
-   `hourglass_flowing_sand` (⏳); `no_reaction` counts as removed. Telegram keeps 👀 on receipt
+   `hourglass_flowing_sand` (⏳); `no_reaction` counts as removed. Telegram sets ✍ on receipt
    and replaces it with 👌: a bot sets one reaction per message, and neither ⏳ nor ✅ is a
    standard [Bot API reaction](https://core.telegram.org/bots/api#reactiontypeemoji).
    A failure is logged once per platform per run; the message is still delivered and the done
