@@ -16,11 +16,12 @@ use crate::store::lead::LeadWrite;
 /// Event kinds the lead hears (WS req. 3, A24, OJ req. 7, 52). A held room is told to the lead once
 /// (DESIGN 9.3, COORD-13), besides the reply the relay posts in the room; intake stops are the
 /// owner's to fix and stay with him.
-const TO_LEAD: [EventKind; 18] = [
+const TO_LEAD: [EventKind; 19] = [
     EventKind::ModelFallback,
     EventKind::ModelRestored,
     EventKind::ModelUnexpected,
     EventKind::SpendOffer,
+    EventKind::Digest,
     EventKind::HubResumed,
     EventKind::StreamLine,
     EventKind::StreamEnded,
@@ -54,9 +55,20 @@ fn wakes_lead(e: &EventRecord) -> bool {
     e.urgent && e.kind != EventKind::RelayHeld.name()
 }
 
-/// Each event is delivered once by its stored ID.
+/// The inbox identity of an event. The owner-return digest carries one replacing identity per
+/// subject, so an undelivered earlier one is retired instead of piling up while no lead runs; every
+/// other event is once-only by its ID.
 fn identity_of(e: &EventRecord) -> String {
-    format!("event:{}", e.id)
+    if e.kind == EventKind::Digest.name() {
+        format!(
+            "{}{}:{}",
+            crate::store::host::LATEST_PREFIX,
+            e.kind,
+            e.subject
+        )
+    } else {
+        format!("event:{}", e.id)
+    }
 }
 
 /// Establish the first cursor before session recovery can emit events. Existing installations

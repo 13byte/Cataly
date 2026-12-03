@@ -175,6 +175,8 @@ pub(crate) struct DiscordSettings {
     pub(crate) form_default_after: Duration,
     /// `cataly setup` sets Cataly's avatar and banner on the bot (off: it leaves the profile alone).
     pub(crate) profile: bool,
+    /// The owner counts as back when his message comes this long after his previous one (OJ req. 50).
+    pub(crate) away: Duration,
 }
 
 /// Most watched Discord channels (DISC-IN req. 5).
@@ -193,6 +195,7 @@ impl Default for DiscordSettings {
             remote_approvals: false,
             form_default_after: Duration::from_mins(3),
             profile: true,
+            away: Duration::from_hours(3),
         }
     }
 }
@@ -1016,7 +1019,15 @@ fn discord_intake(
     ) {
         out.form_default_after = after;
     }
-    for key in ["others", "others_alert", "others_drop", "away"] {
+    if let Some(away) = d.duration(
+        errors,
+        "away",
+        Duration::from_secs(1),
+        Duration::from_hours(720),
+    ) {
+        out.away = away;
+    }
+    for key in ["others", "others_alert", "others_drop"] {
         d.retired(key, retired);
     }
     if out.channels.is_empty() != out.owner.is_none() {
@@ -1387,7 +1398,7 @@ dry_run = true
         let c = parse(
             "[discord]\nowner = \"100000000000000001\"\n\
              channels = [\"100000000000000002\"]\nothers = [\"100000000000000002\"]\n\
-             others_alert = \"2h\"\nothers_drop = \"1d\"\naway = \"not a duration\"\n",
+             others_alert = \"2h\"\nothers_drop = \"1d\"\n",
         )
         .unwrap();
         assert_eq!(
@@ -1395,8 +1406,7 @@ dry_run = true
             [
                 "discord.others",
                 "discord.others_alert",
-                "discord.others_drop",
-                "discord.away",
+                "discord.others_drop"
             ]
         );
     }

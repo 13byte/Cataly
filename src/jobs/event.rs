@@ -87,6 +87,8 @@ pub(crate) enum EventKind {
     /// A session's model is neither the requested one nor a fallback OMP reported (DESIGN 6.1).
     ModelUnexpected,
     BridgeRefused,
+    /// The owner returned after a long silence (OJ-20, OJ-21).
+    Digest,
     /// A stream job's output line matched (WS-02).
     StreamLine,
     StreamEnded,
@@ -122,7 +124,7 @@ type KindRow = (
     &'static str,
 );
 
-const KINDS: [KindRow; 65] = [
+const KINDS: [KindRow; 66] = [
     (
         EventKind::HubStarted,
         "hub.started",
@@ -433,6 +435,12 @@ const KINDS: [KindRow; 65] = [
         "bridge.refused",
         &["reason"],
         "an OMP bridge was refused: {reason}",
+    ),
+    (
+        EventKind::Digest,
+        "owner.digest",
+        &["since", "rooms", "events"],
+        "the owner is back after a while: digest since {since} ({rooms} room(s), {events} event(s))",
     ),
     (
         EventKind::StreamLine,

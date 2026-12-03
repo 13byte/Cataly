@@ -200,7 +200,6 @@ fn removed_features_settings_are_accepted_and_ignored() {
          [lanes.shell]\ndeny = [\"(\"]\nallow = 3\n\
          [transcribe]\ncommand = [\"/bin/echo\"]\nmax_mib = 25\n\
          [slack]\nrole = \"member\"\n\
-         [discord]\naway = \"3h\"\n\
          [jobs.host]\nkind = \"pressure\"\nenabled = false\nalert_load = 150\nready_load = 80\n\
          max_sessions = 20\nmin_free_memory = 0\nmin_free_disk_gb = 0\n\
          [lanes.oversight]\nenabled = false\nfirst_reminder = \"10m\"\nsecond_reminder = \"20m\"\n\
@@ -233,7 +232,6 @@ fn removed_features_settings_are_accepted_and_ignored() {
         "lanes.identities",
         "transcribe",
         "slack.role",
-        "discord.away",
         "jobs.host.alert_load",
         "jobs.host.ready_load",
         "jobs.host.max_sessions",

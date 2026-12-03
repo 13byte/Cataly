@@ -360,6 +360,7 @@ when both `owner` and `channels` are set; setting one without the other is an er
 | `remote_approvals` | boolean | `false` | | Let you approve OMP permission requests by button, on a card in `[hub] language` with the command (or an eval cell's code) in a code block. A lane's eval approvals get such a card in the lane's thread. Cataly's own tools never ask; other approvals follow your OMP settings. Cataly adds no fixed read-only command list. The card replies to your message that started the lead's run; in a run that lane events woke, it goes to that lane's thread (else the room it started from); with neither, the request is denied. | `--approvals on\|off` (setup's default: on) |
 | `form_default_after` | duration | `"3m"` | 1s–1h | An OMP question with one recommended choice takes it after this long. | |
 | `profile` | boolean | `true` | | `cataly setup` puts Cataly's avatar and banner on the bot where the bot has none (or still has Cataly's older ones); an image you set yourself is kept. Off: setup leaves the profile alone. | `--profile` re-applies them |
+| `away` | duration | `"3h"` | 1s–720h | You count as back when your message comes this long after your previous one. | |
 
 **Work-session forum.** A forum in `channels` that is in `guild` and has a tag for every status
 (진행 / 확인 필요 / 끝남, or In progress / Needs you / Done; either language's names are recognised)
@@ -373,9 +374,9 @@ gone, a lane's thread opens on your message and its status shows only on the ops
 line. Lane thread titles carry no status word (one an earlier version put there comes off at the
 next status change).
 
-No longer used: `others`, `others_alert`, `others_drop` and `away`. Reports of other people's
-unanswered messages and the owner-return digest are removed. These keys are accepted and ignored;
-`cataly config check` warns once for each, and they can be deleted.
+No longer used: `others`, `others_alert` and `others_drop` (reports of other people's unanswered
+messages). They are accepted and ignored; `cataly config check` warns once for each, and they can be
+deleted.
 
 ```toml
 [discord]

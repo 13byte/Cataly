@@ -316,6 +316,8 @@ params! {
     SILENCE: "silence", Type::Int, "alert after this many quiet minutes", [Lead], false;
     /// A quiet job.
     LOW: "low", Type::Flag, "matches wait for the next wake", [Lead], false;
+    /// Where the digest starts.
+    SINCE: "since", Type::Text, "ISO instant the digest starts at", [Lead], false;
     /// The lane's key.
     KEY: "key", Type::Text, "the lane's key", [Lead], false;
     /// The brief.

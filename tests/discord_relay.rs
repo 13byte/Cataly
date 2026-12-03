@@ -3354,6 +3354,59 @@ fn several_fields_use_a_select_a_modal_and_submit() {
     assert!(hub.stop().success());
 }
 
+/// Acceptance check 10: the owner's first message after the away time brings a digest to the lead
+/// as one urgent event.
+#[test]
+fn owner_return_brings_one_digest_to_the_lead() {
+    let fake = FakeDiscord::start();
+    let mut hub = relay_hub(&fake, &[], "away = \"2s\"\n");
+    hub.start();
+    ready(&hub);
+    fake.say(FakeDiscord::message(
+        CH,
+        800_000_000_000_000_081,
+        OWNER,
+        "first",
+    ));
+    fake.wait(WAIT, |f| {
+        f.creates()
+            .into_iter()
+            .find(|c| reference(c).as_deref() == Some("800000000000000081"))
+    });
+    // The away time itself is what is tested: the next message comes after it.
+    std::thread::sleep(Duration::from_secs(3));
+    fake.say(FakeDiscord::message(
+        CH,
+        800_000_000_000_000_082,
+        OWNER,
+        "back again",
+    ));
+    let digest = hub.until(WAIT, || {
+        hub.events()
+            .into_iter()
+            .find(|e| e["kind"] == "owner.digest")
+    });
+    assert_eq!(digest["urgent"], true, "{digest}");
+    assert!(
+        digest["body"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("Room {CH}")),
+        "{digest}"
+    );
+    hub.until(WAIT, || {
+        let text = std::fs::read_to_string(session_file(&hub)).unwrap_or_default();
+        text.contains("[event owner.digest]").then_some(())
+    });
+    let digests = hub
+        .events()
+        .iter()
+        .filter(|e| e["kind"] == "owner.digest")
+        .count();
+    assert_eq!(digests, 1);
+    assert!(hub.stop().success());
+}
+
 /// A message from someone else is data: with the removed `others` keys still in the config, it is
 /// neither handed to the lead nor reported, and no event names it.
 #[test]

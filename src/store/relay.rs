@@ -609,6 +609,12 @@ fn write_rows(tx: &Transaction<'_>, change: &RelayWrite, now: i64) -> rusqlite::
                      VALUES (?1, ?2, ?3, ?4, ?5)",
                     params![relay, room, message, now, text],
                 )?;
+                // When the owner last wrote, for the away digest (OJ req. 50).
+                tx.execute(
+                    "INSERT INTO meta (key, value) VALUES ('owner_last_ms', ?1) \
+                     ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                    [now.to_string()],
+                )?;
             }
             Ok(RelayDone::Done)
         }

@@ -11,8 +11,8 @@
   If no instructions file was configured, Cataly creates one and records its path automatically.
   Profile tools and daily refresh are gone; `notes_hour` is accepted with a warning and ignored.
 - Restart resumes the same OMP conversation and records only the resumed-work and unanswered-message
-  counts. Model-written recaps, the owner-return digest, and the onboarding conversation are gone.
-  `[discord] away` is accepted with a warning and ignored. Stored onboarding consent is preserved.
+  counts. Model-written recaps and the onboarding conversation are gone. The digest when you come
+  back after `[discord] away` stays. Stored onboarding consent is preserved.
 - A completed Discord setup posts the ops panel and one fixed greeting in your home channel,
   in your configured language. It does not ask the model to greet you.
 - Work-session cards and the ops panel now have an owner-only Stop button. Stopping interrupts
