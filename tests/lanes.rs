@@ -2955,7 +2955,7 @@ fn forum_lane(case: Forum, key: &str, asked: u64) -> (FakeDiscord, TestHub) {
     ));
     start(&mut hub);
     hub.until(WAIT, || {
-        (hub.json(&["discord", "status", "--json"])["healthy"] == true).then_some(())
+        (hub.json(&["status", "discord", "--json"])["healthy"] == true).then_some(())
     });
     // Closed once the hub watches it, so the lane meets the refusal, not the start-up check.
     if case == Forum::Refused {
