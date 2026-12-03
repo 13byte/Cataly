@@ -39,10 +39,11 @@ const TUNING: [&str; 5] = [
 /// Starting values that are not the provider's own: a provider switch keeps them.
 const CAPS: [&str; 2] = ["daily_minutes", "spending_cap_usd"];
 /// Keys only `OpenAI` takes, and only Gemini; `api_base` belongs to whichever is configured.
-const OPENAI_ONLY: [&str; 4] = [
+const OPENAI_ONLY: [&str; 5] = [
     "backend_model",
     "backend_prices",
     "reasoning_effort",
+    "delegation",
     "speech_price_per_minute",
 ];
 const GEMINI_ONLY: [&str; 1] = ["live_prices"];
@@ -603,6 +604,7 @@ mod tests {
     fn a_switch_replaces_keys_in_either_form() {
         let text = "[voice]\nenabled = true\nprovider = \"bard\"\nspeech_model = \"gpt-live-1\"\n\
             backend_model = \"gpt-5.6-luna\"\napi_base = \"https://api.openai.com\"\n\
+            delegation = \"client\"\n\
             transport = \"webrtc\"\ndaily_minutes = 10\n\n[voice.backend_prices]\ninput = 0.25\n\
             cached_input = 0.025\ncache_write = 0.3\noutput = 2.0\n\n[voice.summary_prices]\n\
             input = 1.0\ncached_input = 1.0\ncache_write = 1.0\noutput = 1.0\n\n[other]\nx = 1\n";
@@ -613,7 +615,13 @@ mod tests {
         let parsed: toml::Table = toml::from_str(&out).expect("valid TOML");
         let v = parsed["voice"].as_table().unwrap();
         assert_eq!(v["provider"].as_str(), Some("gemini"));
-        for key in ["backend_model", "backend_prices", "api_base", "transport"] {
+        for key in [
+            "backend_model",
+            "backend_prices",
+            "api_base",
+            "transport",
+            "delegation",
+        ] {
             assert!(!v.contains_key(key), "{key} left in:\n{out}");
         }
         assert_eq!(v["summary_prices"]["output"].as_float(), Some(2.5));

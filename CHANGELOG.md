@@ -127,6 +127,12 @@
   past Gemini's 15-minute session limit. A refused setup or key holds voice with Gemini's reason.
   `--voice-provider openai|gemini` on a later run switches the models, voice and prices and
   drops the other provider's keys; `cataly voice status` names the provider.
+- Discord voice works through Vercel AI Gateway and other gateways that serve GPT-Live (#476):
+  the OpenAI model keys take `provider/model` names (`openai/gpt-live-1`), and
+  `[voice] delegation = "client"` (default `"responses"`) has voice run `backend_model` itself
+  through the gateway's `/v1/responses` when GPT-Live announces a delegation, with the same tools
+  and caps, then hands the answer back for GPT-Live to say. Set `api_base` to the gateway and put
+  its key in the key file.
 
 ## 0.2.10 (2026-11-30)
 

@@ -21,7 +21,9 @@ mod voice_host;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use cataly_voice::{CallAudio, Control, Passed, Prices, Provider, Reply, Settings, Transport};
+use cataly_voice::{
+    CallAudio, Control, DelegationMode, Passed, Prices, Provider, Reply, Settings, Transport,
+};
 use realtime::Script;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
@@ -50,6 +52,7 @@ fn settings(base: &str, transport: Transport) -> Settings {
             backend_model: "gpt-5.6-luna".into(),
             backend_prices: prices,
             reasoning_effort: "low".into(),
+            delegation: DelegationMode::Responses,
         },
         preferences: String::new(),
         zone: "UTC".into(),
@@ -613,6 +616,197 @@ async fn delegation_then_reply(t: Transport) {
     h.task.abort();
 }
 both!(check9_delegation_then_reply, delegation_then_reply);
+
+/// Client delegation (a gateway such as Vercel AI Gateway): GPT-Live only announces the
+/// delegation; voice runs the backend model itself through `/v1/responses` under a `provider/`
+/// model name, runs its calls with the session's tool rules, sends the results back statelessly,
+/// and returns the answer as commentary for that delegation. Nothing Responses-only goes to
+/// GPT-Live, and the backend's tokens count towards spending.
+async fn client_delegation(t: Transport) {
+    let script = Script {
+        reply_ms: 300,
+        tools: vec![
+            (
+                "read_status".into(),
+                r#"{"parts":["lanes"],"early_update":false}"#.into(),
+            ),
+            (
+                "pass_to_lead".into(),
+                r#"{"request":"check the build","high_risk":false}"#.into(),
+            ),
+        ],
+        ack_commentary: true,
+        cover_commentary: true,
+        commentary_ms: 600,
+        idle_audio: true,
+        ..Script::default()
+    };
+    let host = FakeHost::new();
+    let mut h = harness(t, script, Arc::clone(&host), client_mode).await;
+    h.presence.send(true).unwrap();
+    assert!(
+        h.until(Duration::from_secs(10), |h| h.sessions() == 1)
+            .await
+    );
+    h.speak(600, true).await;
+    let answered = |h: &Harness| {
+        h.events("session.commentary.append")
+            .iter()
+            .any(|v| v["delegation_id"] == "d1")
+    };
+    assert!(h.until(Duration::from_secs(15), answered).await);
+    {
+        let log = h.server.log.lock().unwrap();
+        assert_eq!(log.rejected, Vec::<serde_json::Value>::new(), "{t:?}");
+        assert_eq!(
+            log.sessions[0]["delegation"],
+            serde_json::json!({"type": "client"})
+        );
+        assert_eq!(
+            log.backend.len(),
+            2,
+            "one request for the calls, one for the answer"
+        );
+        let first = &log.backend[0];
+        assert_eq!(first["model"], "openai/gpt-5.6-luna");
+        assert_eq!(first["store"], false);
+        assert!(
+            first["input"][0]["content"]
+                .as_str()
+                .is_some_and(|c| c.contains("Owner: check the build")),
+            "{first}"
+        );
+        let outputs: Vec<&str> = log.backend[1]["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|i| i["type"] == "function_call_output")
+            .filter_map(|i| i["call_id"].as_str())
+            .collect();
+        assert_eq!(outputs.len(), 2, "both results went back");
+        assert!(outputs.contains(&"call_0") && outputs.contains(&"call_1"));
+    }
+    let result = h
+        .events("session.commentary.append")
+        .into_iter()
+        .find(|v| v["delegation_id"] == "d1")
+        .unwrap();
+    assert_eq!(result["content"], realtime::BACKEND_ANSWER);
+    assert_eq!(h.events("response.create"), Vec::<serde_json::Value>::new());
+    assert_eq!(
+        h.events("response.item.create"),
+        Vec::<serde_json::Value>::new()
+    );
+    assert_eq!(host.seen.lock().unwrap().passes.len(), 1);
+    // Two backend requests of 800 input, 200 cached and 100 output tokens each.
+    let backend = 2.0 * (800.0 * 0.2 + 200.0 * 0.02 + 100.0 * 1.2) / 1e6;
+    assert!(
+        h.until(Duration::from_secs(5), |h| {
+            let spent: f64 = h
+                .host
+                .seen
+                .lock()
+                .unwrap()
+                .records
+                .iter()
+                .map(|r| r.2)
+                .sum();
+            spent >= backend - 1e-9
+        })
+        .await,
+        "backend spending recorded"
+    );
+    h.task.abort();
+}
+both!(client_delegation_runs_the_backend, client_delegation);
+
+/// Client delegation through a gateway, its backend at the test prices under a `provider/` name.
+fn client_mode(s: &mut Settings) {
+    s.provider = Provider::OpenAi {
+        backend_model: "openai/gpt-5.6-luna".into(),
+        backend_prices: Prices {
+            input: 0.2,
+            cached_input: 0.02,
+            cache_write: 0.25,
+            output: 1.2,
+        },
+        reasoning_effort: "low".into(),
+        delegation: DelegationMode::Client,
+    };
+}
+
+/// Client delegation: a backend request that answers after its session ended is still paid for,
+/// so its tokens reach the ledger.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_backend_answer_after_the_session_ended_is_still_recorded() {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let script = Script {
+        reply_ms: 300,
+        tools: vec![(
+            "read_status".into(),
+            r#"{"parts":["lanes"],"early_update":false}"#.into(),
+        )],
+        backend_gate: Some(Arc::clone(&gate)),
+        ..Script::default()
+    };
+    let host = FakeHost::new();
+    let mut h = harness(Transport::WebSocket, script, Arc::clone(&host), client_mode).await;
+    h.presence.send(true).unwrap();
+    assert!(
+        h.until(Duration::from_secs(10), |h| h.sessions() == 1)
+            .await
+    );
+    h.speak(600, true).await;
+    assert!(
+        h.until(Duration::from_secs(10), |h| h
+            .server
+            .log
+            .lock()
+            .unwrap()
+            .backend
+            .len()
+            == 1)
+            .await
+    );
+    // The owner leaves while the backend request is out; the session ends and is summarised.
+    h.presence.send(false).unwrap();
+    assert!(
+        h.until(Duration::from_secs(15), |h| h
+            .host
+            .seen
+            .lock()
+            .unwrap()
+            .posts
+            .iter()
+            .any(|(_, p)| p.contains("Voice session summary")))
+            .await
+    );
+    let spent = |h: &Harness| -> f64 {
+        h.host
+            .seen
+            .lock()
+            .unwrap()
+            .records
+            .iter()
+            .map(|r| r.2)
+            .sum()
+    };
+    let before = spent(&h);
+    gate.notify_one();
+    // One request of 800 input, 200 cached and 100 output tokens.
+    let step = (800.0 * 0.2 + 200.0 * 0.02 + 100.0 * 1.2) / 1e6;
+    assert!(
+        h.until(Duration::from_secs(5), |h| spent(h) >= before + step - 1e-9)
+            .await,
+        "the late answer's tokens were recorded"
+    );
+    assert_eq!(
+        h.server.log.lock().unwrap().backend.len(),
+        1,
+        "no request after the end"
+    );
+    h.task.abort();
+}
 
 /// Check 5: a lead reply counts as spoken only after acknowledgement, transcript coverage and
 /// drained playback in the same generation.

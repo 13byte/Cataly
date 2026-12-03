@@ -7,6 +7,7 @@
 //! compiled only in builds with the `voice` feature of `cataly`.
 
 mod audio;
+mod backend;
 // The root crate's base64 file, compiled here too: one encoder and one strict decoder.
 #[path = "../../../src/sys/base64.rs"]
 mod b64;
@@ -28,7 +29,7 @@ pub use host::{
     GatewayEvent, Io, LedgerError, Passed, Posted, Reply, StatusPart, StatusRead, VoiceHost,
 };
 pub use ledger::{Caps, Day, Spend};
-pub use settings::{LivePrices, Prices, Provider, Settings, Transport};
+pub use settings::{DelegationMode, LivePrices, Prices, Provider, Settings, Transport};
 pub use tools::REPORT_MAX;
 
 /// Bytes of one second of provider audio.

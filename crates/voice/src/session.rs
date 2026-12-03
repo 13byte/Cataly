@@ -4,7 +4,7 @@
 //! and usage.
 //!
 //! The call loop drives it: provider events through [`Session::on_link`], owner audio through
-//! [`Session::input`], finished tools through [`Session::on_tool`], and a 20 ms [`Session::tick`].
+//! [`Session::input`], finished tools and client-delegation steps through [`Session::on_done`], and a 20 ms [`Session::tick`].
 //! What the call must act on comes back as [`Effect`]s.
 
 use std::collections::{HashSet, VecDeque};
@@ -15,12 +15,13 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
+use crate::backend::{self, StepDone};
 use crate::host::{Passed, Reply, StatusPart, StatusRead, VoiceHost};
 use crate::ledger::{self, Spend};
 use crate::link::{self, Endpoint, Link, LinkEvent};
 use crate::pace::Pacer;
 use crate::playback::Playback;
-use crate::settings::{Provider, Settings, Transport};
+use crate::settings::{DelegationMode, Provider, Settings, Transport};
 use crate::text;
 use crate::tools::{self, Call};
 
@@ -43,6 +44,12 @@ const ACK: Duration = Duration::from_secs(15);
 const FINISH: Duration = Duration::from_secs(30);
 /// Usage is recorded at least this often (VOICE req. 81).
 const RECORD: Duration = Duration::from_secs(1);
+/// Client delegation: backend requests per delegation at most.
+const MAX_STEPS: u32 = 8;
+/// Client delegation: characters of a result returned to GPT-Live (one append takes 500 tokens).
+const RESULT_MAX: usize = 1200;
+/// Transcript characters kept for client delegation, newest kept.
+const SAID_KEPT: usize = 12_000;
 /// Gemini: a model response expected this long without its turn ending no longer holds offers.
 const MODEL_WAIT: Duration = Duration::from_secs(10);
 
@@ -82,6 +89,13 @@ pub(crate) enum Effect {
     Fail(String),
     /// The session is over.
     Ended,
+}
+
+/// What finishes outside the session: a tool, or a client delegation's backend request.
+#[derive(Debug)]
+pub(crate) enum Done {
+    Tool(ToolDone),
+    Step(StepDone),
 }
 
 /// A finished tool.
@@ -124,6 +138,11 @@ struct Delegation {
     /// Calls answered since the last continuation request.
     answered: usize,
     finished: Option<Instant>,
+    /// Client delegation: the next backend request's input (the transcript, then each step's
+    /// calls and their results).
+    input: Vec<Value>,
+    /// Client delegation: backend requests sent.
+    steps: u32,
 }
 
 impl Delegation {
@@ -137,6 +156,8 @@ impl Delegation {
             open_calls: Vec::new(),
             answered: 0,
             finished: None,
+            input: Vec::new(),
+            steps: 0,
         }
     }
 
@@ -181,7 +202,11 @@ pub(crate) struct Session<H: VoiceHost> {
     delegations: Vec<Delegation>,
     queue: VecDeque<(String, String, Call)>,
     tool_running: bool,
-    tools_tx: mpsc::Sender<ToolDone>,
+    tools_tx: mpsc::Sender<Done>,
+    /// The provider key, for client delegation's backend requests.
+    key: String,
+    /// What each side said, in turns (`true` for the owner), for client delegation.
+    said: Vec<(bool, String)>,
     pub(crate) owner_said: String,
     pub(crate) model_said: String,
     pub(crate) outcomes: Vec<String>,
@@ -242,9 +267,12 @@ fn gpt_live(
     );
     session.insert("store".into(), json!(false));
     session.insert("audio".into(), audio);
-    session.insert(
-        "delegation".into(),
-        json!({
+    let backend = match settings.provider {
+        Provider::OpenAi {
+            delegation: DelegationMode::Client,
+            ..
+        } => json!({"type": "client"}),
+        _ => json!({
             "type": "responses",
             "responses": {
                 "model": backend_model,
@@ -255,7 +283,8 @@ fn gpt_live(
                 "reasoning": {"effort": reasoning_effort},
             }
         }),
-    );
+    };
+    session.insert("delegation".into(), backend);
     if let Some(g) = greeting {
         session.insert(
             "input".into(),
@@ -303,7 +332,7 @@ impl<H: VoiceHost> Session<H> {
         greeting: Option<String>,
         lead_in: &[u8],
         replies: Vec<Reply>,
-        tools_tx: mpsc::Sender<ToolDone>,
+        tools_tx: mpsc::Sender<Done>,
     ) -> Result<Self, String> {
         let endpoint = Endpoint::parse(&settings.api_base)?;
         let now = Instant::now();
@@ -343,6 +372,8 @@ impl<H: VoiceHost> Session<H> {
             queue: VecDeque::new(),
             tool_running: false,
             tools_tx,
+            key: key.to_string(),
+            said: Vec::new(),
             owner_said: String::new(),
             model_said: String::new(),
             outcomes: Vec::new(),
@@ -405,6 +436,29 @@ impl<H: VoiceHost> Session<H> {
 
     fn gemini(&self) -> bool {
         matches!(self.settings.provider, Provider::Gemini { .. })
+    }
+
+    /// GPT-Live with client delegation: voice runs the backend model itself.
+    fn client(&self) -> bool {
+        matches!(
+            self.settings.provider,
+            Provider::OpenAi {
+                delegation: DelegationMode::Client,
+                ..
+            }
+        )
+    }
+
+    /// Keeps the transcript in turns for client delegation, its newest part only.
+    fn heard(&mut self, owner: bool, delta: &str) {
+        match self.said.last_mut() {
+            Some((who, text)) if *who == owner => text.push_str(delta),
+            _ => self.said.push((owner, delta.to_string())),
+        }
+        let mut total: usize = self.said.iter().map(|(_, t)| t.len()).sum();
+        while total > SAID_KEPT && self.said.len() > 1 {
+            total -= self.said.remove(0).1.len();
+        }
     }
 
     /// Asks the speech model to say something now (a reply piece, a partial status): GPT-Live's
@@ -765,7 +819,9 @@ impl<H: VoiceHost> Session<H> {
                 }
             }
             "session.input_transcript.delta" => {
-                self.owner_said.push_str(v["delta"].as_str().unwrap_or(""));
+                let delta = v["delta"].as_str().unwrap_or("");
+                self.owner_said.push_str(delta);
+                self.heard(true, delta);
             }
             "session.output_transcript.delta" => {
                 self.output_said(v["delta"].as_str().unwrap_or(""), now);
@@ -785,11 +841,16 @@ impl<H: VoiceHost> Session<H> {
                 let id = delegation["id"].as_str().unwrap_or("").to_string();
                 if !id.is_empty() && !self.delegations.iter().any(|d| d.id == id) {
                     self.delegations.push(Delegation::new(
-                        id,
+                        id.clone(),
                         delegation["response_id"].as_str().map(str::to_string),
                         true,
                         now,
                     ));
+                    // Client delegation: the backend runs here, from the transcript so far.
+                    if self.client() {
+                        let input = backend::first_input(&self.said);
+                        self.step(&id, Some(input));
+                    }
                 }
             }
             "response.event" => self.on_backend(v, now),
@@ -802,6 +863,7 @@ impl<H: VoiceHost> Session<H> {
     /// piece's coverage.
     fn output_said(&mut self, delta: &str, now: Instant) {
         self.model_said.push_str(delta);
+        self.heard(false, delta);
         self.last_output = now;
         if let Some(o) = self.offer.as_mut()
             && o.acked
@@ -1108,12 +1170,153 @@ impl<H: VoiceHost> Session<H> {
         );
         tokio::spawn(async move {
             let done = execute(&host, &settings, session, delegation, call_id, call).await;
-            let _ = tx.send(done).await;
+            let _ = tx.send(Done::Tool(done)).await;
         });
     }
 
+    /// Something finished outside the session.
+    pub(crate) fn on_done(&mut self, done: Done, now: Instant) {
+        match done {
+            Done::Tool(t) => self.on_tool(t, now),
+            Done::Step(s) => self.on_step(s, now),
+        }
+    }
+
+    /// Client delegation: sends the delegation's next backend request (`input` replaces the
+    /// first one's input); outside `Live` no new request goes out (its answer could not be said,
+    /// and a cap may be why the session is ending), and past the step limit the delegation ends
+    /// with a spoken failure.
+    fn step(&mut self, delegation: &str, input: Option<Vec<Value>>) {
+        let live = self.state == State::Live;
+        let Provider::OpenAi {
+            backend_model,
+            reasoning_effort,
+            ..
+        } = &self.settings.provider
+        else {
+            return;
+        };
+        let Some(d) = self.delegations.iter_mut().find(|d| d.id == delegation) else {
+            return;
+        };
+        if let Some(input) = input {
+            d.input = input;
+        }
+        d.steps += 1;
+        if !live || d.steps > MAX_STEPS {
+            d.responding = false;
+            d.failed = true;
+            d.finished = Some(Instant::now());
+            if live {
+                self.outcomes
+                    .push("backend: stopped after too many tool rounds".into());
+                self.client_result(
+                    delegation,
+                    &text::backend_failed("it took too many tool rounds"),
+                );
+            } else {
+                self.outcomes
+                    .push("backend: not run, the session is ending".into());
+            }
+            return;
+        }
+        d.responding = true;
+        let body = backend::request(backend_model, reasoning_effort, &d.input);
+        let (host, settings, tx, key, session, delegation) = (
+            Arc::clone(&self.host),
+            Arc::clone(&self.settings),
+            self.tools_tx.clone(),
+            self.key.clone(),
+            self.serial,
+            delegation.to_string(),
+        );
+        tokio::spawn(async move {
+            let done = backend::step(&host, &settings, &key, session, delegation, body).await;
+            let _ = tx.send(Done::Step(done)).await;
+        });
+    }
+
+    /// Client delegation: a backend request finished (its spending is already recorded). Its
+    /// calls run under the session's tool rules; an answer without calls goes back to GPT-Live
+    /// for that delegation.
+    fn on_step(&mut self, done: StepDone, now: Instant) {
+        if done.session != self.serial || self.ended {
+            return;
+        }
+        if done.spend.is_none() {
+            self.fail("usage report with cached and written tokens above input".into());
+            return;
+        }
+        let delegation = done.delegation;
+        let Some(d) = self.delegations.iter_mut().find(|d| d.id == delegation) else {
+            return;
+        };
+        d.last_event = now;
+        d.responding = false;
+        let answer = match done.result {
+            Ok(answer) => answer,
+            Err(why) => {
+                d.failed = true;
+                d.finished = Some(now);
+                self.outcomes.push(format!("backend: {why}"));
+                self.client_result(&delegation, &text::backend_failed(&why));
+                return;
+            }
+        };
+        for _ in 0..backend::searches(&answer) {
+            self.outcomes.push("web search: completed".into());
+        }
+        let (calls, items) = backend::calls(&answer);
+        if calls.is_empty() {
+            let text = backend::answer_text(&answer);
+            if let Some(d) = self.delegations.iter_mut().find(|d| d.id == delegation) {
+                d.finished = Some(now);
+            }
+            if text.trim().is_empty() {
+                self.client_result(&delegation, &text::backend_failed("it gave no answer"));
+            } else {
+                self.client_result(&delegation, &text);
+            }
+            return;
+        }
+        // The calls are dispatched as a running response's would be: it continues once all are
+        // answered, after the last one is in.
+        if let Some(d) = self.delegations.iter_mut().find(|d| d.id == delegation) {
+            d.input.extend(items);
+            d.responding = true;
+        }
+        for (call_id, name, args) in calls {
+            self.on_call(&delegation, call_id, &name, &args);
+        }
+        let mut resume = false;
+        if let Some(d) = self.delegations.iter_mut().find(|d| d.id == delegation) {
+            d.responding = false;
+            if d.open_calls.is_empty() {
+                if d.answered > 0 {
+                    resume = true;
+                } else {
+                    d.finished = Some(now);
+                }
+            }
+        }
+        if resume {
+            self.resume(&delegation);
+        }
+    }
+
+    /// Client delegation: returns a result for GPT-Live to say, for its delegation.
+    fn client_result(&mut self, delegation: &str, content: &str) {
+        if self.state != State::Live {
+            return;
+        }
+        let id = self.id("result");
+        let content = tools::cut(content.trim(), RESULT_MAX);
+        self.send(json!({"type": "session.commentary.append", "event_id": id,
+            "delegation_id": delegation, "content": content}));
+    }
+
     /// A tool finished: its output goes back, and when nothing is left the backend continues.
-    pub(crate) fn on_tool(&mut self, done: ToolDone, now: Instant) {
+    fn on_tool(&mut self, done: ToolDone, now: Instant) {
         if done.session != self.serial {
             return;
         }
@@ -1151,7 +1354,12 @@ impl<H: VoiceHost> Session<H> {
             .flat_map(|d| &d.open_calls)
             .find(|c| c.id == call_id)
             .map_or_else(String::new, |c| c.name.clone());
-        if !self.gemini() {
+        if self.client() {
+            // The result goes into the delegation's next backend request.
+            if let Some(d) = self.delegations.iter_mut().find(|d| d.id == delegation) {
+                d.input.push(backend::call_output(call_id, output));
+            }
+        } else if !self.gemini() {
             let id = self.id("result");
             self.send(json!({"type": "response.item.create", "event_id": id,
                 "item": {"type": "function_call_output", "call_id": call_id, "output": output}}));
@@ -1187,15 +1395,20 @@ impl<H: VoiceHost> Session<H> {
 
     /// Asks the backend to continue a delegation whose calls are all answered. `response.create`
     /// takes only `type` and `event_id`: it continues the delegated response waiting for tool
-    /// results, and the provider rejects any other field as an unknown parameter.
+    /// results, and the provider rejects any other field as an unknown parameter. With client
+    /// delegation the next backend request goes out instead.
     fn resume(&mut self, delegation: &str) {
         if let Some(d) = self.delegations.iter_mut().find(|d| d.id == delegation) {
             d.answered = 0;
             d.responding = true;
         }
         if self.state == State::Live {
-            let id = self.id("continue");
-            self.send(json!({"type": "response.create", "event_id": id}));
+            if self.client() {
+                self.step(delegation, None);
+            } else {
+                let id = self.id("continue");
+                self.send(json!({"type": "response.create", "event_id": id}));
+            }
         }
     }
 
