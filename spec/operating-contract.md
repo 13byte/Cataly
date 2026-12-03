@@ -107,7 +107,7 @@ supervision timers, delivery locks) are referenced, not repeated.
 | OPC-83 | Wakes from watches may route evidence and recover, never authorise a new objective | lead | KEEP | [code] |
 | OPC-84 | Work continues to the end and pauses only for a step that needs the owner | lead, lanes | KEEP | [prompt] Removed in 0.2.11. |
 | OPC-85 | Before messaging a session, check it is a live idle agent; send once; never resend an unconfirmed send | lead | SIMPLIFY | [code] Delivery is the daemon's job (coordination area); remove from prompt. |
-| OPC-86 | Nothing published may contain a credential, a private host name or details about a person | all | KEEP | [both] Daemon masks credential-shaped strings on outbound posts. Prompt sentence removed in 0.2.11. |
+| OPC-86 | Nothing published may contain a credential, a private host name or details about a person | all | KEEP | [both] Daemon masks credential-shaped strings on outbound posts. |
 | OPC-87 | Messenger tokens stay in protected files, out of chat and arguments, and are not given to workers | daemon | KEEP | [code] |
 | OPC-88 | Before Slack setup, explain user-token versus bot-token scope and cost | lead | KEEP | [prompt] Removed in 0.2.11: `cataly setup` and `docs/config.md` explain it. |
 | OPC-89 | Bot gets the default name and bundled avatar only when none is set; never touch a human account's profile | daemon | KEEP | [code] |

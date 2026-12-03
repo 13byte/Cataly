@@ -381,6 +381,9 @@ Intake runs when `owner` is set. IDs may be written as numbers or as strings. An
 out with their markdown shown as Telegram formatting (bold, italic, struck, code, code blocks,
 links); one Telegram refuses to format is sent again as plain text.
 
+Use a new bot, or one without a webhook: Cataly reads updates by polling, and it stops Telegram
+intake when another program has set a webhook for the bot (Cataly never changes it).
+
 | Key | Type | Default | Allowed | What it does | Setup |
 |---|---|---|---|---|---|
 | `token_file` | string | `secrets/telegram-token` | absolute path | The bot token file. | `--telegram-token-file` |
