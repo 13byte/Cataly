@@ -343,10 +343,10 @@ params! {
     SINCE: "since", Type::Text, "ISO instant the digest starts at", [Lead], false;
     /// The work session's key.
     KEY: "key", Type::Text, "the work session's key", [Lead], false;
-    /// The request.
-    REQUEST: "request", Type::Text, "the request, evidence and constraints", [Lead], false;
-    /// A request file.
-    REQUEST_FILE: "request_file", Type::Text, "an absolute path to the request instead", [Lead], false;
+    /// The request, from callers before 0.2.11.
+    REQUEST: "request", Type::Text, "deprecated for one version: give origin instead", [Lead], false;
+    /// A request file, from callers before 0.2.11.
+    REQUEST_FILE: "request_file", Type::Text, "deprecated for one version: give origin instead", [Lead], false;
     /// The completion signals.
     CHECKS: "checks", Type::Each(&Type::Object(CHECK_FIELDS)), "the completion signals: a non-empty list", [Lead], false;
     /// Where the work session starts from.
@@ -357,8 +357,8 @@ params! {
     CWD: "cwd", Type::Text, "the working directory", [Lead], false;
     /// The model.
     MODEL: "model", Type::Text, "the model, such as provider/name", [Lead], false;
-    /// The origin.
-    ORIGIN: "origin", Type::Text, "the Discord, Telegram or Slack message it comes from", [Lead], false;
+    /// The owner's message a work session comes from; its words start the session.
+    ORIGIN: "origin", Type::Text, "the owner's Discord, Telegram or Slack message the work comes from: his words start the session", [Lead], false;
     /// A read-only work session.
     LOOK_ONLY: "look_only", Type::Flag, "read only: no edits and no pushes", [Lead], false;
     /// A worktree.
@@ -374,7 +374,7 @@ params! {
     /// A pull request.
     PR: "pr", Type::Text, "the pull request, as owner/name#N", [Lead], false;
     /// A close note.
-    NOTE: "note", Type::Text, "a note for the record", [Lead], false;
+    NOTE: "note", Type::Text, "a note: for work.open one line after the owner's words", [Lead], false;
     /// A work session's revision.
     REVISION: "revision", Type::Text, "opened:length, the revision the caller saw", [Lead], false;
     /// Steering a message.
