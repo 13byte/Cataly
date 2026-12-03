@@ -1630,7 +1630,7 @@ fn a_progress_report_held_back_before_an_update_posts_once() {
     let posted = |fake: &FakeDiscord| {
         thread_posts(fake)
             .iter()
-            .filter(|p| *p == "Lane update: held back")
+            .filter(|p| *p == "Work session update: held back")
             .count()
     };
     start(&mut hub);
@@ -1669,7 +1669,7 @@ fn a_report_post_cut_short_by_a_crash_shows_once() {
     let shown = |fake: &FakeDiscord| {
         thread_posts(fake)
             .iter()
-            .filter(|p| *p == "Lane update: mid crash")
+            .filter(|p| *p == "Work session update: mid crash")
             .count()
     };
     hub.until(WAIT, || (shown(&fake) == 1).then_some(()));
