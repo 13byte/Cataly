@@ -96,6 +96,21 @@ fn requests(hub: &TestHub, tag: &str) -> Vec<String> {
         .collect()
 }
 
+/// Each Slack DM request reaches the lead exactly once, in the given order. Requests that arrive
+/// while a turn runs (the restart turn among them) can share one batched prompt.
+fn delivered_once_in_order(hub: &TestHub, ts: &[&String]) {
+    let delivered = requests(hub, &format!("[slack {DM}/")).join("\n");
+    let at: Vec<_> = ts
+        .iter()
+        .map(|ts| {
+            let tag = format!("[slack {DM}/{ts}]");
+            assert_eq!(delivered.matches(&tag).count(), 1, "{delivered}");
+            delivered.find(&tag).unwrap()
+        })
+        .collect();
+    assert!(at.is_sorted(), "{delivered}");
+}
+
 fn tg_replies_to(tg: &FakeTelegram, message: i64) -> Vec<fake_tg::Seen> {
     tg.calls("sendMessage")
         .into_iter()
@@ -739,16 +754,7 @@ fn slack_acks_during_catch_up_without_overtaking_history() {
     hub.until(WAIT, || {
         (requests(&hub, &format!("[slack {DM}/{live}]")).len() == 1).then_some(())
     });
-    let delivered = requests(&hub, &format!("[slack {DM}/"));
-    let ids: Vec<_> = delivered
-        .iter()
-        .filter_map(|text| {
-            [&seed, &missed, &live]
-                .into_iter()
-                .find(|ts| text.contains(&format!("[slack {DM}/{ts}]")))
-        })
-        .collect();
-    assert_eq!(ids, [&seed, &missed, &live], "{delivered:?}");
+    delivered_once_in_order(&hub, &[&seed, &missed, &live]);
     assert!(hub.stop().success());
 }
 
@@ -886,18 +892,7 @@ fn slack_catch_up_reconnects_after_a_transient_failure() {
     hub.until(WAIT, || {
         (requests(&hub, &format!("[slack {DM}/{live}]")).len() == 1).then_some(())
     });
-    // Each request reaches the lead once and in order; ones that arrive while the restart notice's
-    // turn runs share one batched prompt.
-    let delivered = requests(&hub, &format!("[slack {DM}/")).join("\n");
-    let at: Vec<_> = [&seed, &missed, &live]
-        .into_iter()
-        .map(|ts| {
-            let tag = format!("[slack {DM}/{ts}]");
-            assert_eq!(delivered.matches(&tag).count(), 1, "{delivered}");
-            delivered.find(&tag).unwrap()
-        })
-        .collect();
-    assert!(at.is_sorted(), "{delivered}");
+    delivered_once_in_order(&hub, &[&seed, &missed, &live]);
     assert_eq!(status(&hub, "slack")["counts"]["held"], 0);
     assert!(hub.stop().success());
 }
