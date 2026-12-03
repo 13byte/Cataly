@@ -417,12 +417,14 @@ fn owner_only_files_and_directories() {
     hub.stop();
 }
 
-/// Retired setup flags cannot write configuration; old config sections remain accepted.
+/// Retired setup flags cannot write configuration. A 0.2.10 `[fallback]` still reaches OMP for
+/// one version, and `config check` names the four OMP keys to move it to instead of calling it
+/// deletable; `[limits]` stays accepted and ignored.
 #[test]
 fn fallback_settings_belong_to_omp() {
     let hub = TestHub::new(
-        "[hub]\nlog_level = \"info\"\n[fallback]\non = \"old-value\"\n\
-         [fallback.chains]\ndefault = [\"no-provider\"]\n[limits]\nenabled = \"old-value\"\n",
+        "[hub]\nlog_level = \"info\"\n[fallback]\non = \"usage-limit\"\n\
+         [fallback.chains]\ndefault = [\"fake/backup\"]\n[limits]\nenabled = \"old-value\"\n",
     );
     let before = std::fs::read_to_string(hub.config_path()).unwrap();
     for flag in ["--fallback-on", "--fallback-chain"] {
@@ -434,12 +436,32 @@ fn fallback_settings_belong_to_omp() {
         );
         assert_eq!(std::fs::read_to_string(hub.config_path()).unwrap(), before);
     }
-    let check = hub.cli(&["config", "check"]);
-    let warning = String::from_utf8_lossy(&check.stdout);
-    assert!(check.status.success(), "{warning}");
-    for section in ["fallback", "limits"] {
-        assert_eq!(warning.matches(section).count(), 1, "{warning}");
+    let check = hub.json(&["config", "check", "--json"]);
+    let warnings: Vec<&str> = check["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    let fallback: Vec<&&str> = warnings
+        .iter()
+        .filter(|w| w.contains("[fallback]"))
+        .collect();
+    assert_eq!(fallback.len(), 1, "{warnings:?}");
+    for key in [
+        "retry.modelFallback",
+        "retry.fallbackOn",
+        "retry.fallbackChains",
+        "retry.fallbackRevertPolicy",
+    ] {
+        assert!(fallback[0].contains(key), "{warnings:?}");
     }
+    assert!(!fallback[0].contains("can be deleted"), "{warnings:?}");
+    assert_eq!(
+        warnings.iter().filter(|w| w.starts_with("limits ")).count(),
+        1,
+        "{warnings:?}"
+    );
     assert_eq!(std::fs::read_to_string(hub.config_path()).unwrap(), before);
 }
 

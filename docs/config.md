@@ -42,9 +42,13 @@ with `cataly status lanes <key> --dialog <id>` (JSON, read in bounded pages), th
 `cataly lane answer <key> <dialog-id> '<JSON answer>'` when a question card is unavailable.
 If the prompt changes during a paged read, the read is refused rather than mixing versions.
 
-Separate relay status, job/worker list, and stats commands are gone. Ask Cataly to manage jobs,
-follow pull requests, restart voice, or manage a work session. Recovery commands remain:
-lead start/stop/status, send/model/answer/interrupt/inbox/accept-model, relay reset, lane
+Separate relay status, job/worker list, and stats commands became `cataly status` areas. For this
+version their 0.2.10 spellings (`lane list`, `lane board`, `lane status`, `job list`, `stats`,
+`discord status`, `telegram status`, `slack status`, `voice status`, `worker list`) still run
+as that area with one warning on stderr; `pr follow`, `pr unfollow`, `job enable`, `job disable`,
+`voice restart` and `limits` (which runs `omp usage`) also still run with a warning. Ask Cataly
+to manage jobs, follow pull requests, restart voice, or manage a work session. Recovery commands
+remain: lead start/stop/status, send/model/answer/interrupt/inbox/accept-model, relay reset, lane
 interrupt/answer, worker diagnostics, update, and rollback. `lane.status` is the single tool
 operation replacing `lane.list` and `lane.board`.
 
@@ -344,12 +348,15 @@ Starting and resuming the lead. These limits are fixed, not settings:
   Discord, Telegram or Slack are the exception: one in doubt is written once more under its
   original ID, so it may reach the lead twice but is never lost, and its room never waits for it.
 
-## `[fallback]` (no longer used)
+## `[fallback]` (moving to OMP)
 
-This section is accepted with one warning and ignored, including all nested keys.
-`cataly setup --fallback-on` and `--fallback-chain` are gone; `model.set` sets only the model.
-Configure OMP's own `retry.modelFallback`, `retry.fallbackOn`, `retry.fallbackChains`, and
-`retry.fallbackRevertPolicy` instead. Cataly does not override them for hosted sessions.
+A 0.2.10 `[fallback]` still works in this version: the hub writes it into its OMP overlay as
+`retry.modelFallback: true`, `retry.fallbackRevertPolicy: cooldown-expiry`, and your `on` and
+`chains` as `retry.fallbackOn` and `retry.fallbackChains`, as 0.2.10 did. `cataly config check`
+warns once and names those four OMP keys. Move the values into your OMP settings and delete
+`[fallback]`; the next version no longer reads it. Without `[fallback]`, hosted sessions follow
+your OMP `retry.*` settings unchanged. `cataly setup --fallback-on` and `--fallback-chain` are
+gone; `model.set` sets only the model.
 
 Cataly's `NO_REDEEM` overlay still blocks automatic reset redemption. This is not a spending
 cap: an explicit reset, metered fallback, or already-enabled overage can cost money.
@@ -648,7 +655,8 @@ banned_characters = ["—"]
 ## `[limits]` (no longer used)
 
 This section is accepted with one warning and ignored, including all nested keys.
-`cataly limits` is gone; use `omp usage` for the account view. Quota alert jobs and the ops
+`cataly limits` is replaced by `omp usage` (for this version `cataly limits` runs it with a
+warning). Quota alert jobs and the ops
 panel's usage view remain. The panel reuses fetched usage for five minutes; quota jobs fetch
 fresh usage on each tick.
 

@@ -6,16 +6,21 @@
 
 - Status is in the ops panel and `cataly status [area]`; choose `lead`, `lanes [key]`, a messenger,
   `voice`, `jobs`, `workers`, or `stats`. Work-session rows share the panel's renderer.
-  `lane.status` replaces `lane.list` and `lane.board`. Separate status/list commands and duplicate
-  job, pull-request, voice-restart and work-session management CLI paths are gone; ask Cataly.
+  `lane.status` replaces `lane.list` and `lane.board`. Separate status/list commands are now
+  `cataly status` areas; their 0.2.10 spellings (`lane list`, `discord status`, `job list`,
+  `worker list`, `stats` and the others) still run for this version with one warning on stderr,
+  as do `pr follow`/`unfollow`, `job enable`/`disable` and `voice restart`; ask Cataly instead.
   Recovery commands, including `lead status`, `lead accept-model`, and lane interrupt/answer, remain.
 - Events are stored once in SQLite. Use `cataly events --follow` and `cataly events --body <id>`;
   long event messages link to that exact body instead of a copied file. Existing event logs stay
   untouched. Home backups stop tracking `logs/` without deleting local files or old commits.
-- `cataly limits` is gone; use `omp usage`. Quota alerts and the panel's usage view remain.
-  `[limits]` and `[fallback]` are accepted with one warning per section and ignored.
-  Setup's `--fallback-*` flags and `model.set` fallback arguments are gone. Hosted sessions use
-  your OMP `retry.*` settings without Cataly overrides; model checks and spending guards remain.
+- `cataly limits` is replaced by `omp usage`; for this version it runs `omp usage` with a
+  warning. Quota alerts and the panel's usage view remain. `[limits]` is accepted with one
+  warning and ignored.
+- A 0.2.10 `[fallback]` still reaches OMP for this version, written into the overlay as
+  `retry.*` as before; `cataly config check` names the four OMP keys to move it to. Without it,
+  hosted sessions use your OMP `retry.*` settings unchanged. Setup's `--fallback-*` flags and
+  `model.set` fallback arguments are gone; model checks and spending guards remain.
 - A headless lead or work session no longer stops for its model. When OMP runs another model than
   the one set, or the model cannot be checked, the session keeps working on what OMP runs, you
   are told once, and `cataly lead status` or the work session's status shows the check. Terminal

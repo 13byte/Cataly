@@ -1,7 +1,8 @@
-//! `[sessions]` and `[lead]` (HOST req. 17-18, 21, 89; DESIGN 4.2, 9.2): the session cap,
-//! the provider credentials and extra flags OMP children get, the owner's spend-offer phrases, and
-//! the standing lead.
+//! `[sessions]`, `[lead]` and `[fallback]` (HOST req. 17-18, 21, 89; DESIGN 4.2, 9.2): the session
+//! cap, the provider credentials and extra flags OMP children get, the owner's spend-offer phrases,
+//! the standing lead, and the 0.2.10 model fallback carried to OMP for one more version.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -21,6 +22,8 @@ const IDLE_SLEEP_MAX: Duration = Duration::from_hours(720);
 pub(crate) const THINKING: [&str; 8] = [
     "off", "minimal", "low", "medium", "high", "xhigh", "max", "auto",
 ];
+/// `retry.fallbackOn` values.
+const FALLBACK_ON: [&str; 3] = ["any", "usage-limit", "except-usage-limit"];
 /// Flags the hub sets itself or that would change what the hub controls (HOST req. 18-19).
 const RESERVED_FLAGS: [&str; 23] = [
     "mode",
@@ -189,6 +192,51 @@ pub(super) fn eval(errors: &mut Vec<ConfigError>, s: &mut Section<'_>) -> Eval {
             Eval::Deny
         }
     }
+}
+
+/// `[fallback]` of a 0.2.10 file (DESIGN 9.2). This version still writes it into the overlay as
+/// OMP's `retry.*` settings, and `config check` asks to move it there; the next drops it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct FallbackSettings {
+    /// `retry.fallbackOn`.
+    pub(crate) on: Option<String>,
+    /// `retry.fallbackChains`: role -> ordered `provider/id` list.
+    pub(crate) chains: BTreeMap<String, Vec<String>>,
+}
+
+/// `[fallback]`, read as 0.2.10 read it: `None` when the file has no such section.
+pub(super) fn fallback(
+    errors: &mut Vec<ConfigError>,
+    root: &mut Section<'_>,
+) -> Option<FallbackSettings> {
+    let mut f = root.table(errors, "fallback")?;
+    let mut fallback = FallbackSettings::default();
+    if let Some(on) = f.string(errors, "on") {
+        if FALLBACK_ON.contains(&on) {
+            fallback.on = Some(on.to_string());
+        } else {
+            errors.push(f.error("on", &format!("expected one of {}", FALLBACK_ON.join(", "))));
+        }
+    }
+    if let Some(mut chains) = f.table(errors, "chains") {
+        for (role, value) in chains.entries() {
+            let path = chains.child(role);
+            let list: Option<Vec<String>> = value
+                .as_array()
+                .and_then(|a| a.iter().map(|v| v.as_str().map(str::to_string)).collect());
+            match list {
+                Some(list) if list.iter().all(|m| model_selector(m)) => {
+                    fallback.chains.insert(role.clone(), list);
+                }
+                _ => errors.push(ConfigError {
+                    path,
+                    message: "expected a list of provider/id models".into(),
+                }),
+            }
+        }
+    }
+    f.finish(errors);
+    Some(fallback)
 }
 
 fn absolute(

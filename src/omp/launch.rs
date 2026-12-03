@@ -4,7 +4,9 @@
 //! The overlays (one for the lead, one for lanes) are written once per hub run, owner-only. They pin
 //! `ask.timeout: 0` (questions never time out), goal mode on with continuation in rpc mode for lanes
 //! and off for the lead, every per-window saved-reset auto-redeem key to `no` (OJ-13; the five keys
-//! OMP 19.1.1 defines, see [`NO_REDEEM`]). Retry and fallback are left to the owner's OMP settings.
+//! OMP 19.1.1 defines, see [`NO_REDEEM`]). Retry and fallback follow the owner's OMP settings; a
+//! 0.2.10 `[fallback]` still in Cataly's file is written as OMP's `retry.*` for this one version
+//! ([`FallbackSettings`]), so an update does not drop a working fallback.
 //! Approvals also follow the owner's OMP settings: no approval mode and no shell patterns are set
 //! here (decision 19, DESIGN 12.2 A13). Every hidden tool comes from the policy table
 //! ([`tools::STOCK`]). Eval follows the role's `eval` setting ([`tools::Eval`]): `ask`, the default,
@@ -21,6 +23,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Map, Value, json};
 
 use super::tools::{self, Class, Eval, Role};
+use crate::config::session::FallbackSettings;
 use crate::sys::fs::{FsError, write_atomic};
 
 /// Fresh session in a known directory, or an exact resume of a session file (HOST req. 9).
@@ -174,7 +177,9 @@ pub(crate) const NO_REDEEM: [(&str, &str); 5] = [
 ];
 
 /// The role's overlay. Goal continuation is explicit; every hidden capability comes from the table.
-pub(crate) fn overlay(role: Role, eval: Eval) -> Value {
+/// A 0.2.10 `[fallback]` becomes `retry.*` as 0.2.10 wrote it: fallback on, back to the set model
+/// when its cooldown ends, and the owner's trigger and chains when set.
+pub(crate) fn overlay(fallback: Option<&FallbackSettings>, role: Role, eval: Eval) -> Value {
     let mut root = Map::new();
     root.insert("ask".into(), json!({ "timeout": 0 }));
     root.insert(
@@ -192,14 +197,31 @@ pub(crate) fn overlay(role: Role, eval: Eval) -> Value {
             keys.insert(key.into(), json!("no"));
         }
     }
+    if let Some(fallback) = fallback {
+        let mut retry = Map::new();
+        retry.insert("modelFallback".into(), Value::Bool(true));
+        retry.insert("fallbackRevertPolicy".into(), json!("cooldown-expiry"));
+        if let Some(on) = &fallback.on {
+            retry.insert("fallbackOn".into(), json!(on));
+        }
+        if !fallback.chains.is_empty() {
+            retry.insert("fallbackChains".into(), json!(fallback.chains));
+        }
+        root.insert("retry".into(), Value::Object(retry));
+    }
     tools::apply(&mut root, role, eval);
     Value::Object(root)
 }
 
 /// Writes the overlay file of a session kind (mode 0600, atomically) and returns its path.
-pub(crate) fn write_overlay(state: &Path, role: Role, eval: Eval) -> Result<PathBuf, FsError> {
+pub(crate) fn write_overlay(
+    state: &Path,
+    fallback: Option<&FallbackSettings>,
+    role: Role,
+    eval: Eval,
+) -> Result<PathBuf, FsError> {
     let path = overlay_path(state, role);
-    let mut text = overlay(role, eval).to_string();
+    let mut text = overlay(fallback, role, eval).to_string();
     text.push('\n');
     write_atomic(&path, text.as_bytes())?;
     Ok(path)
@@ -247,9 +269,12 @@ mod tests {
 
     #[test]
     fn overlay_pins_safety() {
-        let plain = overlay(Role::Lead, Eval::Deny);
+        let plain = overlay(None, Role::Lead, Eval::Deny);
         assert_eq!(plain["goal"]["enabled"], false, "the lead holds no goal");
-        assert_eq!(overlay(Role::Lane, Eval::Deny)["goal"]["enabled"], true);
+        assert_eq!(
+            overlay(None, Role::Lane, Eval::Deny)["goal"]["enabled"],
+            true
+        );
         assert_eq!(plain["ask"]["timeout"], 0);
         for (section, key) in [
             ("codexResets", "autoRedeem5h"),
@@ -283,7 +308,7 @@ mod tests {
     /// on.
     fn overlay_disables_and_denies_eval_in_every_session_by_default() {
         for role in ROLES {
-            let o = overlay(role, Eval::Deny);
+            let o = overlay(None, role, Eval::Deny);
             assert_eq!(o["eval"], json!({ "py": false, "js": false }), "{role:?}");
             assert_eq!(o["tools"]["approval"]["eval"], "deny", "{role:?}");
             for tool in tools::STOCK
@@ -306,8 +331,8 @@ mod tests {
     /// never allows a call, and never reaches a look-only lane.
     fn eval_ask_offers_eval_with_every_call_asked_except_in_look_only_lanes() {
         for role in ROLES {
-            let denied = overlay(role, Eval::Deny);
-            let mut asked = overlay(role, Eval::Ask);
+            let denied = overlay(None, role, Eval::Deny);
+            let mut asked = overlay(None, role, Eval::Ask);
             if role == Role::LookOnly {
                 assert_eq!(asked, denied, "a look-only lane keeps eval denied");
                 assert_eq!(
@@ -331,7 +356,7 @@ mod tests {
         }
         for eval in [Eval::Deny, Eval::Ask] {
             for role in ROLES {
-                let o = overlay(role, eval);
+                let o = overlay(None, role, eval);
                 let approvals = o["tools"]["approval"].as_object().unwrap();
                 assert!(
                     approvals.values().all(|v| v == "deny" || v == "prompt"),
@@ -341,12 +366,37 @@ mod tests {
         }
     }
 
+    /// Without a 0.2.10 `[fallback]` retry is the owner's OMP setting; with one, this version
+    /// still writes it as 0.2.10 did, and it never moves a pin.
     #[test]
-    fn retry_settings_are_left_to_the_owners_omp_settings() {
+    fn retry_follows_omp_unless_a_0_2_10_fallback_is_still_set() {
+        let mut chains = std::collections::BTreeMap::new();
+        chains.insert("default".to_string(), vec!["p/backup".to_string()]);
+        let old = FallbackSettings {
+            on: Some("usage-limit".into()),
+            chains,
+        };
         for role in ROLES {
             for eval in [Eval::Deny, Eval::Ask] {
-                let o = overlay(role, eval);
+                let o = overlay(None, role, eval);
                 assert!(o.get("retry").is_none(), "{role:?} {eval:?}: {o}");
+                let kept = overlay(Some(&old), role, eval);
+                assert_eq!(
+                    kept["retry"],
+                    json!({
+                        "modelFallback": true,
+                        "fallbackRevertPolicy": "cooldown-expiry",
+                        "fallbackOn": "usage-limit",
+                        "fallbackChains": { "default": ["p/backup"] },
+                    }),
+                    "{role:?} {eval:?}"
+                );
+                assert_eq!(pinned(&kept), pinned(&o), "{role:?} {eval:?}");
+                let bare = overlay(Some(&FallbackSettings::default()), role, eval);
+                assert_eq!(
+                    bare["retry"],
+                    json!({ "modelFallback": true, "fallbackRevertPolicy": "cooldown-expiry" })
+                );
             }
         }
     }
@@ -355,7 +405,7 @@ mod tests {
     fn approvals_are_left_to_the_owners_omp_settings() {
         for eval in [Eval::Deny, Eval::Ask] {
             for role in [Role::Lead, Role::Lane] {
-                let o = overlay(role, eval);
+                let o = overlay(None, role, eval);
                 assert!(o.get("bash").is_none(), "no shell patterns, {role:?}");
                 assert!(o["tools"].get("approvalMode").is_none(), "{role:?}");
             }
@@ -390,14 +440,14 @@ mod tests {
         let state = crate::sys::fs::tests::scratch("overlay-pins");
         for (eval, value) in [(Eval::Deny, "0"), (Eval::Ask, "1")] {
             for role in [Role::Lead, Role::Lane] {
-                let path = write_overlay(&state, role, eval).unwrap();
+                let path = write_overlay(&state, None, role, eval).unwrap();
                 let pins = policy_env(&path).unwrap();
                 assert_eq!(
                     pins,
                     [("PI_PY", value.into()), ("PI_JS", value.into())],
                     "{role:?} {eval:?}"
                 );
-                let o = overlay(role, eval);
+                let o = overlay(None, role, eval);
                 assert_eq!(o["archive"]["enabled"], false, "{role:?}");
                 for binding in tools::ENV {
                     let setting = binding

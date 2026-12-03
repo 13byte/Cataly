@@ -58,6 +58,8 @@ pub(crate) struct Config {
     pub(crate) health: HealthSettings,
     pub(crate) sessions: session::SessionSettings,
     pub(crate) lead: Option<session::LeadSettings>,
+    /// A 0.2.10 `[fallback]`, still passed to OMP for this version.
+    pub(crate) fallback: Option<session::FallbackSettings>,
     pub(crate) lanes: lanes::LaneSettings,
     pub(crate) coord: coord::CoordSettings,
     pub(crate) update: release::UpdateSettings,
@@ -91,6 +93,7 @@ impl Default for Config {
             health: HealthSettings::default(),
             sessions: session::SessionSettings::default(),
             lead: None,
+            fallback: None,
             lanes: lanes::LaneSettings::default(),
             coord: coord::CoordSettings::default(),
             destinations: BTreeMap::new(),
@@ -681,7 +684,7 @@ fn sections(errors: &mut Vec<ConfigError>, root: &mut Section<'_>, config: &mut 
         o.finish(errors);
     }
     root.retired("limits", &mut config.retired);
-    root.retired("fallback", &mut config.retired);
+    config.fallback = session::fallback(errors, root);
     if let Some(mut h) = root.table(errors, "health") {
         config.health.ignore = h.strings(errors, "ignore").unwrap_or_default();
         h.finish(errors);
@@ -1380,15 +1383,24 @@ dry_run = true
     }
 
     #[test]
-    fn removed_limits_and_fallback_warn_once_per_section_regardless_of_value() {
+    fn removed_limits_warn_once_and_fallback_is_read_for_one_more_version() {
         for text in [
-            "limits = false\nfallback = 17",
-            "[limits]\nenabled = 'yes'\nwarn_percent = -1\ncache = []\n\
-             [fallback]\non = 'never'\n[fallback.chains]\ndefault = 42",
+            "limits = false",
+            "[limits]\nenabled = 'yes'\nwarn_percent = -1\ncache = []",
         ] {
             let config = parse(text).unwrap();
-            assert_eq!(config.retired, ["limits", "fallback"]);
+            assert_eq!(config.retired, ["limits"]);
         }
+        let c =
+            parse("[fallback]\non = 'usage-limit'\n[fallback.chains]\ndefault = ['p/b']").unwrap();
+        let fallback = c.fallback.unwrap();
+        assert_eq!(fallback.on.as_deref(), Some("usage-limit"));
+        assert_eq!(fallback.chains["default"], ["p/b"]);
+        assert_eq!(c.retired, Vec::<String>::new());
+        let errors =
+            parse("[fallback]\non = 'never'\n[fallback.chains]\ndefault = ['x']").unwrap_err();
+        let paths: Vec<&str> = errors.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(paths, ["fallback.on", "fallback.chains.default"]);
     }
 
     #[test]

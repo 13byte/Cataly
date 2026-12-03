@@ -1583,6 +1583,7 @@ impl<R: Runtime> Lead<R> {
         }
         let path = crate::omp::launch::write_overlay(
             &self.env.state_dir,
+            config.fallback.as_ref(),
             crate::omp::tools::Role::Lead,
             config.lead.as_ref().map_or_default(|l| l.eval),
         )

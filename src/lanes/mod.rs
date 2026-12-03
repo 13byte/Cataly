@@ -577,8 +577,13 @@ impl<R: Runtime> Lanes<R> {
             crate::omp::tools::Role::Lane,
             crate::omp::tools::Role::LookOnly,
         ] {
-            crate::omp::launch::write_overlay(&self.env.state_dir, role, config.lanes.eval)
-                .map_err(|e| e.to_string())?;
+            crate::omp::launch::write_overlay(
+                &self.env.state_dir,
+                config.fallback.as_ref(),
+                role,
+                config.lanes.eval,
+            )
+            .map_err(|e| e.to_string())?;
         }
         self.overlay.get_or_init(|| ());
         Ok(())

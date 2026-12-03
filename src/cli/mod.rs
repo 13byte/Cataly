@@ -83,7 +83,7 @@ pub(crate) fn main() -> ExitCode {
     if words.first().map(String::as_str) == Some("slot") {
         return ExitCode::from(retired_slot(words.get(1..).unwrap_or_default()));
     }
-    let parsed = match args::parse(&words) {
+    let parsed = match args::parse(&words, |warning| out::error_line(&warning)) {
         Ok(Invocation::Run(parsed)) => parsed,
         Ok(Invocation::Help(spec)) => {
             out::text(&help(spec, help_language()));
@@ -176,6 +176,9 @@ fn execute(p: &Parsed, paths: &Paths) -> Result<(), Failure> {
     }
     if let Some(done) = install::run(p, paths) {
         return done;
+    }
+    if p.is(&["limits"]) {
+        return omp_usage(p, paths);
     }
     let mut hub = Client::connect(&paths.socket)?;
     if let Some(done) = owner_verbs(p, &mut hub, as_json) {
@@ -416,6 +419,14 @@ fn config_check(path: &Path, as_json: bool) -> Result<(), Failure> {
                      post there at once; it is ignored and can be deleted"
                 )
             }));
+            if c.fallback.is_some() {
+                soon.push(
+                    "fallback still reaches OMP in this version only: move it to OMP's \
+                     retry.modelFallback, retry.fallbackOn, retry.fallbackChains and \
+                     retry.fallbackRevertPolicy, then delete [fallback]"
+                        .to_string(),
+                );
+            }
             if let config::voice::VoiceConfig::Refused(errors) = &c.voice {
                 soon.push(format!("voice stays off: {}", config::describe(errors)));
             }
@@ -720,6 +731,66 @@ fn print_voice(v: &Value) {
     }
 }
 
+/// 0.2.10's `pr follow` and `pr unfollow`, kept for one version.
+fn pr_follow(hub: &mut Client, p: &Parsed, verb: &str, as_json: bool) -> Result<(), Failure> {
+    let m = if verb == "follow" {
+        method::PR_FOLLOW
+    } else {
+        method::PR_UNFOLLOW
+    };
+    let params = json!({ "target": p.args.first(), "job": p.value("--job") });
+    let v = hub.call(m, params, CALL_TIMEOUT)?;
+    show(v, as_json, |v: Value| {
+        out::line(&format!(
+            "{verb}ing {}",
+            v.get("pr").and_then(Value::as_str).unwrap_or_default()
+        ));
+    })
+}
+
+/// 0.2.10's `job enable` and `job disable`, kept for one version.
+fn job_hold(hub: &mut Client, p: &Parsed, enable: bool, as_json: bool) -> Result<(), Failure> {
+    let name = p.args.first().cloned().unwrap_or_default();
+    let (m, params) = if enable {
+        (
+            method::JOB_ENABLE,
+            json!({ "name": name, "ack": p.flag("--ack") }),
+        )
+    } else {
+        (method::JOB_DISABLE, json!({ "name": name }))
+    };
+    let v = hub.call(m, params, CALL_TIMEOUT)?;
+    show(v, as_json, |_: Value| {
+        let state = if enable { "resumed" } else { "on hold" };
+        out::line(&format!("job {name} {state}"));
+    })
+}
+
+/// 0.2.10's `limits`, kept for one version: OMP's `usage`, which replaced it, run with the
+/// configured OMP (`--json` passed on). `--refresh` has no counterpart and reads now anyway.
+fn omp_usage(p: &Parsed, paths: &Paths) -> Result<(), Failure> {
+    let omp = config::load(&paths.config_file)
+        .map_or_else(|_| config::Config::default().omp.path, |c| c.omp.path);
+    let program = crate::omp::resolve(&omp)
+        .ok_or_else(|| Failure::Refused(format!("omp not found at '{omp}'; run omp usage")))?;
+    let mut command = std::process::Command::new(program);
+    command.arg("usage");
+    if p.flag("--json") {
+        command.arg("--json");
+    }
+    let status = command
+        .status()
+        .map_err(|e| Failure::Refused(format!("omp usage did not start: {e}")))?;
+    match status.code() {
+        Some(0) => Ok(()),
+        code => Err(Failure::Status(
+            code.and_then(|c| u8::try_from(c).ok())
+                .unwrap_or(exit::FAILED),
+            "omp usage failed".into(),
+        )),
+    }
+}
+
 /// Recovery and specialised owner verbs; `None` for anything else.
 fn owner_verbs(p: &Parsed, hub: &mut Client, as_json: bool) -> Option<Result<(), Failure>> {
     if let Some(done) = lead::verbs(p, hub, as_json) {
@@ -732,6 +803,19 @@ fn owner_verbs(p: &Parsed, hub: &mut Client, as_json: bool) -> Option<Result<(),
         ["health"] => health(hub, as_json),
         ["lane", op @ ("interrupt" | "answer")] => lane_recovery(hub, p, op, as_json),
         ["voice", "reply"] => voice_reply(hub, p, as_json),
+        ["pr", verb @ ("follow" | "unfollow")] => pr_follow(hub, p, verb, as_json),
+        ["job", verb @ ("enable" | "disable")] => job_hold(hub, p, *verb == "enable", as_json),
+        ["voice", "restart"] => hub
+            .call(method::VOICE_RESTART, json!({}), CALL_TIMEOUT)
+            .map_err(Failure::from)
+            .and_then(|v| {
+                show(v, as_json, |v: Value| {
+                    out::line(&match v.get("lifted").and_then(Value::as_str) {
+                        Some(r) => format!("voice hold lifted ({r}); voice starts again"),
+                        None => "voice starts again".into(),
+                    });
+                })
+            }),
         ["pr", "list"] => hub
             .call(method::PR_LIST, json!({}), CALL_TIMEOUT)
             .map_err(Failure::from)

@@ -231,7 +231,7 @@ fn the_block_runs_omp_with_the_token_and_without_rpc_flags() {
         "no overlay, no pins: refused"
     );
     let lead = crate::omp::tools::Role::Lead;
-    crate::omp::launch::write_overlay(&state, lead, crate::omp::tools::Eval::Ask).unwrap();
+    crate::omp::launch::write_overlay(&state, None, lead, crate::omp::tools::Eval::Ask).unwrap();
     let asked = tern.argv(Path::new("/bin/tern"), &s, "tok").unwrap();
     let exe = asked.iter().position(|a| a == "/bin/omp").unwrap();
     assert_eq!(
@@ -239,7 +239,7 @@ fn the_block_runs_omp_with_the_token_and_without_rpc_flags() {
         ["PI_PY=1", "PI_JS=1"],
         "eval = \"ask\""
     );
-    crate::omp::launch::write_overlay(&state, lead, crate::omp::tools::Eval::Deny).unwrap();
+    crate::omp::launch::write_overlay(&state, None, lead, crate::omp::tools::Eval::Deny).unwrap();
     let argv = tern.argv(Path::new("/bin/tern"), &s, "tok").unwrap();
     let head: Vec<&str> = argv.iter().take(5).map(String::as_str).collect();
     assert_eq!(head, ["/bin/tern", "new", "tab", "work", "--json"]);
@@ -935,6 +935,7 @@ async fn only_a_confirmed_model_change_moves_the_barrier_pin() {
 fn lead_overlay(state: &Path) {
     crate::omp::launch::write_overlay(
         state,
+        None,
         crate::omp::tools::Role::Lead,
         crate::omp::tools::Eval::default(),
     )
