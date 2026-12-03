@@ -144,14 +144,14 @@ fn telegram_and_slack_requests_are_answered_in_place_with_seen_marks() {
         answer.body["reply_parameters"]["allow_sending_without_reply"],
         false
     );
-    // The done mark replaces the seen mark: ✅ is not a reaction bots may set, 👌 is.
+    // ✍ on receipt, then the done mark replaces it: neither ⏳ nor ✅ is a reaction bots may set.
     let marks = tg.wait(WAIT, |f| {
         let m = f.calls("setMessageReaction");
         (m.len() >= 2).then_some(m)
     });
     assert_eq!(marks.len(), 2, "one seen mark, one done mark");
     assert_eq!(marks[0].body["message_id"], 11);
-    assert_eq!(marks[0].body["reaction"][0]["emoji"], "\u{1F440}");
+    assert_eq!(marks[0].body["reaction"][0]["emoji"], "\u{270D}");
     assert_eq!(marks[1].body["message_id"], 11);
     assert_eq!(
         marks[1].body["reaction"],

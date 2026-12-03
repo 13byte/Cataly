@@ -15,7 +15,8 @@
   it off again. The setting takes effect when the hub restarts.
 - Discord and Slack now mark your message ⏳ when Cataly receives it and replace that mark with
   ✅ once the answer is posted. A Discord message 0.2.10 marked 👀 loses its 👀 too when it is
-  answered. Discord also shows Cataly typing. Telegram keeps 👀 and 👌.
+  answered. Discord also shows Cataly typing. Telegram marks a received message ✍ instead of 👀
+  and still replaces it with 👌.
 - The lead no longer gets a reminder a minute after your message is still unanswered; the answer
   posted at the end of its turn, and the reminder when a turn ends without one, stay.
 - Work-session threads no longer carry `[working]`, `[waiting]` or `[done]` in their titles and
