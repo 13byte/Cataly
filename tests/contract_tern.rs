@@ -933,8 +933,12 @@ fn tern_lane_stops_while_working_and_reopens_its_conversation() {
     assert_eq!(stopped["session_file"], before["session_file"]);
     let out = lane("reopen", json!({ "key": "busy-1" }));
     assert!(out.status.success(), "{out:?}");
+    let said = String::from_utf8_lossy(&out.stdout).to_string();
     let reopened = state();
-    assert_eq!(reopened["state"], "running");
+    assert_eq!(
+        reopened["state"], "running",
+        "reopen said {said}; lane {reopened}"
+    );
     assert_eq!(reopened["session_id"], before["session_id"]);
     assert_eq!(reopened["session_file"], before["session_file"]);
     assert_ne!(reopened["run_id"], before["run_id"]);
