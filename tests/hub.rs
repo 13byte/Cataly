@@ -147,15 +147,24 @@ fn cli_status_aliases_preserve_json_and_warn_on_stderr() {
         (["status", "lead"], ["status", "chat"]),
         (["status", "lanes"], ["status", "work"]),
     ] {
-        let new = hub.cli(&[canonical[0], canonical[1], "--json"]);
-        assert!(new.status.success(), "{new:?}");
-        assert!(new.stderr.is_empty(), "{new:?}");
-        let old = hub.cli(&[legacy[0], legacy[1], "--json"]);
-        assert!(old.status.success(), "{old:?}");
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&old.stdout).unwrap(),
-            serde_json::from_slice::<serde_json::Value>(&new.stdout).unwrap(),
-        );
+        let read = |args: &[&str]| {
+            let out = hub.cli(&[args[0], args[1], "--json"]);
+            assert!(out.status.success(), "{out:?}");
+            let json = serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap();
+            (out, json)
+        };
+        // The hub may add a quiet note between two reads (its OMP probe runs meanwhile), so the
+        // old spelling is compared with the new one read just before and just after it unchanged.
+        let old = hub.until(Duration::from_secs(20), || {
+            let (new, before) = read(&canonical);
+            assert!(new.stderr.is_empty(), "{new:?}");
+            let (old, legacy_json) = read(&legacy);
+            let (_, after) = read(&canonical);
+            (before == after).then(|| {
+                assert_eq!(legacy_json, after);
+                old
+            })
+        });
         let warning = String::from_utf8_lossy(&old.stderr);
         let replacement = format!("cataly {}", canonical.join(" "));
         assert!(
