@@ -627,6 +627,17 @@ mod tests {
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
         let data = dir.join("gh-data");
         std::fs::create_dir(&data).unwrap();
+        // A start is refused ("Text file busy") while a child another test thread is starting
+        // still holds the copy's write descriptor. Once one start succeeds, none can be left.
+        let busy_until = std::time::Instant::now() + Duration::from_secs(2);
+        while let Err(e) = std::process::Command::new(&program).output() {
+            assert!(
+                e.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && std::time::Instant::now() < busy_until,
+                "{e}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
         std::fs::write(data.join("calls.log"), "").unwrap();
         let fixture = |suffix: &str, value: &Value| {
             std::fs::write(
