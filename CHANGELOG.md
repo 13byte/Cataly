@@ -6,6 +6,11 @@
 
 - Questions use OMP's `ask` tool and Cataly's existing form cards. The separate question and
   request ledgers are gone; their old database rows remain. The ops panel shows unanswered messages.
+  On the first updated hub start, the requests a 0.2.10 lead left open go to Cataly once, with its
+  restart notice.
+- A question card goes to the thread your request came from, and its heading follows
+  `[hub] language`. A recommended choice is no longer used on its own: set
+  `[discord] form_default_after` to keep the old timed default (it was 3 minutes).
 - Memory follows your OMP `memory.backend` setting. On the first updated hub start, existing
   `profile.md` contents are copied once into `[lead] instructions`; the original and archives stay.
   If no instructions file was configured, Cataly creates one and records its path automatically.

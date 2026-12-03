@@ -171,8 +171,9 @@ pub(crate) struct DiscordSettings {
     pub(crate) home: Option<Snowflake>,
     /// Owner approval of OMP permission requests by button (off by default, A18).
     pub(crate) remote_approvals: bool,
-    /// A question with one recommended choice takes it after this long (A17, default 3 minutes).
-    pub(crate) form_default_after: Duration,
+    /// A question with one recommended choice takes it after this long, only when the owner set it
+    /// (A17). Unset, the lead's questions wait for the owner.
+    pub(crate) form_default_after: Option<Duration>,
     /// `cataly setup` sets Cataly's avatar and banner on the bot (off: it leaves the profile alone).
     pub(crate) profile: bool,
     /// The owner counts as back when his message comes this long after his previous one (OJ req. 50).
@@ -193,7 +194,7 @@ impl Default for DiscordSettings {
             follow_threads: true,
             home: None,
             remote_approvals: false,
-            form_default_after: Duration::from_mins(3),
+            form_default_after: None,
             profile: true,
             away: Duration::from_hours(3),
         }
@@ -1017,7 +1018,7 @@ fn discord_intake(
         Duration::from_secs(1),
         Duration::from_hours(1),
     ) {
-        out.form_default_after = after;
+        out.form_default_after = Some(after);
     }
     if let Some(away) = d.duration(
         errors,

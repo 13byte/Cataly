@@ -1424,8 +1424,8 @@ fn a_lane_thread_goes_on_after_a_hand_off_in_doubt() {
 }
 
 /// With `[lead] lane_threads = "lead"` the owner's messages in a lane's thread go to the lead, not
-/// the lane: the request names the lane and its reply is posted in the thread. An OMP ask still
-/// goes to the home room, and both typed and button answers reach the original thread's turn.
+/// the lane: the request names the lane and its reply is posted in the thread. An OMP ask goes to
+/// that thread too, and both typed and button answers there reach the original thread's turn.
 #[test]
 fn with_lane_threads_to_the_lead_the_lead_takes_a_lane_thread() {
     let fake = FakeDiscord::start();
@@ -1469,12 +1469,19 @@ fn with_lane_threads_to_the_lead_the_lead_takes_a_lane_thread() {
         (asked + 3, false, "picked Red"),
     ] {
         fake.say(FakeDiscord::message(source, id, OWNER, "please ASK me"));
-        let card = question(&fake);
+        let card = fake.wait(WAIT, |f| {
+            f.bot_messages(source)
+                .into_iter()
+                .rev()
+                .find(|m| m["components"].as_array().is_some_and(|c| !c.is_empty()))
+        });
         let card_id = card["id"].as_str().unwrap();
         if typed {
-            fake.say(reply_to(asked + 2, card_id, "2"));
+            let mut typed = FakeDiscord::message(source, asked + 2, OWNER, "2");
+            typed["message_reference"] = json!({ "message_id": card_id, "channel_id": source });
+            fake.say(typed);
         } else {
-            fake.press(OWNER, CH, card_id, &button(&card, 0));
+            fake.press(OWNER, source, card_id, &button(&card, 0));
         }
         let id = id.to_string();
         fake.wait(WAIT, |f| {
@@ -1483,13 +1490,13 @@ fn with_lane_threads_to_the_lead_the_lead_takes_a_lane_thread() {
                 .find(|m| m["message_reference"]["message_id"] == id && m["content"] == expected)
         });
         fake.wait(WAIT, |f| {
-            f.bot_messages(CH)
+            f.bot_messages(source)
                 .into_iter()
                 .find(|m| m["id"] == card_id && m["components"] == json!([]))
         });
     }
     assert!(!in_lane("please ASK me"));
-    let typed_reply = format!("[discord {CH}/{}]", asked + 2);
+    let typed_reply = format!("[discord {source}/{}]", asked + 2);
     assert!(!in_lane(&typed_reply));
     assert!(!requests(&hub).iter().any(|r| r.contains(&typed_reply)));
     assert!(hub.stop().success());
@@ -3086,11 +3093,12 @@ fn plain_owner_messages_still_answer_questions() {
         hub.start();
         ready(&hub);
         assert!(hub.cli(&["lead", "send", "ASK"]).status.success());
+        // `[hub] language` defaults to Korean: the card heads are Cataly's own words.
         let q = fake.wait(WAIT, |f| {
             f.bot_messages(CH).into_iter().find(|m| {
-                m["content"].as_str().is_some_and(|s| {
-                    s.contains("Question from the lead") || s.contains("asked by the lead")
-                })
+                m["content"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("**Cataly의 질문**") || s.contains("**Cataly가 "))
             })
         });
         let plain = q["id"].as_str().unwrap().parse::<u64>().unwrap() + 1;
@@ -3228,9 +3236,10 @@ fn an_approval_replies_to_the_leads_request_not_a_lane_message() {
     assert!(hub.stop().success());
 }
 
-/// Check 7: a single recommended choice is submitted after the quiet time, and the question says so.
+/// Check 7: a single recommended choice is submitted after the quiet time the owner set, and the
+/// question says so in the owner's language.
 #[test]
-fn recommended_choice_is_used_after_the_quiet_time() {
+fn recommended_choice_is_used_after_the_quiet_time_the_owner_set() {
     let fake = FakeDiscord::start();
     let mut hub = relay_hub(&fake, &["ask"], "form_default_after = \"2s\"\n");
     hub.start();
@@ -3246,7 +3255,8 @@ fn recommended_choice_is_used_after_the_quiet_time() {
         q["content"]
             .as_str()
             .unwrap()
-            .contains("Without an answer in 2 s, choice 2 (recommended)")
+            .contains("2초 동안 답이 없으면 2번(추천)으로 진행해요."),
+        "{q}"
     );
     let answer = fake.wait(WAIT, |f| {
         f.creates()
@@ -3263,9 +3273,42 @@ fn recommended_choice_is_used_after_the_quiet_time() {
         edited["content"]
             .as_str()
             .unwrap()
-            .contains("recommended choice \"Blue\" was used")
+            .contains("추천 답 \"Blue\"으로 진행했어요"),
+        "{edited}"
     );
     assert_eq!(fake.bot_messages(CH)[0]["author"]["id"], BOT);
+    assert!(hub.stop().success());
+}
+
+/// Without `form_default_after` the lead's question waits for the owner: the card names no default,
+/// and it goes to the thread the owner's request came from, headed in the hub language.
+#[test]
+fn a_leads_question_waits_in_the_requests_thread() {
+    let fake = FakeDiscord::start();
+    let mut hub = relay_hub(&fake, &["ask"], "");
+    hub.start();
+    ready(&hub);
+    let thread = ask_with_thread(&fake, 800_000_000_000_000_072, "ASK in the thread");
+    let q = fake.wait(WAIT, |f| {
+        f.bot_messages(&thread)
+            .into_iter()
+            .find(|m| m["components"].as_array().is_some_and(|c| !c.is_empty()))
+    });
+    let text = q["content"].as_str().unwrap();
+    assert!(text.starts_with("**Cataly의 질문**"), "{q}");
+    assert!(!text.contains("진행해요"), "no default is offered: {q}");
+    assert!(
+        fake.bot_messages(CH)
+            .iter()
+            .all(|m| m["components"].as_array().is_none_or(Vec::is_empty)),
+        "the card stays out of the home channel"
+    );
+    fake.press(OWNER, &thread, q["id"].as_str().unwrap(), &button(&q, 0));
+    fake.wait(WAIT, |f| {
+        f.bot_messages(&thread)
+            .into_iter()
+            .find(|m| m["content"] == "picked Red")
+    });
     assert!(hub.stop().success());
 }
 
