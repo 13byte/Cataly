@@ -84,12 +84,7 @@ impl<R: Runtime> Lanes<R> {
                 "held_by": rec.held_by,
                 "reason": rec.hold_reason.as_ref().or(rec.intent.as_ref().map(|i| &i.note)),
                 "resume_condition": rec.intent.as_ref().and_then(|i| i.condition.as_ref()),
-                "continue_with": match (rec.state, &rec.intent) {
-                    (State::Held, None) if rec.lost.is_some() => Some("reopen"),
-                    (State::Held, None) => Some("resume"),
-                    (State::Closed, _) | (State::Held, Some(_)) => Some("reopen"),
-                    _ => None,
-                },
+                "continue_with": continue_with(rec.state),
                 "lost": rec.lost,
                 "claim": rec.claim,
                 "objection": rec.objection,
@@ -120,5 +115,23 @@ impl<R: Runtime> Lanes<R> {
             .find(|dialog| dialog.id == id)
             .ok_or_else(|| format!("no such pending dialog '{id}'"))?;
         serde_json::to_string(dialog).map_err(|e| e.to_string())
+    }
+}
+
+/// How the owner continues a lane in `state`: a held or closed one is reopened (U09: stop and
+/// reopen replaced pause and resume); a running one needs nothing.
+fn continue_with(state: State) -> Option<&'static str> {
+    matches!(state, State::Held | State::Closed).then_some("reopen")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn held_and_closed_lanes_continue_by_reopen_only() {
+        assert_eq!(continue_with(State::Held), Some("reopen"));
+        assert_eq!(continue_with(State::Closed), Some("reopen"));
+        assert_eq!(continue_with(State::Running), None);
     }
 }
