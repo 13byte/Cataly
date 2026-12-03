@@ -39,12 +39,9 @@ pub(crate) struct LaneSettings {
     /// Send non-urgent notices to the owner as well as keeping them in the event log. Urgent
     /// notices always reach the owner, in the lane's room (else the owner's home room).
     pub(crate) owner_alerts: bool,
-    /// Post the lane's reports and the last words of a turn without a report in its thread. Off,
-    /// they go to the lead only, which hears every report anyway.
-    pub(crate) thread_posts: bool,
-    /// The 0.2.10 keys that turned `thread_posts` off because it is not set itself (`post_kinds =
-    /// []` or `post_raw = false`), by path.
-    pub(crate) thread_posts_from: Vec<String>,
+    /// The 0.2.10 settings that kept lane text out of its threads (`post_kinds = []` or
+    /// `post_raw = false`), by path. Ignored: the text always posts; `config check` says so.
+    pub(crate) quiet_posts: Vec<String>,
     /// The lanes' eval setting (`ask` by default); generic subagents inherit it, look-only lanes deny.
     pub(crate) eval: Eval,
 }
@@ -56,8 +53,7 @@ impl Default for LaneSettings {
             cwd: None,
             thread_member: true,
             owner_alerts: true,
-            thread_posts: true,
-            thread_posts_from: Vec::new(),
+            quiet_posts: Vec::new(),
             eval: Eval::Ask,
         }
     }
@@ -89,9 +85,9 @@ pub(super) fn parse(
     for key in LANES_RETIRED {
         s.retired(key, retired);
     }
-    let explicit = s.bool(errors, "thread_posts");
-    // 0.2.10 kept lane text out of its threads with an empty `post_kinds` or `post_raw = false`;
-    // either keeps `thread_posts` off while it is not set. Any other value now does nothing.
+    // 0.2.10 could keep lane text out of its threads with an empty `post_kinds` or
+    // `post_raw = false`; the text now always posts, so such a value is named apart. Any other
+    // value is only retired.
     for key in ["post_kinds", "post_raw"] {
         let Some(value) = s.get(key) else {
             continue;
@@ -100,13 +96,12 @@ pub(super) fn parse(
             "post_kinds" => value.as_array().is_some_and(Vec::is_empty),
             _ => value.as_bool() == Some(false),
         };
-        if quiet && explicit.is_none() {
-            lanes.thread_posts_from.push(s.child(key));
+        if quiet {
+            lanes.quiet_posts.push(s.child(key));
         } else {
             retired.push(s.child(key));
         }
     }
-    lanes.thread_posts = explicit.unwrap_or(lanes.thread_posts_from.is_empty());
     if let Some(member) = s.bool(errors, "thread_member") {
         lanes.thread_member = member;
     }
@@ -126,23 +121,19 @@ pub(super) fn parse(
 
 #[cfg(test)]
 mod tests {
-    /// `thread_posts` is on by default; a 0.2.10 quiet policy keeps it off until it is set, and
-    /// other old values are only retired.
+    /// A 0.2.10 setting that kept lane text out of threads is named apart; other old values are
+    /// only retired.
     #[test]
-    fn thread_posts_follow_a_quiet_0_2_10_policy() {
+    fn quiet_0_2_10_post_settings_are_named_apart() {
         let lanes = |text: &str| crate::config::parse(text).unwrap();
-        assert!(lanes("").lanes.thread_posts);
+        assert_eq!(lanes("").lanes.quiet_posts, Vec::<String>::new());
         for quiet in ["post_kinds = []", "post_raw = false"] {
             let c = lanes(&format!("[lanes]\n{quiet}\n"));
-            assert!(!c.lanes.thread_posts, "{quiet}");
-            assert_eq!(c.lanes.thread_posts_from.len(), 1, "{quiet}");
+            assert_eq!(c.lanes.quiet_posts.len(), 1, "{quiet}");
             assert!(c.retired.is_empty(), "{quiet}");
         }
-        let set = lanes("[lanes]\npost_kinds = []\nthread_posts = true\n");
-        assert!(set.lanes.thread_posts);
-        assert_eq!(set.retired, ["lanes.post_kinds"]);
         let other = lanes("[lanes]\npost_kinds = [\"progress\"]\npost_raw = true\n");
-        assert!(other.lanes.thread_posts);
+        assert_eq!(other.lanes.quiet_posts, Vec::<String>::new());
         assert_eq!(other.retired, ["lanes.post_kinds", "lanes.post_raw"]);
     }
 

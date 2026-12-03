@@ -1399,10 +1399,10 @@ fn thread_posts(fake: &FakeDiscord) -> Vec<String> {
         .collect()
 }
 
-/// A 0.2.10 file that kept lane text out of its threads (`post_kinds = []`) keeps it out: the
-/// turn's last words and a report go to the lead only, and `config check` names the old key.
+/// A 0.2.10 file that kept lane text out of its threads (`post_kinds = []`) is warned once by
+/// `config check`, and the lane's text still posts: the turn's last words and a report.
 #[test]
-fn a_quiet_0_2_10_policy_keeps_lane_text_for_the_lead() {
+fn a_quiet_0_2_10_policy_is_warned_and_lane_text_still_posts() {
     let fake = FakeDiscord::start();
     let (mut hub, work) = lane_hub("");
     let token = hub.private_file("token", "fake-token");
@@ -1413,10 +1413,13 @@ fn a_quiet_0_2_10_policy_keeps_lane_text_for_the_lead() {
         .replacen("[lanes]\n", "[lanes]\npost_kinds = []\n", 1);
     hub.write_config(&format!("{config}{}", fake.config(&token, OWNER, &[CH])));
     let check = hub.json(&["config", "check", "--json"]);
-    assert!(
-        check["warnings"].to_string().contains("lanes.post_kinds"),
-        "{check}"
-    );
+    let warned = check["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|w| w.to_string().contains("lanes.post_kinds"))
+        .count();
+    assert_eq!(warned, 1, "{check}");
     std::fs::write(
         data(&hub).join("answer.json"),
         json!("Notes read.").to_string(),
@@ -1428,11 +1431,11 @@ fn a_quiet_0_2_10_policy_keeps_lane_text_for_the_lead() {
         "q-1",
         &json!({ "thread": format!("discord:{THREAD}"), "cwd": work }),
     );
-    // The first turn ends without a report: its words reach the lead, not the thread.
-    hub.until(WAIT, || {
-        events_of(&hub, "work.message")
-            .into_iter()
-            .any(|e| e.to_string().contains("Notes read."))
+    // The first turn ends without a report: its words post to the thread.
+    fake.wait(WAIT, |f| {
+        thread_posts(f)
+            .iter()
+            .any(|p| p.contains("Notes read."))
             .then_some(())
     });
     let rec = record(&hub, "q-1");
@@ -1445,15 +1448,10 @@ fn a_quiet_0_2_10_policy_keeps_lane_text_for_the_lead() {
     assert_eq!(reply["error"], false, "{reply}");
     hub.until(WAIT, || {
         let reports = lane(&hub, "reports", &json!({ "key": "q-1" })).unwrap();
-        (reports[0]["relay"] == "held: thread posts off").then_some(())
+        (reports[0]["relay"] == "posted").then_some(())
     });
     let posts = thread_posts(&fake);
-    assert!(
-        posts
-            .iter()
-            .all(|p| !p.contains("halfway") && !p.contains("Notes read.")),
-        "{posts:?}"
-    );
+    assert!(posts.iter().any(|p| p.contains("halfway")), "{posts:?}");
     hub.stop();
 }
 

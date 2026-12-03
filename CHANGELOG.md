@@ -52,13 +52,13 @@
   again.
 - `[lanes.oversight]` no longer does anything: `enabled`, `first_reminder`, `second_reminder`,
   `stall`, `busy`, `quiet`, `sweep` and `thread_quiet` are accepted and ignored, and
-  `cataly config check` warns once for each. `objection` is also ignored. Use command proof (30
+  `cataly config check` warns once for each. `objection`, `post_kinds` and `post_raw` are also
+  ignored: a lane's reports and last words always post in its thread, and a 0.2.10 file with
+  `post_kinds = []` or `post_raw = false` gets a warning saying so. Use command proof (30
   seconds by default, adjustable per item) or owner confirmation rather than the old issue, pull
   request, file, or web checks; a lane open at the update keeps its stored `file` check (a bare
   path passes when it exists, one with a hash or field waits for your confirmation).
-- `[lanes] thread_posts` (default on) replaces `post_kinds` and `post_raw`: off, a lane's reports
-  and last words go to the lead only. A 0.2.10 file with `post_kinds = []` or `post_raw = false`
-  keeps them off. With `owner_alerts = false`, the alerts you are not told go to the lead, and
+- With `owner_alerts = false`, the alerts you are not told go to the lead, and
   queued launches are told to the lead again. A lane without a thread no longer posts its proof
   result in your home room; the lead hears it, and only a card you must answer goes there.
 - Low memory or disk still raises an alert, but no longer stops the lead or a work session from

@@ -391,10 +391,10 @@ fn config_check(path: &Path, as_json: bool) -> Result<(), Failure> {
             // Only reported: `config check` never writes the file.
             soon.extend(c.obsolete_hold().iter().map(|p| config::obsolete_notice(p)));
             soon.extend(c.retired.iter().map(|p| config::retired_notice(p)));
-            soon.extend(c.lanes.thread_posts_from.iter().map(|p| {
+            soon.extend(c.lanes.quiet_posts.iter().map(|p| {
                 format!(
-                    "{p} is replaced by lanes.thread_posts: posts stay off as it had them; set \
-                     thread_posts = false and delete it"
+                    "{p} no longer keeps lane text out of its thread: reports and last words now \
+                     post there at once; it is ignored and can be deleted"
                 )
             }));
             if let config::voice::VoiceConfig::Refused(errors) = &c.voice {
