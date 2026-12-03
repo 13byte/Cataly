@@ -634,12 +634,13 @@ fn an_open_card_keeps_the_lead_awake() {
 /// An uncertain delivery remains visible but no longer prevents idle sleep.
 #[test]
 fn a_delivery_in_doubt_does_not_keep_the_lead_awake() {
-    let mut hub = sleepy_hub(&["noentry"], "1s", "", "");
+    let mut hub = sleepy_hub(&[], "1s", "", "");
     hub.start();
     live(&hub, &Value::Null);
+    // Only the next turn, this delivery's, writes no entry; the later uncertainty notice can
+    // confirm. One-shot, so no removal races the turn on a slow runner.
+    hub.fixture("omp", "noentry-once", Some(""));
     assert!(hub.cli(&["lead", "send", "LOST-1"]).status.success());
-    // Only the original delivery loses its entry; the later uncertainty notice can confirm.
-    hub.fixture("omp", "noentry", None);
     hub.until(Duration::from_secs(90), || {
         let v = lead_view(&hub);
         (v["in_doubt"].as_u64() > Some(0)).then_some(())
