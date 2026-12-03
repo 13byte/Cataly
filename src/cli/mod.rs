@@ -54,9 +54,35 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// Bound for `job run`: the longest job time limit plus the kill grace and margin.
 const RUN_TIMEOUT: Duration = Duration::from_mins(24 * 60 + 2);
 
+/// `cataly slot <name> [flags] -- <command> [args]`, kept for one version after slots were
+/// removed: warns, then becomes the command (no slot is waited for), so it gets every signal and
+/// its exit status is the command's. 127 when the command cannot start, as before.
+fn retired_slot(words: &[String]) -> u8 {
+    use std::os::unix::process::CommandExt as _;
+    let command = words
+        .iter()
+        .position(|w| w == "--")
+        .and_then(|split| words.get(split + 1..))
+        .and_then(<[String]>::split_first);
+    let Some((program, rest)) = command else {
+        out::error_line("cataly slot: usage: cataly slot <name> -- <command> [args]");
+        return exit::USAGE;
+    };
+    out::error_line(
+        "cataly slot is deprecated and goes in the next version: the command runs now, without a \
+         slot. To run heavy commands one at a time, use flock <lock file> <command>.",
+    );
+    let error = std::process::Command::new(program).args(rest).exec();
+    out::error_line(&format!("cataly slot: {program}: {error}"));
+    127
+}
+
 /// Entry point of the binary.
 pub(crate) fn main() -> ExitCode {
     let words: Vec<String> = std::env::args().skip(1).collect();
+    if words.first().map(String::as_str) == Some("slot") {
+        return ExitCode::from(retired_slot(words.get(1..).unwrap_or_default()));
+    }
     let parsed = match args::parse(&words) {
         Ok(Invocation::Run(parsed)) => parsed,
         Ok(Invocation::Help(spec)) => {

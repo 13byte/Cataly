@@ -88,6 +88,18 @@ fn protocol_version_mismatch_and_unknown_method() {
     hub.stop();
 }
 
+/// `cataly slot` stays for one version after slots were removed: it warns and runs the command
+/// without a hub, ending with the command's exit status; without a command it is a usage error.
+#[test]
+fn a_retired_slot_still_runs_its_command_for_one_version() {
+    let hub = TestHub::new("");
+    let out = hub.cli(&["slot", "heavy", "--", "sh", "-c", "echo ran; exit 7"]);
+    assert_eq!(out.status.code(), Some(7), "{out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "ran\n");
+    assert!(!out.stderr.is_empty(), "the command warns first: {out:?}");
+    assert_eq!(hub.cli(&["slot", "heavy"]).status.code(), Some(2));
+}
+
 #[test]
 fn status_stats_and_usage_errors() {
     let mut hub = TestHub::new("");

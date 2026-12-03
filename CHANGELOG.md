@@ -29,7 +29,9 @@
 - New `pressure` defaults: memory is low below 10 % free, disk below 16 GB free; low memory
   clears at 5 points above that, low disk at 8 GB above. A `min_free_memory` or
   `min_free_disk_gb` in your file still applies.
-- `cataly slot` is gone; run heavy commands directly. `[coord.slots]` is ignored.
+- `cataly slot` is deprecated: for this version `cataly slot <name> -- <command>` warns and runs the
+  command at once, without a slot; it goes in the next version. Run heavy commands directly, or
+  one at a time with `flock <lock file> <command>`. `[coord.slots]` is ignored.
 - `cataly transcribe` is gone; `[transcribe]` is ignored.
 - Slack works only as the app's bot user. `[slack] role` is ignored, and the Slack token file
   needs `api=xoxb-…` (a member's `api=xoxp-…` token is refused). `cataly setup --slack-role` is
