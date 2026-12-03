@@ -886,16 +886,18 @@ fn slack_catch_up_reconnects_after_a_transient_failure() {
     hub.until(WAIT, || {
         (requests(&hub, &format!("[slack {DM}/{live}]")).len() == 1).then_some(())
     });
-    let delivered = requests(&hub, &format!("[slack {DM}/"));
-    assert_eq!(delivered.len(), 3, "{delivered:?}");
-    assert!(
-        delivered[1].contains(&format!("[slack {DM}/{missed}]")),
-        "{delivered:?}"
-    );
-    assert!(
-        delivered[2].contains(&format!("[slack {DM}/{live}]")),
-        "{delivered:?}"
-    );
+    // Each request reaches the lead once and in order; ones that arrive while the restart notice's
+    // turn runs share one batched prompt.
+    let delivered = requests(&hub, &format!("[slack {DM}/")).join("\n");
+    let at: Vec<_> = [&seed, &missed, &live]
+        .into_iter()
+        .map(|ts| {
+            let tag = format!("[slack {DM}/{ts}]");
+            assert_eq!(delivered.matches(&tag).count(), 1, "{delivered}");
+            delivered.find(&tag).unwrap()
+        })
+        .collect();
+    assert!(at.is_sorted(), "{delivered}");
     assert_eq!(status(&hub, "slack")["counts"]["held"], 0);
     assert!(hub.stop().success());
 }
