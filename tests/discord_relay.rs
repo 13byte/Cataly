@@ -3558,7 +3558,12 @@ fn an_omp_ask_masks_secrets_without_changing_its_answer() {
     let content = closed["content"].as_str().unwrap();
     assert!(content.contains("Answered by Master:"), "{closed}");
     assert!(!content.contains(secret), "{closed}");
-    let responses = std::fs::read_to_string(hub.root.join("bin/omp-data/responses")).unwrap();
+    // The card closes once the hub sends the answer; the fake OMP records it just after.
+    let responses = hub.until(WAIT, || {
+        std::fs::read_to_string(hub.root.join("bin/omp-data/responses"))
+            .ok()
+            .filter(|s| s.ends_with('\n'))
+    });
     let response: Value = serde_json::from_str(responses.trim()).unwrap();
     assert_eq!(response["data"]["color"], secret);
     assert!(hub.stop().success());
