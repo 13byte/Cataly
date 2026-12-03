@@ -1047,6 +1047,25 @@ mod receipt_cap {
         done
     }
 
+    /// Queues `writes` in order before awaiting any answer: the writer applies them in that order,
+    /// still committing them as batches. Spawned tasks would race each other to the queue.
+    async fn host_in_order(store: &crate::store::Store, writes: Vec<HostWrite>) -> Vec<HostDone> {
+        let mut answers = Vec::new();
+        for w in writes {
+            answers.push(
+                store
+                    .queue(|r| crate::store::writer::Request::Host(Box::new(w), r))
+                    .await
+                    .unwrap(),
+            );
+        }
+        let mut done = Vec::new();
+        for a in answers {
+            done.push(a.await.unwrap().unwrap());
+        }
+        done
+    }
+
     async fn relay_all(store: &crate::store::Store, writes: Vec<RelayWrite>) {
         let tasks: Vec<_> = writes
             .into_iter()
@@ -1093,10 +1112,10 @@ mod receipt_cap {
             fence: format!("steering {session}-{n}"),
             refused: false,
         };
-        // Filling to the cap evicts nothing. Each reservation and its settlement are queued in order
-        // at once, so the writer commits them as batches instead of one durable write each.
+        // Filling to the cap evicts nothing. Each reservation and then its settlement are queued at
+        // once, in order, so the writer commits them as batches instead of one durable write each.
         let fill = (0..RECEIPT_CAP).flat_map(|n| [reserve("h1", n), settle("h1", n)]);
-        host_all(&store, fill.collect()).await;
+        host_in_order(&store, fill.collect()).await;
         assert_eq!(store.read(|r| count(r, "h1")).await.unwrap(), RECEIPT_CAP);
         for (session, from, to) in [("h1", RECEIPT_CAP, RECEIPT_CAP + 2), ("h2", 0, 1)] {
             for n in from..to {
