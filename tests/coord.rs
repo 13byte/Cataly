@@ -151,7 +151,7 @@ fn a_queued_launch_with_a_retired_check_is_refused_and_told_once() {
     let told = |hub: &TestHub| {
         hub.events()
             .into_iter()
-            .filter(|e| e["kind"] == "lane.queued" && e.to_string().contains("refused"))
+            .filter(|e| e["kind"] == "work.queued" && e.to_string().contains("refused"))
             .count()
     };
     hub.until(WAIT, || (told(&hub) == 1).then_some(()));
