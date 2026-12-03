@@ -33,6 +33,10 @@ const GOING: [GoalStatus; 4] = [
     GoalStatus::Complete,
     GoalStatus::Dropped,
 ];
+/// How long a goal change is retried while OMP refuses it but the goal still reads back in the
+/// state the change acts on: a session resumed a moment ago restores its goal after it connects.
+const GOAL_SETTLE: Duration = Duration::from_secs(10);
+const GOAL_SETTLE_STEP: Duration = Duration::from_millis(200);
 
 /// Whether the session is idle after a turn-end event. Every such event makes the snapshot stale
 /// and queues a readback, and only that readback can show the session idle; it emits no event of
@@ -120,20 +124,41 @@ impl Spoken {
 }
 
 /// Runs a goal operation; when OMP refuses it (no goal, already in that state), the readback
-/// decides. `Ok` only when the goal reads back in one of `ok`.
+/// decides. `Ok` only when the goal reads back in one of `ok`. A refusal that the readback
+/// contradicts (a pause refused while the goal reads active, a resume refused while it reads
+/// paused) is retried for [`GOAL_SETTLE`]: OMP restores a resumed session's goal after the
+/// session connects, and refuses the change until then.
 pub(super) async fn goal_to<S: Control>(
     session: &S,
     op: &str,
     ok: &[GoalStatus],
 ) -> Result<GoalStatus, String> {
-    let goal = match session.goal(op, None).await {
-        Ok(g) => g,
-        Err(_) => session.goal("get", None).await?,
+    let from = match op {
+        "pause" => Some(GoalStatus::Active),
+        "resume" => Some(GoalStatus::Paused),
+        _ => None,
     };
-    if ok.contains(&goal.status) {
-        Ok(goal.status)
-    } else {
-        Err(format!("the goal reads back {:?}", goal.status).to_lowercase())
+    let until = tokio::time::Instant::now() + GOAL_SETTLE;
+    loop {
+        let (goal, refused) = match session.goal(op, None).await {
+            Ok(g) => (g, None),
+            Err(why) => (session.goal("get", None).await?, Some(why)),
+        };
+        if ok.contains(&goal.status) {
+            return Ok(goal.status);
+        }
+        let status = format!("{:?}", goal.status).to_lowercase();
+        match refused {
+            Some(_) if Some(goal.status) == from && tokio::time::Instant::now() < until => {
+                tokio::time::sleep(GOAL_SETTLE_STEP).await;
+            }
+            Some(why) => {
+                return Err(format!(
+                    "the goal reads back {status} ({op} refused: {why})"
+                ));
+            }
+            None => return Err(format!("the goal reads back {status}")),
+        }
     }
 }
 
@@ -764,5 +789,53 @@ mod tests {
         spoken.follow(&said("assistant", "next"));
         let next = spoken.follow(&ended(400)).unwrap();
         assert_eq!((next.after, next.until), (300, 400));
+    }
+
+    /// The goal changes `op` the session asked OMP for (a readback is no change).
+    fn changes(fake: &crate::host::testing::Fake, op: &str) -> usize {
+        fake.seen("goal")
+            .iter()
+            .filter(|command| command["op"] == op)
+            .count()
+    }
+
+    /// OMP refuses a goal change until it has restored a resumed session's goal, while the
+    /// readback already shows the goal in the state the change acts on: the change is tried again
+    /// until it takes.
+    #[tokio::test]
+    async fn a_goal_refusal_the_readback_contradicts_is_retried() {
+        use crate::host::testing::{Fake, spec};
+        let fake = Fake::start();
+        fake.set(|s| {
+            s.goal = Some("paused");
+            s.goal_refusals = 2;
+        });
+        let (session, _) = fake.bind(spec("h1", None)).await.unwrap();
+        assert_eq!(
+            goal_to(&*session, "resume", &GOING).await,
+            Ok(GoalStatus::Active)
+        );
+        assert_eq!(changes(&fake, "resume"), 3);
+    }
+
+    /// A refusal the readback does not contradict is final, and the error says why OMP refused.
+    #[tokio::test]
+    async fn a_goal_refusal_the_readback_agrees_with_is_final_and_named() {
+        use crate::host::testing::{Fake, spec};
+        let fake = Fake::start();
+        fake.set(|s| {
+            s.goal = Some("paused");
+            s.goal_refusals = 1;
+        });
+        let (session, _) = fake.bind(spec("h1", None)).await.unwrap();
+        // A pause acts on an active goal; this one reads paused, so nothing is retried.
+        let refused = goal_to(&*session, "pause", &[GoalStatus::Active])
+            .await
+            .unwrap_err();
+        assert_eq!(
+            refused,
+            "the goal reads back paused (pause refused: There is no paused goal to resume.)"
+        );
+        assert_eq!(changes(&fake, "pause"), 1);
     }
 }
