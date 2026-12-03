@@ -356,13 +356,17 @@ when both `owner` and `channels` are set; setting one without the other is an er
 | `profile` | boolean | `true` | | `cataly setup` puts Cataly's avatar and banner on the bot where the bot has none (or still has Cataly's older ones); an image you set yourself is kept. Off: setup leaves the profile alone. | `--profile` re-applies them |
 | `away` | duration | `"3h"` | 1s–720h | You count as back when your message comes this long after your previous one. | |
 
-**Work-session forum.** The first forum in `channels` that is in `guild` and carries a status tag
+**Work-session forum.** A forum in `channels` that is in `guild` and has a tag for every status
 (진행 / 확인 필요 / 끝남, or In progress / Needs you / Done; either language's names are recognised)
-is the work-session forum; `cataly setup` makes `#cataly-work` so. A lane opened from your message
-is a post there, starting with a link to your message, and its status is the post's tag; your own
-tags stay, and a post is never archived. Without such a forum, a lane's thread opens on your
-message and its status shows only on the ops panel's lanes line. Lane thread titles carry no status
-word (one an earlier version put there comes off at the next status change).
+is the work-session forum, the one named `#cataly-work` first; `cataly setup` makes `#cataly-work`
+so, and one you renamed still counts. A lane opened from your message is a post there only when the
+forum shows it to exactly who sees your message (the same server and the same permission
+overwrites as the message's channel, or its thread's parent); the post starts with a link to your
+message, and its status is the post's tag; your own tags stay, and a post is never archived. From a
+channel with other overwrites (a private one, say), a DM, or when there is no such forum or it is
+gone, a lane's thread opens on your message and its status shows only on the ops panel's lanes
+line. Lane thread titles carry no status word (one an earlier version put there comes off at the
+next status change).
 
 No longer used: `others`, `others_alert` and `others_drop` (0.2.11 removed the report of other
 people's unanswered messages). They are accepted and ignored; `cataly config check` warns once for

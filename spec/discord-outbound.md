@@ -29,7 +29,7 @@ decision to write to Discord has been made.
 | DISC-OUT-08 | Read receipt reaction on admitted owner messages; general reactions | daemon, sessions | KEEP | Owner relies on it to know a message was taken. |
 | DISC-OUT-09 | Track what the owner is owed and remind the lead before it stops | lead | SIMPLIFY | Mostly structural once the daemon posts the answer itself; keep a small fallback. |
 | DISC-OUT-10 | Durable record of confirmed replies, linkable to reports | lead, reports | MERGE into DISC-OUT-07 | The reply outbox already holds the confirmed IDs; no second log. |
-| DISC-OUT-11 | Create threads (text, from a message, forum posts with tags); change title, tags, archive | lead | KEEP | Work is organised in threads. Changed in 0.2.11: a lane's thread is a post in the work-session forum (the watched forum with a status tag); nothing is archived. |
+| DISC-OUT-11 | Create threads (text, from a message, forum posts with tags); change title, tags, archive | lead | KEEP | Work is organised in threads. Changed in 0.2.11: a lane's thread is a post in the work-session forum (a watched forum with every status tag) when that forum shows it to exactly who sees the source; nothing is archived. |
 | DISC-OUT-12 | Mark a thread done or working through a title prefix | lead | KEEP | Cheap, visible progress signal. Changed in 0.2.11: the status is the forum post's tag and the ops panel's lanes line, never a title prefix. |
 | DISC-OUT-13 | Crash-safe, once-only thread creation for a lane, bound to the owner's original message | lanes | SIMPLIFY | Keep write-ahead idempotency; drop separate lock files and CLI layering. |
 | DISC-OUT-14 | Ledger of threads the bot started so replies in them are watched (Slack) | Slack | MERGE into the Slack spec | Discord threads are discovered natively; this is Slack-only. |
@@ -307,7 +307,7 @@ Totals: KEEP 12, SIMPLIFY 8, MERGE 4, DROP 4.
     thread. If the forum has the "require tag" flag and no tag is given, refuse before any request;
     the product never picks a tag itself. Tags are given by exact name or ID and each must match
     exactly one available tag; the error lists the forum's tag names. Changed in 0.2.11: in the
-    work-session forum (the watched forum with a status tag) the daemon applies the status tag of
+    work-session forum (a watched forum with every status tag) the daemon applies the status tag of
     rule 51 itself.
 50. Changing a thread may set title, replace the full tag set, archive or unarchive; at least one
     change is required.
@@ -328,7 +328,8 @@ Totals: KEEP 12, SIMPLIFY 8, MERGE 4, DROP 4.
     A source inside a followed thread under a listed channel gets a thread without a starter
     message in that listed channel, since Discord nests no threads; a forum or media parent gets a
     post whose starter message is the title (req. 49). Changed in 0.2.11: with the work-session
-    forum watched, the lane's thread is a post there whatever the source's channel, starting with
+    forum watched, the lane's thread is a post there when the forum has the source channel's
+    server and permission overwrites (else, or when the forum is gone, as before), starting with
     a link to the source message and tagged in progress. A creating open may carry one
     kickoff line from the lead, posted once as the new thread's first message after the lane starts.
 54. Lane thread operations are journaled before the request is sent: source, lane, parent, a
