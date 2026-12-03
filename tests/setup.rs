@@ -878,6 +878,47 @@ fn voice_on_stops_when_the_bot_cannot_join() {
     assert_eq!(creates(&fake), Vec::<String>::new());
 }
 
+/// A first Discord setup turns voice on by itself only when it can: a key file open to others or a
+/// voice channel the bot may not join is shown, and the text setup still applies.
+#[cfg(feature = "voice")]
+#[test]
+fn first_discord_setup_goes_on_without_voice_when_voice_cannot_start() {
+    for loose_key in [true, false] {
+        let (hub, fake) = sandbox(false);
+        let token = hub.private_file("discord-token", TOKEN);
+        fake.join(GUILD, "home");
+        fake.named(LEAD, "cataly", 0, GUILD);
+        let key = voice_key(&hub);
+        if loose_key {
+            std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
+        } else {
+            let general = "500000000000000020";
+            fake.named(general, "General", 2, GUILD);
+            fake.overwrites(
+                general,
+                json!([{ "id": GUILD, "type": 0, "allow": "0", "deny": (1u64 << 20).to_string() }]),
+            );
+        }
+        let (ok, done, stderr) = run_with(&hub, &script(&token), &["--yes"]);
+        assert!(ok, "{stderr}");
+        assert_eq!(done["applied"], true, "{done}");
+        let voice = item(&done, "voice")["value"].as_str().unwrap().to_string();
+        let why = if loose_key {
+            "open to others"
+        } else {
+            "denies the bot Connect"
+        };
+        assert!(
+            voice.starts_with("not enabled") && voice.contains(why),
+            "{voice}"
+        );
+        let text = read(&hub.config_path());
+        assert!(!text.contains("[voice]"), "{text}");
+        assert!(text.contains("[discord]"), "{text}");
+        assert!(!creates(&fake).iter().any(|name| name == "Cataly"));
+    }
+}
+
 const CATEGORY_ID: &str = "500000000000000020";
 
 /// The categories (channel type 4) created.

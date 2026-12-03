@@ -132,6 +132,7 @@ fn removed_features_settings_are_accepted_and_ignored() {
          [coord.review]\ncommand = [\"/bin/echo\", \"VERDICT: approve\"]\n\
          [coord.events]\nfinished = [\"/bin/echo\", \"{key}\"]\n\
          [coord.planner]\nenabled = true\nmax_open = 2\nnotes_hour = 8\ndecision_label = \"x\"\n\
+         interval = \"10m\"\nmax_starts = 3\nimport_label = \"cataly\"\n\
          [coord.slots]\ncount = 2\nload = 80\nsizes = { build = 1 }\n\
          [[coord.publish]]\ndir = \"/srv/pub\"\nurl = \"https://x.test/p\"\n\
          [lanes.shell]\ndeny = [\"(\"]\nallow = 3\n\
@@ -140,7 +141,9 @@ fn removed_features_settings_are_accepted_and_ignored() {
          [jobs.host]\nkind = \"pressure\"\nenabled = false\nalert_load = 150\nready_load = 80\n\
          max_sessions = 20\nmin_free_memory = 0\nmin_free_disk_gb = 0\n\
          [lanes.oversight]\nenabled = false\nfirst_reminder = \"10m\"\nsecond_reminder = \"20m\"\n\
-         stall = \"40m\"\nbusy = \"20m\"\nquiet = 20\nsweep = \"5m\"\nthread_quiet = \"20m\"\n",
+         stall = \"40m\"\nbusy = \"20m\"\nquiet = 20\nsweep = \"5m\"\nthread_quiet = \"20m\"\n\
+         [jobs.host.templates]\n\"pressure.alert\" = \"host {cause}\"\n\
+         \"pressure.clear\" = \"host fine\"\n\"pressure.ready\" = \"ready\"\n\"pressure.busy\" = \"busy\"\n",
     );
     let check = hub.cli(&["config", "check"]);
     assert!(check.status.success(), "{check:?}");
@@ -151,6 +154,9 @@ fn removed_features_settings_are_accepted_and_ignored() {
         "coord.planner.enabled",
         "coord.planner.max_open",
         "coord.planner.decision_label",
+        "coord.planner.interval",
+        "coord.planner.max_starts",
+        "coord.planner.import_label",
         "coord.slots",
         "coord.publish",
         "coord.board",
@@ -168,6 +174,10 @@ fn removed_features_settings_are_accepted_and_ignored() {
         "lanes.oversight.quiet",
         "lanes.oversight.sweep",
         "lanes.oversight.thread_quiet",
+        "jobs.host.templates.pressure.alert",
+        "jobs.host.templates.pressure.clear",
+        "jobs.host.templates.pressure.ready",
+        "jobs.host.templates.pressure.busy",
     ] {
         assert_eq!(
             said.matches(&format!("warning: {key} belongs to a removed feature"))

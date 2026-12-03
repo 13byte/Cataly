@@ -806,7 +806,13 @@ fn job(
         }
     }
     let templates = match (&trigger, &work) {
-        (Some(t), Some(w)) => templates(errors, &mut s, allowed_events(t, w)),
+        (Some(t), Some(w)) => {
+            let gone = match w {
+                Work::Owner(owner::Owner::Pressure(_)) => &PRESSURE_TEMPLATES_RETIRED[..],
+                _ => &[],
+            };
+            templates(errors, &mut s, allowed_events(t, w), gone, retired)
+        }
         _ => Vec::new(),
     };
     s.finish(errors);
@@ -910,10 +916,21 @@ fn probe_trigger(errors: &mut Vec<ConfigError>, s: &mut Section<'_>) -> Option<T
     })
 }
 
+/// Templates of the pressure job's removed events (`pressure.*` before 0.2.11): accepted, told once
+/// and ignored.
+const PRESSURE_TEMPLATES_RETIRED: [&str; 4] = [
+    "pressure.alert",
+    "pressure.clear",
+    "pressure.ready",
+    "pressure.busy",
+];
+
 fn templates(
     errors: &mut Vec<ConfigError>,
     s: &mut Section<'_>,
     allowed: &[EventKind],
+    gone: &[&str],
+    retired: &mut Vec<String>,
 ) -> Templates {
     let Some(mut t) = s.table(errors, "templates") else {
         return Vec::new();
@@ -921,6 +938,10 @@ fn templates(
     let mut out = Vec::new();
     for (key, value) in t.entries() {
         let path = t.child(key);
+        if gone.contains(&key.as_str()) {
+            retired.push(path);
+            continue;
+        }
         let Some(kind) = EventKind::from_name(key).filter(|k| allowed.contains(k)) else {
             let names: Vec<&str> = allowed.iter().map(|k| k.name()).collect();
             errors.push(ConfigError {

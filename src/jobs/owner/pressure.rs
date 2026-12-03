@@ -1,13 +1,15 @@
-//! The host sampler (LANE-08, LANE-09, WS-36). The pressure job only measures: each tick it keeps in
-//! its memory whether free memory or free disk is low (`host`/`low`: `disk`, `memory` or both), and
-//! tells nobody. The health job reports a low host once and its end once; the panel shows the
-//! numbers. The admission rule is a library used by session starts: any failing check holds a
-//! start, and an unknown value always holds.
+//! The host sampler (LANE-08, LANE-09, WS-36). Each tick the pressure job keeps in its memory
+//! whether free memory or free disk is low (`host`/`low`: `disk`, `memory` or both). The health job
+//! reports a low host once and its end once; without an enabled health job the pressure job does,
+//! to its own destinations. The panel shows the numbers. The admission rule is a library used by
+//! session starts: any failing check holds a start, and an unknown value always holds.
 
 use std::path::{Path, PathBuf};
 
 use super::Tick;
 use crate::config::owner::{DISK_CLEAR_MARGIN_GB, MEMORY_CLEAR_MARGIN, Pressure};
+use crate::config::{Owner, Work};
+use crate::jobs::event::{Emit, EventKind, Severity};
 use crate::sys::host;
 
 /// Container memory headroom.
@@ -108,7 +110,13 @@ pub(crate) fn disk_path(p: &Pressure) -> PathBuf {
 
 pub(super) async fn tick(t: &mut Tick<'_>, p: &Pressure) -> Result<(), String> {
     let s = sample(&disk_path(p)).await;
-    evaluate(t, p, &s);
+    let health = t
+        .ctx
+        .config()
+        .jobs
+        .values()
+        .any(|j| j.enabled && matches!(j.work, Work::Owner(Owner::Health(_))));
+    evaluate(t, p, &s, health);
     Ok(())
 }
 
@@ -125,8 +133,14 @@ impl Low {
     /// What `s` is low on. What `was` low stays low until it rises a margin above its line, so a
     /// value near a line cannot flip it every tick.
     pub(crate) fn of(s: &Sample, p: &Pressure, was: Self) -> Self {
-        let memory_line =
-            f64::from(p.min_free_memory) + if was.memory { MEMORY_CLEAR_MARGIN } else { 0.0 };
+        // The margin never lifts the clearing line past 100%: a high floor clears halfway up.
+        let floor = f64::from(p.min_free_memory);
+        let memory_line = floor
+            + if was.memory {
+                MEMORY_CLEAR_MARGIN.min((100.0 - floor) / 2.0)
+            } else {
+                0.0
+            };
         let headroom = match s.headroom {
             #[cfg(target_os = "linux")]
             Headroom::Percent(h) => h < memory_line,
@@ -164,13 +178,45 @@ impl Low {
     }
 }
 
-fn evaluate(t: &mut Tick<'_>, p: &Pressure, s: &Sample) {
+/// Keeps what is low. A low host is told by the enabled health job; without one, this job tells it
+/// itself to its own destinations, once when it turns low and once when it clears, as before 0.2.11.
+/// An alert 0.2.10 left open (`host`/`alert` = `1`) is closed once the host is fine.
+fn evaluate(t: &mut Tick<'_>, p: &Pressure, s: &Sample, health: bool) {
     let was = t.memory.get("host", "low").map_or_default(Low::parse);
     let low = Low::of(s, p, was);
     if low.any() {
         t.memory.transition("host", "low", &low.name());
     } else {
         t.memory.clear("host", "low");
+    }
+    let told = t.memory.get("host", "alert") == Some("1");
+    if health {
+        if told {
+            t.memory.clear("host", "alert");
+            if !low.any() {
+                t.emit(Emit::new(
+                    EventKind::HostCleared,
+                    Severity::Info,
+                    false,
+                    "host",
+                ));
+            }
+        }
+    } else if low.any() && !told {
+        t.memory.transition("host", "alert", "1");
+        t.emit(
+            Emit::new(EventKind::HostLow, Severity::Warning, true, "host")
+                .with("cause", low.name())
+                .with("detail", super::health::host_detail(low, p)),
+        );
+    } else if !low.any() && told {
+        t.memory.clear("host", "alert");
+        t.emit(Emit::new(
+            EventKind::HostCleared,
+            Severity::Info,
+            false,
+            "host",
+        ));
     }
 }
 
@@ -251,30 +297,37 @@ mod tests {
         assert_eq!(admission(&enough, &d), Vec::<String>::new());
     }
 
-    /// The job keeps what is low and clears it only a margin above the line; load is never judged
-    /// and the job emits nothing.
-    #[tokio::test]
-    async fn low_memory_and_disk_are_kept_with_a_margin() {
-        let (ctx, _stop, _dir) = ctx_with("[jobs.host]\nkind = \"pressure\"\n", "pressure-ctx");
-        let job = ctx.config().jobs.get("host").cloned().unwrap();
-        let mut t = Tick {
-            ctx: &ctx,
-            job: &job,
+    fn tick_of<'a>(ctx: &'a crate::jobs::Ctx, job: &'a crate::config::Job) -> Tick<'a> {
+        Tick {
+            ctx,
+            job,
             dry: false,
             first: false,
             memory: Memory::new("host", false, Vec::new()),
             emits: Vec::new(),
             now: 0,
             soft_failure: None,
-        };
+        }
+    }
+
+    fn sample_at(memory: f64, disk: f64) -> Sample {
+        Sample {
+            memory_free_percent: Some(memory),
+            disk_free_gb: Some(disk),
+            load_percent: Some(900.0),
+            ..good()
+        }
+    }
+
+    /// The job keeps what is low and clears it only a margin above the line; load is never judged,
+    /// and with a health job to tell it the job emits nothing.
+    #[tokio::test]
+    async fn low_memory_and_disk_are_kept_with_a_margin() {
+        let (ctx, _stop, _dir) = ctx_with("[jobs.host]\nkind = \"pressure\"\n", "pressure-ctx");
+        let job = ctx.config().jobs.get("host").cloned().unwrap();
+        let mut t = tick_of(&ctx, &job);
         let at = |t: &mut Tick<'_>, memory: f64, disk: f64| {
-            let s = Sample {
-                memory_free_percent: Some(memory),
-                disk_free_gb: Some(disk),
-                load_percent: Some(900.0),
-                ..good()
-            };
-            evaluate(t, &limits(), &s);
+            evaluate(t, &limits(), &sample_at(memory, disk), true);
             t.memory.get("host", "low").map(str::to_string)
         };
         let memory_clear = 12.0 + MEMORY_CLEAR_MARGIN;
@@ -296,6 +349,63 @@ mod tests {
         assert!(t.emits.is_empty());
         let live = sample(Path::new("/")).await;
         assert!(live.load_percent.is_some() && live.disk_free_gb.is_some());
+    }
+
+    /// Without an enabled health job the pressure job tells a low host once, with its cause, and
+    /// its end once, to its own destinations.
+    #[tokio::test]
+    async fn alone_it_tells_a_low_host_once_and_its_end_once() {
+        let (ctx, _stop, _dir) = ctx_with("[jobs.host]\nkind = \"pressure\"\n", "pressure-alone");
+        let job = ctx.config().jobs.get("host").cloned().unwrap();
+        let mut t = tick_of(&ctx, &job);
+        let kinds = |t: &Tick<'_>| t.emits.iter().map(|e| e.kind).collect::<Vec<_>>();
+        evaluate(&mut t, &limits(), &sample_at(9.0, 200.0), false);
+        evaluate(&mut t, &limits(), &sample_at(8.0, 200.0), false);
+        assert_eq!(kinds(&t), [EventKind::HostLow]);
+        let values: Vec<(&str, &str)> = t.emits[0]
+            .values
+            .iter()
+            .map(|(k, v)| (*k, v.as_str()))
+            .collect();
+        assert_eq!(
+            values,
+            [("cause", "memory"), ("detail", "free memory below 12%")]
+        );
+        evaluate(&mut t, &limits(), &sample_at(60.0, 200.0), false);
+        evaluate(&mut t, &limits(), &sample_at(60.0, 200.0), false);
+        assert_eq!(kinds(&t), [EventKind::HostLow, EventKind::HostCleared]);
+    }
+
+    /// An alert 0.2.10's pressure job left open closes once the host is fine, even when the health
+    /// job tells low hosts now.
+    #[tokio::test]
+    async fn an_alert_left_open_by_the_previous_version_closes() {
+        let (ctx, _stop, _dir) = ctx_with("[jobs.host]\nkind = \"pressure\"\n", "pressure-left");
+        let job = ctx.config().jobs.get("host").cloned().unwrap();
+        let mut t = tick_of(&ctx, &job);
+        t.memory.transition("host", "alert", "1");
+        evaluate(&mut t, &limits(), &sample_at(60.0, 200.0), true);
+        evaluate(&mut t, &limits(), &sample_at(60.0, 200.0), true);
+        let kinds: Vec<_> = t.emits.iter().map(|e| e.kind).collect();
+        assert_eq!(kinds, [EventKind::HostCleared]);
+        assert_eq!(t.memory.get("host", "alert"), None);
+    }
+
+    /// A high memory floor still clears below 100%: the margin shrinks to half the room left.
+    #[test]
+    fn a_high_memory_floor_clears_below_one_hundred() {
+        let p = Pressure {
+            min_free_memory: 96,
+            ..limits()
+        };
+        let was = Low {
+            disk: false,
+            memory: true,
+        };
+        let at = |m: f64| Low::of(&sample_at(m, 200.0), &p, was).memory;
+        assert!(at(97.0), "still inside the margin");
+        assert!(!at(98.0), "clears at 98%");
+        assert!(!at(99.5));
     }
 
     #[test]
