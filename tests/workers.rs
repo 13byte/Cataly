@@ -1378,13 +1378,14 @@ fn worker_resume_preserves_work(kind: &str) {
         "#!/bin/sh\nfor arg do\n case \"$arg\" in --resume=*) cat >/dev/null; exit 1;; esac\ndone\nexec \"$(dirname \"$0\")/omp-real\" \"$@\"\n").unwrap();
     std::fs::set_permissions(bin.join("omp"), std::fs::Permissions::from_mode(0o700)).unwrap();
     rustix_kill(w.serve_pid(&hub_id).unwrap());
-    hub.until(Duration::from_secs(400), || {
-        hub.events()
-            .iter()
-            .any(|e| e["kind"] == "lane.recap" && e.to_string().contains("not restarted"))
-            .then_some(())
+    // The failed resume holds the work session with the timeout as its reason.
+    let after = hub.until(Duration::from_secs(400), || {
+        let r = record(&hub, "preserve");
+        r["lost"]
+            .as_str()
+            .is_some_and(|lost| lost.contains("Timeout"))
+            .then_some(r)
     });
-    let after = record(&hub, "preserve");
     assert_eq!(after["state"], "held", "{after}");
     assert!(
         after["lost"].as_str().unwrap().contains("Timeout"),

@@ -4,7 +4,7 @@
 //!
 //! Cases: one open-report-claim-close cycle, the report sent by the lane's own model through the
 //! bridge's lane tool; and acceptance check 10, a hub restart with three lanes (two with active
-//! goals resumed, one paused stays paused) and the recap. Both print the slice-3a measurements.
+//! goals resumed, one paused stays paused) and the restart notice. Both print the slice-3a measurements.
 
 #![allow(
     clippy::unwrap_used,
@@ -269,6 +269,13 @@ fn hub_restart_brings_three_stock_lanes_back() {
     )
     .unwrap();
     assert_eq!(l.record("r-3")["live"], false);
+    let resumed_events = |hub: &TestHub| -> Vec<Value> {
+        hub.events()
+            .into_iter()
+            .filter(|e| e["kind"] == "hub.resumed")
+            .collect()
+    };
+    let earlier = resumed_events(&l.hub).len();
     assert!(l.hub.stop().success());
     l.start();
     // Running lanes come back on their exact files; stopped work needs an explicit reopen.
@@ -287,18 +294,14 @@ fn hub_restart_brings_three_stock_lanes_back() {
     }
     assert_eq!(after[2]["live"], false, "{}", after[2]);
     assert_eq!(after[2]["state"], "closed", "{}", after[2]);
-    let recap = l.hub.until(WAIT, || {
-        let r: Vec<Value> = l
-            .hub
-            .events()
-            .into_iter()
-            .filter(|e| e["kind"] == "lane.recap")
-            .collect();
-        (!r.is_empty()).then_some(r)
-    });
-    let text = recap[0]["text"].as_str().unwrap();
-    assert!(!text.contains("r-3:"), "{text}");
-    assert!(text.contains("r-1: restarted; goal active"), "{text}");
+    let resumed = l
+        .hub
+        .until(WAIT, || resumed_events(&l.hub).get(earlier).cloned());
+    // The sandbox hub speaks its default language: two running work sessions came back.
+    assert_eq!(
+        resumed["text"], "재시작: 작업 세션 2개 재개, 답할 메시지 0개",
+        "{resumed}"
+    );
     assert!(l.model.seen().iter().all(|m| m == "primary"));
     assert!(l.hub.stop().success());
 }

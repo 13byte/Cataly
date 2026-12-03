@@ -110,8 +110,8 @@ fn discord_requests_against_stock_omp() {
     let mut hub = hub(&fake, &model, "");
     hub.start();
     settled(&hub);
-    // The recap the bridge's start queues is a quiet note: it waits (not counted as waiting) and
-    // goes out with the first wake.
+    // The hub's restart notice is a quiet note: it waits (not counted as waiting) and goes out with
+    // the first wake.
     let notes = hub.until(WAIT, || {
         let inbox = hub.json(&["lead", "inbox", "--json"]);
         (!inbox.as_array()?.is_empty()).then_some(inbox)
@@ -119,7 +119,10 @@ fn discord_requests_against_stock_omp() {
     assert_eq!(notes.as_array().unwrap().len(), 1, "{notes}");
     assert_eq!(notes[0]["wakes"], false, "{notes}");
     assert!(
-        notes[0]["preview"].as_str().unwrap().starts_with("[recap]"),
+        notes[0]["preview"]
+            .as_str()
+            .unwrap()
+            .starts_with("[event] "),
         "{notes}"
     );
     assert_eq!(hub.json(&["lead", "status", "--json"])["notes"], 1);
@@ -137,7 +140,7 @@ fn discord_requests_against_stock_omp() {
             assert_eq!(
                 inbox,
                 serde_json::json!([]),
-                "the recap went out with the first wake"
+                "the restart notice went out with the first wake"
             );
         }
     }

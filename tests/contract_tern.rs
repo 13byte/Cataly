@@ -414,6 +414,13 @@ fn tern_lane_resume_checks_live_thinking_in_stock_omp() {
         last_thinking(&file).filter(|e| e["configured"] == "medium")
     });
     // Restart the hub while the lane is open, exactly as during an orderly upgrade.
+    let resumed = |hub: &TestHub| {
+        hub.event_kinds()
+            .iter()
+            .filter(|kind| *kind == "hub.resumed")
+            .count()
+    };
+    let earlier = resumed(&hub);
     assert!(hub.stop().success());
     drop(input);
 
@@ -468,13 +475,8 @@ fn tern_lane_resume_checks_live_thinking_in_stock_omp() {
     );
     assert!(!seen("run after the terminal change"));
     drop(input);
-    // The hub publishes its recap when the background goal restoration has finished.
-    hub.until(WAIT, || {
-        hub.event_kinds()
-            .iter()
-            .any(|kind| kind == "lane.recap")
-            .then_some(())
-    });
+    // The hub publishes its restart notice when the background goal restoration has finished.
+    hub.until(WAIT, || (resumed(&hub) > earlier).then_some(()));
     assert!(hub.stop().success());
 }
 

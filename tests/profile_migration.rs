@@ -186,9 +186,10 @@ fn enabling_the_lead_by_reload_imports_into_missing_configured_instructions() {
     let reloaded = hub.cli(&["config", "reload"]);
     assert!(reloaded.status.success(), "{reloaded:?}");
     assert_import(&fs::read_to_string(&target).unwrap());
-    // Start normally instead of waiting for the existing autostart sweep after a reload.
-    let started = hub.cli(&["lead", "start"]);
-    assert!(started.status.success(), "{started:?}");
+    // Start normally instead of waiting for the existing autostart sweep after a reload. The sweep
+    // can win the race and this start is then refused; either way the lead must come up live with
+    // the imported prompt, which `seen_prompt` waits for.
+    hub.cli(&["lead", "start"]);
     assert_import(&seen_prompt(&hub));
     assert_originals(&hub);
     assert!(hub.stop().success());
