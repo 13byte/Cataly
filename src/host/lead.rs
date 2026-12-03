@@ -872,6 +872,9 @@ impl<R: Runtime> Lead<R> {
             return Err("a lead is already running".into());
         }
         self.recover().await;
+        // A start the hub cannot attempt now (OMP not probed yet, the session cap) is refused
+        // before anything is recorded: it is no failed start, so nothing is held for it.
+        self.admission(&Arc::clone(&self.env.config.borrow()))?;
         if fresh
             && self
                 .env

@@ -938,6 +938,8 @@ fn wrapped(lead: &str, sleep: Option<&str>) -> Wrapped {
             "#!/bin/sh\n\
              d='{d}'\n\
              case \" $* \" in\n\
+             *' --version '*)\n\
+                 if [ -p \"$d/probe-gate\" ]; then cat \"$d/probe-gate\" > /dev/null; rm -f \"$d/probe-gate\"; fi ;;\n\
              *' --resume='*)\n\
                  echo \"$$ resume\" >> \"$d/starts\"\n\
                  if mv \"$d/withhold\" \"$d/withhold.used\" 2>/dev/null; then cat > /dev/null; exit 1; fi\n\
@@ -1013,6 +1015,36 @@ fn original(w: &mut Wrapped) -> Value {
         (user_entries(&first["session"]["session_file"], "ORIGINAL") == 1).then_some(())
     });
     first
+}
+
+/// The owner's first `lead start` before the hub has probed OMP is refused and records nothing:
+/// it is no failed fresh start, so the lead is not held and starts by itself after the probe.
+#[test]
+fn a_start_before_the_omp_probe_is_refused_without_holding_the_lead() {
+    let mut w = wrapped("", None);
+    let gate = w.wrap.join("probe-gate");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&gate)
+            .status()
+            .unwrap()
+            .success()
+    );
+    w.hub.start();
+    let refused = w.hub.cli(&["lead", "start"]);
+    assert!(!refused.status.success(), "{refused:?}");
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("OMP has not been probed yet"),
+        "{refused:?}"
+    );
+    let view = lead_view(&w.hub);
+    assert_ne!(view["phase"], "held", "{view}");
+    assert!(view["notice"].is_null(), "{view}");
+    // The probe goes on once its `omp --version` may finish.
+    std::fs::write(&gate, "").unwrap();
+    live(&w.hub, &Value::Null);
+    assert_eq!(w.starts("fresh").len(), 1);
+    assert!(w.hub.stop().success());
 }
 
 fn held(hub: &TestHub, limit: u64) -> Value {
