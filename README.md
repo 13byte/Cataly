@@ -100,8 +100,9 @@
 **Cataly 0.2.0 is a new product**
 
 Releases before v0.2.0 in this repository and `cataly` npm versions before 0.2.0
-are an earlier, separate product. Nothing is carried over from them: updating the
-npm package replaces the old command with `cataly`. Run `cataly setup` to start fresh.
+are an earlier, separate product. Updating from them carries no settings or data
+over: the npm package replaces the old command with `cataly`. Run `cataly setup` to
+start fresh.
 
 </td></tr></table>
 

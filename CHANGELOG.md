@@ -1309,6 +1309,10 @@ The first public release. Releases now come from `github.com/vntrevx/Cataly`, fo
   across updates and restarts, the `#cataly-ops` status panel and alerts, watch jobs, Discord,
   Telegram and Slack rooms, and Discord voice.
 
+The 0.1.x entries below were internal builds of this product and were never published. The npm
+packages `cataly@0.1.3` and `cataly@0.1.4` (2026-11-21) are the earlier, separate product, not
+these versions.
+
 ## 0.1.5 (2026-11-26)
 
 - A held provider that no live session uses no longer turns the ops panel amber, and its spent
