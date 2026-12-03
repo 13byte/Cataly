@@ -39,7 +39,8 @@
   turn ends without a report, what the lane last said in that turn is posted to its thread, once.
   A turn that made a report posts only the report.
 - A lane's progress report is posted to its thread right away, like its other reports, instead of
-  after 20 quiet minutes.
+  after 20 quiet minutes. A progress report still waiting for quiet when you update is posted once
+  when the hub starts again.
 - `[lanes.oversight]` no longer does anything: `enabled`, `first_reminder`, `second_reminder`,
   `stall`, `busy`, `quiet`, `sweep` and `thread_quiet` are accepted and ignored, and
   `cataly config check` warns once for each. Closing a claim after its window, dialog notices,

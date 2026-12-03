@@ -195,6 +195,9 @@ pub(crate) struct Lanes<R: Runtime> {
     worktree_use: RwLock<()>,
     overlay: OnceLock<()>,
     spend: Mutex<HashMap<String, crate::omp::transcript::SpendTree>>,
+    /// Each lane's latest report post in flight: the next one waits for it, so reports reach the
+    /// thread in their order while the tool answers at once.
+    posts: Mutex<HashMap<String, tokio::sync::watch::Receiver<bool>>>,
     /// Wakes the lane pass early (a state change, a claim, a turn end, a message to a lane).
     pub(crate) nudge: Notify,
     /// Wakes the Discord relay when a lane's dialog opens or closes, for its eval approval cards.
@@ -241,6 +244,7 @@ impl<R: Runtime> Lanes<R> {
             worktree_use: RwLock::new(()),
             overlay: OnceLock::new(),
             spend: Mutex::new(HashMap::new()),
+            posts: Mutex::new(HashMap::new()),
             nudge: Notify::new(),
             approvals: Notify::new(),
             start_latency: Latency::default(),

@@ -459,6 +459,27 @@ async fn approvals_block_and_are_never_answered_but_mirrored_forms_are() {
     assert_eq!(session.snapshot().dialogs, Vec::<Dialog>::new());
 }
 
+/// A terminal session's words are masked whole before they are clipped: a private key whose header
+/// lies before the clip never reaches the kept words.
+#[tokio::test]
+async fn a_clipped_terminal_message_never_keeps_a_key_body() {
+    let (session, _) = bound(|_| json!({})).await;
+    let mut events = session.subscribe();
+    let (begin, end, kind) = ("-----BEGIN ", "-----END ", "PRIVATE KEY-----");
+    let text = format!(
+        "here:\n{begin}{kind}\n{}\n{end}{kind}\ndone",
+        "QUJD".repeat(MESSAGE_CUT)
+    );
+    session
+        .port
+        .event(&json!({ "kind": "message_end", "role": "assistant", "text": text }));
+    let (_, said) = events.recv().await.unwrap();
+    let SessionEvent::Message { text, .. } = said else {
+        panic!("{said:?}");
+    };
+    assert_eq!(text, "here:\n[masked]\ndone");
+}
+
 #[tokio::test]
 async fn a_silent_link_is_lost_after_45_s_and_the_same_process_restores_it() {
     let (session, _) = bound(|_| json!({})).await;

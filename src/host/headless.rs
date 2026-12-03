@@ -653,10 +653,13 @@ impl Drop for Busy<'_> {
     }
 }
 
+/// A message's text as sessions pass it on: masked whole first, so a clip never splits a secret
+/// from the marker that identifies it, then its last [`MESSAGE_CUT`] units.
 fn cut(text: &str) -> (String, bool) {
     let clean = dialogs::clean(text);
-    let kept = dialogs::last_units(&clean, MESSAGE_CUT);
-    (kept.to_string(), kept.len() < clean.len())
+    let masked = crate::sys::secrets::mask(&clean);
+    let kept = dialogs::last_units(&masked, MESSAGE_CUT);
+    (kept.to_string(), kept.len() < masked.len())
 }
 
 /// How OMP and providers word a usage limit.
@@ -1608,6 +1611,7 @@ impl Inner {
                     SessionEvent::TurnEnded {
                         will_continue,
                         awaiting,
+                        at_ms: now_ms(),
                     },
                 );
                 self.publish(&mut st);
@@ -2145,6 +2149,20 @@ fn worker_env(token: &str, pins: Vec<(&'static str, String)>) -> Vec<(String, St
 mod tests {
     use super::*;
     use crate::host::testing::{Fake, spec};
+
+    /// A private key whose header falls before the clip still never reaches the kept words: the
+    /// message is masked whole before its last units are kept.
+    #[test]
+    fn a_clipped_message_never_keeps_a_key_body() {
+        let body = "QUJD".repeat(MESSAGE_CUT);
+        let (begin, end) = ("-----BEGIN ", "-----END ");
+        let kind = "PRIVATE KEY-----";
+        let text = format!("here:\n{begin}{kind}\n{body}\n{end}{kind}\ndone");
+        let (kept, truncated) = cut(&text);
+        assert!(!kept.contains("QUJD"), "{kept}");
+        assert!(!truncated, "{kept}");
+        assert_eq!(kept, "here:\n[masked]\ndone");
+    }
 
     #[test]
     fn worker_env_ends_with_the_policy_pins() {

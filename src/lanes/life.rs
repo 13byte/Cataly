@@ -57,29 +57,73 @@ async fn idle_after_readback<S: Control>(session: &S) -> bool {
     matches!(fresh, Ok(Ok(s)) if s.status == Status::Idle)
 }
 
-/// A lane's running turn as its watch follows it: when it started and the lane's last words in it
-/// so far.
-#[derive(Default)]
-struct Spoken(Option<(i64, Option<String>)>);
+/// A turn that ended with words and no report decided yet: its reports are those recorded after
+/// `after` and no later than `until`, both on the hub's clock.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Turn {
+    pub(super) after: i64,
+    pub(super) until: i64,
+    pub(super) words: String,
+}
+
+/// A lane's turns as its watch follows them. A turn runs from the previous turn end the session
+/// read (or the watch's start) to its own end, so a report counts for the turn it was made in
+/// whatever the order in which the watch reads the events around it.
+struct Spoken {
+    /// Where the running turn begins.
+    since: i64,
+    /// The last turn end the session read, for an end told only by `Quiet`.
+    ended: i64,
+    /// Whether the watch saw the running turn start; a turn it did not see is not followed.
+    following: bool,
+    /// The followed turn's last words so far.
+    words: Option<String>,
+}
 
 impl Spoken {
-    /// Follows a session event; at the end of a turn that said something, once, its start and its
-    /// last words. A turn whose start this watch did not see is not followed.
-    fn follow(&mut self, event: &SessionEvent) -> Option<(i64, String)> {
-        match event {
-            SessionEvent::TurnStarted => self.0 = Some((now_ms(), None)),
-            SessionEvent::Message { role, text, .. } if role == "assistant" => {
-                if let Some((_, words)) = &mut self.0 {
-                    *words = Some(text.clone());
-                }
-            }
-            SessionEvent::TurnEnded { .. } | SessionEvent::Quiet if event.ends_turn() => {
-                let (from, words) = self.0.take()?;
-                return Some((from, words?));
-            }
-            _ => {}
+    fn new(since: i64) -> Self {
+        Self {
+            since,
+            ended: since,
+            following: false,
+            words: None,
         }
-        None
+    }
+
+    /// Follows a session event; at the end of a turn that said something, once, that turn.
+    fn follow(&mut self, event: &SessionEvent) -> Option<Turn> {
+        let until = match event {
+            SessionEvent::TurnStarted => {
+                self.following = true;
+                return None;
+            }
+            // A message with no text (only tool calls) leaves the last words as they were.
+            SessionEvent::Message { role, text, .. }
+                if self.following && role == "assistant" && !text.trim().is_empty() =>
+            {
+                self.words = Some(text.clone());
+                return None;
+            }
+            SessionEvent::TurnEnded { at_ms, .. } => {
+                self.ended = *at_ms;
+                *at_ms
+            }
+            // Quiet without a turn end read in this turn ends it now.
+            SessionEvent::Quiet if self.ended > self.since => self.ended,
+            SessionEvent::Quiet => now_ms(),
+            _ => return None,
+        };
+        if !event.ends_turn() {
+            return None;
+        }
+        let after = self.since;
+        self.since = until.max(after);
+        self.following = false;
+        Some(Turn {
+            after,
+            until,
+            words: self.words.take()?,
+        })
     }
 }
 
@@ -802,7 +846,7 @@ impl<R: Runtime> Lanes<R> {
         let mut beat = std::pin::pin!(tokio::time::sleep(CONFIRM_BEAT));
         let mut armed = true;
         let mut rechecks = crate::host::inbox::Rechecks::default();
-        let mut spoken = Spoken::default();
+        let mut spoken = Spoken::new(now_ms());
         loop {
             let got = tokio::select! {
                 got = events.recv() => got,
@@ -833,9 +877,9 @@ impl<R: Runtime> Lanes<R> {
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
             };
             rechecks.follow(&event);
-            if let Some((from, words)) = spoken.follow(&event) {
+            if let Some(turn) = spoken.follow(&event) {
                 let (lanes, key) = (Arc::clone(&self), key.clone());
-                tokio::spawn(async move { lanes.turn_words(&key, from, &words).await });
+                tokio::spawn(async move { lanes.turn_words(&key, turn).await });
             }
             match event {
                 SessionEvent::TurnStarted => {
@@ -956,39 +1000,70 @@ mod tests {
         }
     }
 
-    const ENDED: SessionEvent = SessionEvent::TurnEnded {
-        will_continue: false,
-        awaiting: false,
-    };
+    fn ended(at_ms: i64) -> SessionEvent {
+        SessionEvent::TurnEnded {
+            will_continue: false,
+            awaiting: false,
+            at_ms,
+        }
+    }
 
     /// A turn's last assistant words come out once, at its end; a turn that goes on, a user's
-    /// message, a silent turn and words outside a turn give nothing.
+    /// message, a tool-call-only message, a silent turn and words outside a turn give nothing.
     #[test]
     fn a_turn_gives_its_last_words_once_at_its_end() {
-        let mut spoken = Spoken::default();
+        let mut spoken = Spoken::new(10);
         assert_eq!(spoken.follow(&said("assistant", "before any turn")), None);
-        assert_eq!(spoken.follow(&ENDED), None);
+        assert_eq!(spoken.follow(&ended(20)), None);
         assert_eq!(spoken.follow(&SessionEvent::TurnStarted), None);
         assert_eq!(spoken.follow(&said("assistant", "first")), None);
         assert_eq!(spoken.follow(&said("assistant", "last")), None);
         assert_eq!(spoken.follow(&said("user", "a steer")), None);
+        assert_eq!(
+            spoken.follow(&said("assistant", "  ")),
+            None,
+            "tool calls only"
+        );
         let going_on = SessionEvent::TurnEnded {
             will_continue: true,
             awaiting: false,
+            at_ms: 30,
         };
         assert_eq!(spoken.follow(&going_on), None);
-        let (from, words) = spoken.follow(&SessionEvent::Quiet).unwrap();
-        assert!(from > 0);
-        assert_eq!(words, "last");
-        assert_eq!(spoken.follow(&ENDED), None, "once");
+        let turn = spoken.follow(&SessionEvent::Quiet).unwrap();
+        assert_eq!((turn.after, turn.until), (20, 30));
+        assert_eq!(turn.words, "last");
+        assert_eq!(spoken.follow(&ended(40)), None, "once");
         spoken.follow(&SessionEvent::TurnStarted);
-        assert_eq!(spoken.follow(&ENDED), None, "a silent turn");
+        assert_eq!(spoken.follow(&ended(50)), None, "a silent turn");
         spoken.follow(&SessionEvent::TurnStarted);
         spoken.follow(&said("assistant", "waiting on a job"));
         let awaiting = SessionEvent::TurnEnded {
             will_continue: true,
             awaiting: true,
+            at_ms: 60,
         };
-        assert_eq!(spoken.follow(&awaiting).unwrap().1, "waiting on a job");
+        let turn = spoken.follow(&awaiting).unwrap();
+        assert_eq!((turn.after, turn.until), (50, 60));
+        assert_eq!(turn.words, "waiting on a job");
+    }
+
+    /// A turn's window runs from the previous end the session read to its own, so a report made
+    /// before the watch read the turn's start still belongs to it, and one made in the next turn,
+    /// read before this turn's post is decided, does not.
+    #[test]
+    fn a_turn_window_does_not_depend_on_when_the_watch_reads_it() {
+        let mut spoken = Spoken::new(100);
+        spoken.follow(&ended(200));
+        // The session started and reported before the watch read the start: the window still
+        // begins at the previous end, not when the watch read the start.
+        spoken.follow(&SessionEvent::TurnStarted);
+        spoken.follow(&said("assistant", "done"));
+        let turn = spoken.follow(&ended(300)).unwrap();
+        assert_eq!((turn.after, turn.until), (200, 300));
+        spoken.follow(&SessionEvent::TurnStarted);
+        spoken.follow(&said("assistant", "next"));
+        let next = spoken.follow(&ended(400)).unwrap();
+        assert_eq!((next.after, next.until), (300, 400));
     }
 }

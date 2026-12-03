@@ -861,6 +861,7 @@ impl Port {
                     SessionEvent::TurnEnded {
                         will_continue,
                         awaiting,
+                        at_ms: now_ms(),
                     },
                 );
                 if !will_continue {
@@ -941,7 +942,8 @@ impl Port {
     fn message(&self, st: &mut State, params: &Value) {
         let role = text_of(params, "role").unwrap_or_default().to_string();
         let raw = text_of(params, "text").unwrap_or_default();
-        let clean = dialogs::clean(raw);
+        // Masked whole first, so a clip never splits a secret from the marker that identifies it.
+        let clean = crate::sys::secrets::mask(&dialogs::clean(raw)).into_owned();
         let kept = dialogs::last_units(&clean, MESSAGE_CUT).to_string();
         let truncated = kept.len() < clean.len()
             || params.get("truncated").and_then(Value::as_bool) == Some(true);

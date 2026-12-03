@@ -202,6 +202,9 @@ pub(crate) enum SessionEvent {
         /// The model gave its final message and OMP only waits for background work (an async job,
         /// a child agent) that may start a later turn: the turn's answer is final.
         awaiting: bool,
+        /// When the session read the end, on the hub's clock: everything the turn did through the
+        /// hub (a report) was recorded before it.
+        at_ms: i64,
     },
     Message {
         role: String,

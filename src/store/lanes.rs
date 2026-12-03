@@ -507,6 +507,22 @@ impl Reads {
             .collect()
     }
 
+    /// Whether the lane recorded a report in `run` after `after` and no later than `until`.
+    pub(crate) fn reported_between(
+        &self,
+        key: &str,
+        run: &str,
+        after: i64,
+        until: i64,
+    ) -> rusqlite::Result<bool> {
+        self.0.query_row(
+            "SELECT EXISTS (SELECT 1 FROM reports WHERE key = ?1 AND run_id = ?2 \
+             AND at_ms > ?3 AND at_ms <= ?4)",
+            params![key, run, after, until],
+            |r| r.get(0),
+        )
+    }
+
     pub(crate) fn step(&self, key: &str, name: &str) -> rusqlite::Result<Option<StepRow>> {
         self.0
             .query_row(
