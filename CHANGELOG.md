@@ -5,8 +5,10 @@
 ### Upgrade notes
 
 - A new Discord setup enables voice when your private OpenAI key file is ready. Setup shows the
-  call costs before you apply. Without a key you still get text chat. Existing installations
-  keep their voice settings, and `--voice off` keeps calls off even if a key is present.
+  call costs before you apply. Without a key you still get text chat, and so you do when the key
+  file is open to others or the bot cannot speak in the voice channel: setup says why voice was
+  not enabled. Existing installations keep their voice settings, and `--voice off` keeps calls off
+  even if a key is present.
 - Cataly is now licensed under the MIT License. Releases up to 0.2.10 stay available under
   AGPL-3.0-only. Contributions are licensed under MIT as well; the contributor licence agreement
   (`CLA.md`) and its pull request check are gone.
@@ -18,10 +20,12 @@
   it off again. The setting takes effect when the hub restarts.
 - The ops panel shows this computer's load, memory and disk as numbers only; they no longer turn
   the panel amber or red. You get one alert when the computer is low on free memory or disk and
-  one when it has room again, both from the `health` job (`host.low`, `host.cleared`, under
-  `[ops] alerts.pressure`). The "ready for heavy work" and "busy again" notices and the high-load
-  alert are gone. The `pressure` job only measures now; its `alert_load`, `ready_load` and
-  `max_sessions` are ignored (`cataly config check` names them; delete the lines).
+  one when it has room again (`host.low`, `host.cleared`, under `[ops] alerts.pressure`), from the
+  `health` job, or from the `pressure` job when no `health` job is enabled. A pressure alert card
+  open when you update closes when the host has room again. The "ready for heavy work" and "busy
+  again" notices and the high-load alert are gone. The `pressure` job's `alert_load`,
+  `ready_load` and `max_sessions`, and its `pressure.alert`, `pressure.clear`, `pressure.ready` and
+  `pressure.busy` templates, are ignored (`cataly config check` names them; delete the lines).
 - New `pressure` defaults: memory is low below 10 % free, disk below 16 GB free; low memory
   clears at 5 points above that, low disk at 8 GB above. A `min_free_memory` or
   `min_free_disk_gb` in your file still applies.
@@ -138,9 +142,10 @@
 - `cataly transcribe` and `[transcribe]` (accepted and ignored with a warning).
 - The Slack member role and `--slack-role`; `[slack] role` is accepted and ignored with a warning.
 - The pressure job's load alert, ready and busy notices and session maximum: `pressure.alert`,
-  `pressure.clear`, `pressure.ready` and `pressure.busy` are no longer emitted, and `alert_load`,
-  `ready_load` and `max_sessions` are accepted and ignored with a warning. A low host is told by the
-  `health` job's `host` check as `host.low` and `host.cleared`.
+  `pressure.clear`, `pressure.ready` and `pressure.busy` are no longer emitted, and their templates,
+  `alert_load`, `ready_load` and `max_sessions` are accepted and ignored with a warning. A low host
+  is told as `host.low` and `host.cleared` by the `health` job's `host` check, or by the pressure
+  job when no `health` job is enabled.
 - Any key under `[coord.planner]` other than `notes_hour` and `queue_expiry` is accepted and
   ignored with a warning, whatever its name.
 

@@ -79,7 +79,24 @@ pub(super) fn decide(
             ));
             return Ok((text, None));
         }
-        return turn_on(p, paths, planned, text, discord, items, true);
+        if !tuned.is_empty() {
+            return turn_on(p, paths, planned, text, discord, items, true);
+        }
+        // Voice turns on by itself here, so what stops it (a loose key file, a bot that cannot
+        // join the voice channel) is shown and the text setup goes on; `--voice on` still fails.
+        let (kept, told) = (text.clone(), items.len());
+        return match turn_on(p, paths, planned, text, discord, items, true) {
+            Err(Failure::Refused(why)) => {
+                items.truncate(told);
+                items.push(Item::new(
+                    "voice",
+                    format!("not enabled: {why}; text chat is ready without it"),
+                    false,
+                ));
+                Ok((kept, None))
+            }
+            other => other,
+        };
     }
     if let Some(first) = tuned.first()
         && (flag == Some(false) || (flag.is_none() && !on))

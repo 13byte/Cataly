@@ -262,7 +262,13 @@ impl Owner {
                 EventKind::HostCleared,
             ],
             Self::Items(_) => &[COMMON[0], COMMON[1], EventKind::ItemNew],
-            Self::Pressure(_) => &COMMON,
+            // Its own host alerts, sent when no health job is enabled.
+            Self::Pressure(_) => &[
+                COMMON[0],
+                COMMON[1],
+                EventKind::HostLow,
+                EventKind::HostCleared,
+            ],
         }
     }
 }

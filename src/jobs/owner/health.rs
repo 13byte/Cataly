@@ -204,6 +204,11 @@ fn token_check(name: &str, path: &Path) -> Check {
 
 /// Every check, in a fixed order.
 pub(crate) async fn checks(ctx: &Ctx) -> Result<Vec<Check>, JobsError> {
+    Ok(checks_and_host(ctx).await?.0)
+}
+
+/// [`checks`] and what the host check found low, from the same read.
+async fn checks_and_host(ctx: &Ctx) -> Result<(Vec<Check>, Low), JobsError> {
     let config = ctx.config();
     let now = crate::sys::now_ms();
     let mut out = hub_checks(ctx, &config);
@@ -256,8 +261,10 @@ pub(crate) async fn checks(ctx: &Ctx) -> Result<Vec<Check>, JobsError> {
             check(&label, "ok", "ticking", None)
         });
     }
+    let mut host = Low::default();
     if let Some((low, p)) = host_low(ctx, &config).await? {
         out.push(host_check(low, &p));
+        host = low;
     }
     for job in config.jobs.values() {
         if let Work::Owner(Owner::Health(h)) = &job.work {
@@ -266,7 +273,7 @@ pub(crate) async fn checks(ctx: &Ctx) -> Result<Vec<Check>, JobsError> {
             }
         }
     }
-    Ok(out)
+    Ok((out, host))
 }
 
 /// What the enabled pressure job last found low, with its settings; `None` without such a job.
@@ -294,6 +301,16 @@ fn host_check(low: Low, p: &Pressure) -> Check {
     if !low.any() {
         return check(HOST, "ok", "enough free memory and disk", None);
     }
+    check(
+        HOST,
+        "warn",
+        host_detail(low, p),
+        Some("free some memory or disk; the ops panel shows the numbers"),
+    )
+}
+
+/// What is short on a low host, against the pressure job's lines.
+pub(super) fn host_detail(low: Low, p: &Pressure) -> String {
     let mut short = Vec::new();
     if low.disk {
         short.push(format!("free disk below {} GB", p.min_free_disk_gb));
@@ -301,12 +318,7 @@ fn host_check(low: Low, p: &Pressure) -> Check {
     if low.memory {
         short.push(format!("free memory below {}%", p.min_free_memory));
     }
-    check(
-        HOST,
-        "warn",
-        short.join("; "),
-        Some("free some memory or disk; the ops panel shows the numbers"),
-    )
+    short.join("; ")
 }
 
 fn file_age(f: &FileAge, now: i64) -> Check {
@@ -338,7 +350,7 @@ fn file_age(f: &FileAge, now: i64) -> Check {
 }
 
 pub(super) async fn tick(t: &mut Tick<'_>, h: &Health) -> Result<(), String> {
-    let all = checks(t.ctx).await.map_err(|e| e.to_string())?;
+    let (all, host) = checks_and_host(t.ctx).await.map_err(|e| e.to_string())?;
     let ignore = t.ctx.config().health.ignore.clone();
     let mut seen: HashSet<String> = HashSet::new();
     for c in all.into_iter().filter(|c| !ignore.contains(&c.name)) {
@@ -355,12 +367,8 @@ pub(super) async fn tick(t: &mut Tick<'_>, h: &Health) -> Result<(), String> {
             if strikes >= h.strikes && t.memory.get(&c.name, "reported").is_none() {
                 t.memory.transition(&c.name, "reported", &c.detail);
                 let emit = if c.name == HOST {
-                    let low = host_low(t.ctx, &t.ctx.config())
-                        .await
-                        .map_err(|e| e.to_string())?
-                        .map_or_default(|(low, _)| low);
                     Emit::new(EventKind::HostLow, Severity::Warning, true, &c.name)
-                        .with("cause", low.name())
+                        .with("cause", host.name())
                 } else {
                     Emit::new(EventKind::HealthProblem, Severity::Warning, true, &c.name)
                         .with("check", &c.name)

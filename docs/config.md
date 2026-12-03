@@ -1070,13 +1070,14 @@ Events: `items.new` (`job`, `id`, `title`).
 
 #### `pressure`: host memory and disk
 
-Measures the host and tells nobody itself: each tick it records whether free memory (or container
-headroom) or free disk is below its floor, or unreadable. The `health` job's `host` check reports
-that once as `host.low` and its end once as `host.cleared`; the ops panel shows the load, memory
-and disk as numbers. Low memory clears once free memory is 5 percentage points above
-`min_free_memory`, low disk once free disk is 8 GB above `min_free_disk_gb`, so a value near a
-floor does not flip it every tick. Below either floor new session starts wait, and an unknown value
-holds them too. Without a pressure job, session starts use the same rule with the defaults below.
+Measures the host: each tick it records whether free memory (or container headroom) or free disk
+is below its floor, or unreadable. The `health` job's `host` check reports that once as `host.low`
+and its end once as `host.cleared`; when no `health` job is enabled, the pressure job sends those
+two events itself. The ops panel shows the load, memory and disk as numbers. Low memory clears once
+free memory is 5 percentage points above `min_free_memory` (half the room left above a floor
+higher than 90), low disk once free disk is 8 GB above `min_free_disk_gb`, so a value near a floor
+does not flip it every tick. Below either floor new session starts wait, and an unknown value holds
+them too. Without a pressure job, session starts use the same rule with the defaults below.
 
 | Key | Type | Default | Allowed | What it does |
 |---|---|---|---|---|
@@ -1085,7 +1086,8 @@ holds them too. Without a pressure job, session starts use the same rule with th
 | `disk_path` | string | your home folder | absolute path | File system checked for disk space. |
 
 No longer used: `alert_load`, `ready_load` and `max_sessions` (the load notices, the ready and busy
-notices and the pressure session maximum are removed; `[sessions] cap` limits sessions). They are
+notices and the pressure session maximum are removed; `[sessions] cap` limits sessions), and the
+templates `pressure.alert`, `pressure.clear`, `pressure.ready` and `pressure.busy`. They are
 accepted and ignored, `cataly config check` warns once for each, and they can be deleted.
 
 ```toml
