@@ -669,8 +669,9 @@ fn selector_models(port: u16) -> String {
 }
 
 /// HOST req. 27 against stock OMP: the lead's selector is judged by what OMP resolves it to.
-/// `x:high` verifies; a level OMP clamps fences; a literal ID with a colon and `ollama/qwen:14b`
-/// verify as whole IDs; a bridge whose hello predates the capability fences as unverified.
+/// `x:high` verifies; a literal ID with a colon and `ollama/qwen:14b` verify as whole IDs. A level
+/// OMP clamps and a bridge whose hello predates the capability (unverified) are reported by the
+/// model check while the headless lead keeps taking input (O11).
 #[test]
 fn model_selectors_are_verified_against_stock_omp() {
     if !enabled() {
@@ -730,10 +731,10 @@ fn model_selectors_are_verified_against_stock_omp() {
         assert_eq!(live["session"]["model"], model, "{selector}: {live}");
     }
     let clamped = run("fake/plain:high", None);
-    assert_eq!(clamped["session"]["input_blocked"], true, "{clamped}");
-    let reason = clamped["session"]["reason"].as_str().unwrap_or_default();
+    assert_eq!(clamped["session"]["input_blocked"], false, "{clamped}");
+    let check = clamped["model_check"].as_str().unwrap_or_default();
     assert!(
-        reason.contains("thinking high requested, OMP reports medium"),
+        check.contains("thinking high requested, OMP reports medium"),
         "{clamped}"
     );
     // The extension as it was before the capability: the same bridge without it in its hello.
@@ -744,10 +745,13 @@ fn model_selectors_are_verified_against_stock_omp() {
     let old = sandbox.root.join("old-cataly.ts");
     std::fs::write(&old, older).unwrap();
     let unverified = run("fake/primary:high", Some(&old));
-    assert_eq!(unverified["session"]["input_blocked"], true, "{unverified}");
-    let reason = unverified["session"]["reason"].as_str().unwrap_or_default();
+    assert_eq!(
+        unverified["session"]["input_blocked"], false,
+        "{unverified}"
+    );
+    let check = unverified["model_check"].as_str().unwrap_or_default();
     assert!(
-        reason.starts_with("model unverified") && reason.contains("older than the hub"),
+        check.starts_with("model unverified") && check.contains("older than the hub"),
         "{unverified}"
     );
 }

@@ -1530,8 +1530,9 @@ mod tests {
                 assert!(notes.is_empty(), "{notes:?}");
             }
         };
-        // Held: a bridge older than the hub leaves the model unverified.
-        let (store, _writer, _dir) = open_temp("inbox-held");
+        // A bridge older than the hub leaves the model unverified: the check is reported, and a
+        // headless lead takes the message all the same (O11).
+        let (store, _writer, _dir) = open_temp("inbox-unverified");
         let mailbox = Mailbox {
             target: LEAD.into(),
             store,
@@ -1539,13 +1540,12 @@ mod tests {
         let fake = Fake::start();
         fake.set(|s| s.resolution_version = None);
         let (session, bound) = fake.bind(spec("h1", None)).await.unwrap();
-        assert!(bound.held.is_some() && session.snapshot().status == Status::Idle);
-        tries(mailbox.clone(), Arc::clone(&session)).await;
-        assert_eq!(deliveries(&mailbox).await.unwrap(), 0);
-        assert_eq!(fake.seen("prompt").len(), 0);
-        session.accept_model().unwrap();
-        let notes = mailbox.flush(Some(&*session), false).await.unwrap();
-        assert!(matches!(notes.as_slice(), [Note::Sent { .. }]), "{notes:?}");
+        assert!(bound.held.is_none() && session.model_check().is_some());
+        assert_eq!(session.snapshot().status, Status::Idle);
+        mailbox
+            .deliver(&owner("waits", None), Some(&*session), false)
+            .await
+            .unwrap();
         assert_eq!(deliveries(&mailbox).await.unwrap(), 1);
 
         // A paused goal reads idle, and a delivery to it is refused all the same.

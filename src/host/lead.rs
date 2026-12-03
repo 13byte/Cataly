@@ -116,6 +116,9 @@ pub(crate) struct View {
     /// While held: the text the owner was told, in his language.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) notice: Option<String>,
+    /// What the model check at binding found, while the lead keeps working (O11).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) model_check: Option<String>,
     /// The target, startup and recovery evidence as `cataly lead status` prints it.
     pub(crate) startup: Vec<String>,
 }
@@ -1227,18 +1230,7 @@ impl<R: Runtime> Lead<R> {
                     },
                 ),
         );
-        match &started.held {
-            // An unverified model is told once, not on every start (HOST req. 27).
-            Some(reason) if super::model::unverified(reason) => self
-                .notices
-                .send(notice::Notice::Unverified(reason.clone())),
-            Some(reason) => self.emit(
-                Emit::new(EventKind::SessionFenced, Severity::Warning, true, "lead")
-                    .with("role", "lead")
-                    .with("reason", reason),
-            ),
-            None => {}
-        }
+        self.tell_model(started.held.as_deref(), &*session);
         if let Some(note) = note {
             let _ = self
                 .mailbox
@@ -1254,6 +1246,43 @@ impl<R: Runtime> Lead<R> {
         }
         self.wake.notify_one();
         Ok(())
+    }
+
+    /// What the owner hears about the model at a bind. A held (terminal) session: an unverified
+    /// model is told once, not on every start (HOST req. 27), any other hold as a fence. A headless
+    /// lead keeps working on the model OMP runs: its check is told, never held on (O11).
+    fn tell_model(&self, held: Option<&str>, session: &R::Session) {
+        match held {
+            Some(reason) if super::model::unverified(reason) => {
+                self.notices.send(notice::Notice::Unverified {
+                    reason: reason.to_owned(),
+                    held: true,
+                });
+            }
+            Some(reason) => self.emit(
+                Emit::new(EventKind::SessionFenced, Severity::Warning, true, "lead")
+                    .with("role", "lead")
+                    .with("reason", reason),
+            ),
+            None => match session.model_check() {
+                Some(reason) if super::model::unverified(&reason) => {
+                    self.notices.send(notice::Notice::Unverified {
+                        reason,
+                        held: false,
+                    });
+                }
+                Some(_) => {
+                    let snapshot = session.snapshot();
+                    self.emit(
+                        Emit::new(EventKind::ModelUnexpected, Severity::Warning, true, "lead")
+                            .with("role", "lead")
+                            .with("model", snapshot.model.as_deref().unwrap_or("unknown"))
+                            .with("requested", &snapshot.requested_model),
+                    );
+                }
+                None => {}
+            },
+        }
     }
 
     /// A start that did not bind: the record says why, and the owner hears it unless the start was
@@ -2110,6 +2139,7 @@ impl<R: Runtime> Lead<R> {
             attempt: self.attempt().clone(),
             recovering,
             notice,
+            model_check: self.current().and_then(|s| s.model_check()),
             startup: Vec::new(),
         };
         view.startup = view.startup_lines(now_ms(), language);
@@ -2323,6 +2353,7 @@ mod tests {
                 lease: None,
             },
             recovering: false,
+            model_check: None,
             notice: None,
             startup: Vec::new(),
         };
@@ -2480,34 +2511,29 @@ mod tests {
         assert_eq!(unknown.state.as_deref(), Some("held"), "{unknown:?}");
     }
 
-    /// #409: the snapshots of a lead that takes no input (held for its model, or with its goal
-    /// paused) wake no flush, however many come; the one that shows it taking input again does,
-    /// and so does each later readback of it idle.
+    /// #409: the snapshots of a lead that takes no input (its goal paused) wake no flush, however
+    /// many come; the one that shows it taking input again does, and so does each later readback
+    /// of it idle. A headless lead with an unverified model takes input from the start (O11).
     #[tokio::test]
     async fn only_a_lead_that_takes_input_wakes_a_flush() {
         use crate::host::testing::{Fake, spec};
-        for stop in ["held", "paused"] {
-            let fake = Fake::start();
-            fake.set(|s| match stop {
-                "held" => s.resolution_version = None,
-                _ => s.goal = Some("paused"),
-            });
-            let (session, _) = fake.bind(spec("h1", None)).await.unwrap();
-            let mut taking = session.snapshot().takes_input();
-            assert!(!taking, "{stop}");
-            for _ in 0..3 {
-                session.refresh().await.unwrap();
-                assert!(!opens(&mut taking, &session.snapshot()), "{stop}");
-            }
-            if stop == "held" {
-                session.accept_model().unwrap();
-            } else {
-                fake.set(|s| s.goal = Some("active"));
-                session.refresh().await.unwrap();
-            }
-            assert!(opens(&mut taking, &session.snapshot()), "{stop}");
+        let fake = Fake::start();
+        fake.set(|s| s.resolution_version = None);
+        let (session, _) = fake.bind(spec("h1", None)).await.unwrap();
+        assert!(session.snapshot().takes_input());
+        let fake = Fake::start();
+        fake.set(|s| s.goal = Some("paused"));
+        let (session, _) = fake.bind(spec("h1", None)).await.unwrap();
+        let mut taking = session.snapshot().takes_input();
+        assert!(!taking);
+        for _ in 0..3 {
             session.refresh().await.unwrap();
-            assert!(opens(&mut taking, &session.snapshot()), "{stop} idle");
+            assert!(!opens(&mut taking, &session.snapshot()));
         }
+        fake.set(|s| s.goal = Some("active"));
+        session.refresh().await.unwrap();
+        assert!(opens(&mut taking, &session.snapshot()));
+        session.refresh().await.unwrap();
+        assert!(opens(&mut taking, &session.snapshot()), "idle");
     }
 }

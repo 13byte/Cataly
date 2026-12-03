@@ -86,6 +86,8 @@ pub(crate) enum EventKind {
     RelayStopped,
     /// A session's model is neither the requested one nor a fallback OMP reported (DESIGN 6.1).
     ModelUnexpected,
+    /// A headless session's model could not be checked; it keeps working on it (O11). Told once.
+    ModelUnverified,
     BridgeRefused,
     /// The owner returned after a long silence (OJ-20, OJ-21).
     Digest,
@@ -124,7 +126,7 @@ type KindRow = (
     &'static str,
 );
 
-const KINDS: [KindRow; 66] = [
+const KINDS: [KindRow; 67] = [
     (
         EventKind::HubStarted,
         "hub.started",
@@ -429,6 +431,12 @@ const KINDS: [KindRow; 66] = [
         "session.model_unexpected",
         &["role", "model", "requested"],
         "{role} session runs on {model}, which OMP did not report as a fallback of {requested}",
+    ),
+    (
+        EventKind::ModelUnverified,
+        "session.model_unverified",
+        &["notice", "reason", "session"],
+        "{notice}",
     ),
     (
         EventKind::BridgeRefused,

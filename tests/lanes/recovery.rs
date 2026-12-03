@@ -116,28 +116,28 @@ fn an_interrupted_recovery_found_past_its_window_resumes_in_a_fresh_episode() {
     hub.stop();
 }
 
-/// A reopen that comes up fenced (a model mismatch) recorded its startup, so its episode ends.
-/// Once the owner continues the lane and its process exits, recovery four minutes into that old
-/// window retries normally instead of reading the window and holding at once.
+/// A reopen on another model runs (O11): the check shows in its status and its episode ends as
+/// for any finished reopen. Once the owner continues the lane and its process exits, recovery
+/// four minutes into that old window retries normally instead of reading the window and holding
+/// at once.
 #[test]
-fn a_fenced_reopen_ends_its_episode_and_a_later_exit_recovers() {
+fn a_reopen_on_another_model_ends_its_episode_and_a_later_exit_recovers() {
     let (mut hub, _) = lane_hub("");
     start(&mut hub);
     open(&hub, "fenced", &json!({}));
     let before = record(&hub, "fenced");
     lane(&hub, "stop", &json!({"key":"fenced","reason":"later"})).unwrap();
     hub.fixture("omp", "model", Some("fake/other"));
-    let _ = lane(&hub, "reopen", &json!({"key":"fenced"}));
-    let fenced = hub.until(WAIT, || {
+    lane(&hub, "reopen", &json!({"key":"fenced"})).unwrap();
+    let reopened = hub.until(WAIT, || {
         let rec = record(&hub, "fenced");
-        (rec["live"] == true && rec["state"] == "held").then_some(rec)
+        (rec["live"] == true && rec["state"] == "running").then_some(rec)
     });
     assert!(
-        fenced["status"]
+        reopened["model_check"]
             .as_str()
-            .unwrap()
-            .contains("start held: model"),
-        "{fenced}"
+            .is_some_and(|c| c.starts_with("model mismatch")),
+        "{reopened}"
     );
     let episode = |hub: &TestHub| -> (String, i64) {
         db(hub)
@@ -148,8 +148,7 @@ fn a_fenced_reopen_ends_its_episode_and_a_later_exit_recovers() {
             )
             .unwrap()
     };
-    let (state, _) = episode(&hub);
-    assert_eq!(state, "bound", "the fenced startup ended its episode");
+    hub.until(WAIT, || (episode(&hub).0 == "bound").then_some(()));
     hub.fixture("omp", "model", None);
     lane(
         &hub,

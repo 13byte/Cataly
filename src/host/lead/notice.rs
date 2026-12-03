@@ -35,8 +35,9 @@ pub(super) enum Notice {
     /// The lead bound a session: a later hold is a new one.
     Bound,
     /// The lead bound with a model its bridge could not check: told once per reason, not again
-    /// on a later start or after a hub restart (HOST req. 27).
-    Unverified(String),
+    /// on a later start or after a hub restart (HOST req. 27). `held` when the session holds for
+    /// it (a terminal one); a headless one keeps working (O11).
+    Unverified { reason: String, held: bool },
 }
 
 /// The sending side, kept by the lead; the task takes the receiver once.
@@ -482,17 +483,22 @@ async fn one(env: &Env, notice: Notice) -> Result<(), String> {
                     .for_owner(),
             );
         }
-        Notice::Unverified(reason) => {
+        Notice::Unverified { reason, held } => {
             if told(UNVERIFIED).as_deref() == Some(reason.as_str()) {
                 return Ok(());
             }
             remember(env, UNVERIFIED, Some(reason.clone())).await?;
             let anchor = super::anchor_view(selected);
+            let kind = if held {
+                EventKind::LeadHeld
+            } else {
+                EventKind::ModelUnverified
+            };
             (env.events)(
-                Emit::new(EventKind::LeadHeld, Severity::Warning, true, LEAD)
+                Emit::new(kind, Severity::Warning, true, LEAD)
                     .with(
                         "notice",
-                        crate::host::model::unverified_text(language, &reason),
+                        crate::host::model::unverified_text(language, &reason, held),
                     )
                     .with("reason", reason)
                     .with("session", anchor.map_or_default(|a| a.session_id))

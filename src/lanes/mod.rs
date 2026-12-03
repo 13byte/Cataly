@@ -191,6 +191,8 @@ pub(crate) struct Lanes<R: Runtime> {
     opening: Mutex<Vec<String>>,
     /// At most one proof task per lane; slow commands must not delay another lane's supervision.
     proving: Mutex<std::collections::HashSet<String>>,
+    /// What the model barrier last found for a headless lane that keeps working (O11), by key.
+    model_found: Mutex<HashMap<String, String>>,
     /// Rebuilt from durable receipts on the first Discord connection. Settled lanes leave the set.
     proof_queue: AsyncMutex<Option<std::collections::BTreeSet<String>>>,
     /// Closes on threads are serialised so two last lanes cannot both skip the hook (LANE req. 42).
@@ -237,6 +239,7 @@ impl<R: Runtime> Lanes<R> {
             inboxes: Inboxes::default(),
             opening: Mutex::new(Vec::new()),
             proving: Mutex::default(),
+            model_found: Mutex::default(),
             proof_queue: AsyncMutex::default(),
             closing: AsyncMutex::new(()),
             worktree_use: RwLock::new(()),
@@ -266,6 +269,7 @@ impl<R: Runtime> Lanes<R> {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(key);
+        self.found_model(key, None);
     }
 
     fn session(&self, key: &str) -> Option<Arc<R::Session>> {
@@ -902,9 +906,10 @@ impl<R: Runtime> Lanes<R> {
 
     /// The model barrier's judgement for a lane's main agent (EXT req. 38-39). The bridge reports
     /// the model OMP runs, its thinking level and the fallback OMP announced; the pin or that
-    /// fallback (decision 7) passes, anything else holds the turn and the lead hears it. The pin
-    /// is what OMP resolved the lane's selector to (`resolved`, HOST req. 27); before the bridge
-    /// proved one, the record's model and thinking as written.
+    /// fallback (decision 7) passes. Anything else holds a terminal lane's turn and the lead hears
+    /// it; a headless lane keeps working, and the finding is told once and shown in its status
+    /// (O11). The pin is what OMP resolved the lane's selector to (`resolved`, HOST req. 27);
+    /// before the bridge proved one, the record's model and thinking as written.
     pub(crate) async fn model_check(
         &self,
         handle: &str,
@@ -942,6 +947,7 @@ impl<R: Runtime> Lanes<R> {
         if (matches || fell_back)
             && thinking.is_none_or(|level| live.reported_effort(level) == Some(level))
         {
+            self.found_model(&rec.key, None);
             return (true, String::new());
         }
         let pin = rec
@@ -953,6 +959,19 @@ impl<R: Runtime> Lanes<R> {
             "pinned {pin}; OMP is on {on} at thinking {}",
             live.configured.or(live.effective).unwrap_or_default()
         );
+        let session = self.session(&rec.key);
+        if session
+            .as_ref()
+            .is_some_and(|s| s.snapshot().runtime == "headless")
+        {
+            let before = self.found_model(&rec.key, Some(&detail));
+            // The start told its own finding; a turn tells only a change from it.
+            let told_at_start = before.is_none() && session.and_then(|s| s.model_check()).is_some();
+            if before.as_deref() != Some(detail.as_str()) && !told_at_start {
+                self.alert(&rec.key, "model check", &detail, false).await;
+            }
+            return (true, String::new());
+        }
         self.alert(&rec.key, "model hold", &detail, true).await;
         (
             false,
@@ -960,6 +979,31 @@ impl<R: Runtime> Lanes<R> {
                 "Cataly held this turn: {detail}. The lead was told; never switch models yourself."
             ),
         )
+    }
+
+    /// Records the model barrier's finding for a headless lane, or clears it; returns the one
+    /// before.
+    fn found_model(&self, key: &str, detail: Option<&str>) -> Option<String> {
+        let mut found = self
+            .model_found
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match detail {
+            Some(detail) => found.insert(key.to_owned(), detail.to_owned()),
+            None => found.remove(key),
+        }
+    }
+
+    /// What the model check found for a lane that keeps working: at binding, or since then at
+    /// the barrier (O11).
+    pub(super) fn model_finding(&self, key: &str) -> Option<String> {
+        let barrier = self
+            .model_found
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(key)
+            .cloned();
+        barrier.or_else(|| self.session(key).and_then(|s| s.model_check()))
     }
 
     /// The veto for one shell or subagent-spawn call of a lane session (EXT req. 32-34). The

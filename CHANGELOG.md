@@ -16,6 +16,10 @@
   `[limits]` and `[fallback]` are accepted with one warning per section and ignored.
   Setup's `--fallback-*` flags and `model.set` fallback arguments are gone. Hosted sessions use
   your OMP `retry.*` settings without Cataly overrides; model checks and spending guards remain.
+- A headless lead or work session no longer stops for its model. When OMP runs another model than
+  the one set, or the model cannot be checked, the session keeps working on what OMP runs, you
+  are told once, and `cataly lead status` or the work session's status shows the check. Terminal
+  (Tern) sessions keep their model hold and `cataly lead accept-model`, unchanged.
 - Rust reconnect and restart paths share one capped backoff implementation, with their existing
   delays and reset windows preserved.
 - Questions use OMP's `ask` tool and Cataly's existing form cards. The separate question and

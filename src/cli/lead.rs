@@ -110,6 +110,14 @@ pub(super) fn print_view(v: &Value) {
         text(v, "sent"),
         text(v, "in_doubt")
     ));
+    print_startup(v);
+}
+
+/// The model check, the startup evidence and, while held, what the owner was told.
+fn print_startup(v: &Value) {
+    if let Some(check) = v.get("model_check").and_then(Value::as_str) {
+        out::line(&format!("model    check: {check}; the lead keeps working"));
+    }
     for line in v
         .get("startup")
         .and_then(Value::as_array)

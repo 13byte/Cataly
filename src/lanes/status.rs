@@ -97,6 +97,7 @@ impl<R: Runtime> Lanes<R> {
                 "doubt": rec.doubt,
                 "live": snap.is_some(),
                 "agent": agent,
+                "model_check": self.model_finding(&rec.key),
                 "goal": goal,
                 "approvals": approvals,
                 "dialogs": dialogs,

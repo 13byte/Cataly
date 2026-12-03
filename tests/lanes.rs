@@ -574,45 +574,40 @@ fn steer_request_id_crash_preserves_deduplication_without_fencing() {
     }
 }
 
-/// Check 2: a model mismatch at start keeps the process, sends no brief, marks the start held and
-/// tells the lead.
+/// Check 2 (O11): a model mismatch at a headless lane's start is reported once and shown in its
+/// status; the lane keeps working: the brief and the goal go in as on any start.
 #[test]
-fn model_mismatch_holds_the_start() {
+fn model_mismatch_is_reported_and_the_lane_keeps_working() {
     let (mut hub, _) = lane_hub("");
     let owner = owner_room(&hub);
     hub.fixture("omp", "model", Some("fake/other"));
     start(&mut hub);
     let out = open(&hub, "m-1", &json!({}));
-    assert_eq!(out["outcome"], "start held: model");
+    assert_eq!(out["outcome"], "started", "{out}");
     let rec = record(&hub, "m-1");
-    assert_eq!(rec["state"], "held");
-    assert!(
-        rec["status"]
-            .as_str()
-            .unwrap()
-            .contains("start held: model"),
-        "{rec}"
-    );
-    assert_eq!(rec["live"], true, "the process is kept for inspection");
+    assert_eq!(rec["state"], "running", "{rec}");
+    let check = rec["model_check"].as_str().unwrap_or_default();
+    assert!(check.starts_with("model mismatch"), "{rec}");
     let file = std::fs::read_to_string(rec["session_file"].as_str().unwrap()).unwrap();
-    assert!(!file.contains("Lane instructions"), "no brief was sent");
-    assert!(goal(&hub, &rec["session_id"]).is_empty(), "no goal was set");
+    assert!(file.contains("Lane instructions"), "the brief was sent");
+    assert_eq!(goal(&hub, &rec["session_id"]), "active");
     let alerts = hub.until(WAIT, || {
         let a = events_of(&hub, "lane.alert");
         (!a.is_empty()).then_some(a)
     });
+    assert_eq!(alerts.len(), 1, "{alerts:?}");
     assert!(
         alerts[0]["text"]
             .as_str()
             .unwrap()
-            .contains("시작을 보류했습니다")
+            .contains("작업은 계속합니다")
     );
     owner.wait(WAIT, |fake| {
         fake.bot_messages(CH)
             .iter()
             .any(|message| {
                 let text = message["content"].as_str().unwrap();
-                text.contains("m-1") && text.contains("시작을 보류했습니다")
+                text.contains("m-1") && text.contains("작업은 계속합니다")
             })
             .then_some(())
     });
@@ -762,11 +757,11 @@ fn status_lists_large_dialogs_and_reads_one_in_bounded_pages() {
     hub.stop();
 }
 
-/// With `[lanes] owner_alerts = false` a lane alert that needs no action now (a refused goal) is
-/// recorded for the lead but routed to no destination, while an urgent one (a held start) still
-/// posts to the owner's home room, so a held lane never waits on a lead that is not running. An
-/// event's deliveries are written in the same transaction as the event, so the counts are final
-/// once both events show.
+/// With `[lanes] owner_alerts = false` lane alerts that need no action now (a refused goal, a
+/// model check) are recorded for the lead but routed to no destination, while an urgent one
+/// (messages kept out by a budget-blocked goal) still posts to the owner's home room, so it never
+/// waits on a lead that is not running. An event's deliveries are written in the same transaction
+/// as the event, so the counts are final once the events show.
 #[test]
 fn owner_alerts_off_keeps_only_urgent_lane_alerts_in_the_home_room() {
     let (mut hub, _) = lane_hub("");
@@ -778,12 +773,28 @@ fn owner_alerts_off_keeps_only_urgent_lane_alerts_in_the_home_room() {
     assert_eq!(open(&hub, "g-1", &json!({}))["outcome"], "started");
     hub.fixture("omp", "goal-refuse", None);
     hub.fixture("omp", "model", Some("fake/other"));
-    assert_eq!(
-        open(&hub, "m-1", &json!({}))["outcome"],
-        "start held: model"
-    );
+    assert_eq!(open(&hub, "m-1", &json!({}))["outcome"], "started");
+    hub.fixture("omp", "model", None);
+    assert_eq!(open(&hub, "u-1", &json!({}))["outcome"], "started");
+    // The lane's goal turns budget-limited in a turn of its own; the lead's message then waits.
+    let rec = record(&hub, "u-1");
+    let id = rec["session_id"].as_str().unwrap();
+    let session_file = || std::fs::read_to_string(rec["session_file"].as_str().unwrap()).unwrap();
+    let before = session_file().matches("background result read").count();
+    std::fs::write(data(&hub).join(format!("goal-{id}")), "budget-limited").unwrap();
+    std::fs::write(data(&hub).join(format!("background-{id}")), "").unwrap();
     hub.until(WAIT, || {
-        (events_of(&hub, "lane.alert").len() >= 2).then_some(())
+        (session_file().matches("background result read").count() > before).then_some(())
+    });
+    lane(&hub, "send", &json!({ "key": "u-1", "text": "any news?" })).unwrap();
+    // The other two alerts were raised before their `open` returned.
+    hub.until(WAIT, || {
+        events_of(&hub, "lane.alert").into_iter().find(|e| {
+            e["text"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("아직 받지 못하고")
+        })
     });
     let routed = |what: &str| -> i64 {
         recovery::db(&hub)
@@ -796,10 +807,11 @@ fn owner_alerts_off_keeps_only_urgent_lane_alerts_in_the_home_room() {
             .unwrap()
     };
     assert_eq!(routed("목표 없이"), 0, "a non-urgent alert was routed");
+    assert_eq!(routed("작업은 계속합니다"), 0, "a model check was routed");
     assert_eq!(
-        routed("시작을 보류"),
+        routed("아직 받지 못하고"),
         1,
-        "a held start missed the home room"
+        "an urgent alert missed the home room"
     );
     hub.stop();
 }
@@ -1225,6 +1237,44 @@ fn stop_and_reopen_on_the_exact_session() {
     hub.stop();
 }
 
+/// The model barrier: the pin or the fallback OMP announced passes. Another model does not hold
+/// a headless lane's turn: the finding is told once and shown in its status (O11).
+fn model_barrier_tells_a_headless_lane_once(hub: &TestHub, b: &mut Bridge, key: &str) {
+    let mut model = |facts: Value| b.call("bridge.model", facts)["allow"].clone();
+    let check = || record(hub, key)["model_check"].clone();
+    assert_eq!(model(json!({ "model": "fake/Primary" })), true);
+    assert_eq!(check(), Value::Null);
+    for _ in 0..2 {
+        assert_eq!(model(json!({ "model": "fake/other" })), true);
+    }
+    let found = check();
+    assert!(
+        found
+            .as_str()
+            .is_some_and(|f| f.contains("pinned fake/primary; OMP is on fake/other")),
+        "{found}"
+    );
+    // The owner reads plain words; the lead gets the facts.
+    let detail = hub.until(WAIT, || alert_detail(hub, "작업은 계속합니다"));
+    assert!(
+        detail.contains("pinned fake/primary; OMP is on fake/other"),
+        "{detail}"
+    );
+    let told = events_of(hub, "lane.alert")
+        .iter()
+        .filter(|e| {
+            e["text"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("작업은 계속합니다")
+        })
+        .count();
+    assert_eq!(told, 1, "the same finding is told once");
+    let fallback = json!({ "model": "fake/other", "fallback": "fake/other:high" });
+    assert_eq!(model(fallback), true);
+    assert_eq!(check(), Value::Null, "a passing turn clears the finding");
+}
+
 /// Retired per-lane rules no longer veto commands; rule 0, bridge identity and model guards stay.
 #[test]
 fn shell_keeps_rule_zero_without_lane_grants() {
@@ -1286,23 +1336,7 @@ fn shell_keeps_rule_zero_without_lane_grants() {
         b.call("bridge.shell", json!({ "tool": "task", "saved": true }))["allow"],
         true
     );
-    // The model barrier: the pin or the fallback OMP announced passes; anything else holds the turn.
-    let model = |b: &mut Bridge, facts: Value| b.call("bridge.model", facts)["allow"].clone();
-    assert_eq!(model(&mut b, json!({ "model": "fake/Primary" })), true);
-    assert_eq!(model(&mut b, json!({ "model": "fake/other" })), false);
-    assert_eq!(
-        model(
-            &mut b,
-            json!({ "model": "fake/other", "fallback": "fake/other:high" })
-        ),
-        true
-    );
-    // The owner reads plain words; the lead gets the facts.
-    let detail = hub.until(WAIT, || alert_detail(&hub, "이번 턴을 멈췄습니다"));
-    assert!(
-        detail.contains("pinned fake/primary; OMP is on fake/other"),
-        "{detail}"
-    );
+    model_barrier_tells_a_headless_lane_once(&hub, &mut b, "s-1");
     // A session that belongs to no open lane is blocked.
     lane(
         &hub,
