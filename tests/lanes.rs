@@ -748,7 +748,12 @@ fn reports_need_the_current_run_and_accept_plain_text() {
     };
     let first = report(&mut b, "c1", &rec["session_id"]);
     assert_eq!(first["error"], false, "{first}");
-    let reports = lane(&hub, "reports", &json!({ "key": "r-1" })).unwrap();
+    // The tool answers once the report is stored; its post is settled after it, here as held for
+    // want of a thread. Compare only settled reports.
+    let reports = hub.until(WAIT, || {
+        let reports = lane(&hub, "reports", &json!({ "key": "r-1" })).unwrap();
+        (reports[0]["relay"] == "held: no thread").then_some(reports)
+    });
     assert_eq!(reports[0]["text"], "built it");
     let invalid = b.lane_tool(
         "bad-needs",
