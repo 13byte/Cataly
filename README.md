@@ -35,9 +35,9 @@
 
 ## What you get
 
-- **Approval and question cards.** When OMP asks for permission, or Cataly needs a
-  choice from you, a card with buttons appears in Discord. Only your presses count,
-  and a plain-text answer works too.
+- **Approval and question cards.** When OMP asks for permission, a card with buttons
+  appears in Discord. When Cataly needs a choice from you, a question card appears,
+  and a plain-text reply answers it too. Only your presses and replies count.
 - **A live panel in `#cataly-ops`.** One message that keeps itself current: host
   load, running sessions, provider usage and the state of your jobs.
 - **Voice calls.** Talk to Cataly in a Discord voice channel, with a daily time and
@@ -68,9 +68,11 @@
 2. **Your OMP does the work.** One long-running OMP session answers you. It does
    most work itself, with OMP's own subagents for parallel parts. Work that you want
    in its own thread, that needs another PC, or that should outlast a restart gets
-   a separate OMP session with its own thread and worktree.
+   a separate OMP session with its own thread, and its own worktree when its edits
+   need one.
 3. **The result comes back.** Answers, files and screenshots arrive in the room or
-   the thread, and sessions keep going across restarts and updates.
+   the thread. Running sessions resume after restarts and updates; one you paused
+   stays paused until you continue it.
 
 ## You decide
 
@@ -150,7 +152,7 @@ cost money on your OpenAI key, capped at 30 minutes and 3 USD a day.
 | --- | --- |
 | `cataly status` | The hub and its sessions at a glance. |
 | `cataly health` | What still needs fixing, and how. |
-| `cataly update` | Stops the hub in order (a working session is never cut off), installs the new version, starts it again and resumes every session. If the new version does not answer, it goes back. |
+| `cataly update` | Stops the hub in order (a working session is never cut off), installs the new version, starts it again and resumes the sessions that were running (one you paused stays paused). If the new version does not answer, it goes back. |
 | `cataly rollback` | Steps back to the previous version (`install.sh` installs). |
 | `cataly service disable` then `cataly uninstall` | Removes the service and the program. Your configuration (`~/.config/cataly`) and state (`~/.local/state/cataly`) are kept. |
 
