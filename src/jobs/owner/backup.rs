@@ -123,8 +123,10 @@ impl Git<'_, '_> {
     }
 
     async fn stage(&self, home: bool) -> Result<(), String> {
+        self.ok(&["add", "-A"], LOCAL).await?;
         if home {
             // Older homes already track logs. Remove only index entries, keeping files and history.
+            // An exclude pathspec on `add` fails once the home ignores `logs`, so unstage after.
             self.ok(
                 &[
                     "rm",
@@ -138,10 +140,6 @@ impl Git<'_, '_> {
                 LOCAL,
             )
             .await?;
-            self.ok(&["add", "-A", "--", ".", ":(top,exclude)logs"], LOCAL)
-                .await?;
-        } else {
-            self.ok(&["add", "-A"], LOCAL).await?;
         }
         Ok(())
     }
