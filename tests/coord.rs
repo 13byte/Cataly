@@ -139,7 +139,9 @@ fn a_queued_launch_with_a_retired_check_is_refused_and_told_once() {
         )
         .unwrap();
     start(&mut hub);
-    let queued = lane(&hub, "queued", &json!({"key": "old-policy"})).unwrap();
+    let queued = hub
+        .call("lane", json!({"op": "queued", "key": "old-policy"}))
+        .unwrap();
     assert_eq!(queued["queued"][0]["ready"], false);
     let held = queued["queued"][0]["held"].as_str().unwrap().to_string();
     assert!(
@@ -154,7 +156,7 @@ fn a_queued_launch_with_a_retired_check_is_refused_and_told_once() {
     };
     hub.until(WAIT, || (told(&hub) == 1).then_some(()));
     assert!(
-        lane(&hub, "start", &json!({"key": "old-policy"}))
+        hub.call("lane", json!({"op": "start", "key": "old-policy"}))
             .unwrap_err()
             .contains("pr_policy is no longer supported")
     );
@@ -172,7 +174,8 @@ fn a_queued_launch_with_a_retired_check_is_refused_and_told_once() {
     assert_eq!(told_doc, held);
     start(&mut hub);
     assert_eq!(told(&hub), 1);
-    lane(&hub, "cancel", &json!({"key": "old-policy"})).unwrap();
+    hub.call("lane", json!({"op": "cancel", "key": "old-policy"}))
+        .unwrap();
     assert!(hub.stop().success());
 }
 
