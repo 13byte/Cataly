@@ -50,6 +50,8 @@ const ARCHIVED_THREAD: u64 = 50_083;
 const EPOCH_MS: u64 = 1_420_070_400_000;
 /// The receipt mark, hourglass not done (U+23F3), URL-encoded for the reaction route.
 pub(crate) const SEEN: &str = "%E2%8F%B3";
+/// 0.2.10's receipt mark, eyes (U+1F440): taken off a request it marked once that is answered.
+pub(crate) const SEEN_BEFORE: &str = "%F0%9F%91%80";
 /// The done mark once the answer is posted, a white heavy check mark (U+2705) (DISC-OUT req. 30).
 pub(crate) const DONE: &str = "%E2%9C%85";
 
@@ -693,16 +695,23 @@ impl Rest {
         guild: Snowflake,
         name: &str,
         topic: &str,
-        parent: Snowflake,
+        parent: Option<Snowflake>,
         tags: &[&str],
     ) -> Result<Value, RestError> {
         let tags: Vec<Value> = tags.iter().map(|t| json!({ "name": t })).collect();
+        let mut body = serde_json::Map::new();
+        body.insert("name".into(), json!(name));
+        body.insert("type".into(), json!(15));
+        body.insert("topic".into(), json!(topic));
+        body.insert("available_tags".into(), json!(tags));
+        if let Some(parent) = parent {
+            body.insert("parent_id".into(), json!(parent.to_string()));
+        }
         self.call(
             "POST guilds/channels",
             Method::POST,
             &format!("/guilds/{guild}/channels"),
-            Some(json!({ "name": name, "type": 15, "topic": topic,
-                "parent_id": parent.to_string(), "available_tags": tags })),
+            Some(Value::Object(body)),
             Kind::Once,
         )
         .await

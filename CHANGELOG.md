@@ -14,7 +14,8 @@
   approval; nothing runs eval without it. Set `eval = "deny"` under `[lead]` or `[lanes]` to turn
   it off again. The setting takes effect when the hub restarts.
 - Discord and Slack now mark your message ⏳ when Cataly receives it and replace that mark with
-  ✅ once the answer is posted. Discord also shows Cataly typing. Telegram keeps 👀 and 👌.
+  ✅ once the answer is posted. A Discord message 0.2.10 marked 👀 loses its 👀 too when it is
+  answered. Discord also shows Cataly typing. Telegram keeps 👀 and 👌.
 - The lead no longer gets a reminder a minute after your message is still unanswered; the answer
   posted at the end of its turn, and the reminder when a turn ends without one, stay.
 - Work-session threads no longer carry `[working]`, `[waiting]` or `[done]` in their titles and
@@ -29,7 +30,9 @@
 - A rollback to 0.2.10 needs no config change: `#cataly-work` stays in `channels`, and 0.2.10
   treats it like any watched forum, reading your messages in its posts. It puts its status words
   back in front of a work-session thread's title at its next status change and archives one that
-  finishes.
+  finishes. One exception: the channel picker leaves `[discord] others` as it is, and 0.2.10
+  refuses a file whose `others` names a channel missing from `channels`. If you stopped watching
+  such a channel, delete the `others` line before you roll back.
 
 ### Models
 
@@ -141,7 +144,12 @@
   `Cataly` category (#278). The category is made once and found by its name on every later run.
   Channels that already exist stay where they are: setup moves nothing, and makes no category when
   there is no channel to create. When Discord refuses the forum, setup says so and carries on.
-- The invite link no longer asks for Add Reactions.
+- A work session opens in `#cataly-work` only when that forum shows it to exactly who sees the
+  message it started from: the same server and the same channel permission overwrites. From a
+  channel whose permission overwrites differ from the forum's (a private channel, say), a DM, or
+  when the forum is gone or lacks one of its three status tags, the thread opens beside the
+  message. When only the forum is missing, setup makes it beside your home channel, so a server
+  with two categories named like Cataly's still sets up.
 - The npm packages name [cataly.dev](https://cataly.dev/) as their homepage, and every README links
   to it.
 

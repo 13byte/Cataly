@@ -3204,6 +3204,138 @@ fn a_lane_from_an_owner_message_is_a_tagged_post_in_the_work_forum() {
     hub.stop();
 }
 
+/// How the work forum or the source differs from the plain case.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Forum {
+    /// `#cataly-work` with all three status tags, shown to whoever sees the source.
+    Plain,
+    /// The source channel has its own permission overwrites (a private channel).
+    PrivateSource,
+    /// The forum lacks the "Needs you" tag.
+    MissingTag,
+    /// The forum is closed to the bot.
+    Refused,
+}
+
+/// A hub with the forum of `case`, whose lead opens the lane `key` from the owner's message `asked`
+/// in `CH`.
+fn forum_lane(case: Forum, key: &str, asked: u64) -> (FakeDiscord, TestHub) {
+    let fake = FakeDiscord::start();
+    let (mut hub, work) = lane_hub("");
+    let token = hub.private_file("token", "fake-token");
+    fake.channel(CH, 0, None);
+    let all: &[&str] = &["In progress", "Needs you", "Done"];
+    match case {
+        Forum::MissingTag => fake.forum(FORUM, "cataly-work", &["In progress", "Done"]),
+        _ => fake.forum(FORUM, "cataly-work", all),
+    }
+    if case == Forum::PrivateSource {
+        fake.overwrites(
+            CH,
+            json!([{ "id": GUILD, "type": 0, "allow": "0", "deny": "1024" }]),
+        );
+    }
+    let config = std::fs::read_to_string(hub.config_path()).unwrap();
+    hub.write_config(&format!(
+        "{config}[lead]\nmodel = \"fake/primary\"\ncwd = \"{}\"\n{}guild = \"{GUILD}\"\n",
+        work.display(),
+        fake.config(&token, OWNER, &[CH, FORUM])
+    ));
+    start(&mut hub);
+    hub.until(WAIT, || {
+        (hub.json(&["discord", "status", "--json"])["healthy"] == true).then_some(())
+    });
+    // Closed once the hub watches it, so the lane meets the refusal, not the start-up check.
+    if case == Forum::Refused {
+        fake.deny(FORUM, 50001);
+    }
+    let (mut b, meta) = lead_bridge(&hub);
+    let s = meta["session"].clone();
+    let lead_file = hub.json(&["lead", "status", "--json"])["session"]["session_file"].clone();
+    std::fs::write(data(&hub).join("hold"), "do the work").unwrap();
+    fake.say(FakeDiscord::message(CH, asked, OWNER, "do the work"));
+    hub.until(WAIT, || holds(&lead_file, "do the work").then_some(()));
+    let open = json!({
+        "op": "lane.open", "key": key, "title": "Work", "brief": "Do the work.",
+        "checks": [{ "kind": "command", "argv": ["true"] }],
+        "thread_from": format!("discord:{CH}/{asked}"), "cwd": work,
+    });
+    let (text, err) = lead_tool(&mut b, &s, "o1", open);
+    assert!(!err && text.contains("started"), "{case:?}: {text}");
+    std::fs::write(data(&hub).join("release"), "").unwrap();
+    drop(b);
+    (fake, hub)
+}
+
+/// A lane goes to the work forum only when that forum has a tag for every status and shows the post
+/// to exactly who sees the source. Otherwise, or when the forum is closed to the bot, the thread
+/// opens on the message, so no one sees the work who could not see the request.
+#[test]
+fn a_lane_stays_beside_its_message_unless_the_forum_shows_it_to_the_same_people() {
+    for (n, case) in [Forum::PrivateSource, Forum::MissingTag, Forum::Refused]
+        .into_iter()
+        .enumerate()
+    {
+        let asked = 800_000_000_000_000_211 + n as u64;
+        let (fake, mut hub) = forum_lane(case, "beside", asked);
+        let on_message = format!("/channels/{CH}/messages/{asked}/threads");
+        fake.wait(WAIT, |f| {
+            (f.calls("POST", &on_message).len() == 1).then_some(())
+        });
+        assert!(
+            fake.calls("POST", &format!("/channels/{FORUM}/threads"))
+                .is_empty(),
+            "{case:?}: no forum post"
+        );
+        let thread = record(&hub, "beside")["thread"].clone();
+        assert_ne!(thread, Value::Null, "{case:?}");
+        hub.stop();
+    }
+}
+
+/// A hub that stops right after a forum lane's close intent finishes the close at its next start,
+/// and the post shows the end (Done) though the stop came before the tag changed.
+#[test]
+fn a_forum_post_shows_the_end_of_a_close_cut_short() {
+    let asked = 800_000_000_000_000_221;
+    let (fake, mut hub) = forum_lane(Forum::Plain, "cut", asked);
+    let made = fake.wait(WAIT, |f| {
+        let made = f.calls("POST", &format!("/channels/{FORUM}/threads"));
+        (made.len() == 1).then_some(made)
+    });
+    assert_eq!(made[0].body["applied_tags"], json!([format!("{FORUM}1")]));
+    let post = hub.until(WAIT, || {
+        record(&hub, "cut")["thread"]
+            .as_str()
+            .and_then(|t| t.strip_prefix("discord:"))
+            .map(str::to_string)
+    });
+    hub.until(WAIT, || (record(&hub, "cut")["live"] == true).then_some(()));
+    hub.stop();
+    hub.env.push((
+        "CATALY_FAULT".into(),
+        PathBuf::from("lane_after_close_intent"),
+    ));
+    start(&mut hub);
+    hub.until(WAIT, || (record(&hub, "cut")["live"] == true).then_some(()));
+    let _ = lane(&hub, "close", &json!({ "key": "cut", "note": "done" }));
+    hub.wait_exit(WAIT);
+    assert_eq!(
+        fake.channel_now(&post).unwrap()["applied_tags"],
+        json!([format!("{FORUM}1")])
+    );
+    hub.env.clear();
+    start(&mut hub);
+    hub.until(WAIT, || {
+        (record(&hub, "cut")["state"] == "closed").then_some(())
+    });
+    hub.until(WAIT, || {
+        (fake.channel_now(&post).unwrap()["applied_tags"] == json!([format!("{FORUM}3")]))
+            .then_some(())
+    });
+    hub.stop();
+}
+
 /// The lead's answer can be ready while `lane.open` is still making the thread from the request:
 /// the thread exists, the lane's record does not yet (on a worker it waits for a push). The
 /// answer stays in the channel and the kickoff comes first in the thread.

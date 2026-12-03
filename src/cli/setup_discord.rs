@@ -71,7 +71,7 @@ const VOICE_NEEDS: [(u64, &str); 3] = [
 pub(super) const LEAD: &str = "cataly";
 pub(super) const OPS: &str = "cataly-ops";
 /// The forum work sessions open their threads in, as posts tagged with their status.
-pub(super) const WORK: &str = "cataly-work";
+pub(super) const WORK: &str = crate::relay::discord::threads::WORK_FORUM;
 /// The category `#cataly`, `#cataly-ops` and `#cataly-work` are created in (issue #278). One
 /// fixed name.
 pub(super) const CATEGORY: &str = "Cataly";
@@ -182,6 +182,9 @@ pub(super) struct Discord {
     pub(super) work: Option<Snowflake>,
     /// The `Cataly` category; `None` until it exists.
     category: Option<Snowflake>,
+    /// Only the forum is missing: it goes beside the home channel, in `category` (the home
+    /// channel's) or at the top, and no category is made for it.
+    forum_beside_home: bool,
     pub(super) owner: Snowflake,
     pub(super) owner_source: &'static str,
 }
@@ -225,6 +228,7 @@ pub(super) async fn discover(
                 ops_set,
                 work,
                 category,
+                forum_beside_home,
             },
             (owner, owner_source),
         )) => {
@@ -246,6 +250,7 @@ pub(super) async fn discover(
                 ops_set,
                 work,
                 category,
+                forum_beside_home,
                 owner,
                 owner_source,
             })
@@ -262,8 +267,10 @@ struct Channels {
     /// Whether setup sets the `cataly-ops` destination.
     ops_set: bool,
     work: Option<Snowflake>,
-    /// The `Cataly` category, when it exists.
+    /// The `Cataly` category, when it exists; the home channel's when only the forum is missing.
     category: Option<Snowflake>,
+    /// Only the forum is missing, so it goes beside the home channel.
+    forum_beside_home: bool,
 }
 
 type Steps = (
@@ -656,17 +663,41 @@ impl Flow<'_> {
         let lead = ids.first().copied().flatten();
         let ops = ids.get(1).copied().flatten();
         let work = ids.get(2).copied().flatten();
-        let category = self.category_of(
-            &all,
-            lead.is_none() || (ops.is_none() && ops_set) || work.is_none(),
-        )?;
+        let text_missing = lead.is_none() || (ops.is_none() && ops_set);
+        let forum_beside_home = lead.is_some() && !text_missing && work.is_none();
+        let category = self.category_for(&all, lead, text_missing, forum_beside_home)?;
         Ok(Channels {
             lead,
             ops,
             ops_set,
             work,
             category,
+            forum_beside_home,
         })
+    }
+
+    /// The category new channels go in: the home channel's when only the forum is missing (or none,
+    /// at the top like it), so two categories named like Cataly's stop nothing that ran before the
+    /// forum existed; otherwise the `Cataly` category.
+    fn category_for(
+        &mut self,
+        all: &[Value],
+        lead: Option<Snowflake>,
+        text_missing: bool,
+        forum_beside_home: bool,
+    ) -> Result<Option<Snowflake>, String> {
+        let Some(home) = lead.filter(|_| forum_beside_home) else {
+            return self.category_of(all, text_missing);
+        };
+        let category = parent_of(all, home);
+        if let Some(category) = category {
+            self.found.category = Some(json!({
+                "name": channel_name(all, category).unwrap_or(CATEGORY),
+                "id": category.to_string(),
+                "state": "existing",
+            }));
+        }
+        Ok(category)
     }
 
     /// The `Cataly` category among `all`: a type 4 channel of that name in any letter case (Discord
@@ -818,7 +849,11 @@ impl Discord {
         if self.work.is_some() {
             return Ok(());
         }
-        let parent = self.settle_category().await?;
+        let parent = if self.forum_beside_home {
+            self.category
+        } else {
+            Some(self.settle_category().await?)
+        };
         let tags = ThreadStatus::ALL.map(|s| s.word(lang));
         let topic = "Cataly's work sessions: one post each, tagged with where it stands.";
         match self
@@ -1183,8 +1218,8 @@ enum Configured {
 }
 
 /// The lead's channel (`[discord] home`, or the one watched channel), the `cataly-ops`
-/// destination, as `config` names it, or the work-session forum: the watched forum with a status
-/// tag among the server's channels `all`, whatever its name.
+/// destination, as `config` names it, or the work-session forum: a watched forum with a tag for
+/// every status among the server's channels `all`, whatever its name.
 fn configured(config: &Config, all: &[Value], name: &str) -> Configured {
     if name == LEAD {
         return config
@@ -1205,15 +1240,35 @@ fn configured(config: &Config, all: &[Value], name: &str) -> Configured {
     }
 }
 
-/// What setup says about a `#cataly-work` without status tags.
+/// What setup says about a `#cataly-work` without a tag for every status.
 fn untagged() -> String {
     let words = |lang| ThreadStatus::ALL.map(|s| s.word(lang)).join(", ");
     format!(
-        "#{WORK} has no status tag, so work sessions open their threads on the owner's messages \
+        "#{WORK} lacks a status tag, so work sessions open their threads on the owner's messages \
          until it has the tags {} (or {})",
         words(Language::English),
         words(Language::Korean)
     )
+}
+
+/// The server channel `id` among `all`.
+fn listed_channel(all: &[Value], id: Snowflake) -> Option<&Value> {
+    let id = id.to_string();
+    all.iter()
+        .find(|c| c.get("id").and_then(Value::as_str) == Some(id.as_str()))
+}
+
+/// The category the channel `id` sits in, among the server's channels `all`.
+fn parent_of(all: &[Value], id: Snowflake) -> Option<Snowflake> {
+    listed_channel(all, id)?
+        .get("parent_id")
+        .and_then(Value::as_str)
+        .and_then(Snowflake::parse)
+}
+
+/// The name of the channel `id` among the server's channels `all`.
+fn channel_name(all: &[Value], id: Snowflake) -> Option<&str> {
+    listed_channel(all, id)?.get("name").and_then(Value::as_str)
 }
 
 /// The config with the guild, owner, the lead's channel, the work-session forum and the
@@ -1453,18 +1508,22 @@ mod tests {
         let lead = Snowflake::parse("333").unwrap();
         assert_eq!(configured(&config, &[], LEAD), Configured::Id(lead));
         assert_eq!(configured(&config, &[], OPS), Configured::Id(ops));
-        // The work-session forum is the watched forum with a status tag, whatever its name.
-        let forum = |tag: &str| {
-            json!({ "id": "444", "type": 15, "name": "sessions",
-                "available_tags": [{ "id": "1", "name": tag }] })
+        // The work-session forum is a watched forum with a tag for every status, whatever its name.
+        let forum = |name: &str, tags: &[&str]| {
+            let tags: Vec<Value> = tags
+                .iter()
+                .enumerate()
+                .map(|(i, t)| json!({ "id": i.to_string(), "name": t }))
+                .collect();
+            json!({ "id": "444", "type": 15, "name": name, "available_tags": tags })
         };
+        let all = ["진행", "확인 필요", "Done"];
         let work = Snowflake::parse("444").unwrap();
+        for it in [forum(WORK, &all), forum("sessions", &all)] {
+            assert_eq!(configured(&config, &[it], WORK), Configured::Id(work));
+        }
         assert_eq!(
-            configured(&config, &[forum("확인 필요")], WORK),
-            Configured::Id(work)
-        );
-        assert_eq!(
-            configured(&config, &[forum("bug")], WORK),
+            configured(&config, &[forum(WORK, &["진행", "Done"])], WORK),
             Configured::Nothing
         );
         let named = "[discord]\nguild = \"100000000000000002\"\n\n[destinations.cataly-ops]\nkind = \"discord\"\nchannel = \"alerts\"\n";
@@ -1474,7 +1533,7 @@ mod tests {
         assert_eq!(configured(&fresh, &[], LEAD), Configured::Nothing);
         assert_eq!(configured(&fresh, &[], OPS), Configured::Nothing);
         assert_eq!(
-            configured(&fresh, &[forum("Done")], WORK),
+            configured(&fresh, &[forum(WORK, &all)], WORK),
             Configured::Nothing
         );
         let written = ops_text(String::new(), Some(Snowflake::parse("222").unwrap()));

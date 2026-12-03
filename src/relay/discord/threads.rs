@@ -65,19 +65,66 @@ fn status_tags(forum: &Value) -> Vec<(String, ThreadStatus)> {
         .collect()
 }
 
-/// The work-session forum among a server's channels `listed`: the first of the `watched` channels
-/// that is a forum carrying a status tag (`cataly setup` makes `#cataly-work` so and watches it).
-pub(crate) fn work_forum(watched: &[Snowflake], listed: &[Value]) -> Option<Snowflake> {
-    watched.iter().copied().find(|w| {
-        listed.iter().any(|l| {
-            l.get("id")
-                .and_then(Value::as_str)
-                .and_then(Snowflake::parse)
-                == Some(*w)
-                && l.get("type").and_then(Value::as_u64) == Some(15)
-                && !status_tags(l).is_empty()
+/// A channel's permission overwrites as (target, type, allow, deny), in a fixed order: two
+/// channels of one server with the same list show their posts to the same people.
+fn overwrites(channel: &Value) -> Vec<[String; 4]> {
+    let text = |o: &Value, k: &str| match o.get(k) {
+        Some(Value::String(s)) => s.clone(),
+        Some(v) => v.to_string(),
+        None => String::new(),
+    };
+    let mut list: Vec<[String; 4]> = channel
+        .get("permission_overwrites")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|o| {
+            [
+                text(o, "id"),
+                text(o, "type"),
+                text(o, "allow"),
+                text(o, "deny"),
+            ]
         })
-    })
+        .collect();
+    list.sort();
+    list
+}
+
+/// The name `cataly setup` gives the work-session forum.
+pub(crate) const WORK_FORUM: &str = "cataly-work";
+
+/// The work-session forum among a server's channels `listed`: a `watched` forum with a tag for
+/// every status, the one named as `cataly setup` names it (`#cataly-work`) first. One the owner
+/// renamed is still found by its ID and tags (#418); a forum with only some status tags never is.
+pub(crate) fn work_forum(watched: &[Snowflake], listed: &[Value]) -> Option<Snowflake> {
+    let tagged: Vec<(Snowflake, bool)> = watched
+        .iter()
+        .filter_map(|w| {
+            let l = listed.iter().find(|l| {
+                l.get("id")
+                    .and_then(Value::as_str)
+                    .and_then(Snowflake::parse)
+                    == Some(*w)
+            })?;
+            let tags = status_tags(l);
+            (l.get("type").and_then(Value::as_u64) == Some(15)
+                && ThreadStatus::ALL
+                    .iter()
+                    .all(|s| tags.iter().any(|(_, t)| t == s)))
+            .then(|| {
+                (
+                    *w,
+                    l.get("name").and_then(Value::as_str) == Some(WORK_FORUM),
+                )
+            })
+        })
+        .collect();
+    tagged
+        .iter()
+        .find(|(_, named)| *named)
+        .or_else(|| tagged.first())
+        .map(|(w, _)| *w)
 }
 
 /// Proof of source (DISC-IN req. 59): the exact message `message` in `room`, written by `owner`.
@@ -203,6 +250,50 @@ impl DiscordThreads {
         Ok(forum)
     }
 
+    /// Forgets the forum found, so the next lane lists the server's channels again.
+    fn forget_forum(&self) {
+        *self.found.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    /// The work forum `f` for a lane from a message in `room`, with its status tags and the
+    /// source's server, when the forum shows a post to exactly who sees the source: the same
+    /// server and the same permission overwrites as the source channel (a thread's parent). A DM,
+    /// a private thread, any other overwrites or a forum that is gone keep the lane beside its
+    /// source.
+    async fn forum_for(
+        &self,
+        rest: &Rest,
+        config: &Config,
+        room: Snowflake,
+        f: Snowflake,
+    ) -> Result<Option<(Snowflake, Vec<(String, ThreadStatus)>, String)>, (bool, String)> {
+        let (channel, parent) = source(rest, config, room).await?;
+        let Some(guild) = channel.get("guild_id").and_then(Value::as_str) else {
+            return Ok(None);
+        };
+        if channel.get("type").and_then(Value::as_u64) == Some(12) {
+            return Ok(None);
+        }
+        let container = match parent {
+            Some(p) => rest.channel(p).await.map_err(|e| (false, e.why))?,
+            None => channel.clone(),
+        };
+        let forum = match rest.channel(f).await {
+            Ok(forum) => forum,
+            Err(e) if !e.uncertain && matches!(e.status, Some(403 | 404)) => {
+                self.forget_forum();
+                return Ok(None);
+            }
+            Err(e) => return Err((false, e.why)),
+        };
+        if forum.get("guild_id").and_then(Value::as_str) != Some(guild)
+            || overwrites(&forum) != overwrites(&container)
+        {
+            return Ok(None);
+        }
+        Ok(Some((f, status_tags(&forum), guild.to_string())))
+    }
+
     async fn post_now(&self, thread: &str, text: &str, seed: &str, files: &[File]) -> Posted {
         let (rest, config) = match self.client() {
             Ok(c) => c,
@@ -311,47 +402,63 @@ impl DiscordThreads {
             .work_forum(&rest, &config)
             .await
             .map_err(|e| (false, e))?;
-        // A forum post starts with a link to its source (the source's server, or `@me` for a DM);
-        // elsewhere the thread sits on or beside the source.
-        let (beside, guild) = match forum {
-            Some(_) => {
-                let (channel, _) = source(&rest, &config, room).await?;
-                let guild = channel
-                    .get("guild_id")
-                    .and_then(Value::as_str)
-                    .map_or_else(|| "@me".to_string(), str::to_string);
-                (None, guild)
-            }
-            None => (beside(&rest, &config, room).await?, String::new()),
+        // The work forum only when it shows the post to no one the source hides it from; a forum
+        // that is gone sends the thread back beside its source.
+        let forum = match forum {
+            Some(f) => self.forum_for(&rest, &config, room, f).await?,
+            None => None,
+        };
+        // Without the forum, where the thread goes is known (and refused) before the proof.
+        let place = match forum {
+            Some(_) => None,
+            None => Some(beside(&rest, &config, room).await?),
         };
         proven(&rest, room, message, owner).await?;
-        let (home, call, path, body) = match (forum, beside) {
-            (Some(f), _) => {
-                let tags = status_tags(&rest.channel(f).await.map_err(|e| (false, e.why))?);
-                let working: Vec<&str> = tags
-                    .iter()
-                    .find(|(_, s)| *s == ThreadStatus::Working)
-                    .map(|(t, _)| t.as_str())
-                    .into_iter()
-                    .collect();
-                (
-                    f,
+        if let Some((f, tags, guild)) = forum {
+            // A forum post starts with a link to its source.
+            let working: Vec<&str> = tags
+                .iter()
+                .find(|(_, s)| *s == ThreadStatus::Working)
+                .map(|(t, _)| t.as_str())
+                .into_iter()
+                .collect();
+            let body = json!({ "name": title, "auto_archive_duration": 10080,
+                "applied_tags": working,
+                "message": {
+                    "content": format!("https://discord.com/channels/{guild}/{room}/{message}"),
+                    "allowed_mentions": { "parse": [], "replied_user": false } } });
+            let path = format!("/channels/{f}/threads");
+            match rest
+                .call(
                     "POST channels/threads",
-                    format!("/channels/{f}/threads"),
-                    json!({ "name": title, "auto_archive_duration": 10080,
-                        "applied_tags": working,
-                        "message": {
-                            "content": format!("https://discord.com/channels/{guild}/{room}/{message}"),
-                            "allowed_mentions": { "parse": [], "replied_user": false } } }),
+                    Method::POST,
+                    &path,
+                    Some(body),
+                    Kind::Once,
                 )
+                .await
+            {
+                Ok(created) => return self.made(&rest, &config, &created, f, owner).await,
+                // Never made: the forum was deleted or closed to the bot; the next lane looks again.
+                Err(e) if !e.uncertain && matches!(e.status, Some(403 | 404)) => {
+                    self.forget_forum();
+                }
+                Err(e) => return Err((e.uncertain, e.why)),
             }
-            (None, None) => (
+        }
+        // Elsewhere the thread sits on or beside the source.
+        let place = match place {
+            Some(place) => place,
+            None => beside(&rest, &config, room).await?,
+        };
+        let (home, call, path, body) = match place {
+            None => (
                 room,
                 "POST channels/messages/threads",
                 format!("/channels/{room}/messages/{message}/threads"),
                 json!({ "name": title, "auto_archive_duration": 10080 }),
             ),
-            (None, Some((p, None))) => (
+            Some((p, None)) => (
                 p,
                 "POST channels/threads",
                 format!("/channels/{p}/threads"),
@@ -359,7 +466,7 @@ impl DiscordThreads {
                     "message": { "content": title,
                     "allowed_mentions": { "parse": [], "replied_user": false } } }),
             ),
-            (None, Some((p, Some(sibling)))) => (
+            Some((p, Some(sibling))) => (
                 p,
                 "POST channels/threads",
                 format!("/channels/{p}/threads"),
@@ -370,6 +477,18 @@ impl DiscordThreads {
             .call(call, Method::POST, &path, Some(body), Kind::Once)
             .await
             .map_err(|e| (e.uncertain, e.why))?;
+        self.made(&rest, &config, &created, home, owner).await
+    }
+
+    /// The thread Discord made under `home`, with the owner added when asked.
+    async fn made(
+        &self,
+        rest: &Rest,
+        config: &Config,
+        created: &Value,
+        home: Snowflake,
+        owner: Snowflake,
+    ) -> Result<String, (bool, String)> {
         let thread = created
             .get("id")
             .and_then(Value::as_str)
@@ -503,7 +622,8 @@ mod tests {
 
     /// The work-session forum with its three status tags and one of the owner's own.
     fn forum() -> Value {
-        json!({ "id": "15", "type": 15, "flags": 0, "available_tags": [
+        json!({ "id": "15", "type": 15, "name": WORK_FORUM, "flags": 0, "guild_id": "9",
+            "available_tags": [
             { "id": "71", "name": "진행" },
             { "id": "72", "name": "Needs you" },
             { "id": "73", "name": "끝남" },
@@ -603,9 +723,9 @@ mod tests {
         assert!(seen.iter().all(|(line, _)| line.starts_with("GET ")));
     }
 
-    /// With a watched forum carrying the status tags, a lane thread is a post there, whatever the
-    /// source's room: it starts with a link to the source and carries the working tag. A watched
-    /// forum without those tags is not the work-session forum.
+    /// With the watched `#cataly-work` carrying every status tag and showing a post to whoever sees
+    /// the source, a lane thread is a post there: it starts with a link to the source and carries
+    /// the working tag. A watched forum without those tags is not the work-session forum.
     #[tokio::test]
     async fn a_lane_thread_is_a_post_in_the_work_session_forum() {
         let (made, seen) = create(
@@ -614,8 +734,8 @@ mod tests {
             &[
                 listing(),
                 json!({ "id": "30", "type": 0, "guild_id": "9" }),
-                owner_message(),
                 forum(),
+                owner_message(),
                 json!({ "id": "50", "parent_id": "15" }),
             ],
         )
@@ -631,6 +751,40 @@ mod tests {
             "https://discord.com/channels/9/30/40"
         );
         assert_eq!(body["message"]["allowed_mentions"]["parse"], json!([]));
+    }
+
+    /// A source channel with permission overwrites the forum lacks (a private channel) keeps its
+    /// lane thread on the message: a forum post would show the work to people who cannot see the
+    /// request.
+    #[tokio::test]
+    async fn a_private_source_keeps_the_thread_on_the_message() {
+        let private = json!({ "id": "30", "type": 0, "guild_id": "9", "permission_overwrites": [
+            { "id": "9", "type": 0, "allow": "0", "deny": "1024" },
+        ] });
+        let (made, seen) = create(
+            &["30", "15"],
+            Some("9"),
+            &[
+                listing(),
+                private.clone(),
+                forum(),
+                private,
+                owner_message(),
+                json!({ "id": "40", "parent_id": "30" }),
+            ],
+        )
+        .await;
+        assert_eq!(made, Ok("40".to_string()));
+        let (line, _) = &seen[5];
+        assert!(
+            line.starts_with("POST /api/channels/30/messages/40/threads "),
+            "{line}"
+        );
+        assert!(
+            !seen
+                .iter()
+                .any(|(line, _)| line.starts_with("POST /api/channels/15/"))
+        );
     }
 
     /// A forum that is not watched is not used: Cataly would not read the owner there.
@@ -742,5 +896,22 @@ mod tests {
         assert_eq!(untitled("[working] Fix login"), Some("Fix login"));
         assert_eq!(untitled("[done] [waiting] x"), Some("x"));
         assert_eq!(untitled("[done] "), None);
+    }
+
+    /// The work forum is a watched forum with every status tag, `#cataly-work` first; a forum with
+    /// only the Done tag, or an unwatched one, is never it, and a renamed one still is.
+    #[test]
+    fn the_work_forum_has_every_status_tag_and_prefers_setups_name() {
+        let id = |s: &str| Snowflake::parse(s).unwrap();
+        let renamed = json!({ "id": "18", "type": 15, "name": "sessions",
+            "available_tags": forum()["available_tags"].clone() });
+        let mut listed = listing().as_array().cloned().unwrap_or_default();
+        listed.push(renamed);
+        assert_eq!(
+            work_forum(&[id("17"), id("18"), id("15")], &listed),
+            Some(id("15"))
+        );
+        assert_eq!(work_forum(&[id("17"), id("18")], &listed), Some(id("18")));
+        assert_eq!(work_forum(&[id("16"), id("17")], &listed), None);
     }
 }

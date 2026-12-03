@@ -965,6 +965,28 @@ fn a_missing_channel_goes_in_the_category_and_the_existing_one_stays() {
     assert!(fake.calls("PATCH", "/channels/").is_empty());
 }
 
+/// Only the forum is missing: it goes beside the home channel (here at the root, like it), so two
+/// categories named Cataly, which stop a run that makes text channels, do not stop this one.
+#[test]
+fn a_lone_missing_forum_goes_beside_the_home_channel() {
+    let (hub, fake, flags) = scripted();
+    fake.named(LEAD, "cataly", 0, GUILD);
+    fake.named(OPS, "cataly-ops", 0, GUILD);
+    fake.named(CATEGORY_ID, "Cataly", 4, GUILD);
+    fake.named("500000000000000021", "cataly", 4, GUILD);
+    let (ok, done, stderr) = run_with(&hub, &flags, &[]);
+    assert!(ok, "{stderr}");
+    assert_eq!(done["applied"], true);
+    assert_eq!(creates(&fake), ["cataly-work"]);
+    assert!(categories(&fake).is_empty(), "no category made");
+    let posts = fake.calls("POST", "/guilds/");
+    assert!(
+        posts[0].body.get("parent_id").is_none_or(Value::is_null),
+        "{:?}",
+        posts[0].body
+    );
+}
+
 /// A server that refuses the forum: setup notes it and finishes the rest; the config names no
 /// forum, and work sessions open their threads on the owner's messages.
 #[test]
