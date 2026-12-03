@@ -209,6 +209,13 @@
   job when no `health` job is enabled.
 - Any key under `[coord.planner]` other than `notes_hour` and `queue_expiry` is accepted and
   ignored with a warning, whatever its name.
+- Per-lane ceilings (`ceiling_minutes`, `ceiling_tokens`, `ceiling_cost`), the `lane.ceiling` op,
+  lane priority, launch previews, close lessons, `[lanes.identities]` and the `pr_policy`
+  completion check. Retired settings are accepted and ignored with a warning; a lane record keeps
+  the old fields for one version. A launch 0.2.10 queued with a `pr_policy` check is held as
+  refused with the reason, and the lead is told once to queue it again with a command check.
+- The memory and disk hold on session starts and `[lanes] max`; `[sessions] cap` is the one start
+  limit. `[lanes] start_budget` is ignored; lanes use the lead's start timing.
 
 ## 0.2.10 (2026-11-30)
 

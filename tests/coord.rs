@@ -121,6 +121,66 @@ fn legacy_predecessor_launch_stays_held_and_can_be_cancelled() {
     assert!(hub.stop().success());
 }
 
+/// A launch 0.2.10 queued with a `pr_policy` check is never started without it: it shows as
+/// refused with the reason, the lead is told once to queue it again with a command check, and
+/// starting it is refused.
+#[test]
+fn a_queued_launch_with_a_retired_check_is_refused_and_told_once() {
+    let (mut hub, _) = coord_hub("");
+    start(&mut hub);
+    assert!(hub.stop().success());
+    let mut input = open_params("old-policy");
+    input["checks"] = json!([{ "kind": "pr_policy", "repo": "o/r", "number": 7 }]);
+    let doc = json!({
+        "key": "old-policy", "input": input, "after": [], "priority": 5,
+        "created_ms": 0, "expires_ms": i64::MAX, "state": "pending",
+        "told": null, "note": null
+    });
+    rusqlite::Connection::open(hub.state().join("cataly.db"))
+        .unwrap()
+        .execute(
+            "INSERT INTO coord (kind,id,version,at_ms,doc) VALUES ('queued','old-policy',1,0,?1)",
+            [doc.to_string()],
+        )
+        .unwrap();
+    start(&mut hub);
+    let queued = lane(&hub, "queued", &json!({"key": "old-policy"})).unwrap();
+    assert_eq!(queued["queued"][0]["ready"], false);
+    let held = queued["queued"][0]["held"].as_str().unwrap().to_string();
+    assert!(
+        held.starts_with("refused: ") && held.contains("pr_policy is no longer supported"),
+        "{held}"
+    );
+    let told = |hub: &TestHub| {
+        hub.events()
+            .into_iter()
+            .filter(|e| e["kind"] == "lane.queued" && e.to_string().contains("refused"))
+            .count()
+    };
+    hub.until(WAIT, || (told(&hub) == 1).then_some(()));
+    assert!(
+        lane(&hub, "start", &json!({"key": "old-policy"}))
+            .unwrap_err()
+            .contains("pr_policy is no longer supported")
+    );
+    assert_eq!(record(&hub, "old-policy"), Value::Null);
+    // The entry remembers it was told, so a later sweep (after a restart too) tells nothing new.
+    assert!(hub.stop().success());
+    let told_doc: String = rusqlite::Connection::open(hub.state().join("cataly.db"))
+        .unwrap()
+        .query_row(
+            "SELECT json_extract(doc, '$.told') FROM coord WHERE kind = 'queued' AND id = 'old-policy'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(told_doc, held);
+    start(&mut hub);
+    assert_eq!(told(&hub), 1);
+    lane(&hub, "cancel", &json!({"key": "old-policy"})).unwrap();
+    assert!(hub.stop().success());
+}
+
 /// Review, merge, event commands, the planner, work items, published files, learned rules, slots,
 /// transcription, the Slack member role, the load notices, lane oversight and retired lane limits
 /// are gone: their ops are unknown, and their settings still pass `config check` with one warning each.

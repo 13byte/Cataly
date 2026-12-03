@@ -113,7 +113,9 @@ impl<R: Runtime> Lanes<R> {
         Ok(json!({ "key": key, "outcome": "queued" }))
     }
 
-    /// A fresh worker launch is ready once its worker answers; old dependency launches stay held.
+    /// A fresh worker launch is ready once its worker answers; old dependency launches stay held,
+    /// and so does a launch this version would refuse to open (a 0.2.10 entry with a `pr_policy`
+    /// check), as `refused` with the reason.
     async fn readiness(&self, q: &Queued, now: i64) -> Result<(), String> {
         if now >= q.expires_ms {
             return Err("expired".into());
@@ -124,10 +126,26 @@ impl<R: Runtime> Lanes<R> {
                     .into(),
             );
         }
+        self.queued_open(q)
+            .map_err(|e| format!("refused: {e}; cancel this entry and queue it again"))?;
         let worker = q
             .worker()
             .ok_or("this legacy queued launch has no worker; cancel it")?;
         self.worker_up(worker).await.map(drop)
+    }
+
+    /// The launch the entry opens, parsed and checked as a fresh open is.
+    fn queued_open(&self, q: &Queued) -> Result<(OpenInput, record::Validated), String> {
+        let mut input = q.input.clone();
+        if let Some(m) = input.as_object_mut() {
+            for name in REMOVED_INPUTS {
+                m.remove(name);
+            }
+        }
+        let open: OpenInput =
+            p::parse::<OpenInput>(&input).map_err(|e| format!("queued input: {e}"))?;
+        let valid = record::validate(&open, &self.cfg().lanes)?;
+        Ok((open, valid))
     }
 
     /// Tells the lead when a pending launch became ready, held or expired, once per change (LANE
@@ -144,7 +162,7 @@ impl<R: Runtime> Lanes<R> {
             }
             let state = match self.readiness(&q, now).await {
                 Ok(()) => "ready".to_string(),
-                Err(e) if e == "expired" => e,
+                Err(e) if e == "expired" || e.starts_with("refused") => e,
                 Err(e) => format!("held: {e}"),
             };
             if state == "ready"
@@ -168,8 +186,9 @@ impl<R: Runtime> Lanes<R> {
                 );
                 continue;
             }
+            // A refused launch never becomes ready by itself: the lead hears it once, to act.
             let changed = match (&q.told, state.as_str()) {
-                (None, s) => s == "ready" || s == "expired",
+                (None, s) => s == "ready" || s == "expired" || s.starts_with("refused"),
                 (Some(t), s) => t != s && !(t.starts_with("held") && s.starts_with("held")),
             };
             if !changed {
@@ -193,7 +212,7 @@ impl<R: Runtime> Lanes<R> {
                 Emit::new(
                     EventKind::LaneQueued,
                     Severity::Info,
-                    state == "ready",
+                    state == "ready" || state.starts_with("refused"),
                     &q.key,
                 )
                 .with("lane", &q.key)
@@ -217,15 +236,7 @@ impl<R: Runtime> Lanes<R> {
         self.readiness(&q, now)
             .await
             .map_err(|e| format!("not ready: {e}"))?;
-        let mut input = q.input.clone();
-        if let Some(m) = input.as_object_mut() {
-            for name in REMOVED_INPUTS {
-                m.remove(name);
-            }
-        }
-        let open: OpenInput =
-            p::parse::<OpenInput>(&input).map_err(|e| format!("queued input: {e}"))?;
-        let mut valid = record::validate(&open, &self.cfg().lanes)?;
+        let (open, mut valid) = self.queued_open(&q)?;
         if let Some(message) = &q.owner_message {
             valid.owner_word =
                 Some(crate::hub::owner::word(&self.env.store, &json!({"message": message})).await?);
