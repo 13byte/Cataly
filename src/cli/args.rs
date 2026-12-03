@@ -806,9 +806,9 @@ mod tests {
             (
                 &["lane", "list", "--all", "--json"][..],
                 &["--all", "--json"][..],
-                "lanes",
+                "work",
             ),
-            (&["lane", "status", "w-1"][..], &[][..], "lanes"),
+            (&["lane", "status", "w-1"][..], &[][..], "work"),
             (
                 &["discord", "status", "--json"][..],
                 &["--json"][..],
@@ -835,7 +835,7 @@ mod tests {
         else {
             panic!()
         };
-        assert_eq!(p.args, ["lanes", "w-1"]);
+        assert_eq!(p.args, ["work", "w-1"]);
         for (old, instead) in [
             (&["job", "enable", "nightly", "--ack"][..], "resume the job"),
             (&["pr", "follow", "o/r#1"][..], "follow the pull request"),
@@ -850,7 +850,7 @@ mod tests {
             assert!(said[0].contains(instead), "{said:?}");
         }
         let mut said = Vec::new();
-        super::parse(&words(&["status", "lanes"]), |w| said.push(w)).unwrap();
+        super::parse(&words(&["status", "work"]), |w| said.push(w)).unwrap();
         assert!(said.is_empty(), "{said:?}");
     }
 }
