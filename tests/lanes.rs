@@ -1399,6 +1399,64 @@ fn thread_posts(fake: &FakeDiscord) -> Vec<String> {
         .collect()
 }
 
+/// A 0.2.10 file that kept lane text out of its threads (`post_kinds = []`) keeps it out: the
+/// turn's last words and a report go to the lead only, and `config check` names the old key.
+#[test]
+fn a_quiet_0_2_10_policy_keeps_lane_text_for_the_lead() {
+    let fake = FakeDiscord::start();
+    let (mut hub, work) = lane_hub("");
+    let token = hub.private_file("token", "fake-token");
+    fake.channel(CH, 0, None);
+    fake.thread(THREAD, CH);
+    let config = std::fs::read_to_string(hub.config_path())
+        .unwrap()
+        .replacen("[lanes]\n", "[lanes]\npost_kinds = []\n", 1);
+    hub.write_config(&format!("{config}{}", fake.config(&token, OWNER, &[CH])));
+    let check = hub.json(&["config", "check", "--json"]);
+    assert!(
+        check["warnings"].to_string().contains("lanes.post_kinds"),
+        "{check}"
+    );
+    std::fs::write(
+        data(&hub).join("answer.json"),
+        json!("Notes read.").to_string(),
+    )
+    .unwrap();
+    start(&mut hub);
+    open(
+        &hub,
+        "q-1",
+        &json!({ "thread": format!("discord:{THREAD}"), "cwd": work }),
+    );
+    // The first turn ends without a report: its words reach the lead, not the thread.
+    hub.until(WAIT, || {
+        events_of(&hub, "work.message")
+            .into_iter()
+            .any(|e| e.to_string().contains("Notes read."))
+            .then_some(())
+    });
+    let rec = record(&hub, "q-1");
+    let (mut b, _) = hello(&hub, &rec);
+    let reply = b.lane_tool(
+        "q1",
+        &rec["session_id"],
+        json!({ "op": "report", "text": "halfway" }),
+    );
+    assert_eq!(reply["error"], false, "{reply}");
+    hub.until(WAIT, || {
+        let reports = lane(&hub, "reports", &json!({ "key": "q-1" })).unwrap();
+        (reports[0]["relay"] == "held: thread posts off").then_some(())
+    });
+    let posts = thread_posts(&fake);
+    assert!(
+        posts
+            .iter()
+            .all(|p| !p.contains("halfway") && !p.contains("Notes read.")),
+        "{posts:?}"
+    );
+    hub.stop();
+}
+
 /// Check 9: every report posts to the thread at once, progress included; paths are cleaned; each
 /// report posts once.
 #[test]

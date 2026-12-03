@@ -109,10 +109,21 @@ impl Submission {
 impl Record {
     fn needs_proof_card(&self) -> bool {
         self.submissions.iter().any(|s| {
-            !s.receipt
-                .as_ref()
-                .is_some_and(|r| r.render == ProofRender::Result)
+            self.shows_card(s)
+                && !s
+                    .receipt
+                    .as_ref()
+                    .is_some_and(|r| r.render == ProofRender::Result)
         })
+    }
+
+    /// A work session without a thread posts no proof result in the owner's home room: Cataly
+    /// hears it (`work.submitted`). Only a card the owner must answer goes there, and a card
+    /// already posted is kept up to date.
+    fn shows_card(&self, s: &Submission) -> bool {
+        self.thread.is_some()
+            || s.receipt.is_some()
+            || (s.phase == Phase::Owner && s.run == self.run_id)
     }
 
     fn submission(&mut self) -> Result<&mut Submission, String> {
@@ -403,7 +414,8 @@ impl<R: Runtime> Lanes<R> {
                 continue;
             };
             for s in &rec.submissions {
-                if matches!(s.phase, Phase::Queued | Phase::Checking)
+                if !rec.shows_card(s)
+                    || matches!(s.phase, Phase::Queued | Phase::Checking)
                     || s.receipt
                         .as_ref()
                         .is_some_and(|r| r.render == ProofRender::Result)

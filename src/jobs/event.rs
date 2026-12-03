@@ -472,7 +472,7 @@ const KINDS: [KindRow; 67] = [
     (
         EventKind::LaneAlert,
         "lane.alert",
-        &["lane", "what", "detail", "notice"],
+        &["lane", "what", "detail", "notice", "to"],
         "{notice}",
     ),
     (

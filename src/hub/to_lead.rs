@@ -16,7 +16,7 @@ use crate::store::lead::LeadWrite;
 /// Event kinds the lead hears (WS req. 3, A24, OJ req. 7, 52). A held room is told to the lead once
 /// (DESIGN 9.3, COORD-13), besides the reply the relay posts in the room; intake stops are the
 /// owner's to fix and stay with him.
-const TO_LEAD: [EventKind; 19] = [
+const TO_LEAD: [EventKind; 20] = [
     EventKind::ModelFallback,
     EventKind::ModelRestored,
     EventKind::ModelUnexpected,
@@ -35,14 +35,18 @@ const TO_LEAD: [EventKind; 19] = [
     EventKind::WorkerOffline,
     EventKind::WorkerOnline,
     EventKind::QuestionAnswered,
+    EventKind::LaneQueued,
     EventKind::NotesRefresh,
 ];
 /// A body over this size goes to a private file (WS req. 5, OJ req. 52).
 const BODY_INLINE: usize = 64 * 1024;
 const PAGE: u32 = 256;
 
-fn routed(kind: &str) -> bool {
-    TO_LEAD.iter().any(|k| k.name() == kind)
+/// The lead's kinds, and a lane alert the owner was not told (`[lanes] owner_alerts = false`).
+fn routed(e: &EventRecord) -> bool {
+    TO_LEAD.iter().any(|k| k.name() == e.kind)
+        || (e.kind == EventKind::LaneAlert.name()
+            && field(e.fields.as_deref(), "to").as_deref() == Some("lead"))
 }
 
 /// Whether an event wakes the lead. A held room does not: the owner was told in the room, only he
@@ -145,7 +149,7 @@ pub(crate) async fn route(hub: Arc<Hub>, mut stop: watch::Receiver<bool>) -> Res
             .await
             .map_err(|e| e.to_string())?;
         let moved = page.last().map(|e| e.id);
-        for e in page.iter().filter(|e| routed(&e.kind) && !e.dry) {
+        for e in page.iter().filter(|e| routed(e) && !e.dry) {
             let message = Message {
                 sender: HUB_SENDER.into(),
                 text: text_of(&hub, e),
@@ -174,5 +178,42 @@ pub(crate) async fn route(hub: Arc<Hub>, mut stop: watch::Receiver<bool>) -> Res
             got = live.recv() => if let Err(broadcast::error::RecvError::Closed) = got { return Ok(()) },
             _ = stop.changed() => return Ok(()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn event(kind: EventKind, fields: Option<&str>) -> EventRecord {
+        EventRecord {
+            id: 1,
+            at_ms: 1,
+            job: "lanes".into(),
+            subject: "a-1".into(),
+            kind: kind.name().into(),
+            severity: "warning".into(),
+            text: "a-1: words".into(),
+            body: None,
+            body_path: None,
+            urgent: false,
+            dry: false,
+            fields: fields.map(str::to_string),
+        }
+    }
+
+    /// A lane alert reaches the lead only when the owner was not told; queued launches always do.
+    #[test]
+    fn the_lead_hears_alerts_the_owner_was_not_told() {
+        assert!(routed(&event(
+            EventKind::LaneAlert,
+            Some(r#"{"to":"lead"}"#)
+        )));
+        assert!(!routed(&event(
+            EventKind::LaneAlert,
+            Some(r#"{"to":"owner"}"#)
+        )));
+        assert!(!routed(&event(EventKind::LaneAlert, None)));
+        assert!(routed(&event(EventKind::LaneQueued, None)));
     }
 }

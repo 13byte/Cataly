@@ -149,22 +149,35 @@ mod tests {
         );
     }
 
+    /// Retired checks stay as stored. A stored `file` check is still proved, so a work session
+    /// open at the update can finish: a bare path by its existence, one with a hash or a field by
+    /// the owner. Other retired kinds cannot pass.
     #[tokio::test]
-    async fn retired_stored_checks_are_preserved_but_cannot_pass() {
+    async fn retired_stored_checks_are_preserved_and_files_still_prove() {
         let cwd = scratch("proof-retired");
         std::fs::write(cwd.join("present"), "proof").unwrap();
         let old = json!({"checks": [
             {"kind": "file", "path": "present"},
+            {"kind": "file", "path": "absent"},
+            {"kind": "file", "path": "present", "sha256": "00"},
             {"kind": "pr_policy", "repo": "o/r", "number": 7},
             {"kind": "command", "argv": ["true"]}
         ]});
         let stored: RecordChecks = serde_json::from_value(old.clone()).unwrap();
         let outcomes = run_all(&stored.checks, &Place::Local, &cwd).await;
         assert_eq!(
-            outcomes.iter().map(|o| o.pass).collect::<Vec<_>>(),
-            [false, false, true]
+            outcomes
+                .iter()
+                .map(|o| (o.pass, o.owner))
+                .collect::<Vec<_>>(),
+            [
+                (true, false),
+                (false, false),
+                (false, true),
+                (false, false),
+                (true, false)
+            ]
         );
-        assert!(outcomes[0].detail.contains("no longer supported"));
         assert_eq!(serde_json::to_value(stored).unwrap(), old);
     }
 }

@@ -163,6 +163,15 @@ impl<R: Runtime> Lanes<R> {
             let _ = self.env.store.lanes(set("held: no thread".into())).await;
             return;
         };
+        // The lead heard the report already (`work.message`); the thread gets nothing.
+        if !self.cfg().lanes.thread_posts {
+            let _ = self
+                .env
+                .store
+                .lanes(set("held: thread posts off".into()))
+                .await;
+            return;
+        }
         let mark = needs.map_or_else(String::new, |who| format!("[needs: {who}] "));
         let (files, left_out) = attach::load(&attach::of_evidence(&row.evidence));
         let text = format!(
@@ -190,19 +199,19 @@ impl<R: Runtime> Lanes<R> {
 
     /// A turn of the lane ended without a report: its last words go to its thread once, masked as
     /// the hub's other posts. A report recorded in the turn already spoke for it; one of a later
-    /// turn does not.
+    /// turn does not. With `[lanes] thread_posts = false` they go to the lead instead.
     pub(super) async fn turn_words(&self, key: &str, turn: super::life::Turn) {
         let Ok((rec, _)) = self.load(key).await else {
             return;
         };
-        let Some(thread) = rec
+        let posts = self.cfg().lanes.thread_posts;
+        let thread = rec
             .thread
             .as_deref()
-            .and_then(|t| t.strip_prefix("discord:"))
-            .filter(|_| rec.open())
-        else {
+            .and_then(|t| t.strip_prefix("discord:"));
+        if !rec.open() || (posts && thread.is_none()) {
             return;
-        };
+        }
         let (k, run) = (rec.key.clone(), rec.run_id.clone());
         let (after, until) = (turn.after, turn.until);
         // An unreadable ledger counts as a report: a post twice is worse than none.
@@ -216,6 +225,15 @@ impl<R: Runtime> Lanes<R> {
             return;
         }
         let text = crate::sys::secrets::mask(&turn.words);
+        let Some(thread) = thread.filter(|_| posts) else {
+            let shown = evidence::cut(&evidence::display(&text), super::WAKE_TEXT);
+            self.emit(
+                Emit::new(EventKind::WorkMessage, Severity::Info, false, key)
+                    .with("lane", key)
+                    .with("text", shown),
+            );
+            return;
+        };
         let seed = format!("lane-turn:{key}:{}:{until}", rec.run_id);
         if let Posted::Rejected(why) | Posted::Uncertain(why) =
             self.env.threads.post(thread, &text, &seed, &[]).await

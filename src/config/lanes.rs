@@ -19,7 +19,7 @@ const OVERSIGHT_RETIRED: [&str; 8] = [
 ];
 
 /// Removed lane settings that remain accepted for older config files.
-const LANES_RETIRED: [&str; 9] = [
+const LANES_RETIRED: [&str; 7] = [
     "max",
     "start_budget",
     "ceiling_minutes",
@@ -27,8 +27,6 @@ const LANES_RETIRED: [&str; 9] = [
     "ceiling_cost",
     "identities",
     "objection",
-    "post_kinds",
-    "post_raw",
 ];
 
 /// `[lanes]`.
@@ -41,6 +39,12 @@ pub(crate) struct LaneSettings {
     /// Send non-urgent notices to the owner as well as keeping them in the event log. Urgent
     /// notices always reach the owner, in the lane's room (else the owner's home room).
     pub(crate) owner_alerts: bool,
+    /// Post the lane's reports and the last words of a turn without a report in its thread. Off,
+    /// they go to the lead only, which hears every report anyway.
+    pub(crate) thread_posts: bool,
+    /// The 0.2.10 keys that turned `thread_posts` off because it is not set itself (`post_kinds =
+    /// []` or `post_raw = false`), by path.
+    pub(crate) thread_posts_from: Vec<String>,
     /// The lanes' eval setting (`ask` by default); generic subagents inherit it, look-only lanes deny.
     pub(crate) eval: Eval,
 }
@@ -52,6 +56,8 @@ impl Default for LaneSettings {
             cwd: None,
             thread_member: true,
             owner_alerts: true,
+            thread_posts: true,
+            thread_posts_from: Vec::new(),
             eval: Eval::Ask,
         }
     }
@@ -83,6 +89,24 @@ pub(super) fn parse(
     for key in LANES_RETIRED {
         s.retired(key, retired);
     }
+    let explicit = s.bool(errors, "thread_posts");
+    // 0.2.10 kept lane text out of its threads with an empty `post_kinds` or `post_raw = false`;
+    // either keeps `thread_posts` off while it is not set. Any other value now does nothing.
+    for key in ["post_kinds", "post_raw"] {
+        let Some(value) = s.get(key) else {
+            continue;
+        };
+        let quiet = match key {
+            "post_kinds" => value.as_array().is_some_and(Vec::is_empty),
+            _ => value.as_bool() == Some(false),
+        };
+        if quiet && explicit.is_none() {
+            lanes.thread_posts_from.push(s.child(key));
+        } else {
+            retired.push(s.child(key));
+        }
+    }
+    lanes.thread_posts = explicit.unwrap_or(lanes.thread_posts_from.is_empty());
     if let Some(member) = s.bool(errors, "thread_member") {
         lanes.thread_member = member;
     }
@@ -102,6 +126,26 @@ pub(super) fn parse(
 
 #[cfg(test)]
 mod tests {
+    /// `thread_posts` is on by default; a 0.2.10 quiet policy keeps it off until it is set, and
+    /// other old values are only retired.
+    #[test]
+    fn thread_posts_follow_a_quiet_0_2_10_policy() {
+        let lanes = |text: &str| crate::config::parse(text).unwrap();
+        assert!(lanes("").lanes.thread_posts);
+        for quiet in ["post_kinds = []", "post_raw = false"] {
+            let c = lanes(&format!("[lanes]\n{quiet}\n"));
+            assert!(!c.lanes.thread_posts, "{quiet}");
+            assert_eq!(c.lanes.thread_posts_from.len(), 1, "{quiet}");
+            assert!(c.retired.is_empty(), "{quiet}");
+        }
+        let set = lanes("[lanes]\npost_kinds = []\nthread_posts = true\n");
+        assert!(set.lanes.thread_posts);
+        assert_eq!(set.retired, ["lanes.post_kinds"]);
+        let other = lanes("[lanes]\npost_kinds = [\"progress\"]\npost_raw = true\n");
+        assert!(other.lanes.thread_posts);
+        assert_eq!(other.retired, ["lanes.post_kinds", "lanes.post_raw"]);
+    }
+
     #[test]
     fn lanes_section_parses_and_names_errors() {
         let config = crate::config::parse(

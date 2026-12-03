@@ -208,6 +208,41 @@ async fn command_check(
     (pass, detail)
 }
 
+/// How a stored 0.2.10 `file` check is still proved after the update, so a work session open at
+/// the update can finish (new opens refuse `file`): a bare path by its existence (`test -e`, where
+/// the session runs); one that also named a hash or a JSON field by the owner.
+enum StoredFile {
+    Exists(String),
+    Owner(String),
+}
+
+fn stored_file(value: &Value) -> Option<StoredFile> {
+    if value.get("kind").and_then(Value::as_str) != Some("file") {
+        return None;
+    }
+    let path = value.get("path").and_then(Value::as_str)?.to_string();
+    Some(
+        if ["sha256", "field", "value"]
+            .iter()
+            .any(|k| value.get(k).is_some())
+        {
+            StoredFile::Owner(format!("Confirm the stored file check: {value}"))
+        } else {
+            StoredFile::Exists(path)
+        },
+    )
+}
+
+/// A local path as 0.2.10's `file` check read it: `~/` from the hub's home, else from `cwd`.
+fn resolve(path: &str, cwd: &Path) -> std::path::PathBuf {
+    match path.strip_prefix("~/") {
+        Some(rest) => {
+            std::env::var_os("HOME").map_or_else(|| cwd.join(path), |h| Path::new(&h).join(rest))
+        }
+        None => cwd.join(path),
+    }
+}
+
 /// Reads each proof item live, preserving its place in the list.
 pub(super) async fn run_all(signals: &[Signal], place: &Place, cwd: &Path) -> Vec<Outcome> {
     let futures = signals.iter().map(|signal| async move {
@@ -235,19 +270,32 @@ pub(super) async fn run_all(signals: &[Signal], place: &Place, cwd: &Path) -> Ve
                 (label, pass, detail, false)
             }
             Signal::Owner { text } => ("owner confirmation".into(), false, text.clone(), true),
-            Signal::Unavailable(value) => (
-                "stored check".into(),
-                false,
-                retired_kind(value).map_or_else(
-                    || "stored proof is unavailable; use a command or owner check".into(),
-                    |kind| {
-                        format!(
-                            "{kind} is no longer supported; use a command or owner check instead"
-                        )
-                    },
+            Signal::Unavailable(value) => match stored_file(value) {
+                Some(StoredFile::Exists(path)) => {
+                    let target = match place {
+                        Place::Local => resolve(&path, cwd).display().to_string(),
+                        Place::Worker(_) => path.clone(),
+                    };
+                    let argv = ["test".to_string(), "-e".into(), target];
+                    let (pass, detail) =
+                        command_check(place, cwd, &argv, 0, None, DEFAULT_TIMEOUT).await;
+                    (format!("file {path}"), pass, detail, false)
+                }
+                Some(StoredFile::Owner(text)) => ("owner confirmation".into(), false, text, true),
+                None => (
+                    "stored check".into(),
+                    false,
+                    retired_kind(value).map_or_else(
+                        || "stored proof is unavailable; use a command or owner check".into(),
+                        |kind| {
+                            format!(
+                                "{kind} is no longer supported; use a command or owner check instead"
+                            )
+                        },
+                    ),
+                    false,
                 ),
-                false,
-            ),
+            },
         };
         Outcome {
             signal: excerpt(&label),

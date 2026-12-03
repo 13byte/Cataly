@@ -161,16 +161,18 @@ impl<R: Runtime> Lanes<R> {
     }
 
     /// Words and routes one alert. The home room gets it when the lane's room is unknown or its
-    /// post failed or may have failed: a doubled alert is better than a lost one.
+    /// post failed or may have failed: a doubled alert is better than a lost one. One the owner is
+    /// not told (`owner_alerts` off, not urgent) goes to the lead, so someone hears it.
     async fn raise(&self, key: &str, alert: Alert<'_>) {
         let config = self.cfg();
         let words = said(key, alert.what).into_words(config.hub.language);
+        let tell_owner = alert.urgent || config.lanes.owner_alerts;
         let emit = Emit::new(EventKind::LaneAlert, Severity::Warning, alert.urgent, key)
             .with("lane", key)
             .with("what", alert.what)
             .with("detail", alert.detail)
-            .with("notice", &words);
-        let tell_owner = alert.urgent || config.lanes.owner_alerts;
+            .with("notice", &words)
+            .with("to", if tell_owner { "owner" } else { "lead" });
         let posted = tell_owner && alert.thread && self.post_alert(key, alert.what, &words).await;
         self.emit(if tell_owner && !posted {
             emit.for_owner()
@@ -393,21 +395,26 @@ mod tests {
         assert_eq!(rig.event().destinations, [HOME_DESTINATION]);
     }
 
-    /// `[lanes] owner_alerts = false` keeps non-urgent notices in the event log; urgent ones
-    /// still reach the owner's room.
+    /// `[lanes] owner_alerts = false` keeps non-urgent notices from the owner and marks them for
+    /// the lead instead; urgent ones still reach the owner's room.
     #[tokio::test]
-    async fn owner_alerts_off_keeps_non_urgent_alerts_in_the_log() {
+    async fn owner_alerts_off_sends_non_urgent_alerts_to_the_lead() {
         let off = "[hub]\nlanguage = \"en\"\n[lanes]\nowner_alerts = false\n";
         let (rig, _keep) = lane("alert-quiet", off, Some(THREAD), None, Posted::Confirmed).await;
         rig.lanes
             .alert("a-1", "goal not set", "refused", false)
             .await;
         assert_eq!(rig.posts(), NO_POSTS);
-        assert_eq!(rig.event().destinations, NOWHERE);
+        let quiet = rig.event();
+        assert_eq!(quiet.destinations, NOWHERE);
+        let to = |e: &crate::store::NewEvent| crate::jobs::event::field(e.fields.as_deref(), "to");
+        assert_eq!(to(&quiet).as_deref(), Some("lead"));
         rig.emitted.lock().unwrap().clear();
         rig.lanes.alert("a-1", "start held", "why", true).await;
         assert_eq!(rig.posts().len(), 1, "an urgent one reaches the thread");
-        assert_eq!(rig.event().destinations, NOWHERE);
+        let urgent = rig.event();
+        assert_eq!(urgent.destinations, NOWHERE);
+        assert_eq!(to(&urgent).as_deref(), Some("owner"));
     }
 
     /// The owner reads plain words in his language; the facts stay in the event log.
