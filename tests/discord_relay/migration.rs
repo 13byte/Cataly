@@ -5,10 +5,11 @@ use super::{
     lead_idle, now_id, question, ready, session_file, status, tool_hub,
 };
 
-/// The first post-upgrade run ignores archived request and question ledgers. Recovery reports
-/// live counts, a reply to an old question is an ordinary lane message, and a new OMP ask works.
+/// The first post-upgrade run hands the requests a 0.2.10 lead left open to Cataly once, with its
+/// restart notice, and ignores the archived question ledger. Recovery reports live counts, a reply
+/// to an old question is an ordinary lane message, and a new OMP ask works.
 #[test]
-fn restart_ignores_old_ledgers_but_omp_ask_still_answers() {
+fn restart_hands_open_requests_over_once_and_omp_ask_still_answers() {
     let fake = FakeDiscord::start();
     let mut hub = tool_hub(&fake, &["ask"]);
     let work = hub.root.join("work");
@@ -56,7 +57,10 @@ fn restart_ignores_old_ledgers_but_omp_ask_still_answers() {
             .find(|e| e["kind"] == "hub.resumed" && e["text"] == notice)
     });
     assert_eq!(resumed["urgent"], false, "{resumed}");
-    assert!(resumed["body"].is_null(), "{resumed}");
+    let handed = resumed["body"].as_str().unwrap_or_default();
+    for request in ["#1 archived request body", "#2 second archived request"] {
+        assert!(handed.contains(request), "{resumed}");
+    }
     assert_eq!(recovery_count(&hub), 2);
     let preview = format!("[event] {notice}");
     let queued = super::startup_note(&hub);
@@ -93,12 +97,11 @@ fn restart_ignores_old_ledgers_but_omp_ask_still_answers() {
     });
     let text = std::fs::read_to_string(lead_file).unwrap();
     assert!(text.contains(&preview));
-    for retired in [
-        marker,
-        "archived request body",
-        "Archived question",
-        "[recap]",
-    ] {
+    assert!(
+        text.contains("#1 archived request body"),
+        "open requests not handed over"
+    );
+    for retired in [marker, "Archived question", "[recap]"] {
         assert!(
             !text.contains(retired),
             "legacy content reached the lead: {retired}"
@@ -107,6 +110,21 @@ fn restart_ignores_old_ledgers_but_omp_ask_still_answers() {
     assert_eq!(recovery_count(&hub), 2, "one notice per start");
     assert!(hub.stop().success());
     assert_archived(&db);
+    assert_no_second_handover(&mut hub);
+}
+
+/// The list goes once: the next start's notice carries no requests.
+fn assert_no_second_handover(hub: &mut TestHub) {
+    hub.start();
+    ready(hub);
+    let again = hub.until(WAIT, || {
+        hub.events()
+            .into_iter()
+            .filter(|e| e["kind"] == "hub.resumed")
+            .nth(2)
+    });
+    assert!(again["body"].is_null(), "{again}");
+    assert!(hub.stop().success());
 }
 
 fn recovery_count(hub: &TestHub) -> usize {

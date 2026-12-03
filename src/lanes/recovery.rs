@@ -1,5 +1,6 @@
 //! Durable recovery decisions, including the pre-supervisor lane-record upgrade boundary.
 
+use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -13,6 +14,11 @@ use crate::host::startup::{Cleanup, Recovery};
 use crate::host::{Control, Runtime};
 use crate::jobs::event::{Emit, EventKind, Severity};
 use crate::log;
+
+/// `meta` key set once the open 0.2.10 requests went to Cataly.
+const REQUESTS_HANDED_OVER: &str = "requests_handed_over";
+/// Characters of a handed-over request's notes.
+const REQUEST_NOTES: usize = 300;
 
 impl<R: Runtime> Lanes<R> {
     pub(super) async fn admit_restart(
@@ -159,18 +165,79 @@ impl<R: Runtime> Lanes<R> {
                         )
                     }
                 };
-                self.emit(
-                    Emit::new(EventKind::HubResumed, Severity::Info, false, "hub")
-                        .with("resumed", count)
-                        .with("owed", owed)
-                        .with("notice", notice),
-                );
+                let handover = self.open_requests_once().await;
+                let mut emit = Emit::new(EventKind::HubResumed, Severity::Info, false, "hub")
+                    .with("resumed", count)
+                    .with("owed", owed)
+                    .with("notice", notice);
+                emit.body.clone_from(&handover);
+                self.emit(emit);
+                if handover.is_some() {
+                    self.mark_requests_handed_over().await;
+                }
             }
             Err(error) => log::warn("restart counts unavailable", &[("error", &error)]),
         }
         let _ = self.resumed.set(resumed);
         self.nudge.notify_one();
         self.prune_attempts().await;
+    }
+
+    /// The requests a 0.2.10 lead left open, once: nothing reads the request log since 0.2.11, so
+    /// the first restart after the update gives Cataly the list with its restart notice.
+    async fn open_requests_once(&self) -> Option<String> {
+        let read = self
+            .env
+            .store
+            .read(|r| {
+                Ok(match r.meta(REQUESTS_HANDED_OVER)? {
+                    Some(_) => Vec::new(),
+                    None => r.open_requests()?,
+                })
+            })
+            .await;
+        let open = match read {
+            Ok(open) if !open.is_empty() => open,
+            Ok(_) => return None,
+            Err(error) => {
+                log::warn("open requests not read", &[("error", &error)]);
+                return None;
+            }
+        };
+        let mut body = format!(
+            "Open requests from before the update ({}), from the old request log that nothing \
+             reads any more. Carry on the ones the owner still wants and tell him which you dropped:",
+            open.len()
+        );
+        for r in open {
+            let _ = write!(body, "\n#{} {} (from {}", r.id, r.title, r.source);
+            if let Some(thread) = r.thread {
+                let _ = write!(body, ", thread {thread}");
+            }
+            body.push(')');
+            if let Some(next) = r.next.filter(|n| !n.trim().is_empty()) {
+                let _ = write!(body, " next: {next}");
+            }
+            let notes = r.notes.trim();
+            if !notes.is_empty() {
+                let _ = write!(
+                    body,
+                    " notes: {}",
+                    super::evidence::cut(notes, REQUEST_NOTES)
+                );
+            }
+        }
+        Some(body)
+    }
+
+    async fn mark_requests_handed_over(&self) {
+        let write = crate::store::lead::LeadWrite::Meta {
+            key: REQUESTS_HANDED_OVER.into(),
+            value: crate::sys::now_ms().to_string(),
+        };
+        if let Err(error) = self.env.store.lead(write).await {
+            log::warn("open requests not marked handed over", &[("error", &error)]);
+        }
     }
 
     pub(super) async fn recover_one(self: &Arc<Self>, key: &str) -> String {

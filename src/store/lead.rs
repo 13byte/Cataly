@@ -21,6 +21,17 @@ pub(crate) struct OwedOpen {
     pub(crate) reminders: i64,
 }
 
+/// One request a 0.2.10 lead left open ([`Reads::open_requests`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OpenRequest {
+    pub(crate) id: i64,
+    pub(crate) title: String,
+    pub(crate) source: String,
+    pub(crate) thread: Option<String>,
+    pub(crate) next: Option<String>,
+    pub(crate) notes: String,
+}
+
 /// Every lead-record mutation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum LeadWrite {
@@ -135,6 +146,26 @@ impl Reads {
         self.0
             .query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
             .optional()
+    }
+
+    /// Requests a 0.2.10 lead left open in the request log, oldest first. Nothing writes the log
+    /// since 0.2.11; the hub hands these to Cataly once after the update.
+    pub(crate) fn open_requests(&self) -> rusqlite::Result<Vec<OpenRequest>> {
+        let mut stmt = self.0.prepare(
+            "SELECT id, title, source, thread, next, notes FROM requests \
+             WHERE closed_ms IS NULL ORDER BY id",
+        )?;
+        stmt.query_map([], |r| {
+            Ok(OpenRequest {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                source: r.get(2)?,
+                thread: r.get(3)?,
+                next: r.get(4)?,
+                notes: r.get(5)?,
+            })
+        })?
+        .collect()
     }
 
     /// Owed replies still open on every relay, admitted since `since_ms`, oldest first.

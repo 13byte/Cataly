@@ -110,15 +110,14 @@ async fn cursor(hub: &Hub) -> Result<i64, String> {
 /// The text the lead receives for one event. Deliver the full proof like an event body rather
 /// than shortening it to the event-log preview.
 fn text_of(hub: &Hub, e: &EventRecord) -> String {
-    if e.kind == EventKind::HubResumed.name() {
-        return format!("[event] {}", e.text);
-    }
     let proof = if e.kind == EventKind::WorkSubmitted.name() {
         field(e.fields.as_deref(), "proof")
     } else {
         None
     };
-    let mut text = if proof.is_some() {
+    let mut text = if e.kind == EventKind::HubResumed.name() {
+        format!("[event] {}", e.text)
+    } else if proof.is_some() {
         format!("[event {}] lane {} submitted", e.kind, e.subject)
     } else {
         format!("[event {}] {}", e.kind, e.text)
