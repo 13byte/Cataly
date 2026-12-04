@@ -711,8 +711,12 @@ fn model_selectors_are_verified_against_stock_omp() {
             hub.write_config(&config);
         }
         hub.start();
+        // A pid comes before the hub reads OMP's state; until then the session is `unknown` and
+        // takes no input whatever the model check says, so judge it once its state is read.
         let live = wait_lead(&hub, |v| {
-            v["phase"] == "live" && v["session"]["pid"].is_u64()
+            v["phase"] == "live"
+                && v["session"]["pid"].is_u64()
+                && v["session"]["status"] != "unknown"
         });
         assert!(hub.stop().success());
         live
