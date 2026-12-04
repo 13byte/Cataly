@@ -543,6 +543,8 @@ GPT-Live with client delegation only takes `delegation = "client"`: GPT-Live the
 delegation, and voice runs `backend_model` itself through the gateway's `/v1/responses` (the same
 tools, at most 8 requests per delegation, nothing stored), then returns the answer for GPT-Live to
 say. The key in `key_file` is the gateway's key. Gemini model names take no `provider/` prefix.
+With a gateway `api_base`, the key and the voice transcript (up to 6000 characters, in the first
+backend request of each delegation) go to that third party.
 
 When the key is ready, the first Discord setup previews the call costs and enables voice when
 you apply the changes. `cataly setup --voice on` does the same for an existing installation.
