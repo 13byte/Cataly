@@ -87,12 +87,12 @@ fn a_failed_lead_open_keeps_its_original_thread_kickoff_and_owner_admission() {
     let db = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
     let input = from_schema(
         &meta,
-        "cataly_lead",
+        "cataly",
         &[
-            ("op", json!("lane.open")),
+            ("op", json!("work.open")),
             ("key", json!("via-lead")),
             ("title", json!("Work without Git")),
-            ("brief", json!("Work.")),
+            ("request", json!("Work.")),
             ("worker", json!("box")),
             ("workspace", json!("empty")),
             ("checks", json!([{ "kind": "command", "argv": ["true"] }])),
@@ -204,7 +204,7 @@ fn cancelling_an_offline_threaded_workspace_releases_its_unallocated_key() {
     assert_eq!(reply["outcome"], "cancelled", "{reply}");
 
     input["request_id"] = json!("corrected-open");
-    input["brief"] = json!("Use the corrected brief.");
+    input["request"] = json!("Use the corrected request.");
     let corrected = lane(&hub, "open", &input).unwrap();
     assert!(
         corrected["outcome"]

@@ -272,11 +272,11 @@ pub(super) fn of_report(rec: &Record, given: &[String]) -> Result<Vec<String>, S
         .is_some_and(|t| t.starts_with("discord:"))
     {
         return Err(
-            "attach: files post only into the lane's Discord thread, and this lane has none".into(),
+            "attach: files post only into the work session's Discord thread, and this work session has none".into(),
         );
     }
     if rec.worker.is_some() {
-        return Err("attach: a lane on a worker PC cannot attach its files".into());
+        return Err("attach: a work session on a worker PC cannot attach its files".into());
     }
     let mut roots = vec![PathBuf::from(&rec.cwd)];
     roots.extend(rec.worktrees.iter().map(PathBuf::from));

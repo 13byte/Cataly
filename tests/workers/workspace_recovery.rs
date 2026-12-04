@@ -31,7 +31,7 @@ fn retry_allocated_workspace(
         "{refused}"
     );
 
-    let refused = if let Some(path) = input["brief_file"].as_str() {
+    let refused = if let Some(path) = input["request_file"].as_str() {
         let initial = fs::read(path).unwrap();
         fs::write(path, "A different brief in the same file.").unwrap();
         let error = lane(hub, "open", input).unwrap_err();
@@ -39,7 +39,7 @@ fn retry_allocated_workspace(
         error
     } else {
         let mut different = input.clone();
-        different["brief"] = json!("A different request for the same key.");
+        different["request"] = json!("A different request for the same key.");
         lane(hub, "open", &different).unwrap_err()
     };
     assert!(
@@ -179,8 +179,8 @@ fn empty_workspace_retries_after_the_first_lane_record_save_fails() {
     let mut input = open_input("save-fail");
     let brief = hub.root.join("brief.txt");
     fs::write(&brief, "Work from this saved brief.").unwrap();
-    input.as_object_mut().unwrap().remove("brief");
-    input["brief_file"] = json!(brief);
+    input.as_object_mut().unwrap().remove("request");
+    input["request_file"] = json!(brief);
     let why = lane(&hub, "open", &input).unwrap_err();
     assert!(why.contains("fixture rejected lane record"), "{why}");
     retry_allocated_workspace(&mut hub, &worker_lanes(&worker, &hub_id), &input, || {

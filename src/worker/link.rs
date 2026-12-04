@@ -1,6 +1,6 @@
 //! The hub's side of a worker (design 2.1, 2.2, 2.9): one `ssh` child per worker in use, closed
 //! after 5 minutes with no remote lane and no pending operation; the channel-0 client; and the table
-//! of every configured worker with its state, as `worker list`, `status` and the panel show it.
+//! of every configured worker with its state, as `status` and the panel show it.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -796,57 +796,6 @@ impl Link {
         finished_of(&reply)
     }
 
-    /// A file under the worker root, at most `max` bytes.
-    pub(crate) async fn read(&self, path: &str, max: u64) -> Result<Vec<u8>, String> {
-        self.read_at(path, max, None).await
-    }
-
-    /// A complete regular file inside the verified workspace, up to the worker's file cap.
-    pub(crate) async fn read_in_workspace(
-        &self,
-        path: &str,
-        cwd: &Path,
-        identity: &super::WorkspaceIdentity,
-    ) -> Result<Vec<u8>, String> {
-        let cwd = cwd
-            .to_str()
-            .ok_or("a worker workspace read needs its UTF-8 cwd")?;
-        self.read_at(path, super::FILE_MAX, Some((cwd, identity)))
-            .await
-    }
-
-    async fn read_at(
-        &self,
-        path: &str,
-        max: u64,
-        workspace: Option<(&str, &super::WorkspaceIdentity)>,
-    ) -> Result<Vec<u8>, String> {
-        let mut params =
-            serde_json::Map::from_iter([("path".into(), json!(path)), ("max".into(), json!(max))]);
-        if let Some((cwd, identity)) = workspace {
-            if !self.hello.empty_workspace {
-                return Err("worker does not support empty workspaces".into());
-            }
-            params.insert("cwd".into(), json!(cwd));
-            params.insert("workspace".into(), json!(identity));
-        }
-        let reply = self
-            .call(method::READ, Value::Object(params), Duration::from_secs(30))
-            .await?;
-        if workspace.is_some() {
-            match reply.get("truncated").and_then(Value::as_bool) {
-                Some(false) => {}
-                Some(true) => return Err("file exceeds the worker read limit".into()),
-                None => return Err("worker workspace read answer without truncation status".into()),
-            }
-        }
-        reply
-            .get("data")
-            .and_then(Value::as_str)
-            .and_then(crate::sys::base64::decode)
-            .ok_or_else(|| "read answer without data".into())
-    }
-
     /// Writes a file under the worker root.
     pub(crate) async fn write(&self, path: &str, bytes: &[u8]) -> Result<(), String> {
         self.call(
@@ -1139,7 +1088,7 @@ impl Resources {
     }
 }
 
-/// One worker as `worker list`, `status` and the panel show it.
+/// One worker as `status` and the panel show it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct View {
     pub(crate) name: String,
@@ -1974,7 +1923,9 @@ impl Workers {
         if let Some(link) = self.live(name)
             && link.lanes.load(Ordering::Acquire) > 0
         {
-            return Err(format!("{name} still runs lanes; close or move them first"));
+            return Err(format!(
+                "{name} still runs work sessions; close or move them first"
+            ));
         }
         let hub = enrol::hub_id(&self.config_dir)?;
         let forgot = match self.connect(name).await {
@@ -1988,10 +1939,7 @@ impl Workers {
         let dest = Destination::parse(&format!("{}:{}", settings.destination, settings.port))?;
         remove_files(&self.config_dir, name, &dest, &config)?;
         crate::config::file::edit(config_file, "", |text| {
-            Ok(crate::config::file::remove_section(
-                text,
-                &format!("workers.{name}"),
-            ))
+            crate::config::file::remove_worker_section(text, name)
         })?;
         self.records().remove(name);
         let _ = self

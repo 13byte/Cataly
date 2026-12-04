@@ -69,8 +69,7 @@ toml_parser = { version = "1.1.6", default-features = false, features = ["std"] 
 unicode-width = { version = "0.2.2", default-features = false }
 webpki-roots = { version = "1.0.12", default-features = false }
 
-# Host memory and load read in process: a spawned `sysctl` can miss its deadline under load and
-# leave admission without a memory figure.
+# Read host memory and load in process rather than spawning `sysctl` for each sample.
 [target.'cfg(target_os = "macos")'.dependencies]
 sysctl = { version = "0.7.1", default-features = false }
 

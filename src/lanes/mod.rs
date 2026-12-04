@@ -19,13 +19,14 @@ mod life;
 mod model;
 pub(crate) mod oversight;
 mod preservation;
+mod proof;
+pub(crate) use proof::{ProofCard, ProofReceipt, ProofRender};
 mod queue;
 pub(crate) mod record;
 mod recovery;
 mod remote;
 mod reopen;
 mod replies;
-pub(crate) mod slots;
 mod starts;
 mod startup;
 mod status;
@@ -33,6 +34,7 @@ mod supervisor;
 mod workspace;
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -41,8 +43,8 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedMutexGuard, RwLock, watch};
 
-use crate::config::Config;
-use crate::host::inbox::{HUB_SENDER, LEAD, Mailbox, Message, Note, Receipt, ReceiptState};
+use crate::config::{Config, Language};
+use crate::host::inbox::{HUB_SENDER, Mailbox, Message, Note, Receipt, ReceiptState};
 use crate::host::lead::{Events, Factory};
 use crate::host::{Control, Runtime, Status};
 use crate::jobs::event::{Emit, EventKind, Severity};
@@ -65,6 +67,8 @@ const READ_MAX: usize = 40;
 const WAKE_TEXT: usize = 500;
 /// The kickoff line the lead gives a new thread, in characters.
 const KICKOFF_MAX: usize = 1000;
+/// Cataly's one line after the owner's request in a work session's start, in characters.
+const NOTE_MAX: usize = 300;
 
 pub(crate) type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -74,6 +78,48 @@ pub(crate) enum Posted {
     Confirmed,
     Rejected(String),
     Uncertain(String),
+}
+
+/// Where a lane stands as its thread and the ops panel show it, made from the stored lane state
+/// alone (DESIGN 12.2 C17).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ThreadStatus {
+    Working,
+    NeedsYou,
+    Done,
+}
+
+impl ThreadStatus {
+    pub(crate) const ALL: [Self; 3] = [Self::Working, Self::NeedsYou, Self::Done];
+
+    pub(crate) fn of(state: State) -> Self {
+        match state {
+            State::Running | State::Rejected | State::Starting => Self::Working,
+            State::Held | State::Claimed | State::Closing => Self::NeedsYou,
+            State::Closed => Self::Done,
+        }
+    }
+
+    /// The status in the owner's language: a forum tag's name and the panel's word.
+    pub(crate) fn word(self, lang: Language) -> &'static str {
+        match (self, lang) {
+            (Self::Working, Language::Korean) => "진행",
+            (Self::Working, Language::English) => "In progress",
+            (Self::NeedsYou, Language::Korean) => "확인 필요",
+            (Self::NeedsYou, Language::English) => "Needs you",
+            (Self::Done, Language::Korean) => "끝남",
+            (Self::Done, Language::English) => "Done",
+        }
+    }
+
+    /// The status a forum tag of this name stands for, in either language.
+    pub(crate) fn named(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|s| {
+            [Language::Korean, Language::English]
+                .into_iter()
+                .any(|l| s.word(l) == name)
+        })
+    }
 }
 
 /// What lanes need from the relay for their threads (DISC-OUT-11 to 13, EVR-14).
@@ -87,14 +133,15 @@ pub(crate) trait Threads: Send + Sync {
         seed: &'a str,
         files: &'a [attach::File],
     ) -> BoxFut<'a, Posted>;
-    /// Puts the status word in front of the thread's title, read fresh; archives when asked.
+    /// Shows the lane's status on its thread, read fresh: a forum post's tag; a thread elsewhere
+    /// keeps its title. A thread is never archived.
     fn status<'a>(
         &'a self,
         thread: &'a str,
-        word: &'a str,
-        archive: bool,
+        status: ThreadStatus,
     ) -> BoxFut<'a, Result<(), String>>;
-    /// Creates a public thread from an owner message after checking its source (DISC-IN-22).
+    /// Creates a public thread from an owner message after checking its source (DISC-IN-22): a
+    /// post in the work-session forum with the working status, else a thread on the message.
     /// `Err((uncertain, why))`.
     fn create<'a>(
         &'a self,
@@ -122,7 +169,7 @@ pub(crate) struct Env<R: Runtime> {
 
 /// The refusal when the lead approves a lane's eval approval: only the owner's answer runs eval.
 const EVAL_OWNERS: &str = "Not answered: an eval approval is the owner's own. He answers it with \
-the buttons on its card in the lane's thread (remote approvals on) or with `cataly lane answer` \
+the buttons on its card in the work session's thread (remote approvals on) or with `cataly work answer` \
 at the machine. You may deny it; otherwise tell him it waits.";
 
 /// Who calls (DESIGN 9.1).
@@ -148,6 +195,12 @@ pub(crate) struct Lanes<R: Runtime> {
     inboxes: Inboxes,
     opening: Mutex<Vec<String>>,
     open_requests: Mutex<Vec<String>>,
+    /// At most one proof task per lane; slow commands must not delay another lane's supervision.
+    proving: Mutex<std::collections::HashSet<String>>,
+    /// What the model barrier last found for a headless lane that keeps working (O11), by key.
+    model_found: Mutex<HashMap<String, String>>,
+    /// Rebuilt from durable receipts on the first Discord connection. Settled lanes leave the set.
+    proof_queue: AsyncMutex<Option<std::collections::BTreeSet<String>>>,
     /// Closes on threads are serialised so two last lanes cannot both skip the hook (LANE req. 42).
     closing: AsyncMutex<()>,
     /// Path reservations (open, reopen, registration) share this lock; a worktree removal takes
@@ -156,14 +209,15 @@ pub(crate) struct Lanes<R: Runtime> {
     worktree_use: RwLock<()>,
     overlay: OnceLock<()>,
     spend: Mutex<HashMap<String, crate::omp::transcript::SpendTree>>,
-    /// Wakes oversight early (a report, a state change, a claim).
+    /// Each lane's latest report post in flight: the next one waits for it, so reports reach the
+    /// thread in their order while the tool answers at once.
+    posts: Mutex<HashMap<String, tokio::sync::watch::Receiver<bool>>>,
+    /// Wakes the lane pass early (a state change, a claim, a turn end, a message to a lane).
     pub(crate) nudge: Notify,
     /// Wakes the Discord relay when a lane's dialog opens or closes, for its eval approval cards.
     pub(crate) approvals: Notify,
     /// Spawn to kickoff confirmed (plan milestone 3a measure).
     pub(crate) start_latency: Latency,
-    /// Named slots for heavy commands (LANE-10).
-    pub(crate) slots: Arc<slots::Slots>,
     /// The lanes live once start-up recovery finished, by name (DESIGN decision 9); unset before.
     pub(crate) resumed: OnceLock<Vec<String>>,
     /// Set at hub stop: no lane is reattached or started by itself any more.
@@ -177,16 +231,6 @@ fn s<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
         .filter(|t| !t.is_empty())
 }
 
-/// An objection's reasons: the `reasons` list, or the single `reason`.
-fn reasons(input: &Value) -> Result<Vec<String>, String> {
-    let list = p::REASONS.list(input);
-    if list.is_empty() {
-        Ok(vec![p::REASON.some(input)?.to_string()])
-    } else {
-        Ok(list)
-    }
-}
-
 /// `opened:length`, the revision a caller saw (LANE req. 30, 33).
 pub(crate) fn revision_text(r: Revision) -> String {
     format!("{}:{}", r.0, r.1)
@@ -194,7 +238,6 @@ pub(crate) fn revision_text(r: Revision) -> String {
 
 impl<R: Runtime> Lanes<R> {
     pub(crate) fn new(env: Env<R>) -> Arc<Self> {
-        let slots = Arc::new(slots::Slots::new(env.config.clone()));
         Arc::new(Self {
             env,
             live: Mutex::new(HashMap::new()),
@@ -202,14 +245,17 @@ impl<R: Runtime> Lanes<R> {
             inboxes: Inboxes::default(),
             opening: Mutex::new(Vec::new()),
             open_requests: Mutex::new(Vec::new()),
+            proving: Mutex::default(),
+            model_found: Mutex::default(),
+            proof_queue: AsyncMutex::default(),
             closing: AsyncMutex::new(()),
             worktree_use: RwLock::new(()),
             overlay: OnceLock::new(),
             spend: Mutex::new(HashMap::new()),
+            posts: Mutex::new(HashMap::new()),
             nudge: Notify::new(),
             approvals: Notify::new(),
             start_latency: Latency::default(),
-            slots,
             resumed: OnceLock::new(),
             starts: starts::Starts::default(),
         })
@@ -230,6 +276,7 @@ impl<R: Runtime> Lanes<R> {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(key);
+        self.found_model(key, None);
     }
 
     fn session(&self, key: &str) -> Option<Arc<R::Session>> {
@@ -316,7 +363,7 @@ impl<R: Runtime> Lanes<R> {
         let lock = turn_lock(&self.turns, key);
         tokio::time::timeout(TURN_WAIT, lock.lock_owned())
             .await
-            .map_err(|_| format!("busy: another action on lane {key} holds it"))
+            .map_err(|_| format!("busy: another action on work session {key} holds it"))
     }
 
     /// Entries of the per-lane maps (turn locks, spend readers) kept, for the hub's `stats`.
@@ -346,7 +393,7 @@ impl<R: Runtime> Lanes<R> {
     async fn load(&self, key: &str) -> Result<(Record, Revision), String> {
         self.open_row(key)
             .await?
-            .ok_or_else(|| format!("no lane {key}"))
+            .ok_or_else(|| format!("no work session {key}"))
     }
 
     /// Writes the record; a `note` is a state change with a history entry (LANE req. 30).
@@ -386,7 +433,12 @@ impl<R: Runtime> Lanes<R> {
             .await
             .map_err(|e| e.to_string())?
         {
-            LaneDone::Saved(r) => Ok(r),
+            LaneDone::Saved(r) => {
+                if !rec.submissions.is_empty() {
+                    self.track_proof(rec).await;
+                }
+                Ok(r)
+            }
             LaneDone::Refused(why) => Err(why),
             other => Err(format!("unexpected store answer {other:?}")),
         }
@@ -445,9 +497,8 @@ impl<R: Runtime> Lanes<R> {
         self.noted(key, vec![note], false).await;
     }
 
-    /// Acts on what a flush or a delivery of the lane's inbox found. A batch in doubt is never
-    /// resent: it fences the lane's messages until the lead releases it, and the owner and the lead
-    /// hear it once (DESIGN 9.3, EVR req. 62). `locked`: the caller holds the lane's turn.
+    /// Keep an uncertain outcome visible without fencing later messages.
+    /// `locked` means the caller holds this work session's turn.
     async fn noted(&self, key: &str, notes: Vec<Note>, locked: bool) {
         for note in notes {
             let Note::InDoubt {
@@ -522,8 +573,8 @@ impl<R: Runtime> Lanes<R> {
             key,
             "delivery in doubt",
             &format!(
-                "a message to the lane may or may not have reached it ({reason}); it is not \
-                 resent. Read the lane, then lane.release it; lane.send waits until then"
+                "a message may or may not have reached the session ({reason}); \
+                 the uncertain outcome is retained and later messages may continue"
             ),
             true,
         )
@@ -542,7 +593,7 @@ impl<R: Runtime> Lanes<R> {
         ] {
             crate::omp::launch::write_overlay(
                 &self.env.state_dir,
-                &config.fallback,
+                config.fallback.as_ref(),
                 role,
                 config.lanes.eval,
             )
@@ -552,19 +603,17 @@ impl<R: Runtime> Lanes<R> {
         Ok(())
     }
 
-    /// Admission for every open, reopen and restart (LANE req. 18; C14). A lane on a worker is
-    /// admitted by that worker's rules (docs/design/workers.md 2.6).
+    /// Admission for every open, reopen and restart (LANE req. 18; C14): the session cap is the one
+    /// limit. A lane on a worker is admitted by that worker's rules (docs/design/workers.md 2.6).
     async fn admission(
         &self,
         config: &Config,
-        cwd: Option<&Path>,
         worker: Option<&str>,
         owner: bool,
     ) -> Result<PathBuf, String> {
         if let Some(worker) = worker {
             return self.remote_admission(config, worker, owner).await;
         }
-        let cwd = cwd.ok_or("a local lane needs a working directory")?;
         let report = self.env.omp.report().ok_or("OMP has not been probed yet")?;
         report.sessions()?;
         let exe = self
@@ -584,32 +633,6 @@ impl<R: Runtime> Lanes<R> {
                 config.sessions.cap
             ));
         }
-        let max = usize::try_from(config.lanes.max).unwrap_or(usize::MAX);
-        if !owner && max > 0 && live >= max {
-            return Err(format!("{live} live lanes reach the maximum of {max}"));
-        }
-        if owner {
-            self.overlay(config)?;
-            return Ok(exe);
-        }
-        let pressure = config
-            .jobs
-            .values()
-            .find_map(|j| match &j.work {
-                crate::config::Work::Owner(crate::config::Owner::Pressure(p)) => Some(p.clone()),
-                _ => None,
-            })
-            .unwrap_or_default();
-        let sample = crate::jobs::owner::pressure::sample(cwd).await;
-        // `max_sessions` counts every live session, the lead's included (C14).
-        let sample = crate::jobs::owner::pressure::Sample {
-            sessions: u32::try_from(sessions).ok(),
-            ..sample
-        };
-        let held = crate::jobs::owner::pressure::admission(&sample, &pressure);
-        if !held.is_empty() {
-            return Err(format!("admission holds the start: {}", held.join(", ")));
-        }
         self.overlay(config)?;
         Ok(exe)
     }
@@ -618,16 +641,13 @@ impl<R: Runtime> Lanes<R> {
     /// reports extra usage; OMP 19.1.1 gives extensions no view of that state, so the bridge cannot
     /// report it from a tern session. A tern lane therefore starts only while a fresh account-limits
     /// read shows no paid extra usage for its model's provider; an unreadable answer refuses too.
-    async fn tern_spend(&self, config: &Config, rec: &Record) -> Result<(), String> {
+    async fn tern_spend(&self, rec: &Record) -> Result<(), String> {
         if rec.runtime != crate::config::session::RuntimeKind::Tern {
             return Ok(());
         }
         let provider = rec.model.split_once('/').map_or("", |(p, _)| p);
         let omp = &self.env.omp;
-        let read = omp
-            .usage
-            .read(omp.path().as_deref(), config.limits.cache, false)
-            .await;
+        let read = omp.usage.read(omp.path().as_deref(), false).await;
         let snapshot = read.snapshot.filter(|_| !read.stale).ok_or_else(|| {
             format!(
                 "a tern lane starts only after the account limits rule out paid extra usage, and \
@@ -652,50 +672,43 @@ impl<R: Runtime> Lanes<R> {
     ) -> Result<Value, String> {
         let op = p::OP.text(input).unwrap_or_default();
         let key = || p::KEY.some(input);
-        let by = if caller == Caller::Owner {
-            "owner"
-        } else {
-            "lead"
-        };
         let text = |t: String| Ok(json!(t));
         match op {
-            "open" => Box::pin(self.open(input)).await,
-            "list" => self.list(p::ALL.flag(input)).await,
-            "board" => self.board(p::KEY.text(input)).await.map(Value::String),
+            "open" => Box::pin(self.open(&caller, input)).await,
+            "status" => self.status(p::KEY.text(input), p::ALL.flag(input)).await,
             "history" | "reports" => self.ledger(op, key()?).await,
-            "pause" => text(
-                self.pause(
-                    key()?,
-                    by,
-                    p::REASON.text(input).unwrap_or("explicit instruction"),
-                )
-                .await?,
-            ),
-            "resume" => text(self.resume(key()?).await?),
-            "park" | "abandon" => text(
-                self.park(key()?, op, p::REASON.some(input)?, p::CONDITION.text(input))
+            "stop" => {
+                let key = key()?;
+                if caller != Caller::Owner {
+                    let word = self
+                        .owner_word(input)
+                        .await?
+                        .ok_or("stopping work requires the owner's message")?;
+                    crate::hub::owner::once(&self.env.store, &word, &format!("work.stop:{key}"))
+                        .await?;
+                }
+                text(
+                    self.stop(
+                        key,
+                        None,
+                        p::REASON.text(input).unwrap_or("owner requested stop"),
+                    )
                     .await?,
-            ),
-            "claim" => text(self.claim(key()?, p::EVIDENCE.some(input)?).await?),
-            "object" => text(self.object(key()?, &reasons(input)?).await?),
+                )
+            }
+            "submit" => text(self.submit(key()?, None, p::EVIDENCE.text(input)).await?),
             "close" => text(
                 self.close(
                     key()?,
-                    p::NOTE.text(input).unwrap_or("closed by the lead"),
-                    p::LESSON.text(input),
+                    p::NOTE.text(input).unwrap_or("closed by Cataly"),
                     self.owner_word(input).await?,
                 )
                 .await?,
             ),
             "reopen" => text(
-                self.reopen(
-                    key()?,
-                    p::NOTE.text(input),
-                    self.owner_word(input).await?.map(reopen::Override::Restart),
-                )
-                .await?,
+                self.reopen(key()?, p::NOTE.text(input), self.owner_word(input).await?)
+                    .await?,
             ),
-            "ceiling" => text(self.raise_cost(input).await?),
             "send" => text(
                 self.send(
                     key()?,
@@ -706,7 +719,6 @@ impl<R: Runtime> Lanes<R> {
                 )
                 .await?,
             ),
-            "release" => text(self.release(key()?, p::NOTE.some(input)?).await?),
             "read" => self.read(key()?, p::COUNT.uint(input)),
             "interrupt" => {
                 let key = key()?;
@@ -732,98 +744,32 @@ impl<R: Runtime> Lanes<R> {
                 .map(|()| json!("answered")),
             "drift" => self.drift().await,
             "spend" => self.spend_view(p::KEY.text(input)).await,
-            other => self.coord_op(&caller, other, input).await,
+            other => self.coord_op(other, input).await,
         }
     }
 
     /// The coordination operations of milestone 3b for the lead and the owner.
-    async fn coord_op(
-        self: &Arc<Self>,
-        caller: &Caller,
-        op: &str,
-        input: &Value,
-    ) -> Result<Value, String> {
+    async fn coord_op(self: &Arc<Self>, op: &str, input: &Value) -> Result<Value, String> {
         let key = || p::KEY.some(input);
         let text = |t: String| Ok(json!(t));
         match op {
-            "priority" => text(self.set_priority(key()?, input).await?),
             "queued" => self.queued(input).await,
             "start" => Box::pin(self.start_queued(key()?)).await,
             "cancel" => text(self.cancel_queued(key()?).await?),
-            "board-found" => self.board_found(input).await,
-            "admission" => {
-                let config = self.cfg();
-                let cwd = p::CWD
-                    .text(input)
-                    .map(PathBuf::from)
-                    .or_else(|| config.lanes.cwd.clone())
-                    .unwrap_or_else(|| PathBuf::from("/"));
-                Ok(
-                    match self
-                        .admission(&config, Some(&cwd), p::WORKER.text(input), false)
-                        .await
-                    {
-                        Ok(_) => json!({ "admit": true, "detail": "a start may go ahead now" }),
-                        Err(e) => json!({ "admit": false, "detail": e }),
-                    },
-                )
-            }
-            "slots" => Ok(json!({ "slots": self.slots.view(), "lines": self.slots.lines() })),
-            "profile-create" | "profile-show" | "profile-check" | "profile-revert"
-            | "profile-list"
-                if *caller == Caller::Owner =>
-            {
-                self.notes_op(op, input)
-            }
+            "admission" => Ok(
+                match self
+                    .admission(&self.cfg(), p::WORKER.text(input), false)
+                    .await
+                {
+                    Ok(_) => json!({ "admit": true, "detail": "a start may go ahead now" }),
+                    Err(e) => json!({ "admit": false, "detail": e }),
+                },
+            ),
             other => Err(format!(
-                "unknown lane op '{other}'; ops: open, list, board, history, reports, pause, resume, park, \
-                 abandon, claim, object, close, reopen, ceiling, send, release, read, interrupt, model, answer, \
-                 drift, spend, priority, queued, start, cancel, board-found, admission, slots, \
-                 profile-create, profile-show, profile-check, \
-                 profile-revert, profile-list (owner)"
+                "unknown work-session op '{other}'; ops: open, status, history, reports, stop, \
+                 submit, close, reopen, send, read, interrupt, model, answer, \
+                 drift, spend, queued, start, cancel, admission"
             )),
-        }
-    }
-
-    /// Changes an open lane's priority (COORD req. 41).
-    async fn set_priority(&self, key: &str, input: &Value) -> Result<String, String> {
-        let priority = p::PRIORITY
-            .uint(input)
-            .and_then(|p| u8::try_from(p).ok())
-            .filter(|p| (1..=9).contains(p))
-            .ok_or("priority must be 1 to 9")?;
-        let _turn = self.turn(key).await?;
-        let (mut rec, rev) = self.load(key).await?;
-        if !rec.open() {
-            return Err(format!("lane {key} is closed"));
-        }
-        rec.priority = priority;
-        self.save(&rec, Some(rev), None).await?;
-        Ok(format!("lane {key} has priority {priority}"))
-    }
-
-    /// A lane's recorded priority, for slot waiters (COORD req. 43).
-    pub(crate) async fn priority_of(&self, key: &str) -> Option<u8> {
-        self.load(key).await.ok().map(|(rec, _)| rec.priority)
-    }
-
-    /// The owner's notes commands (COORD req. 47-52).
-    fn notes_op(&self, op: &str, input: &Value) -> Result<Value, String> {
-        let notes = crate::jobs::notes::Notes::new(&self.env.state_dir);
-        let today = crate::jobs::notes::Notes::today();
-        match op {
-            "profile-create" => notes.create(None).map(Value::String),
-            "profile-show" => notes.show().map(Value::String),
-            "profile-check" => {
-                let problems = notes.check_file(today)?;
-                if problems.is_empty() {
-                    Ok(json!("the check passes"))
-                } else {
-                    Err(problems.join("\n"))
-                }
-            }
-            "profile-revert" => notes.revert(p::NAME.some(input)?).map(Value::String),
-            _ => Ok(json!(notes.list())),
         }
     }
 
@@ -868,25 +814,16 @@ impl<R: Runtime> Lanes<R> {
                 if !current {
                     return Err(crate::store::lanes::MOVED_ON.into());
                 }
+                if p::NEEDS.raw(input).and_then(Value::as_str) == Some("lead") {
+                    p::deprecated("needs: lead", "needs: cataly");
+                }
                 self.report(&rec, input).await.map(Value::String)
             }
-            // A step is kept even when the run cannot be established (EVR req. 32).
-            "step" => self.step(&rec, run, input).await.map(Value::String),
-            "steps" => {
-                let k = key.clone();
-                let steps = self
-                    .env
-                    .store
-                    .read(move |r| r.steps(&k))
-                    .await
-                    .map_err(|e| e.to_string())?;
-                Ok(json!(steps))
-            }
-            "claim" => {
+            "submit" => {
                 if !current {
                     return Err(crate::store::lanes::MOVED_ON.into());
                 }
-                self.claim(&key, p::EVIDENCE.some(input)?)
+                self.submit(&key, Some(&rec.run_id), p::EVIDENCE.text(input))
                     .await
                     .map(Value::String)
             }
@@ -912,7 +849,7 @@ impl<R: Runtime> Lanes<R> {
                 let _worktree_use = self.worktree_use.read().await;
                 let real = std::fs::canonicalize(path).map_err(|e| format!("{path}: {e}"))?;
                 let real = real.display().to_string();
-                let receipt = format!("worktree {real} registered for lane {key}");
+                let receipt = format!("worktree {real} registered for work session {key}");
                 if !rec.worktrees.contains(&real) {
                     rec.worktrees.push(real);
                     self.save(&rec, Some(rev), None).await?;
@@ -920,7 +857,7 @@ impl<R: Runtime> Lanes<R> {
                 Ok(json!(receipt))
             }
             other => Err(format!(
-                "unknown op '{other}'; ops: report, step, steps, claim, worktree"
+                "unknown op '{other}'; ops: report, submit, worktree"
             )),
         }
     }
@@ -951,11 +888,11 @@ impl<R: Runtime> Lanes<R> {
         let key = self
             .key_of(handle)
             .await
-            .ok_or("no lane holds this session")?;
+            .ok_or("no work session holds this session")?;
         let _turn = self.turn(&key).await?;
         let (mut rec, rev) = self.load(&key).await?;
         if !rec.open() || rec.handle.as_deref() != Some(handle) {
-            return Err("no open lane holds this session".into());
+            return Err("no open work session holds this session".into());
         }
         let file = if rec.worker.is_none() {
             crate::sys::fs::canonical_file(std::path::Path::new(file))
@@ -994,9 +931,10 @@ impl<R: Runtime> Lanes<R> {
 
     /// The model barrier's judgement for a lane's main agent (EXT req. 38-39). The bridge reports
     /// the model OMP runs, its thinking level and the fallback OMP announced; the pin or that
-    /// fallback (decision 7) passes, anything else holds the turn and the lead hears it. The pin
-    /// is what OMP resolved the lane's selector to (`resolved`, HOST req. 27); before the bridge
-    /// proved one, the record's model and thinking as written.
+    /// fallback (decision 7) passes. Anything else holds a terminal lane's turn and the lead hears
+    /// it; a headless lane keeps working, and the finding is told once and shown in its status
+    /// (O11). The pin is what OMP resolved the lane's selector to (`resolved`, HOST req. 27);
+    /// before the bridge proved one, the record's model and thinking as written.
     pub(crate) async fn model_check(
         &self,
         handle: &str,
@@ -1034,6 +972,7 @@ impl<R: Runtime> Lanes<R> {
         if (matches || fell_back)
             && thinking.is_none_or(|level| live.reported_effort(level) == Some(level))
         {
+            self.found_model(&rec.key, None);
             return (true, String::new());
         }
         let pin = rec
@@ -1045,13 +984,51 @@ impl<R: Runtime> Lanes<R> {
             "pinned {pin}; OMP is on {on} at thinking {}",
             live.configured.or(live.effective).unwrap_or_default()
         );
+        let session = self.session(&rec.key);
+        if session
+            .as_ref()
+            .is_some_and(|s| s.snapshot().runtime == "headless")
+        {
+            let before = self.found_model(&rec.key, Some(&detail));
+            // The start told its own finding; a turn tells only a change from it.
+            let told_at_start = before.is_none() && session.and_then(|s| s.model_check()).is_some();
+            if before.as_deref() != Some(detail.as_str()) && !told_at_start {
+                self.alert(&rec.key, "model check", &detail, false).await;
+            }
+            return (true, String::new());
+        }
         self.alert(&rec.key, "model hold", &detail, true).await;
         (
             false,
             format!(
-                "Cataly held this turn: {detail}. The lead was told; never switch models yourself."
+                "Cataly held this turn: {detail}. Cataly was told; never switch models yourself."
             ),
         )
+    }
+
+    /// Records the model barrier's finding for a headless lane, or clears it; returns the one
+    /// before.
+    fn found_model(&self, key: &str, detail: Option<&str>) -> Option<String> {
+        let mut found = self
+            .model_found
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match detail {
+            Some(detail) => found.insert(key.to_owned(), detail.to_owned()),
+            None => found.remove(key),
+        }
+    }
+
+    /// What the model check found for a lane that keeps working: at binding, or since then at
+    /// the barrier (O11).
+    pub(super) fn model_finding(&self, key: &str) -> Option<String> {
+        let barrier = self
+            .model_found
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(key)
+            .cloned();
+        barrier.or_else(|| self.session(key).and_then(|s| s.model_check()))
     }
 
     /// The veto for one shell or subagent-spawn call of a lane session (EXT req. 32-34). The
@@ -1069,7 +1046,7 @@ impl<R: Runtime> Lanes<R> {
             }
             (Some("task"), _) => match self.hello(handle).await {
                 Some(_) => (true, String::new()),
-                None => no("this session belongs to no open lane"),
+                None => no("this session belongs to no open work session"),
             },
             (Some("bash"), Some(command)) => self.shell(handle, command).await,
             _ => no("the call has no command string"),
@@ -1099,7 +1076,7 @@ impl<R: Runtime> Lanes<R> {
         let Some(key) = self.key_of(handle).await else {
             return (
                 false,
-                "Blocked: this session belongs to no open lane. No command ran.".into(),
+                "Blocked: this session belongs to no open work session. No command ran.".into(),
             );
         };
         // Read-only veto: no lane turn is needed, so a concurrent lifecycle operation cannot
@@ -1107,14 +1084,14 @@ impl<R: Runtime> Lanes<R> {
         let Ok((rec, _)) = self.load(&key).await else {
             return (
                 false,
-                "Blocked: the lane record is unreadable. No command ran.".into(),
+                "Blocked: the work session record is unreadable. No command ran.".into(),
             );
         };
         // A closed lane's run holds no shell rights; its handle may outlive it (fail closed).
         if !rec.open() || rec.handle.as_deref() != Some(handle) {
             return (
                 false,
-                "Blocked: this session belongs to no open lane. No command ran.".into(),
+                "Blocked: this session belongs to no open work session. No command ran.".into(),
             );
         }
         if crate::hub::shell_rule::rule_zero(command) {
@@ -1134,19 +1111,73 @@ impl<R: Runtime> Lanes<R> {
             .map(Some)
     }
 
-    /// Validation, preview, dedupe, then the start (LANE req. 1-16).
-    async fn open(self: &Arc<Self>, input: &Value) -> Result<Value, String> {
+    /// The work's words are the owner's (no brief from Cataly): `origin`, else `thread_from`,
+    /// names his message, and its text as handed over goes into `stored` as the request, with
+    /// Cataly's optional one-line `note`. A request of Cataly's own stays accepted for one version.
+    async fn owner_words(
+        &self,
+        caller: &Caller,
+        input: &Value,
+        thread_from: Option<&str>,
+        stored: &mut Value,
+    ) -> Result<(), String> {
+        let note = match p::NOTE.text(input) {
+            None => None,
+            Some(text) => Some(Self::note_line(text)?),
+        };
+        let written = [p::REQUEST, p::REQUEST_FILE]
+            .iter()
+            .any(|param| param.raw(stored).is_some());
+        if written {
+            if note.is_some() {
+                return Err("note goes with origin: the owner's words start the session".into());
+            }
+            if *caller == Caller::Lead {
+                p::deprecated(p::REQUEST.name(), p::ORIGIN.name());
+            }
+            return Ok(());
+        }
+        let source = p::ORIGIN.text(input).or(thread_from).ok_or(
+            "give origin: the owner's message the work comes from; his words start the work session",
+        )?;
+        let (tag, mut text) = crate::hub::owner::request(&self.env.store, source).await?;
+        if let Some(note) = &note {
+            let _ = write!(text, "\n\nCataly's note: {note}");
+        }
+        if let Some(m) = stored.as_object_mut() {
+            m.insert(p::REQUEST.name().to_string(), json!(text));
+            if p::ORIGIN.raw(input).is_some() {
+                m.insert(p::ORIGIN.name().to_string(), json!(tag));
+            }
+        }
+        Ok(())
+    }
+
+    /// Validation, dedupe, then the start (LANE req. 1-16).
+    async fn open(self: &Arc<Self>, caller: &Caller, input: &Value) -> Result<Value, String> {
         let thread_from = p::THREAD_FROM.text(input).map(str::to_string);
         let kickoff = match p::KICKOFF.text(input) {
             None => None,
             Some(text) => Some(Self::kickoff_line(text, thread_from.is_some())?),
         };
-        // What the record keeps: the input without the three the open handles itself.
+        // Keep the open inputs separate from routing and authorization fields.
         let mut stored = input.clone();
         p::THREAD_FROM.clear(&mut stored);
         p::KICKOFF.clear(&mut stored);
         p::MESSAGE.clear(&mut stored);
-        let open: OpenInput = p::parse::<OpenInput>(&stored).map_err(|e| format!("open: {e}"))?;
+        p::NOTE.clear(&mut stored);
+        for (param, old) in [
+            (p::REQUEST, record::LEGACY_REQUEST),
+            (p::REQUEST_FILE, record::LEGACY_REQUEST_FILE),
+        ] {
+            if param.rename_alias(&mut stored, old)? {
+                p::deprecated(old, param.name());
+            }
+        }
+        self.owner_words(caller, input, thread_from.as_deref(), &mut stored)
+            .await?;
+        let open: OpenInput =
+            p::parse::<OpenInput>(&stored).map_err(|e| format!("work.open: {e}"))?;
         record::check_workspace_fields(&open, &stored)?;
         let empty = open.workspace.is_some();
         let owner_tag = if empty {
@@ -1156,18 +1187,10 @@ impl<R: Runtime> Lanes<R> {
         };
         let config = self.cfg();
         let mut valid = record::validate(&open, &config.lanes)?;
-        if !empty || open.preview {
+        if !empty {
             valid.owner_word = self.owner_word(input).await?;
         }
         remote::placement(&config, &valid)?;
-        let preview_rec = Self::build(&valid, &config, String::new());
-        if open.preview {
-            return Ok(json!({
-                "preview": true,
-                "brief": record::kickoff(&preview_rec, &[]),
-                "warnings": valid.warnings,
-            }));
-        }
         let digest = record::open_digest(
             &open,
             &valid,
@@ -1198,7 +1221,7 @@ impl<R: Runtime> Lanes<R> {
                 return Ok(json!({ "key": q.key, "outcome": "queued", "repeat": true }));
             }
             return Err(format!(
-                "the key {} is reserved by a queued launch; start it with op start",
+                "the key {} is reserved by a queued launch; start it with work.start",
                 valid.key
             ));
         }
@@ -1303,7 +1326,7 @@ impl<R: Runtime> Lanes<R> {
             thinking: v.thinking.clone(),
             origin: v.origin.clone(),
             look_only: v.look_only,
-            ceilings: v.ceilings,
+            ceilings: record::Ceilings::default(),
             worktrees: Vec::new(),
             state: State::Starting,
             prev: None,
@@ -1322,6 +1345,7 @@ impl<R: Runtime> Lanes<R> {
             held_by: None,
             hold_reason: None,
             claim: None,
+            submissions: Vec::new(),
             objection: Vec::new(),
             intent: None,
             receipt: Vec::new(),
@@ -1336,7 +1360,7 @@ impl<R: Runtime> Lanes<R> {
                 ..record::Watch::default()
             },
             spend: None,
-            priority: v.priority,
+            priority: record::default_priority(),
             runtime: config.sessions.runtime,
             worker: v.worker.clone(),
             empty_workspace: None,
@@ -1350,7 +1374,7 @@ impl<R: Runtime> Lanes<R> {
             .await?
             .map(|row| {
                 let rec = serde_json::from_str(&row.record)
-                    .map_err(|e| format!("lane {key} record damaged: {e}"))?;
+                    .map_err(|e| format!("work session {key} record damaged: {e}"))?;
                 Ok((rec, (row.opened_ms, row.revision)))
             })
             .transpose()
@@ -1375,7 +1399,10 @@ impl<R: Runtime> Lanes<R> {
                     .is_some_and(|(r, _)| rec.empty_workspace.as_ref() == Some(&r.token))
                 && self.session(&rec.key).is_none())
         {
-            return Err(format!("the key {} is already used by a lane", valid.key));
+            return Err(format!(
+                "the key {} is already used by a work session",
+                valid.key
+            ));
         }
         if empty && prior.is_none() {
             self.preflight_empty_owner(valid).await?;
@@ -1383,10 +1410,6 @@ impl<R: Runtime> Lanes<R> {
         let exe = self
             .admission(
                 config,
-                valid
-                    .checkout
-                    .as_ref()
-                    .map(|checkout| checkout.cwd.as_path()),
                 valid.worker.as_deref(),
                 valid.owner_word.is_some()
                     || prior
@@ -1428,7 +1451,7 @@ impl<R: Runtime> Lanes<R> {
         }
         let mut rec = Self::build(valid, config, crate::host::random_hex(8));
         rec.empty_kickoff_pending = empty && has_kickoff;
-        self.tern_spend(config, &rec).await?;
+        self.tern_spend(&rec).await?;
         if !empty && let Some(word) = &valid.owner_word {
             crate::hub::owner::once(&self.env.store, word, &format!("lane.open:{}", valid.key))
                 .await?;
@@ -1556,6 +1579,17 @@ impl<R: Runtime> Lanes<R> {
         Ok((outcome, note))
     }
 
+    /// Cataly's note on an opening: one line, so the owner's words stay the request.
+    fn note_line(text: &str) -> Result<String, String> {
+        let text = text.trim();
+        if text.is_empty() || text.contains('\n') || text.chars().count() > NOTE_MAX {
+            return Err(format!(
+                "note must be one line of 1 to {NOTE_MAX} characters"
+            ));
+        }
+        Ok(text.to_string())
+    }
+
     /// The lead's kickoff line for a new thread: one line, only with `thread_from`.
     fn kickoff_line(text: &str, new_thread: bool) -> Result<String, String> {
         if !new_thread {
@@ -1580,8 +1614,7 @@ impl<R: Runtime> Lanes<R> {
         let Some(id) = thread.strip_prefix("discord:") else {
             return Ok(());
         };
-        let home = std::env::var("HOME").ok();
-        let body = evidence::thread_text(text, home.as_deref());
+        let body = evidence::thread_text(text);
         let seed = format!("lane-kickoff:{key}");
         match self.env.threads.post(id, &body, &seed, &[]).await {
             Posted::Confirmed => {
@@ -1637,7 +1670,7 @@ impl<R: Runtime> Lanes<R> {
             .map_err(|e| e.to_string())?
             && other != source
         {
-            return Err("this lane already has a thread creation".into());
+            return Err("this work session already has a thread creation".into());
         }
         if let Some(j) = earlier {
             return match (j.state.as_str(), j.thread) {
@@ -1658,7 +1691,6 @@ impl<R: Runtime> Lanes<R> {
             .lanes(journal("pending", None))
             .await
             .map_err(|e| e.to_string())?;
-        let title = format!("[working] {title}");
         let cut: String = title.chars().take(100).collect();
         match self.env.threads.create(room, message, &cut).await {
             Ok(thread) => {
@@ -1722,7 +1754,7 @@ impl<R: Runtime> Lanes<R> {
         self.alert(
             &rec.key,
             "goal not set",
-            &format!("{refused}; the lane runs without a goal"),
+            &format!("{refused}; the work session runs without a goal"),
             false,
         )
         .await;
@@ -1767,41 +1799,6 @@ impl<R: Runtime> Lanes<R> {
         }
     }
 
-    /// Puts a note or wake in the lane's inbox and flushes it now when the lane can read.
-    /// `locked`: the caller holds the lane's turn.
-    async fn tell(
-        &self,
-        key: &str,
-        text: String,
-        identity: Option<String>,
-        urgent: bool,
-        locked: bool,
-    ) {
-        let mailbox = self.mailbox(key);
-        let session = self.session(key);
-        let message = Message {
-            sender: LEAD.into(),
-            text,
-            urgent,
-            owner: false,
-            identity,
-            request_id: None,
-        };
-        if let Some(s) = &session
-            && life::is_answer(LEAD, urgent, false, message.identity.as_deref())
-        {
-            self.resume_for_answer(key, s, true, locked).await;
-        }
-        match self
-            .inboxes
-            .deliver(&mailbox, &message, session.as_deref())
-            .await
-        {
-            Ok((_, _, notes)) => self.noted(key, notes, locked).await,
-            Err(e) => log::warn("lane notice not stored", &[("lane", &key), ("error", &e)]),
-        }
-    }
-
     /// Lead-to-lane message (EVR req. 59-63, LANE req. 33).
     async fn send(
         &self,
@@ -1814,22 +1811,17 @@ impl<R: Runtime> Lanes<R> {
         let turn = self.turn(key).await?;
         let (rec, rev) = self.load(key).await?;
         if !rec.open() || rec.intent.is_some() {
-            return Err("the lane is closed or closing".into());
+            return Err("the work session is closed or closing".into());
         }
         if rec.state == State::Held {
-            return Err("the lane is held; resume it first".into());
-        }
-        if let Some(d) = &rec.doubt {
-            return Err(format!(
-                "an earlier delivery to this lane is in doubt ({d}); release it first"
-            ));
+            return Err("the work session is held; stop and reopen it to continue".into());
         }
         if revision.is_some_and(|r| r != revision_text(rev)) {
             return Err(crate::store::lanes::MOVED_ON.into());
         }
         let session = self
             .session(key)
-            .ok_or("the lane has no confirmed live session")?;
+            .ok_or("the work session is not confirmed live")?;
         let mailbox = self.mailbox(key);
         if let Some(id) = id
             && let Ok(Some(found)) = {
@@ -1934,26 +1926,9 @@ impl<R: Runtime> Lanes<R> {
         Ok(format!("{out:?}"))
     }
 
-    /// Lifts the in-doubt fence; never resends, never decides what happened (EVR req. 62).
-    async fn release(&self, key: &str, note: &str) -> Result<String, String> {
-        let _turn = self.turn(key).await?;
-        let (mut rec, rev) = self.load(key).await?;
-        let was = rec
-            .doubt
-            .take()
-            .ok_or("no delivery to this lane is in doubt")?;
-        self.save(
-            &rec,
-            Some(rev),
-            Some(format!("in-doubt delivery released: {note} ({was})")),
-        )
-        .await?;
-        Ok("released; nothing was resent".into())
-    }
-
     /// The last transcript entries of the lane's session (LANE req. 33).
     fn read(&self, key: &str, count: Option<u64>) -> Result<Value, String> {
-        let session = self.session(key).ok_or("the lane has no live session")?;
+        let session = self.session(key).ok_or("the work session is not live")?;
         let n = usize::try_from(count.unwrap_or(READ_DEFAULT as u64))
             .unwrap_or(READ_DEFAULT)
             .min(READ_MAX);
@@ -1981,7 +1956,7 @@ impl<R: Runtime> Lanes<R> {
         if revision.is_some_and(|r| r != revision_text(rev)) || !rec.open() {
             return Err(crate::store::lanes::MOVED_ON.into());
         }
-        let session = self.session(key).ok_or("the lane has no live session")?;
+        let session = self.session(key).ok_or("the work session is not live")?;
         if session.snapshot().session_id != rec.session_id {
             return Err(crate::store::lanes::MOVED_ON.into());
         }
@@ -1997,11 +1972,11 @@ impl<R: Runtime> Lanes<R> {
         answer: &Value,
         caller: &Caller,
     ) -> Result<(), String> {
-        let session = self.session(key).ok_or("the lane has no live session")?;
+        let session = self.session(key).ok_or("the work session is not live")?;
         let (rec, _) = self.load(key).await?;
         let snapshot = session.snapshot();
         if !rec.open() || rec.intent.is_some() || snapshot.session_id != rec.session_id {
-            return Err("the lane is closed, closing or bound to another session".into());
+            return Err("the work session is closed, closing or bound to another session".into());
         }
         let asked = snapshot.dialogs.iter().find(|d| d.id == dialog);
         if !may_answer(caller, asked, answer) {
@@ -2011,74 +1986,7 @@ impl<R: Runtime> Lanes<R> {
         session.answer(&id, dialog, answer).await
     }
 
-    /// Listing (LANE req. 32): key, title, thread, state, outcome, times; held ones with reasons.
-    async fn list(&self, all: bool) -> Result<Value, String> {
-        let rows = self
-            .env
-            .store
-            .read(move |r| r.lanes(!all))
-            .await
-            .map_err(|e| e.to_string())?;
-        let mut out = Vec::new();
-        for row in rows {
-            let Ok(rec) = serde_json::from_str::<Record>(&row.record) else {
-                out.push(json!({ "key": row.key, "state": "damaged" }));
-                continue;
-            };
-            let retry = if rec.retryable_empty_open() {
-                self.empty_retry_action(&rec.key).await.map(Some)
-            } else {
-                Ok(None)
-            };
-            let mut entry = json!({
-                "key": rec.key,
-                "title": rec.title,
-                "thread": rec.thread,
-                "worker": rec.worker,
-                "cwd": rec.cwd,
-                "worktrees": rec.worktrees,
-                "state": rec.state.name(),
-                "status": rec.status(),
-                "outcome": rec.outcome,
-                "opened_ms": rec.opened_ms,
-                "closed_ms": rec.closed_ms,
-                "revision": revision_text((row.opened_ms, row.revision)),
-                "run_id": rec.run_id,
-                "session_id": rec.session_id,
-                "session_file": rec.session_file,
-                "pid": rec.pid,
-                "held_by": rec.held_by,
-                "reason": rec.hold_reason.as_ref().or(rec.intent.as_ref().map(|i| &i.note)),
-                "resume_condition": rec.intent.as_ref().and_then(|i| i.condition.clone()),
-                "continue_with": match (rec.state, &rec.intent) {
-                    (State::Held, None) if rec.retryable_empty_open() => retry.as_ref().ok().copied().flatten(),
-                    (State::Held, None) if rec.lost.is_some() => Some("reopen"),
-                    (State::Held, None) => Some("resume"),
-                    (State::Held, Some(_)) if rec.empty_workspace.is_some() => Some("close"),
-                    (State::Closed, _) | (State::Held, Some(_)) => Some("reopen"),
-                    _ => None,
-                },
-                "lost": rec.lost,
-                "claim": rec.claim,
-                "objection": rec.objection,
-                "receipt": rec.receipt,
-                "doubt": rec.doubt,
-                "live": self.session(&rec.key).is_some(),
-            });
-            if rec.empty_workspace.is_some() {
-                p::WORKSPACE.set(&mut entry, json!(record::WorkspaceMode::Empty));
-            }
-            if let Err(error) = retry
-                && let Some(object) = entry.as_object_mut()
-            {
-                object.insert("queue_error".into(), json!(error));
-            }
-            out.push(entry);
-        }
-        Ok(Value::Array(out))
-    }
-
-    async fn empty_retry_action(&self, key: &str) -> Result<&'static str, String> {
+    pub(super) async fn empty_retry_action(&self, key: &str) -> Result<&'static str, String> {
         let queued = docs::get::<queue::Queued>(&self.env.store, docs::QUEUED, key).await?;
         Ok(if queued.is_some_and(|(q, _)| q.reserves()) {
             "start"
@@ -2135,7 +2043,7 @@ impl<R: Runtime> Lanes<R> {
             [] => None,
             [one] => Some(Ok(one.clone())),
             _ => Some(Err(format!(
-                "lanes {} all claim this thread",
+                "work sessions {} all claim this thread",
                 owners.join(", ")
             ))),
         }
@@ -2173,14 +2081,14 @@ impl<R: Runtime> Lanes<R> {
     ) -> Result<crate::host::inbox::Receipt, String> {
         let (rec, _) = self.load(key).await?;
         if rec.intent.is_some() || rec.state == State::Closing {
-            return Err("the lane is closing".into());
+            return Err("the work session is closing".into());
         }
         let session = self.session(key);
         if session
             .as_ref()
             .is_some_and(|s| s.snapshot().session_id != rec.session_id)
         {
-            return Err("the lane's session identity cannot be verified".into());
+            return Err("the work session's identity cannot be verified".into());
         }
         if let Some(s) = &session
             && life::is_answer(
@@ -2198,6 +2106,8 @@ impl<R: Runtime> Lanes<R> {
             .deliver(&mailbox, &message, session.as_deref())
             .await?;
         self.noted(key, notes, false).await;
+        // A message the lane's goal keeps out is told at once (LANE req. 47), as for the lead's.
+        self.nudge.notify_one();
         Ok(receipt)
     }
 
@@ -2222,9 +2132,9 @@ impl<R: Runtime> Lanes<R> {
         )
     }
 
-    /// The thread title word from lane state (DESIGN 12.2 C17). A closed lane leaves the thread
-    /// alone while another lane on it is open: `done` and the archive would end that lane's thread
-    /// (LANE req. 42). That check and the change run under `closing`, like the thread-finished hook.
+    /// The thread's status from lane state (DESIGN 12.2 C17). A closed lane leaves the thread
+    /// alone while another lane on it is open: done would end that lane's thread (LANE req. 42).
+    /// That check and the change run under `closing`.
     async fn status_word(&self, rec: &Record) {
         let Some(full) = rec.thread.as_deref() else {
             return;
@@ -2247,10 +2157,10 @@ impl<R: Runtime> Lanes<R> {
         } else {
             (None, 0)
         };
-        let Some((word, archive)) = thread_word(rec.state, rec.outcome.as_deref(), others) else {
+        let Some(status) = thread_status(rec.state, others) else {
             return;
         };
-        if let Err(e) = self.env.threads.status(thread, word, archive).await {
+        if let Err(e) = self.env.threads.status(thread, status).await {
             log::info(
                 "thread status not set",
                 &[("lane", &rec.key), ("error", &e)],
@@ -2287,7 +2197,7 @@ impl<R: Runtime> Lanes<R> {
     }
 
     /// Reads the lane's session file and its subagent and advisor transcripts incrementally (WS req.
-    /// 30-35): a ceiling that ignored subagents could be passed by spawning them. The reader is kept
+    /// 30-35), so the totals include the spend of subagents. The reader is kept
     /// only while the lane's session is live; the final read at close drops it (the record keeps
     /// the totals), so closed lanes leave no reader behind.
     fn read_spend(&self, rec: &Record) -> Result<(f64, f64), String> {
@@ -2308,16 +2218,11 @@ impl<R: Runtime> Lanes<R> {
     }
 }
 
-/// The thread title word for a lane in `state` and whether to archive the thread (DESIGN 12.2
-/// C17); `others` is how many other lanes on the thread are open. `None` for a closed lane that
-/// shares its thread with an open one: `done` is refused while a lane is open.
-fn thread_word(state: State, outcome: Option<&str>, others: usize) -> Option<(&'static str, bool)> {
-    match state {
-        State::Running | State::Rejected | State::Starting => Some(("working", false)),
-        State::Held | State::Claimed | State::Closing => Some(("waiting", false)),
-        State::Closed if others > 0 => None,
-        State::Closed => Some(("done", outcome == Some("completed"))),
-    }
+/// The thread status for a lane in `state` (DESIGN 12.2 C17); `others` is how many other lanes on
+/// the thread are open. `None` for a closed lane that shares its thread with an open one: done is
+/// refused while a lane is open.
+fn thread_status(state: State, others: usize) -> Option<ThreadStatus> {
+    (state != State::Closed || others == 0).then(|| ThreadStatus::of(state))
 }
 
 /// The turn lock of `key`. Locks that nobody holds or waits for are dropped first (a new one is
@@ -2414,10 +2319,10 @@ mod tests {
         rec.handle = Some("handle".into());
         rec.session_id = Some("session".into());
         let (_, config) = watch::channel(Arc::new(config));
-        let threads = Arc::new(crate::relay::discord::threads::DiscordThreads {
-            config: config.clone(),
-            rest: Arc::new(|_| panic!("registration does not contact Discord")),
-        });
+        let threads = Arc::new(crate::relay::discord::threads::DiscordThreads::new(
+            config.clone(),
+            Arc::new(|_| panic!("registration does not contact Discord")),
+        ));
         let lanes = Lanes::new(Env {
             config,
             omp: Omp::new(),
@@ -2532,30 +2437,28 @@ mod tests {
         assert!(again.try_lock().is_ok());
     }
 
-    /// A closed lane marks its thread done (and archives it when completed) only when no other
-    /// lane on the thread is open (DESIGN C17, LANE req. 42).
+    /// A closed lane marks its thread done only when no other lane on the thread is open (DESIGN
+    /// C17, LANE req. 42).
     #[test]
     fn a_closed_lane_leaves_a_shared_thread_open() {
+        assert_eq!(thread_status(State::Closed, 0), Some(ThreadStatus::Done));
+        assert_eq!(thread_status(State::Closed, 1), None);
         assert_eq!(
-            thread_word(State::Closed, Some("completed"), 0),
-            Some(("done", true))
+            thread_status(State::Running, 1),
+            Some(ThreadStatus::Working)
         );
-        assert_eq!(
-            thread_word(State::Closed, Some("abandoned"), 0),
-            Some(("done", false))
-        );
-        for outcome in ["completed", "abandoned", "parked"] {
-            assert_eq!(
-                thread_word(State::Closed, Some(outcome), 1),
-                None,
-                "{outcome}"
-            );
+        assert_eq!(thread_status(State::Held, 1), Some(ThreadStatus::NeedsYou));
+    }
+
+    /// A forum tag is found by its name in either language.
+    #[test]
+    fn thread_statuses_are_named_in_either_language() {
+        for status in ThreadStatus::ALL {
+            for lang in [Language::Korean, Language::English] {
+                assert_eq!(ThreadStatus::named(status.word(lang)), Some(status));
+            }
         }
-        assert_eq!(
-            thread_word(State::Running, None, 1),
-            Some(("working", false))
-        );
-        assert_eq!(thread_word(State::Held, None, 1), Some(("waiting", false)));
+        assert_eq!(ThreadStatus::named("bug"), None);
     }
 
     /// Two flushes of one lane's inbox at once (a turn end and the confirmation beat, a lead's
@@ -2568,7 +2471,7 @@ mod tests {
 
         let writes = |fake: &Fake| fake.seen("prompt").len() + fake.seen("follow_up").len();
         let message = Message {
-            sender: LEAD.into(),
+            sender: crate::host::inbox::LEAD.into(),
             text: "one".into(),
             urgent: true,
             owner: false,

@@ -28,43 +28,6 @@ pub(super) struct Pending {
     pub(super) owner: bool,
 }
 
-/// The owner-authorized action applied atomically with its reopen intent.
-pub(super) enum Override {
-    Restart(crate::hub::owner::Word),
-    Ceiling(crate::hub::owner::Word, Option<f64>),
-}
-
-impl Override {
-    pub(super) fn word(&self) -> &crate::hub::owner::Word {
-        match self {
-            Self::Restart(word) | Self::Ceiling(word, _) => word,
-        }
-    }
-
-    async fn apply(
-        &self,
-        store: &crate::store::Store,
-        rec: &mut super::record::Record,
-    ) -> Result<(), String> {
-        let op = match self {
-            Self::Restart(_) => "lane.reopen",
-            Self::Ceiling(_, cost) => {
-                if !rec.open() || rec.pending_reopen.is_some() {
-                    return Err("the lane must be open with no reopen in progress".into());
-                }
-                if cost.is_some_and(|cost| rec.ceilings.cost.is_none_or(|old| cost <= old)) {
-                    return Err("the new cost ceiling must be higher, or \"off\"".into());
-                }
-                rec.ceilings.cost = *cost;
-                rec.watch.ceiling = None;
-                rec.watch.ceiling_warned.clear();
-                "lane.ceiling"
-            }
-        };
-        crate::hub::owner::once(store, self.word(), &format!("{op}:{}", rec.key)).await
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Step {
@@ -77,10 +40,10 @@ impl<R: Runtime> Lanes<R> {
         self: &Arc<Self>,
         key: &str,
         note: Option<&str>,
-        owner: Option<Override>,
+        owner: Option<crate::hub::owner::Word>,
         reply: &mut Reply,
     ) -> Result<String, String> {
-        self.starts.cancel(key);
+        self.starts.cancel(key, None);
         self.starts.wait(Some(key)).await;
         let _turn = self.turn(key).await?;
         let (mut rec, mut rev) = self.load(key).await?;
@@ -93,16 +56,11 @@ impl<R: Runtime> Lanes<R> {
         let config = self.cfg();
         let authorized = owner.is_some() || rec.pending_reopen.as_ref().is_some_and(|p| p.owner);
         let exe = self
-            .admission(
-                &config,
-                Some(std::path::Path::new(&rec.cwd)),
-                rec.worker.as_deref(),
-                authorized,
-            )
+            .admission(&config, rec.worker.as_deref(), authorized)
             .await?;
-        self.tern_spend(&config, &rec).await?;
-        if let Some(request) = &owner {
-            request.apply(&self.env.store, &mut rec).await?;
+        self.tern_spend(&rec).await?;
+        if let Some(word) = &owner {
+            crate::hub::owner::once(&self.env.store, word, &format!("lane.reopen:{key}")).await?;
         }
         reply.begun = true;
         let target = format!("lane:{key}");
@@ -142,7 +100,7 @@ impl<R: Runtime> Lanes<R> {
                     &rec,
                     Some(rev),
                     Some(format!(
-                        "owner restart interrupted the lane: {}",
+                        "owner restart interrupted the work session: {}",
                         stopped.detail
                     )),
                 )
@@ -164,7 +122,7 @@ impl<R: Runtime> Lanes<R> {
             .await;
         if outcome != "started" {
             return Err(format!(
-                "reopen did not confirm the session ({outcome}); the lane stays held for inspection"
+                "reopen did not confirm the session ({outcome}); the work session stays held for inspection"
             ));
         }
         self.finish_reopen(key).await
@@ -200,8 +158,8 @@ impl<R: Runtime> Lanes<R> {
     }
 
     pub(super) async fn finish_reopen(&self, key: &str) -> Result<String, String> {
-        let (_finishing, mut cancel) = self.starts.enter(key)?;
         let (mut rec, mut rev) = self.load(key).await?;
+        let (_finishing, mut cancel) = self.starts.enter(key, &rec.run_id)?;
         let pending = rec
             .pending_reopen
             .as_ref()
@@ -245,7 +203,7 @@ impl<R: Runtime> Lanes<R> {
                 .as_deref()
                 .ok_or("reopened session identity disappeared")?;
             let note_state = if let Some(note) = &pending.note {
-                let session = self.session(key).ok_or("the lane's session ended")?;
+                let session = self.session(key).ok_or("the work session ended")?;
                 Some(
                     self.deliver_wait(
                         key,
@@ -304,7 +262,7 @@ fn reopen_allowed(rec: &super::record::Record, owner: bool) -> Result<(), String
         && rec.pending_reopen.is_none()
         && !owner
     {
-        return Err("only a closed, lost or parked lane is reopened".into());
+        return Err("only a closed, lost or parked work session is reopened".into());
     }
     Ok(())
 }

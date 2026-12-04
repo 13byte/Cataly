@@ -20,11 +20,14 @@ use crate::sys::now_ms;
 const STARTING: &str = "starting";
 const STARTED: &str = "started";
 const PENDING: &str = "pending";
+/// Open inputs that are gone; a launch queued before their removal drops them when it starts.
+const REMOVED_INPUTS: [&str; 2] = ["ceilings", "priority"];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Queued {
     pub(crate) key: String,
-    /// The open's inputs with the brief inline and any checkout directory canonical.
+    /// The open's inputs with the request inline under its legacy key and any checkout directory
+    /// canonical.
     pub(crate) input: Value,
     /// Empty-workspace identity before a brief file becomes inline text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -33,6 +36,7 @@ pub(crate) struct Queued {
     pub(super) request_id: Option<String>,
     /// Written empty for rollback; a pre-upgrade dependency launch stays held until cancelled.
     pub(crate) after: Vec<String>,
+    /// No longer used; written for one version so 0.2.10 still reads the entry after a rollback.
     pub(crate) priority: u8,
     pub(crate) created_ms: i64,
     pub(crate) expires_ms: i64,
@@ -78,7 +82,7 @@ impl<R: Runtime> Lanes<R> {
     ) -> Result<Value, String> {
         let key = &valid.key;
         if self.row(key).await?.is_some() {
-            return Err(format!("the key {key} is already used by a lane"));
+            return Err(format!("the key {key} is already used by a work session"));
         }
         if docs::get::<Queued>(&self.env.store, QUEUED, key)
             .await?
@@ -104,13 +108,14 @@ impl<R: Runtime> Lanes<R> {
             p::THREAD.set(&mut input, json!(thread));
         }
         if let Some(m) = input.as_object_mut() {
-            for param in [p::BRIEF_FILE, p::PREVIEW, p::REQUEST_ID, p::EXPIRES_HOURS] {
+            for param in [p::REQUEST, p::REQUEST_FILE, p::REQUEST_ID, p::EXPIRES_HOURS] {
                 m.remove(param.name());
             }
-            m.insert(p::BRIEF.name().to_string(), json!(valid.brief));
+            // Keep the queued input readable by the previous release.
+            m.insert(record::LEGACY_REQUEST.to_string(), json!(valid.brief));
             if let Some(checkout) = &valid.checkout {
                 m.insert(
-                    p::CWD.name().into(),
+                    p::CWD.name().to_string(),
                     json!(checkout.cwd.display().to_string()),
                 );
             }
@@ -126,7 +131,7 @@ impl<R: Runtime> Lanes<R> {
             workspace_digest: open.workspace.map(|_| digest.to_string()),
             request_id: open.workspace.and(open.request_id.clone()),
             after: Vec::new(),
-            priority: valid.priority,
+            priority: record::default_priority(),
             created_ms: now,
             expires_ms: now + (hours * 3_600_000.0) as i64,
             state: PENDING.into(),
@@ -141,7 +146,9 @@ impl<R: Runtime> Lanes<R> {
         Ok(json!({ "key": key, "outcome": "queued" }))
     }
 
-    /// A fresh worker launch is ready once its worker answers; old dependency launches stay held.
+    /// A fresh worker launch is ready once its worker answers; old dependency launches stay held,
+    /// and so does a launch this version would refuse to open (a 0.2.10 entry with a `pr_policy`
+    /// check), as `refused` with the reason.
     async fn readiness(&self, q: &Queued, now: i64, admitted: bool) -> Result<(), String> {
         if !admitted && now >= q.expires_ms {
             return Err("expired".into());
@@ -152,6 +159,8 @@ impl<R: Runtime> Lanes<R> {
                     .into(),
             );
         }
+        self.queued_open(q)
+            .map_err(|e| format!("refused: {e}; cancel this entry and queue it again"))?;
         let worker = q
             .worker()
             .ok_or("this legacy queued launch has no worker; cancel it")?;
@@ -160,6 +169,21 @@ impl<R: Runtime> Lanes<R> {
         } else {
             self.worker_up(worker).await.map(drop)
         }
+    }
+
+    /// The launch the entry opens, parsed and checked as a fresh open is.
+    fn queued_open(&self, q: &Queued) -> Result<(OpenInput, record::Validated), String> {
+        let mut input = q.input.clone();
+        if let Some(m) = input.as_object_mut() {
+            for name in REMOVED_INPUTS {
+                m.remove(name);
+            }
+        }
+        p::REQUEST.rename_alias(&mut input, record::LEGACY_REQUEST)?;
+        let open: OpenInput =
+            p::parse::<OpenInput>(&input).map_err(|e| format!("queued input: {e}"))?;
+        let valid = record::validate(&open, &self.cfg().lanes)?;
+        Ok((open, valid))
     }
 
     /// Tells the lead when a pending launch became ready, held or expired, once per change (LANE
@@ -178,7 +202,7 @@ impl<R: Runtime> Lanes<R> {
             }
             let state = match self.readiness(&q, now, false).await {
                 Ok(()) => "ready".to_string(),
-                Err(e) if e == "expired" => e,
+                Err(e) if e == "expired" || e.starts_with("refused") => e,
                 Err(e) => format!("held: {e}"),
             };
             if state == "ready"
@@ -202,8 +226,9 @@ impl<R: Runtime> Lanes<R> {
                 );
                 continue;
             }
+            // A refused launch never becomes ready by itself: the lead hears it once, to act.
             let changed = match (&q.told, state.as_str()) {
-                (None, s) => s == "ready" || s == "expired",
+                (None, s) => s == "ready" || s == "expired" || s.starts_with("refused"),
                 (Some(t), s) => t != s && !(t.starts_with("held") && s.starts_with("held")),
             };
             if !changed {
@@ -217,9 +242,7 @@ impl<R: Runtime> Lanes<R> {
                 continue;
             }
             let detail = match state.as_str() {
-                "ready" => {
-                    "is ready; start it with lane op start (the hub never starts it itself)".into()
-                }
+                "ready" => "is ready; use work.start to start it manually".into(),
                 "expired" => "expired; it can only be cancelled".into(),
                 held => format!("is {held}"),
             };
@@ -227,7 +250,7 @@ impl<R: Runtime> Lanes<R> {
                 Emit::new(
                     EventKind::LaneQueued,
                     Severity::Info,
-                    state == "ready",
+                    state == "ready" || state.starts_with("refused"),
                     &q.key,
                 )
                 .with("lane", &q.key)
@@ -263,12 +286,8 @@ impl<R: Runtime> Lanes<R> {
         self.readiness(&q, now, prior.is_some())
             .await
             .map_err(|e| format!("not ready: {e}"))?;
-        let open: OpenInput =
-            p::parse::<OpenInput>(&q.input).map_err(|e| format!("queued input: {e}"))?;
-        record::check_workspace_fields(&open, &q.input)?;
-        let config = self.cfg();
-        let mut valid = record::validate(&open, &config.lanes)?;
-        remote::placement(&config, &valid)?;
+        let (open, mut valid) = self.queued_open(&q)?;
+        remote::placement(&self.cfg(), &valid)?;
         if prior.is_none()
             && let Some(message) = &q.owner_message
         {
@@ -311,7 +330,7 @@ impl<R: Runtime> Lanes<R> {
     pub(super) async fn cancel_queued(&self, key: &str) -> Result<String, String> {
         let _opening = Opening::enter(&self.opening, key)?;
         if self.row(key).await?.is_some() {
-            return Err(format!("lane {key} exists; close it instead"));
+            return Err(format!("work session {key} exists; close it instead"));
         }
         let (q, _) = docs::get::<Queued>(&self.env.store, QUEUED, key)
             .await?
@@ -356,7 +375,6 @@ impl<R: Runtime> Lanes<R> {
                 "key": q.key,
                 "state": q.state,
                 "after": q.after,
-                "priority": q.priority,
                 "expires_ms": q.expires_ms,
                 "ready": ready.is_ok(),
                 "held": ready.err(),

@@ -28,7 +28,7 @@ Tailscale claims cite their public documentation (Sources at the end). Estimates
   work, the worker matches the Git origin and uses its own worktree at the requested commit.
   `workspace: "empty"` gives a lane on a named worker its own directory for work without a checkout.
 - **Checks where the facts are.** `command` and `file` run on the worker; `pr_merged`, `issue_closed`,
-  `web` and `pr_policy` run on the hub.
+  and `web` run on the hub.
 
 ## 2. Decisions and reasons
 
@@ -242,42 +242,38 @@ changes, because tools come from the hub.
 - **Not synced:** uncommitted edits and untracked files of the hub checkout. The open reply carries a
   warning when the hub checkout is dirty, and the thread shows the commit used.
 - **Empty workspace.** `workspace: "empty"` requires an explicit `worker` and the omission of `cwd`
-  and `worktree`. The hub ignores `[lanes] cwd` for the open. The worker prepares
-  `<root>/lanes/<key>/work` for its usual headless OMP session. The worker keeps the directory when
-  the lane is completed, parked or abandoned. Reopen verifies the existing workspace and binds the
-  exact recorded OMP session there.
+  and `worktree`. The hub ignores `[work] cwd` for the open. The worker prepares
+  `<root>/lanes/<key>/work` for its usual headless OMP session and keeps the directory when the
+  work session is completed, stopped or abandoned. Reopen verifies the existing workspace and binds
+  the exact recorded OMP session there.
 - The hub records a reservation before asking the worker to allocate an empty workspace. The
-  reservation includes the original brief, thread request, kickoff and owner authorization. A
+  reservation includes the owner's request, thread request, kickoff and owner authorization. A
   supplied request ID is reserved before thread creation or allocation and follows an offline
   launch into startup. The hub binds allocation to the worker's durable state-root identity
   before the first allocation request. Cancelling a queue entry releases a reservation whose
-  allocation has yet to be attempted. The first lane record and the consumption of any owner
-  authorization commit together. The worker
-  stages the directory in its private state and publishes it with its ownership receipt without
-  replacing an existing path. The worker filesystem must support exclusive rename and directory
-  extended attributes. A retry must present the original reservation. A close with uncertain
-  writer exit stays held until the worker can account for the attempt. If startup failed before
-  spawning OMP, the original open can retry the same workspace and thread.
+  allocation has yet to be attempted. The first session record and the consumption of any owner
+  authorization commit together. The worker stages the directory in its private state and
+  publishes it with its ownership receipt without replacing an existing path. The worker's state
+  filesystem must support exclusive rename and user extended attributes (`user.*` xattrs) on
+  directories; without them the open fails and names the missing support. A retry must present
+  the original reservation. A close with uncertain writer exit stays held until the worker can
+  account for the attempt. If startup failed before spawning OMP, the original open can retry the
+  same workspace and thread.
 - For a session in an empty workspace, the worker enters the directory through the file descriptor
   it verified, then executes OMP in that process. A replacement at the same path cannot become
   the working directory of a new or resumed session.
 - Oversight tracks reported evidence and session activity in empty workspaces. Stall notices
   describe those signals. The stuck verdict requires a complete file sample, so it is unavailable
   for empty workspaces.
-- A remote lane counts toward `[lanes] max` (the lead's span) and the worker's `lanes`, not toward
-  `[sessions] cap` (this machine's processes). The config key is `lanes`, not `slots`, because Slot
-  already means a named heavy-command right.
+- Remote starts use the selected worker's `lanes` cap instead of the hub's session admission check.
 
 ### 2.7 Done checks
 
-`command` runs through `exec` in the lane's working directory with today's bounds. `file` reads through
-`read`, relative to that directory, and the hub checks the hash or JSON field. `pr_merged`,
-`issue_closed`, `web` and `pr_policy` stay on the hub with its `gh` login. The claim card names where
-each check ran. Empty workspace command checks enter the verified directory, and file checks read
-regular files beneath that directory without following symlinks. A worker can lie about its own
-`command` and `file` results (2.9). Merges still need the owner's authorisation and `pr_merged` is
-read on the hub. For file evidence in a report or step, the worker uses `stat`, `read` (8 MiB at
-most) and `stat` again. The hub hashes the bytes.
+`command` runs through `exec` in the lane's worktree, or the verified empty workspace directory, with
+its item timeout. The submission
+card names where each command ran and shows a masked excerpt. A worker can lie about its
+own output (2.9); it cannot confirm an owner item or authorise a merge. File evidence for
+a step uses `stat`, `read` (8 MiB at most) and `stat` again on the worker, hashed on the hub.
 The path must stay within the worker root without `..`; a symlink loop or an unreadable directory
 there reads as missing, as `stat` does not tell the reason.
 
@@ -343,8 +339,7 @@ there reads as missing, as `stat` does not tell the reason.
 - Other users on the worker: the 0700 socket directory and peer-credential check, as on the hub. Other
   hosts: nothing Cataly listens on; sshd is the only entry, optionally bound to the tailnet address,
   with `from=` limiting the hub key to the hub's tailnet IPs.
-- A lane's `cataly` CLI on a worker finds no hub; lanes use their `cataly_lane` tool. `cataly slot` on
-  a worker comes in phase 4.
+- A lane's `cataly` CLI on a worker finds no hub; lanes use their `cataly_lane` tool.
 
 ### 2.10 Rejected options
 
@@ -494,8 +489,8 @@ Sizes are product Rust lines plus test lines **[est.]**.
 3. **Survive drops, ~400 + 400.** Automatic reattach through `recover_one`, `serve.lock` takeover,
    host-key and incompatibility states, events, Linux container job, benchmarks recorded in
 4. **Worker capacity and accounts, ~500 + 300.** Per-worker quota (`omp usage --json` over `exec`, the
-   gate held per worker), admission from worker memory and disk, `cataly slot` on workers. `cataly
-   worker update` is built (2.8).
+   gate held per worker), admission from worker memory and disk. `cataly worker update` is built
+   (2.8).
 
 ## 7. Open questions for the owner
 

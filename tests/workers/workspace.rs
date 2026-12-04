@@ -30,7 +30,7 @@ fn workspace_hub(omp: Option<&Path>) -> TestHub {
 
 fn open_input(key: &str) -> Value {
     json!({
-        "key": key, "title": "Work in an empty directory", "brief": "Work.",
+        "key": key, "title": "Work in an empty directory", "request": "Work.",
         "worker": "box", "workspace": "empty",
         "checks": [{ "kind": "command", "argv": ["true"] }],
     })
@@ -340,7 +340,7 @@ fn a_damaged_queue_does_not_hide_healthy_lanes() {
         .unwrap();
     fs::write(root.join("settings"), "fixture blocks the worker startup").unwrap();
     start(&mut hub);
-    let mut local = json!({ "key": "healthy", "title": "Local lane", "brief": "Work.", "checks": [{"kind":"command", "argv":["true"]}] });
+    let mut local = json!({ "key": "healthy", "title": "Local lane", "request": "Work.", "checks": [{"kind":"command", "argv":["true"]}] });
     local["cwd"] = json!(hub.root.join("home"));
     lane(&hub, "open", &local).unwrap();
     let why = lane(&hub, "open", &open_input("damaged-queue")).unwrap_err();

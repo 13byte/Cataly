@@ -8,7 +8,7 @@ use super::record::{Record, State};
 use super::{Lanes, record, supervisor};
 use crate::config::Config;
 use crate::host::inbox::ReceiptState;
-use crate::host::{Role, Runtime, StartError, StartSpec};
+use crate::host::{Control as _, Role, Runtime, StartError, StartSpec};
 use crate::jobs::event::{Emit, EventKind, Severity};
 use crate::omp::launch::Target;
 use crate::store::lanes::Revision;
@@ -53,7 +53,6 @@ impl<R: Runtime> Lanes<R> {
             target,
             expected_id: expected,
             instructions: None,
-            max_cost: rec.ceilings.cost,
             look_only: rec.look_only,
             worker: rec.worker.clone(),
             workspace: rec
@@ -79,7 +78,7 @@ impl<R: Runtime> Lanes<R> {
         reply: &mut super::replies::Reply,
     ) -> String {
         let began = Instant::now();
-        let (_starting, cancel) = match self.starts.enter(&rec.key) {
+        let (_starting, cancel) = match self.starts.enter(&rec.key, &rec.run_id) {
             Ok(starting) => starting,
             Err(why) => {
                 return self
@@ -106,9 +105,10 @@ impl<R: Runtime> Lanes<R> {
             }
         };
         let runtime = (self.env.make)(config, &exe, rec.runtime);
-        let budget = config.lanes.start_budget.max(
-            crate::host::startup::STARTUP_BUDGET + crate::host::startup::STARTUP_CLEANUP_BUDGET,
-        );
+        // The start and the kickoff's confirmation share the lead's start rule: one attempt's time
+        // and its cleanup.
+        let budget =
+            crate::host::startup::STARTUP_BUDGET + crate::host::startup::STARTUP_CLEANUP_BUDGET;
         let launch = supervisor::Launch {
             record: &mut rec,
             revision: &mut rev,
@@ -170,6 +170,11 @@ impl<R: Runtime> Lanes<R> {
             self.alert(&rec.key, "start held: model", &reason, true)
                 .await;
             return "start held: model".into();
+        }
+        // A headless lane keeps working on the model OMP runs: the check is told once and shown in
+        // its status (O11).
+        if let Some(reason) = session.model_check() {
+            self.alert(&rec.key, "model check", &reason, false).await;
         }
         if ownership.identity().is_some() {
             return "started".into();

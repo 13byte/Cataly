@@ -153,7 +153,6 @@ impl Headless {
             overlay: &overlay,
             instructions: spec.instructions.as_deref(),
             extra: &self.extra_flags,
-            max_cost: spec.max_cost,
             role: spec.tool_role(),
         }
         .argv();
@@ -417,7 +416,6 @@ impl Headless {
             overlay: &overlay_there,
             instructions: instructions_there.as_deref(),
             extra: &self.extra_flags,
-            max_cost: spec.max_cost,
             role: spec.tool_role(),
         }
         .argv();
@@ -493,7 +491,8 @@ struct State {
     latest: Option<ReadState>,
     fresh: bool,
     fault: Option<String>,
-    held: Option<String>,
+    /// What the model check at binding found, for status only (O11).
+    model_check: Option<String>,
     stopping: bool,
     stop: Option<StopRecord>,
     dialogs: Vec<Dialog>,
@@ -501,8 +500,6 @@ struct State {
     turn_started_ms: Option<i64>,
     /// When a readback last showed a turn over.
     turn_ended_ms: Option<i64>,
-    /// When OMP last reported a tool call or a model turn finished.
-    worked_ms: Option<i64>,
     /// A turn completed since the last idle readback (HOST req. 25).
     turn_done: bool,
     quota_blocked: Option<String>,
@@ -512,8 +509,6 @@ struct State {
     fallback: Option<ActiveFallback>,
     /// OMP's latest fallback report, until a readback shows its model in use.
     fallback_report: Option<FallbackReport>,
-    /// The model the owner explicitly accepted when waiving a startup hold.
-    accepted_model: Option<String>,
     /// What OMP resolved the expected selector to, as the bridge proved it.
     resolution: Option<Resolution>,
     /// The unexpected model already reported, so one model is reported once (DESIGN 6.1).
@@ -542,7 +537,7 @@ impl State {
         if let Some(target) = target {
             self.check_model_session(target)?;
         }
-        if self.fault.is_some() || self.held.is_some() || !self.dialogs.is_empty() {
+        if self.fault.is_some() || !self.dialogs.is_empty() {
             return Err("the session is held".into());
         }
         self.latest
@@ -674,10 +669,13 @@ impl Drop for Busy<'_> {
     }
 }
 
+/// A message's text as sessions pass it on: masked whole first, so a clip never splits a secret
+/// from the marker that identifies it, then its last [`MESSAGE_CUT`] units.
 fn cut(text: &str) -> (String, bool) {
     let clean = dialogs::clean(text);
-    let kept = dialogs::last_units(&clean, MESSAGE_CUT);
-    (kept.to_string(), kept.len() < clean.len())
+    let masked = crate::sys::secrets::mask(&clean);
+    let kept = dialogs::last_units(&masked, MESSAGE_CUT);
+    (kept.to_string(), kept.len() < masked.len())
 }
 
 /// How OMP and providers word a usage limit.
@@ -902,11 +900,11 @@ impl Session {
                     BindFailure::Invalid(format!("model resolution: {e}"))
                 }
             })?;
-        let held = proof.hold(first.model_state());
+        let model_check = proof.hold(first.model_state());
         {
             let mut st = inner.lock();
             st.bound = Some((first.session_id.clone(), reported_file.clone()));
-            st.held.clone_from(&held);
+            st.model_check.clone_from(&model_check);
             if let Proof::Resolved(mut r) = proof {
                 r.record_headless_start(&spec.model, first.model_state());
                 inner.settings.links.resolved(&inner.handle, r.clone());
@@ -921,7 +919,8 @@ impl Session {
             file: reported_file,
             model: first.model,
             pid: inner.pid,
-            held,
+            // A headless session keeps working on the model OMP runs; the check is status (O11).
+            held: None,
         })
     }
 
@@ -1120,20 +1119,17 @@ impl Session {
     /// [`OnFallback::limit`]) to the requested model, by OMP's public `set_model`. A failed return
     /// is retried at the next turn.
     async fn leave_fallback(&self) {
-        let (primary, accepted_model) = {
+        let primary = {
             let st = self.inner.lock();
             if st.fallback.as_ref().is_none_or(|f| f.notice.limit) {
                 return;
             }
-            (st.resolution.clone(), st.accepted_model.clone())
+            st.resolution.clone()
         };
         let result = if let Some(primary) = primary {
             self.apply_model(primary, None).await
         } else {
-            let selector = accepted_model
-                .as_deref()
-                .unwrap_or(&self.inner.requested_model);
-            self.change_model(selector, None).await
+            self.change_model(&self.inner.requested_model, None).await
         };
         if let Err(e) = result {
             log::warn(
@@ -1165,7 +1161,6 @@ fn placeholder(spec: &StartSpec, now: i64) -> Snapshot {
         requested_model: spec.model.clone(),
         turn_started_ms: None,
         turn_ended_ms: None,
-        worked_ms: None,
         streaming: false,
         reason: None,
         quota_blocked: spec.quota_blocked.clone(),
@@ -1196,7 +1191,7 @@ impl Inner {
             bound: st.bound.is_some(),
             state: st.latest.as_ref().filter(|_| st.fresh),
             fault: st.fault.is_some(),
-            held: st.held.is_some(),
+            held: false,
             stopping: st.stopping || st.stop.is_some(),
             dialogs: !st.dialogs.is_empty(),
         })
@@ -1227,9 +1222,8 @@ impl Inner {
             requested_model: self.requested_model.clone(),
             turn_started_ms: st.turn_started_ms,
             turn_ended_ms: st.turn_ended_ms,
-            worked_ms: st.worked_ms,
             streaming: st.fresh && latest.is_some_and(|s| s.streaming),
-            reason: st.fault.clone().or_else(|| st.held.clone()),
+            reason: st.fault.clone(),
             quota_blocked: st.quota_blocked.clone(),
             fallback: st.fallback.as_ref().map(|f| f.notice.clone()),
             dialogs: st.dialogs.clone(),
@@ -1376,7 +1370,6 @@ impl Inner {
         r.record_readback(live);
         r.launch_mode = st.resolution.as_ref().and_then(|r| r.launch_mode);
         st.fallback_report = None;
-        st.accepted_model = None;
         st.resolution = Some(r.clone());
         // Only the confirmed readback moves the pin the lane barrier holds turns to.
         self.settings.links.resolved(&self.handle, r.clone());
@@ -1415,9 +1408,7 @@ impl Inner {
             let requested = st
                 .resolution
                 .as_ref()
-                .map(|r| r.selector.as_str())
-                .or(st.accepted_model.as_deref())
-                .unwrap_or(&self.requested_model)
+                .map_or(self.requested_model.as_str(), |r| r.selector.as_str())
                 .to_owned();
             st.unexpected = Some(model.clone());
             self.emit(st, SessionEvent::ModelUnexpected { model, requested });
@@ -1429,11 +1420,7 @@ impl Inner {
     fn expects(&self, st: &State, live: ModelState<'_>) -> bool {
         match &st.resolution {
             Some(r) => r.matches_model(live),
-            None => live.matches_legacy_selector(
-                st.accepted_model
-                    .as_deref()
-                    .unwrap_or(&self.requested_model),
-            ),
+            None => live.matches_legacy_selector(&self.requested_model),
         }
     }
 
@@ -1631,6 +1618,7 @@ impl Inner {
                     SessionEvent::TurnEnded {
                         will_continue,
                         awaiting,
+                        at_ms: now_ms(),
                     },
                 );
                 self.publish(&mut st);
@@ -1638,12 +1626,6 @@ impl Inner {
                 self.queue_readback();
             }
             "message_end" => self.on_message(frame),
-            // A finished step of work, for oversight (`Snapshot::worked_ms`).
-            "tool_execution_end" | "turn_end" => {
-                let mut st = self.lock();
-                st.worked_ms = Some(now_ms());
-                self.publish(&mut st);
-            }
             "command_output" => {
                 if let Some(entry) = dialogs::entry_of(frame) {
                     let mut st = self.lock();
@@ -1849,7 +1831,7 @@ fn ready_for(st: &State, expected: &str) -> Result<(), String> {
     if id != expected {
         return Err(format!("the session is {id}, not the expected {expected}"));
     }
-    if let Some(reason) = st.fault.as_ref().or(st.held.as_ref()) {
+    if let Some(reason) = st.fault.as_ref() {
         return Err(reason.clone());
     }
     if st.stopping || st.stop.is_some() {
@@ -2079,23 +2061,13 @@ impl Control for Session {
         Ok(())
     }
 
-    /// Accepts the model OMP reports after a mismatch or an unverified model: it becomes the
-    /// expected one.
+    /// A headless session is never held for its model (O11), so there is nothing to accept.
     fn accept_model(&self) -> Result<(), String> {
-        let mut st = self.inner.lock();
-        if !st.held.as_deref().is_some_and(super::model::accepts) {
-            return Err(
-                "the session is not held for a model mismatch or an unverified model".into(),
-            );
-        }
-        st.held = None;
-        st.resolution = None;
-        st.accepted_model = st
-            .latest
-            .as_ref()
-            .and_then(|s| s.model_state().routed_model());
-        self.inner.publish(&mut st);
-        Ok(())
+        Err("the session is not held for a model mismatch or an unverified model".into())
+    }
+
+    fn model_check(&self) -> Option<String> {
+        self.inner.lock().model_check.clone()
     }
 
     async fn close(&self, force: bool) -> Result<StopRecord, String> {
@@ -2175,13 +2147,26 @@ mod tests {
     use super::*;
     use crate::host::testing::{Fake, spec};
 
+    /// A private key whose header falls before the clip still never reaches the kept words: the
+    /// message is masked whole before its last units are kept.
+    #[test]
+    fn a_clipped_message_never_keeps_a_key_body() {
+        let body = "QUJD".repeat(MESSAGE_CUT);
+        let (begin, end) = ("-----BEGIN ", "-----END ");
+        let kind = "PRIVATE KEY-----";
+        let text = format!("here:\n{begin}{kind}\n{body}\n{end}{kind}\ndone");
+        let (kept, truncated) = cut(&text);
+        assert!(!kept.contains("QUJD"), "{kept}");
+        assert!(!truncated, "{kept}");
+        assert_eq!(kept, "here:\n[masked]\ndone");
+    }
+
     #[test]
     fn worker_env_ends_with_the_policy_pins() {
-        use crate::config::session::FallbackSettings;
         use crate::omp::tools::{Eval, Role as ToolRole};
         for (eval, value) in [(Eval::Deny, "0"), (Eval::Ask, "1")] {
             for role in [ToolRole::Lead, ToolRole::Lane] {
-                let overlay = crate::omp::launch::overlay(&FallbackSettings::default(), role, eval);
+                let overlay = crate::omp::launch::overlay(None, role, eval);
                 let pins = crate::omp::launch::pins(overlay.to_string().as_bytes()).unwrap();
                 let env = worker_env("PI_PY=1", pins);
                 let tail: Vec<(&str, &str)> = env[env.len() - 2..]
@@ -2495,10 +2480,10 @@ mod tests {
         assert_eq!(idle_only, DeliverOutcome::wrong_timing(Status::Working));
     }
 
-    /// Acceptance check 6: a transcript switch, a model mismatch at start and an `rpc_frame_error`
-    /// each fence the session; nothing is delivered afterwards.
+    /// Acceptance check 6: a transcript switch and an `rpc_frame_error` each fence the session and
+    /// nothing is delivered afterwards; a model mismatch at start is only reported (O11).
     #[tokio::test]
-    async fn switch_mismatch_and_frame_error_fence() {
+    async fn switch_and_frame_error_fence_a_mismatch_is_reported() {
         let deliver = |session: Arc<Session>, id: String| async move {
             session
                 .deliver(Delivery {
@@ -2531,13 +2516,14 @@ mod tests {
         let fake = Fake::start();
         fake.set(|s| s.model = ("other".into(), "m".into()));
         let (session, bound) = fake.bind(spec("h2", None)).await.unwrap();
-        assert!(bound.held.unwrap().contains("model mismatch"));
-        let outcome = deliver(Arc::clone(&session), fake.session_id()).await;
+        assert_eq!(bound.held, None);
+        let check = session.model_check().unwrap();
+        assert!(check.contains("model mismatch"), "{check}");
+        let snapshot = session.snapshot();
         assert!(
-            matches!(outcome, DeliverOutcome::NotReady(..)),
-            "{outcome:?}"
+            snapshot.reason.is_none() && !snapshot.input_blocked,
+            "{snapshot:?}"
         );
-        assert_eq!(fake.seen("prompt").len(), 0);
 
         let fake = Fake::start();
         let session = started(&fake).await;
@@ -3018,9 +3004,9 @@ mod tests {
         assert!(session.set_model("bad model").await.is_err());
     }
 
-    /// HOST req. 27 with selectors: `x:high` binds the base model at high; a clamped level
-    /// fences; a bridge older than the hub fences as unverified at once and the owner may accept
-    /// it; a suffixed change sets the base model and the level separately.
+    /// HOST req. 27 with selectors: `x:high` binds the base model at high; a clamped level and a
+    /// bridge older than the hub (at once) are reported by the model check, and the session keeps
+    /// taking input (O11); a suffixed change sets the base model and the level separately.
     #[tokio::test]
     async fn selectors_are_verified_by_what_omp_resolved() {
         let high = || {
@@ -3030,13 +3016,16 @@ mod tests {
         };
         let fake = Fake::start();
         fake.set(|s| s.thinking = Some("high".into()));
-        let (session, bound) = fake.bind(high()).await.unwrap();
-        assert_eq!(bound.held, None);
+        let (session, _) = fake.bind(high()).await.unwrap();
+        assert_eq!(session.model_check(), None);
         assert!(!session.snapshot().input_blocked);
 
         let fake = Fake::start();
         fake.set(|s| s.thinking = Some("medium".into()));
-        let held = fake.bind(high()).await.unwrap().1.held.unwrap();
+        let (session, bound) = fake.bind(high()).await.unwrap();
+        assert_eq!(bound.held, None);
+        assert!(!session.snapshot().input_blocked);
+        let held = session.model_check().unwrap();
         assert!(
             held.contains("thinking high requested, OMP reports medium"),
             "{held}"
@@ -3046,14 +3035,13 @@ mod tests {
         fake.set(|s| s.resolution_version = None);
         let began = tokio::time::Instant::now();
         let (session, bound) = fake.bind(high()).await.unwrap();
-        let held = bound.held.unwrap();
+        assert_eq!(bound.held, None);
+        let held = session.model_check().unwrap();
         assert!(began.elapsed() < Duration::from_secs(5));
         assert!(
             held.starts_with("model unverified") && held.contains("older than the hub"),
             "{held}"
         );
-        assert!(session.snapshot().input_blocked);
-        session.accept_model().unwrap();
         assert!(!session.snapshot().input_blocked);
         let refused = session.set_model("fake/other:low").await.unwrap_err();
         assert!(refused.contains("nothing was changed"), "{refused}");

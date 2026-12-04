@@ -100,9 +100,9 @@ impl<R: Runtime> Lanes<R> {
         hold_failed(&mut rec, &why);
         rec.receipt.push(format!("startup cleanup: {cleanup:?}"));
         let next = if rec.retryable_empty_open() {
-            "retry the original open (lane start if queued); retry requires proof OMP never spawned"
+            "retry the original open (work.start if queued); retry requires proof OMP never spawned"
         } else {
-            "reopen the lane"
+            "reopen the work session"
         };
         let detail =
             format!("{why}; conversation and work retained; correct the cause then {next}");

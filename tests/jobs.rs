@@ -117,16 +117,53 @@ fn job_verbs_and_command_destination() {
         1
     );
 
-    assert!(hub.cli(&["job", "disable", "ping"]).status.success());
+    assert!(
+        hub.call("job.disable", serde_json::json!({"name": "ping"}))
+            .is_ok()
+    );
     assert_eq!(hub.job("ping")["state"], "on hold");
-    assert!(hub.cli(&["job", "enable", "ping"]).status.success());
+    assert!(
+        hub.call("job.enable", serde_json::json!({"name": "ping"}))
+            .is_ok()
+    );
     assert_eq!(hub.job("ping")["state"], "waiting for trigger");
-    let missing = hub.cli(&["job", "disable", "nope"]);
-    assert_eq!(missing.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&missing.stderr).contains("no job named 'nope'"));
-    let text = String::from_utf8(hub.cli(&["job", "list"]).stdout).unwrap();
+    let missing = hub
+        .call("job.disable", serde_json::json!({"name": "nope"}))
+        .unwrap_err();
+    assert!(missing.contains("no job named 'nope'"), "{missing}");
+    let text = String::from_utf8(hub.cli(&["status", "jobs"]).stdout).unwrap();
     assert!(text.starts_with("ping"), "{text}");
     hub.stop();
+}
+
+#[test]
+fn long_event_body_is_available_after_restart_without_an_event_log() {
+    let mut hub = TestHub::new("");
+    let source = hub.root.join("probe-output");
+    let body = format!("first line\n{}last line", "중간 출력\n".repeat(512));
+    std::fs::write(&source, &body).unwrap();
+    let argv = serde_json::json!(["cat", source]).to_string();
+    hub.write_config(&probe("long", &argv, ""));
+    hub.start();
+    let id = hub.until(Duration::from_secs(10), || {
+        hub.events()
+            .into_iter()
+            .find(|event| event["kind"] == "probe.fired" && event["job"] == "long")
+            .and_then(|event| event["id"].as_i64())
+    });
+    hub.stop();
+    hub.start();
+
+    let id = id.to_string();
+    let retrieved = hub.cli(&["events", "--body", &id]);
+    assert!(
+        retrieved.status.success(),
+        "{}",
+        String::from_utf8_lossy(&retrieved.stderr)
+    );
+    assert_eq!(retrieved.stdout, body.as_bytes());
+    hub.stop();
+    assert!(!hub.state().join("logs/events.jsonl").exists());
 }
 
 #[test]
@@ -150,13 +187,16 @@ fn hub_crash_mid_run_breaks_the_run_off_and_holds_the_job() {
     );
     assert_eq!(job["last_run"]["outcome"], "broken off");
     assert!(hub.event_kinds().contains(&"run.broken".to_string()));
-    let refused = hub.cli(&["job", "enable", "slow"]);
-    assert_eq!(refused.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&refused.stderr).contains("--ack"));
+    let refused = hub
+        .call("job.enable", serde_json::json!({"name": "slow"}))
+        .unwrap_err();
+    assert!(refused.contains("acknowledgement"), "{refused}");
     assert!(
-        hub.cli(&["job", "enable", "slow", "--ack"])
-            .status
-            .success()
+        hub.call(
+            "job.enable",
+            serde_json::json!({"name": "slow", "ack": true})
+        )
+        .is_ok()
     );
     assert_eq!(hub.job("slow")["state"], "waiting for trigger");
     hub.stop();
@@ -226,7 +266,9 @@ fn timed_job_runs_and_late_one_shot_is_skipped() {
         (missed["state"].as_str(), missed["skipped"].as_i64()),
         (Some("consumed"), Some(1))
     );
-    let refused = hub.cli(&["job", "enable", "soon"]);
-    assert!(String::from_utf8_lossy(&refused.stderr).contains("already consumed"));
+    let refused = hub
+        .call("job.enable", serde_json::json!({"name": "soon"}))
+        .unwrap_err();
+    assert!(refused.contains("already consumed"), "{refused}");
     hub.stop();
 }

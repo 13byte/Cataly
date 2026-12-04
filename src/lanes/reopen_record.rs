@@ -65,9 +65,5 @@ fn new_run(rec: &mut Record, now: i64, run_id: String) {
     rec.prev = Some(State::Running);
     rec.state = State::Held;
     rec.held_by = Some("reopen".into());
-    rec.watch = Watch {
-        round_ms: now,
-        active_ms: now,
-        ..Watch::default()
-    };
+    rec.watch = Watch::default();
 }

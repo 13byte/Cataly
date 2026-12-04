@@ -68,7 +68,7 @@ impl<R: Runtime> Lanes<R> {
             .session(&rec.key)
             .is_some_and(|s| crate::host::Control::alive(&*s))
         {
-            return Err("a lane writer is still live".into());
+            return Err("a work session writer is still live".into());
         }
         if self.delivery_doubt(&saved).await.is_some() || self.undelivered(&rec.key).await > 0 {
             return Err("input is pending or uncertain".into());
@@ -136,7 +136,7 @@ impl<R: Runtime> Lanes<R> {
             .store
             .read(|r| r.lanes(true))
             .await
-            .map_err(|e| format!("open lanes unreadable: {e}"))?;
+            .map_err(|e| format!("open work sessions unreadable: {e}"))?;
         for row in rows {
             if row.key == rec.key {
                 continue;
@@ -148,16 +148,16 @@ impl<R: Runtime> Lanes<R> {
                 worker,
                 ..
             } = serde_json::from_str(&row.record)
-                .map_err(|e| format!("lane {} unreadable: {e}", row.key))?;
+                .map_err(|e| format!("work session {} unreadable: {e}", row.key))?;
             if worker != rec.worker {
                 continue;
             }
             for used in std::iter::once(&cwd).chain(worktrees.iter().filter(|p| *p != &cwd)) {
                 let real = canonical_path(place, used)
                     .await
-                    .map_err(|e| format!("lane {key} path unreadable: {e}"))?;
+                    .map_err(|e| format!("work session {key} path unreadable: {e}"))?;
                 if real.starts_with(tree) {
-                    return Err(format!("in use by lane {key}"));
+                    return Err(format!("in use by work session {key}"));
                 }
             }
         }

@@ -228,7 +228,7 @@ impl<R: Runtime> HubVoice<R> {
         }
     }
 
-    /// Lifts the hold (`cataly voice restart`).
+    /// Lifts the hold for the owner's `voice.restart` operation.
     pub(crate) async fn lift(&self) -> Result<Option<String>, String> {
         let held = self.held().await.map_err(|e| e.0)?;
         self.store
@@ -249,16 +249,16 @@ impl<R: Runtime> HubVoice<R> {
             return Ok(Some(asleep.session_id));
         }
         if view.phase != Phase::Live {
-            return Err("the lead is not running".into());
+            return Err("Cataly is not running".into());
         }
         let Some(s) = view.session else {
-            return Err("the lead has no session".into());
+            return Err("Cataly has no session".into());
         };
         if !s.dialogs.is_empty() {
-            return Err("the lead has a pending approval or question".into());
+            return Err("Cataly has a pending approval or question".into());
         }
         if s.input_blocked || s.quota_blocked.is_some() || s.reason.is_some() {
-            return Err("the lead cannot take input now".into());
+            return Err("Cataly cannot take input now".into());
         }
         Ok(s.session_id)
     }
@@ -366,10 +366,10 @@ impl<R: Runtime> VoiceHost for HubVoice<R> {
             }
             Ok(r) if r.state == ReceiptState::Failed => Passed::Refused(
                 r.reason
-                    .unwrap_or_else(|| "the lead's inbox refused it".into()),
+                    .unwrap_or_else(|| "Cataly's inbox refused it".into()),
             ),
             Ok(r) if r.state == ReceiptState::Duplicate => {
-                Passed::Refused("the same request is already with the lead".into())
+                Passed::Refused("the same request is already with Cataly".into())
             }
             Ok(_) => {
                 if self.proven(request_id, session.as_deref(), sent).await {
@@ -387,11 +387,11 @@ impl<R: Runtime> VoiceHost for HubVoice<R> {
                 let view = self.lead.view().await;
                 let lead = match &view.session {
                     Some(s) => format!(
-                        "lead: {}, since {}",
+                        "Cataly: {}, since {}",
                         format!("{:?}", s.status).to_lowercase(),
                         crate::jobs::instant_text(s.updated_ms)
                     ),
-                    None => format!("lead: {:?}", view.phase).to_lowercase(),
+                    None => format!("Cataly: {}", format!("{:?}", view.phase).to_lowercase()),
                 };
                 self.lanes.status_lines(&[lead]).await
             }

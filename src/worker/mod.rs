@@ -117,27 +117,6 @@ impl Place {
             }
         }
     }
-
-    /// A file's bytes, at most `max`.
-    pub(crate) async fn read(&self, path: &std::path::Path, max: u64) -> Result<Vec<u8>, String> {
-        match self {
-            Self::Local => {
-                use std::io::Read as _;
-                let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
-                let mut bytes = Vec::new();
-                file.take(max)
-                    .read_to_end(&mut bytes)
-                    .map_err(|e| e.to_string())?;
-                Ok(bytes)
-            }
-            Self::Worker(name) => {
-                link::connect(name)
-                    .await?
-                    .read(&path.display().to_string(), max)
-                    .await
-            }
-        }
-    }
 }
 
 /// The prefix of a path on a worker as the hub records it: `worker:<name>:/abs/path`.
