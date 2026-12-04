@@ -2,12 +2,12 @@
 //! change of what it manages. It makes Cataly's folders owner-only (0700, files 0600, whatever the
 //! umask), runs the Discord steps only the owner can take (the bot token, asked without echo; the
 //! invite link, then a wait for the bot to join), and fills in the rest with defaults, asking
-//! nothing: the application's owner as the owner, `#cataly` and `#cataly-ops` found or created,
-//! OMP's default model for the lead, remote approvals on, the home backup to
-//! `<gh login>/cataly-home`, the health and pressure jobs, and the user service. It shows one short
-//! summary and asks one yes/no before it changes anything; `--yes` answers it in scripts. A default
-//! is applied only where the config says nothing yet, so a second run shows what is set and changes
-//! nothing; a flag changes its setting on any run.
+//! nothing: the application's owner as the owner, `#cataly`, `#cataly-ops` and the forum
+//! `#cataly-work` found or created, OMP's default model for Cataly, remote approvals on, the home
+//! backup to `<gh login>/cataly-home`, the health and pressure jobs, and the user service. It shows
+//! one short summary and asks one yes/no before it changes anything; `--yes` answers it in scripts.
+//! A default is applied only where the config says nothing yet, so a second run shows what is set
+//! and changes nothing; a flag changes its setting on any run.
 //!
 //! The config file is written without clobbering a hand edit: setup snapshots it (identity and
 //! SHA-256), re-checks the snapshot just before an atomic replace (or a create that never
@@ -27,6 +27,7 @@ use super::setup_discord::{self as discord, Discord};
 use super::{CALL_TIMEOUT, Failure, out};
 use crate::config::file::{self, Snapshot, set_key, set_rendered, snapshot, toml_string};
 use crate::config::{self, Config};
+use crate::hub::setup_completion;
 use crate::omp::transcript::model_selector;
 use crate::proto::{Status, method};
 use crate::sys::fs::read_private;
@@ -34,7 +35,7 @@ use crate::sys::install::Layout;
 use crate::sys::paths::Paths;
 
 /// The settings setup writes straight from their flags: (section, key, flag).
-const MANAGED: [(&str, &str, &str); 14] = [
+const MANAGED: [(&str, &str, &str); 11] = [
     ("hub", "log_level", "--log-level"),
     ("omp", "path", "--omp"),
     ("discord", "token_file", "--discord-token-file"),
@@ -43,12 +44,9 @@ const MANAGED: [(&str, &str, &str); 14] = [
     ("telegram", "group", "--telegram-group"),
     ("telegram", "topic", "--telegram-topic"),
     ("slack", "token_file", "--slack-token-file"),
-    ("slack", "role", "--slack-role"),
     ("slack", "owner", "--slack-owner"),
-    ("fallback", "on", "--fallback-on"),
-    ("fallback.chains", "default", "--fallback-chain"),
-    ("lead", "model", "--lead-model"),
-    ("lead", "cwd", "--lead-cwd"),
+    ("cataly", "model", "--model"),
+    ("cataly", "cwd", "--cwd"),
 ];
 /// The jobs a first run adds, each named after its kind, with their defaults.
 const JOBS: [&str; 2] = ["health", "pressure"];
@@ -112,7 +110,7 @@ impl Terminal {
     }
 }
 
-/// Why a managed owner, room or fallback value is not valid, if it is not.
+/// Why a managed owner, room or Cataly chat value is not valid, if it is not.
 fn invalid(section: &str, key: &str, v: &str) -> Option<&'static str> {
     let int = v.parse::<i64>().ok();
     let ok = match (section, key) {
@@ -120,13 +118,8 @@ fn invalid(section: &str, key: &str, v: &str) -> Option<&'static str> {
         ("telegram", "group") => int.is_some_and(|n| n < 0),
         ("telegram", "topic") => int.is_some_and(|n| n > 0),
         ("slack", "owner") => v.starts_with(['U', 'W']) && crate::config::relays::slack_id(v),
-        ("slack", "role") => matches!(v, "app" | "member"),
-        ("fallback", _) => config::session::FALLBACK_ON.contains(&v),
-        ("fallback.chains", _) => {
-            !comma_list(v).is_empty() && comma_list(v).iter().all(|m| model_selector(m))
-        }
-        ("lead", "model") => model_selector(v),
-        ("lead", "cwd") => Path::new(v).is_absolute(),
+        ("cataly", "model") => model_selector(v),
+        ("cataly", "cwd") => Path::new(v).is_absolute(),
         _ => true,
     };
     (!ok).then_some(match (section, key) {
@@ -134,22 +127,10 @@ fn invalid(section: &str, key: &str, v: &str) -> Option<&'static str> {
         ("telegram", "group") => "expected the group's Telegram chat ID (a negative number)",
         ("telegram", _) => "expected the forum topic's ID (a positive number)",
         ("slack", "owner") => "expected the owner's Slack member ID, such as U0123ABCD",
-        ("fallback", _) => "expected any, usage-limit or except-usage-limit",
-        ("fallback.chains", _) => {
-            "expected the models to fall back to, in order, as provider/id separated by commas"
-        }
-        ("lead", "model") => "expected the lead's model as provider/id",
-        ("lead", _) => "expected the lead's working folder as an absolute path",
+        ("cataly", "model") => "expected Cataly's model as provider/id",
+        ("cataly", _) => "expected Cataly's working folder as an absolute path",
         _ => "expected app or member",
     })
-}
-
-/// The items of a comma-separated value, in order.
-fn comma_list(v: &str) -> Vec<&str> {
-    v.split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect()
 }
 
 const NEW_FILE: &str = "# Cataly configuration. Check it with `cataly config check`; apply it with\n\
@@ -170,8 +151,14 @@ fn sources(paths: &Paths, text: &str, hub: Option<&Status>, digest: &str) -> Vec
     };
     let mut out = Vec::new();
     let config = parsed.unwrap_or(defaults);
+    let cataly_section = file::cataly_section(text).unwrap_or("cataly");
     for (section, key, _) in MANAGED {
-        let from_file = in_file(text, section, key);
+        let actual_section = if section == "cataly" {
+            cataly_section
+        } else {
+            section
+        };
+        let from_file = in_file(text, actual_section, key);
         let (value, note) = value_of(paths, &config, section, key);
         out.push(json!({
             "setting": format!("{section}.{key}"),
@@ -225,39 +212,24 @@ fn value_of(
             (config.omp.path.clone(), Some(note))
         }
         ("telegram" | "slack", _) => relay_value(paths, config, section, key),
-        ("fallback", _) => (
-            config.fallback.on.clone().unwrap_or_else(|| "-".to_string()),
-            Some("when OMP falls back: any error, usage-limit or except-usage-limit; unset keeps OMP's own setting".to_string()),
-        ),
-        ("fallback.chains", _) => (
-            config
-                .fallback
-                .chains
-                .get("default")
-                .map_or_else(|| "-".to_string(), |c| c.join(",")),
-            Some(
-                "the models OMP may move to, in order, when the model in use runs out; never a reset, credits or overage"
-                    .to_string(),
-            ),
-        ),
-        ("lead", "model") => (
+        ("cataly", "model") => (
             config
                 .lead
                 .as_ref()
                 .map_or_else(|| "-".to_string(), |l| l.model.clone()),
             Some(if config.lead.is_some() {
-                "the standing lead session answers your messages".to_string()
+                "Cataly uses this model to answer your messages".to_string()
             } else {
-                "no lead: messages to Cataly wait until [lead] model is set".to_string()
+                "messages to Cataly wait until [cataly] model is set".to_string()
             }),
         ),
-        ("lead", _) => (
+        ("cataly", _) => (
             config
                 .lead
                 .as_ref()
                 .and_then(|l| l.cwd.as_ref())
                 .map_or_else(|| "-".to_string(), |c| c.display().to_string()),
-            Some("the lead's working folder; default your home folder".to_string()),
+            Some("Cataly's working folder; defaults to your home folder".to_string()),
         ),
         _ => {
             let path = crate::jobs::owner::health::token_path(config, &paths.config_file);
@@ -310,17 +282,6 @@ fn relay_value(
                 note,
             )
         }
-        ("slack", "role") => (
-            match config.slack.role {
-                crate::config::relays::SlackRole::App => "app".to_string(),
-                crate::config::relays::SlackRole::Member => "member".to_string(),
-            },
-            Some(
-                "app: the bot user sees only conversations it is in; member: the app's user \
-                     token sees what that member sees and needs a paid seat"
-                    .to_string(),
-            ),
-        ),
         _ => (
             config
                 .slack
@@ -354,18 +315,12 @@ fn set_value(
     if let Some(why) = invalid(section, key, v.trim()) {
         return Err(Failure::Usage(format!("{flag}: {why}")));
     }
-    let list = |items: &[&str]| {
-        let quoted: Vec<String> = items.iter().map(|s| toml_string(s)).collect();
-        format!("[{}]", quoted.join(", "))
-    };
-    if section == "fallback.chains" {
-        return Ok(set_rendered(text, section, key, &list(&comma_list(v))));
+    match (section, key) {
+        ("cataly", "model") => file::set_lead_model(text, v.trim(), file::Thinking::Keep),
+        ("cataly", "cwd") => file::set_cataly_cwd(text, v.trim()),
+        _ => Ok(set_key(text, section, key, v.trim())),
     }
-    if section == "lead" && key == "model" {
-        return file::set_lead_model(text, v.trim(), file::Thinking::Keep)
-            .map_err(|e| Failure::Refused(format!("{flag}: {e}")));
-    }
-    Ok(set_key(text, section, key, v.trim()))
+    .map_err(|e| Failure::Refused(format!("{flag}: {e}")))
 }
 
 /// `on` or `off` from a flag such as `--approvals`.
@@ -422,6 +377,7 @@ struct Decided {
     service: ServiceStep,
     items: Vec<Item>,
     voice: Option<super::setup_voice::Pending>,
+    greeting: bool,
 }
 
 pub(super) fn run(p: &Parsed, paths: &Paths, as_json: bool) -> Result<(), Failure> {
@@ -586,22 +542,23 @@ fn decide(
             )
         };
         let settled = match (d.lead, d.ops) {
-            (Some(lead), ops) if ops.is_some() || !d.ops_set => {
+            (Some(lead), ops) if (ops.is_some() || !d.ops_set) && d.work.is_some() => {
                 discord::config_text(planned, String::new(), d, lead, ops).is_empty()
             }
             _ => false,
         };
-        let makes = d.lead.is_none() || (d.ops.is_none() && d.ops_set);
+        let makes = d.lead.is_none() || (d.ops.is_none() && d.ops_set) || d.work.is_none();
         items.push(Item::new(
             "channels",
             format!(
-                "{} for the lead, {} for job notices{}",
+                "{} for Cataly, {} for job notices, {} for work sessions{}",
                 shown(discord::LEAD, d.lead),
                 if d.ops_set {
                     shown(discord::OPS, d.ops)
                 } else {
                     format!("the configured {} destination", discord::OPS)
                 },
+                shown(discord::WORK, d.work),
                 if makes {
                     format!("; new ones go in the {} category", discord::CATEGORY)
                 } else {
@@ -626,7 +583,7 @@ fn decide(
             if on {
                 "on: OMP's permission requests get buttons; only your presses count"
             } else {
-                "off: permission requests wait for `cataly lead answer`"
+                "off: permission requests wait for `cataly chat answer`"
             },
             change,
         ));
@@ -636,6 +593,15 @@ fn decide(
             items.push(Item::new("profile", plan.summary(), !plan.set.is_empty()));
             profile = plan.set;
         }
+    }
+    let greeting = discord.is_some()
+        && !setup_completion::registered(&paths.state_dir).map_err(Failure::Refused)?;
+    if greeting {
+        items.push(Item::new(
+            "greeting",
+            "one message in the home channel",
+            true,
+        ));
     }
     let (mut text, voice) =
         super::setup_voice::decide(p, paths, planned, text, discord.as_ref(), &mut items)?;
@@ -652,13 +618,14 @@ fn decide(
         service,
         items,
         voice,
+        greeting,
     })
 }
 
-/// The lead's model: the flag, else the config's, else the one OMP starts with.
+/// Cataly's model: the flag, else the config's, else the one OMP starts with.
 fn lead(planned: &Config, mut text: String, items: &mut Vec<Item>) -> Result<String, Failure> {
     if let Some(l) = &planned.lead {
-        items.push(Item::new("lead", l.model.clone(), false));
+        items.push(Item::new("Cataly", l.model.clone(), false));
         return Ok(text);
     }
     let offered = crate::omp::resolve(&planned.omp.path)
@@ -668,29 +635,33 @@ fn lead(planned: &Config, mut text: String, items: &mut Vec<Item>) -> Result<Str
             text = file::set_lead_model(&text, &model, file::Thinking::Keep)
                 .map_err(Failure::Refused)?;
             items.push(Item::new(
-                "lead",
+                "Cataly",
                 format!("{model} (OMP's default model)"),
                 true,
             ));
         }
         None => items.push(Item::new(
-            "lead",
-            "none: OMP names no default model; messages wait until `cataly setup --lead-model provider/id`",
+            "Cataly",
+            "none: OMP names no default model; messages wait until `cataly setup --model provider/id`",
             false,
         )),
     }
     Ok(text)
 }
 
-/// Browser and computer use (OMP's `eval`, `[lead] eval` and `[lanes] eval`): what setup shows.
+/// Browser and computer use (OMP's `eval`, `[cataly] eval` and `[work] eval`): what setup shows.
 fn eval_item(planned: &Config) -> Item {
     use crate::omp::tools::Eval;
     let lead = planned.lead.as_ref().map_or_default(|l| l.eval);
     let state = match (lead, planned.lanes.eval) {
         (Eval::Ask, Eval::Ask) => "on, each run needs your approval",
-        (Eval::Ask, Eval::Deny) => "on for the lead, off for lanes; each run needs your approval",
-        (Eval::Deny, Eval::Ask) => "on for lanes, off for the lead; each run needs your approval",
-        (Eval::Deny, Eval::Deny) => "off; `eval = \"ask\"` under [lead] or [lanes] turns it on",
+        (Eval::Ask, Eval::Deny) => {
+            "on for Cataly, off for work sessions; each run needs your approval"
+        }
+        (Eval::Deny, Eval::Ask) => {
+            "on for work sessions, off for Cataly; each run needs your approval"
+        }
+        (Eval::Deny, Eval::Deny) => "off; `eval = \"ask\"` under [cataly] or [work] turns it on",
     };
     Item::new("eval", format!("browser/computer use: {state}"), false)
 }
@@ -876,13 +847,13 @@ fn print_summary(paths: &Paths, items: &[Item], creating: bool, pending: bool) {
         out::line("Everything is set; nothing to change.");
     }
     out::line(
-        "Change later with cataly setup --lead-model provider/id, --approvals off, --backup off, \
+        "Change later with cataly setup --model provider/id, --approvals off, --backup off, \
          --service off, --voice on|off, --profile, or by editing the file.",
     );
 }
 
-/// Carries out what was decided, in order: the Discord channels, the profile, the home backup, the
-/// config file, the service, and a reload of a running hub. Returns the config text written.
+/// Carries out what was decided, then records successful Discord setup and reloads a running hub.
+/// Returns the config text written.
 fn apply(
     paths: &Paths,
     before: &Snapshot,
@@ -893,6 +864,13 @@ fn apply(
     let mut text = decided.text.clone();
     if let Some(d) = &mut decided.discord {
         let (lead, ops) = block_on(d.create_missing()).map_err(Failure::Refused)?;
+        if let Err(e) = block_on(d.create_work(planned.hub.language)) {
+            notes.push(format!(
+                "#{} not made ({e}); work sessions open threads on your messages until a later \
+                 `cataly setup` makes it",
+                discord::WORK
+            ));
+        }
         text = discord::config_text(planned, text, d, lead, ops);
         if let Some(v) = &decided.voice {
             text = super::setup_voice::apply(v, d, text).map_err(Failure::Refused)?;
@@ -927,7 +905,6 @@ fn apply(
                 .map_err(Failure::Refused)?;
             notes.push(format!("service written to {} and started", file.display()));
             notes.extend(more.into_iter().map(|n| format!("  {n}")));
-            return Ok(text);
         }
         ServiceStep::Disable(layout) => {
             if let Some(file) =
@@ -938,7 +915,12 @@ fn apply(
         }
         ServiceStep::Keep => {}
     }
-    if changed && let Ok(mut hub) = super::client::Client::connect(&paths.socket) {
+    if decided.greeting {
+        setup_completion::register(&paths.state_dir).map_err(Failure::Refused)?;
+    }
+    if (changed || decided.greeting)
+        && let Ok(mut hub) = super::client::Client::connect(&paths.socket)
+    {
         match hub.call(method::CONFIG_RELOAD, json!({}), CALL_TIMEOUT) {
             Ok(_) => notes.push("the running hub applied it".into()),
             Err(e) => notes.push(format!(
@@ -1023,22 +1005,13 @@ pub(super) fn write_one(
     .map(drop)
 }
 
-/// Sets managed settings by their flags (`--lead-model`, `--fallback-chain`…), checked as a setup
-/// run checks them, outside a setup run: the lead's owner-bound `model.set` writes through here.
-pub(crate) fn set_managed(paths: &Paths, values: &[(&str, &str)]) -> Result<(), String> {
+/// Persists Cataly's configured model with the same validation as `setup --model`.
+pub(crate) fn set_model(paths: &Paths, model: &str) -> Result<(), String> {
     file::edit(&paths.config_file, NEW_FILE, |text| {
-        let mut text = text.to_string();
-        for (flag, v) in values {
-            let managed = MANAGED
-                .iter()
-                .find(|m| m.2 == *flag)
-                .ok_or_else(|| format!("{flag} is not a setting setup manages"))?;
-            text = set_value(&text, *managed, v).map_err(|f| match f {
-                Failure::Usage(m) | Failure::Refused(m) | Failure::Status(_, m) => m,
-                Failure::Client(e) => e.to_string(),
-            })?;
-        }
-        Ok(text)
+        set_value(text, ("cataly", "model", "--model"), model).map_err(|f| match f {
+            Failure::Usage(m) | Failure::Refused(m) | Failure::Status(_, m) => m,
+            Failure::Client(e) => e.to_string(),
+        })
     })
     .map(drop)
 }

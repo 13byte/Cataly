@@ -274,7 +274,7 @@ fn modal(stamp: &str, items: &[Item], ids: &[usize], draft: &[Val], words: &Word
             Some(json!({ "type": 1, "components": [input] }))
         })
         .collect();
-    json!({ "type": 9, "data": { "custom_id": format!("cy:{stamp}:f:{}", list(ids)), "title": "Answer for the lead", "components": rows } })
+    json!({ "type": 9, "data": { "custom_id": format!("cy:{stamp}:f:{}", list(ids)), "title": "Answer for Cataly", "components": rows } })
 }
 
 /// Checks each item and the required ones (DISC-OUT req. 72); every problem is named.

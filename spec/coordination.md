@@ -1,6 +1,6 @@
 # Coordination: behaviour spec
 
-Behaviour spec used to write Cataly 0.2; see docs/provenance.md.
+Behaviour spec written for Cataly 0.2.0 and edited up to 0.2.10; for what changed in 0.2.11, see `CHANGELOG.md`. Origin: `docs/provenance.md`.
 
 ## Purpose
 
@@ -314,3 +314,9 @@ client) plus the lead's OMP session, and every record has one writer.
 3. Event commands (COORD-41): still needed now that Discord, Telegram and Slack relays are native, or drop them?
 4. Planner defaults (3 open lanes, 2 starts per run, hourly) and GitHub labels for import: keep or change?
 5. Keep the owner notes feature and its daily refresh, or drop it?
+
+## Naming correspondence in 0.2.11
+
+A **work session** is what this spec calls a lane. Cataly is the assistant formerly called the lead. Cataly writes no briefing: a work session starts from the owner's own message (`origin` or `thread_from`) and at most one line of Cataly's (`note`); `request` stays only for the owner's own command line and, for one version, older callers. Use `work.*` for current work-session operations.
+
+See the [0.2.11 naming guide](../docs/config.md#names-in-0211) for current names and compatibility.

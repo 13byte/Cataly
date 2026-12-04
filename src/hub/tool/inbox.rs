@@ -1,8 +1,8 @@
-//! The lead's own inbox through `cataly_lead` (COORD req. 21-22): `inbox` lists it as `cataly lead
+//! Cataly's own inbox through the `cataly` tool (COORD req. 21-22): `inbox` lists it as `cataly chat
 //! inbox` does, with the same numbers, and `inbox.confirm` records an in-doubt entry delivered only
 //! on the proof the inbox confirms every batch by: its marker in a user entry of the session file
 //! it was written to (DESIGN 9.3). The lead's recollection is not that proof, and nothing here sends
-//! an entry again: releasing one stays the owner's (`cataly lead release`).
+//! an entry again.
 
 use std::fmt::Write as _;
 
@@ -11,11 +11,10 @@ use crate::omp::transcript::{self, Found};
 use crate::store::Store;
 use crate::store::host::{HostDone, HostWrite};
 
-/// What a refusal says about who settles an entry the lead cannot prove.
-const OWNER_SETTLES: &str =
-    "only the owner can settle it from their own terminal; do not resend it";
+/// What a refusal says about an entry the lead cannot prove.
+const OWNER_SETTLES: &str = "it stays in doubt; do not resend it";
 
-/// The inbox as `cataly lead inbox` lists it: number, state (a quiet entry is a note), sender,
+/// The inbox as `cataly chat inbox` lists it: number, state (a quiet entry is a note), sender,
 /// when it was queued and its start.
 pub(super) fn list(entries: &[Listed]) -> String {
     if entries.is_empty() {

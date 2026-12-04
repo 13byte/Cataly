@@ -1,5 +1,6 @@
-//! Secret-shape masking: the one place that recognises token-shaped strings (DESIGN 10.1). Built-in
-//! shapes, used to mask text and, through [`find_rule`], by the backup scan beside owner patterns.
+//! Secret-shape masking: the one place that recognises token-shaped strings (DESIGN 10.1) and hides
+//! the owner's home directory. Built-in shapes, used to mask text and, through [`find_rule`], by the
+//! backup scan beside owner patterns.
 
 use std::borrow::Cow;
 
@@ -57,8 +58,30 @@ const PEM_BEGIN: &[u8] = b"-----BEGIN ";
 const PEM_END: &[u8] = b"-----END ";
 const PEM_TAIL: &[u8] = b"PRIVATE KEY-----";
 
-/// Replaces every secret-shaped span with [`MASK`]; borrows when nothing matched.
+/// The owner's home directory, which [`mask`] shows as `~`: `HOME` without a trailing slash, when
+/// it is absolute and not the root.
+static HOME: std::sync::LazyLock<Option<String>> = std::sync::LazyLock::new(|| {
+    let home = std::env::var("HOME").ok()?;
+    let home = home.trim_end_matches('/');
+    (home.starts_with('/') && home.len() > 1).then(|| home.to_string())
+});
+
+/// Replaces every secret-shaped span with [`MASK`] and shows the owner's home directory as `~`;
+/// borrows when nothing matched.
 pub(crate) fn mask(text: &str) -> Cow<'_, str> {
+    masked(text, HOME.as_deref())
+}
+
+/// [`mask`] with `home` as the home directory.
+fn masked<'a>(text: &'a str, home: Option<&str>) -> Cow<'a, str> {
+    let secrets = mask_secrets(text);
+    match home {
+        Some(home) if secrets.contains(home) => Cow::Owned(tilde(&secrets, home)),
+        _ => secrets,
+    }
+}
+
+fn mask_secrets(text: &str) -> Cow<'_, str> {
     let bytes = text.as_bytes();
     let Some(first) = next_secret(bytes, 0) else {
         return Cow::Borrowed(text);
@@ -74,6 +97,26 @@ pub(crate) fn mask(text: &str) -> Cow<'_, str> {
     }
     out.push_str(text.get(copied..).unwrap_or_default());
     Cow::Owned(out)
+}
+
+/// `home` as `~` where it starts a path of its own: not inside a longer path or name, so
+/// `/x/home/me` and `/home/meg` stay as they are for the home `/home/me`.
+fn tilde(text: &str, home: &str) -> String {
+    let name = |c: char| c.is_alphanumeric() || matches!(c, '.' | '_' | '-' | '~');
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
+    for (at, _) in text.match_indices(home) {
+        let end = at + home.len();
+        let before = text.get(..at).and_then(|t| t.chars().next_back());
+        let after = text.get(end..).and_then(|t| t.chars().next());
+        if before.is_none_or(|c| !name(c) && c != '/') && after.is_none_or(|c| !name(c)) {
+            out.push_str(text.get(copied..at).unwrap_or_default());
+            out.push('~');
+            copied = end;
+        }
+    }
+    out.push_str(text.get(copied..).unwrap_or_default());
+    out
 }
 
 /// [`mask`], then Basic credentials and "password/secret/token/api key = value" pairs, whose name
@@ -172,12 +215,16 @@ fn match_at(bytes: &[u8], at: usize) -> Option<(usize, usize)> {
     discord(bytes, at).or_else(|| telegram(bytes, at))
 }
 
+/// A private key block from its header through its end line; a block whose end was cut off (a
+/// clipped message) is masked through the end of the text.
 fn pem(bytes: &[u8], at: usize) -> Option<(usize, usize)> {
     let header_end = at + find(bytes.get(at..)?, b"\n").unwrap_or(bytes.len() - at);
     find(bytes.get(at..header_end)?, PEM_TAIL)?;
-    let end_marker = at + find(bytes.get(at..)?, PEM_END)?;
-    let tail = end_marker + find(bytes.get(end_marker..)?, PEM_TAIL)? + PEM_TAIL.len();
-    Some((at, tail))
+    let tail = find(bytes.get(at..)?, PEM_END).and_then(|end| {
+        let end_marker = at + end;
+        Some(end_marker + find(bytes.get(end_marker..)?, PEM_TAIL)? + PEM_TAIL.len())
+    });
+    Some((at, tail.unwrap_or(bytes.len())))
 }
 
 fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
@@ -243,6 +290,16 @@ mod tests {
         assert_eq!(mask(&pem), "a\n[masked]\nb");
     }
 
+    /// A private key whose end line was cut off (a clipped message) is masked through the end.
+    #[test]
+    fn masks_a_key_block_without_its_end() {
+        let cut = format!(
+            "see\n-----BEGIN OPENSSH PRIVATE KEY-----\n{}",
+            "QUJD".repeat(64)
+        );
+        assert_eq!(mask(&cut), "see\n[masked]");
+    }
+
     #[test]
     fn leaves_ordinary_text_alone() {
         for text in [
@@ -253,7 +310,10 @@ mod tests {
             "risk-free sk-abc",
             "",
         ] {
-            assert!(matches!(mask(text), Cow::Borrowed(_)), "{text}");
+            assert!(
+                matches!(masked(text, Some("/home/me")), Cow::Borrowed(_)),
+                "{text}"
+            );
         }
         assert_eq!(mask(&format!("x ghs_{}", "9".repeat(36))), "x [masked]");
         // A prefix inside a longer word is not a token start.
@@ -261,5 +321,23 @@ mod tests {
             mask(&format!("mask-{}", "x".repeat(30))),
             Cow::Borrowed(_)
         ));
+    }
+
+    /// The home directory shows as `~` where a path starts with it, together with the secrets; a
+    /// longer name or a path that only contains it stays.
+    #[test]
+    fn the_home_directory_shows_as_a_tilde() {
+        let home = Some("/home/me");
+        assert_eq!(
+            masked(
+                &format!("see /home/me/x.rs, (/home/me) and ghp_{}", "a1".repeat(18)),
+                home
+            ),
+            "see ~/x.rs, (~) and [masked]"
+        );
+        for text in ["/home/meg/x", "/srv/home/me/x", "~/home/me", "/home/me.bak"] {
+            assert_eq!(masked(text, home), text);
+        }
+        assert_eq!(masked("cd /home/me", None), "cd /home/me");
     }
 }

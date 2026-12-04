@@ -25,10 +25,14 @@ use support::{Step, TestHub};
 const TOKEN: &str = "setup-token-not-real";
 const LEAD: &str = "500000000000000010";
 const OPS: &str = "500000000000000011";
+const WORK: &str = "500000000000000013";
+/// The status tags `#cataly-work` is made with, in the owner's default language.
+const TAGS: [&str; 3] = ["진행", "확인 필요", "끝남"];
 const MODEL: &str = "anthropic/claude-opus-5-5";
 /// The installed binary of a sandbox that looks installed.
 const INSTALLED: &[u8] = b"#!/bin/sh\n";
 const RUN: Duration = Duration::from_secs(60);
+const COMPONENTS_V2: u64 = 1 << 15;
 
 fn mode(path: &Path) -> u32 {
     std::fs::metadata(path).unwrap().permissions().mode() & 0o777
@@ -189,7 +193,9 @@ fn first_run_at_a_terminal_then_a_second_run_changes_nothing() {
         shown.contains("permissions=2252126234414160"),
         "the invite link:\n{shown}"
     );
-    assert_eq!(creates(&fake), ["cataly", "cataly-ops"]);
+    assert_eq!(creates(&fake), ["cataly", "cataly-ops", "cataly-work"]);
+    // The work-session forum, with a tag for each status in the owner's language.
+    assert_eq!(made_forum_tags(&fake), TAGS);
 
     // Owner-only folders and files whatever the umask; the loose config folder was tightened.
     let dir = config_dir(&hub);
@@ -214,7 +220,7 @@ fn first_run_at_a_terminal_then_a_second_run_changes_nothing() {
         format!("owner = \"{APP_OWNER}\""),
         "remote_approvals = true".to_string(),
         "[destinations.cataly-ops]\nkind = \"discord\"".to_string(),
-        format!("[lead]\nmodel = \"{MODEL}\""),
+        format!("[cataly]\nmodel = \"{MODEL}\""),
         "[jobs.health]\nkind = \"health\"\ndestinations = [\"cataly-ops\"]".to_string(),
         "[jobs.home]\nkind = \"backup\"".to_string(),
         format!("path = \"{}\"", hub.root.join("bin/omp").display()),
@@ -259,7 +265,7 @@ fn first_run_at_a_terminal_then_a_second_run_changes_nothing() {
     assert!(shown.contains("nothing to change"), "{shown}");
     assert!(!shown.contains("Apply these changes"), "{shown}");
     assert_eq!(read(&hub.config_path()), text);
-    assert_eq!(creates(&fake).len(), 2);
+    assert_eq!(creates(&fake).len(), 3);
     assert_eq!(fake.calls("PATCH", "/users/@me").len(), patches);
     assert_eq!(fake.calls("PATCH", "/applications/@me").len(), app_patches);
     assert_eq!(service(&hub).1, log);
@@ -348,20 +354,39 @@ fn a_configured_ops_destination_is_kept() {
     let (ok, done, stderr) = json_run(&hub, &flags);
     assert!(ok, "{stderr}");
     assert_eq!(done["applied"], true);
-    assert_eq!(creates(&fake), Vec::<String>::new(), "no #cataly-ops made");
+    assert_eq!(creates(&fake), ["cataly-work"], "no #cataly-ops made");
     let text = read(&hub.config_path());
     assert!(text.contains(&format!("channel = \"{alerts}\"")), "{text}");
 }
 
-/// A config that names the lead's channel `lead` and the `cataly-ops` destination `ops` by ID.
-fn with_channels(hub: &TestHub, fake: &FakeDiscord, lead: &str, ops: &str) -> String {
-    let watched = format!("channels = [\"{lead}\"]\n");
+/// A config that watches `watched` (the first one the lead's channel, the home when there are
+/// several) and names the `cataly-ops` destination `ops` by ID.
+fn with_channels(hub: &TestHub, fake: &FakeDiscord, watched: &[&str], ops: &str) -> String {
+    let list: Vec<String> = watched.iter().map(|c| format!("\"{c}\"")).collect();
+    let home = if watched.len() > 1 {
+        format!("home = \"{}\"\n", watched[0])
+    } else {
+        String::new()
+    };
+    let lines = format!("channels = [{}]\n{home}", list.join(", "));
     hub.write_config(&format!(
-        "[discord]\napi_base = \"{}\"\nguild = \"{GUILD}\"\nowner = \"100000000000000001\"\n{watched}\n[destinations.cataly-ops]\nkind = \"discord\"\nchannel = \"{ops}\"\n",
+        "[discord]\napi_base = \"{}\"\nguild = \"{GUILD}\"\nowner = \"100000000000000001\"\n{lines}\n[destinations.cataly-ops]\nkind = \"discord\"\nchannel = \"{ops}\"\n",
         fake.base()
     ));
     fake.join(GUILD, "home");
-    watched
+    lines
+}
+
+/// The tag names of the forum setup created last.
+fn made_forum_tags(fake: &FakeDiscord) -> Vec<String> {
+    let forum = fake.calls("POST", "/guilds/").pop().unwrap().body;
+    assert_eq!(forum["type"], 15);
+    forum["available_tags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap().to_string())
+        .collect()
 }
 
 fn apply_flags(token: &Path) -> Vec<String> {
@@ -370,15 +395,17 @@ fn apply_flags(token: &Path) -> Vec<String> {
     flags
 }
 
-/// #418: the channels the config names are kept by their IDs after the owner renamed them; setup
-/// makes no new `#cataly` or `#cataly-ops` and leaves the config as it is.
+/// #418: the channels the config names are kept by their IDs after the owner renamed them, the
+/// work-session forum too (the watched forum with the status tags); setup makes no new channel and
+/// leaves the config as it is.
 #[test]
 fn renamed_configured_channels_are_kept() {
     let (hub, fake) = sandbox(false);
     let token = hub.private_file("discord-token", TOKEN);
-    let watched = with_channels(&hub, &fake, LEAD, OPS);
+    let watched = with_channels(&hub, &fake, &[LEAD, WORK], OPS);
     fake.named(LEAD, "talk-with-the-lead", 0, GUILD);
     fake.named(OPS, "status", 0, GUILD);
+    fake.forum(WORK, "sessions", &["In progress", "Needs you", "Done"]);
     let before = read(&hub.config_path());
     let (ok, done, stderr) = run_with(&hub, &apply_flags(&token), &[]);
     assert!(ok, "{stderr}");
@@ -386,12 +413,11 @@ fn renamed_configured_channels_are_kept() {
     assert_eq!(item(&done, "channels")["change"], false, "{done}");
     let found = done["discord"]["channels"].as_array().unwrap();
     assert!(
-        found.len() == 2 && found.iter().all(|c| c["state"] == "configured"),
+        found.len() == 3 && found.iter().all(|c| c["state"] == "configured"),
         "{done}"
     );
     let text = read(&hub.config_path());
     assert!(text.contains(&watched), "{text}");
-    assert!(!text.contains("home ="), "{text}");
     assert!(text.contains(&format!("channel = \"{OPS}\"")), "{text}");
     assert!(before.lines().all(|l| text.contains(l)), "{text}");
 }
@@ -403,7 +429,7 @@ fn an_unreadable_configured_channel_stops_setup() {
     let (hub, fake) = sandbox(false);
     let token = hub.private_file("discord-token", TOKEN);
     let thread = "500000000000000030";
-    with_channels(&hub, &fake, thread, OPS);
+    with_channels(&hub, &fake, &[thread], OPS);
     fake.named(OPS, "cataly-ops", 0, GUILD);
     fake.fail_reads(&format!("/channels/{thread}"), 500);
     let before = read(&hub.config_path());
@@ -421,13 +447,13 @@ fn an_unreadable_configured_channel_stops_setup() {
 fn gone_configured_channels_are_made_again() {
     let (hub, fake) = sandbox(false);
     let token = hub.private_file("discord-token", TOKEN);
-    with_channels(&hub, &fake, LEAD, OPS);
+    with_channels(&hub, &fake, &[LEAD], OPS);
     for gone in [LEAD, OPS] {
         fake.fail_reads(&format!("/channels/{gone}"), 404);
     }
     let (ok, done, stderr) = run_with(&hub, &apply_flags(&token), &[]);
     assert!(ok, "{stderr}");
-    assert_eq!(creates(&fake), ["cataly", "cataly-ops"]);
+    assert_eq!(creates(&fake), ["cataly", "cataly-ops", "cataly-work"]);
     let found = done["discord"]["channels"].as_array().unwrap();
     let made: Vec<&str> = found.iter().map(|c| c["id"].as_str().unwrap()).collect();
     for (c, gone) in found.iter().zip([LEAD, OPS]) {
@@ -436,7 +462,7 @@ fn gone_configured_channels_are_made_again() {
     }
     let text = read(&hub.config_path());
     for line in [
-        format!("channels = [\"{LEAD}\", \"{}\"]", made[0]),
+        format!("channels = [\"{LEAD}\", \"{}\", \"{}\"]", made[0], made[2]),
         format!("home = \"{}\"", made[0]),
         format!("channel = \"{}\"", made[1]),
     ] {
@@ -502,7 +528,7 @@ fn a_script_sets_up_with_yes_and_flags() {
         token.to_str().unwrap(),
         "--owner",
         owner,
-        "--lead-model",
+        "--model",
         "openai-codex/gpt-5",
         "--approvals",
         "off",
@@ -535,11 +561,17 @@ fn a_script_sets_up_with_yes_and_flags() {
     let (ok, done, stderr) = json_run(&hub, &apply);
     assert!(ok, "{stderr}");
     assert_eq!(done["applied"], true);
-    assert_eq!(creates(&fake), ["cataly-ops"], "only the missing channel");
+    assert_eq!(
+        creates(&fake),
+        ["cataly-ops", "cataly-work"],
+        "only the missing channels"
+    );
+    let work = done["discord"]["channels"][2]["id"].as_str().unwrap();
     let text = read(&hub.config_path());
     for line in [
         format!("owner = \"{owner}\""),
-        format!("channels = [\"{LEAD}\"]"),
+        format!("channels = [\"{LEAD}\", \"{work}\"]"),
+        format!("home = \"{LEAD}\""),
         "remote_approvals = false".to_string(),
         "model = \"openai-codex/gpt-5\"".to_string(),
     ] {
@@ -562,6 +594,56 @@ fn a_script_sets_up_with_yes_and_flags() {
             .all(|i| i["change"] == false),
         "{again}"
     );
+}
+
+#[test]
+fn legacy_setup_flags_update_the_existing_chat_section() {
+    let hub = TestHub::new(
+        "# keep this\n[lead] # existing chat settings\nmodel = \"fake/old\"\ncwd = \"/srv/old\"\n\
+         [telegram]\nowner = 7\n",
+    );
+    let (ok, report, stderr) = json_run(
+        &hub,
+        &[
+            "--yes",
+            "--lead-model",
+            "fake/new",
+            "--lead-cwd",
+            "/srv/new",
+            "--service",
+            "off",
+            "--backup",
+            "off",
+        ],
+    );
+    assert!(ok, "{stderr}\n{report}");
+    assert_eq!(report["applied"], true);
+    for (legacy, canonical) in [("--lead-model", "--model"), ("--lead-cwd", "--cwd")] {
+        assert!(
+            stderr.lines().any(|line| {
+                line.contains(legacy) && line.contains(canonical) && line.contains("deprecated")
+            }),
+            "{stderr}"
+        );
+    }
+    let sources = report["sources"].as_array().unwrap();
+    for (setting, value) in [("cataly.model", "fake/new"), ("cataly.cwd", "/srv/new")] {
+        assert!(
+            sources.iter().any(|s| {
+                s["setting"] == setting
+                    && s["value"] == value
+                    && s["source"].as_str().unwrap().starts_with("this file")
+            }),
+            "{sources:?}"
+        );
+    }
+    let text = read(&hub.config_path());
+    assert!(
+        text.contains("# keep this\n[lead] # existing chat settings"),
+        "{text}"
+    );
+    assert!(!text.contains("[cataly]"), "{text}");
+    assert!(hub.cli(&["config", "check"]).status.success());
 }
 
 #[test]
@@ -633,12 +715,21 @@ fn config_warnings(hub: &TestHub) -> Value {
 
 #[cfg(feature = "voice")]
 #[test]
-fn voice_on_needs_a_key_then_fills_every_missing_key() {
+fn first_discord_setup_enables_voice_only_when_the_key_is_ready() {
     let (hub, fake) = sandbox(false);
     let token = hub.private_file("discord-token", TOKEN);
     fake.join(GUILD, "home");
     fake.named(LEAD, "cataly", 0, GUILD);
     let base = script(&token);
+
+    let (ok, preview, stderr) = run_with(&hub, &base, &[]);
+    assert!(ok, "{stderr}");
+    assert!(
+        item(&preview, "voice")["value"]
+            .as_str()
+            .unwrap()
+            .contains("not enabled")
+    );
 
     // No key file: the run stops before it enables anything or creates a channel.
     let (ok, _, stderr) = run_with(&hub, &base, &["--voice", "on", "--yes"]);
@@ -650,20 +741,20 @@ fn voice_on_needs_a_key_then_fills_every_missing_key() {
 
     // With the key and no voice channel, a `Cataly` voice channel is created.
     let key = voice_key(&hub);
-    let (ok, done, stderr) = run_with(&hub, &base, &["--voice", "on", "--yes"]);
+    let (ok, done, stderr) = run_with(&hub, &base, &["--yes"]);
     assert!(ok, "{stderr}");
     assert_eq!(done["applied"], true);
     let cost = item(&done, "voice cost")["value"].as_str().unwrap();
     assert!(cost.contains("cost money on your OpenAI key"), "{cost}");
     assert!(cost.contains("30 minutes and 3.0 USD a day"), "{cost}");
-    assert_eq!(creates(&fake), ["cataly-ops", "Cataly"]);
+    assert_eq!(creates(&fake), ["cataly-ops", "cataly-work", "Cataly"]);
     let made = fake.calls("POST", "/guilds/");
     assert_eq!(
         made.iter()
             .map(|p| p.body["type"].clone())
             .collect::<Vec<_>>(),
-        [4, 0, 2],
-        "the category, #cataly-ops, then the voice channel"
+        [4, 0, 15, 2],
+        "the category, #cataly-ops, #cataly-work, then the voice channel"
     );
     let text = read(&hub.config_path());
     for line in [
@@ -689,9 +780,26 @@ fn voice_on_needs_a_key_then_fills_every_missing_key() {
     assert_eq!(config_warnings(&hub), json!([]), "voice would start");
 
     // Again: nothing changes.
-    let (ok, again, stderr) = run_with(&hub, &base, &["--voice", "on"]);
+    let (ok, again, stderr) = run_with(&hub, &base, &[]);
     assert!(ok, "{stderr}");
     assert_eq!(again["action"], "keep", "{again}");
+}
+
+#[cfg(feature = "voice")]
+#[test]
+fn first_discord_setup_keeps_an_explicit_voice_opt_out() {
+    let (hub, fake) = sandbox(false);
+    fake.join(GUILD, "home");
+    voice_key(&hub);
+    let token = hub.private_file("discord-token", TOKEN);
+    let base = script(&token);
+    for flags in [&["--voice", "off", "--yes"][..], &["--yes"][..]] {
+        let (ok, _, stderr) = run_with(&hub, &base, flags);
+        assert!(ok, "{stderr}");
+        let file: toml::Table = toml::from_str(&read(&hub.config_path())).unwrap();
+        assert_eq!(file["voice"]["enabled"].as_bool(), Some(false));
+    }
+    assert!(!creates(&fake).iter().any(|name| name == "Cataly"));
 }
 
 #[cfg(feature = "voice")]
@@ -717,7 +825,7 @@ fn voice_on_keeps_the_keys_already_set() {
     assert!(ok, "{stderr}");
     assert_eq!(
         creates(&fake),
-        ["cataly-ops"],
+        ["cataly-ops", "cataly-work"],
         "General is the voice channel"
     );
     let cost = item(&done, "voice cost")["value"].as_str().unwrap();
@@ -741,8 +849,8 @@ fn voice_on_keeps_the_keys_already_set() {
 }
 
 /// `--voice on` after the ops panel's channel picker rewrote `[discord]` through the same writer
-/// (another watched channel as home, `others` emptied): setup keeps the picked lines, takes the
-/// call's text channel from the home the picker chose and writes the file owner-only.
+/// (another watched channel as home): setup keeps the picked lines, takes the call's text channel
+/// from the home the picker chose and writes the file owner-only.
 #[cfg(feature = "voice")]
 #[test]
 fn voice_on_follows_the_home_the_channel_picker_wrote() {
@@ -753,8 +861,9 @@ fn voice_on_follows_the_home_the_channel_picker_wrote() {
     fake.named(LEAD, "cataly", 0, GUILD);
     fake.named(other, "work", 0, GUILD);
     fake.named("500000000000000020", "General", 2, GUILD);
+    fake.forum(WORK, "cataly-work", &TAGS);
     voice_key(&hub);
-    let picked = format!("channels = [\"{other}\", \"{LEAD}\"]\nhome = \"{other}\"\nothers = []\n");
+    let picked = format!("channels = [\"{other}\", \"{LEAD}\", \"{WORK}\"]\nhome = \"{other}\"\n");
     let known = format!("guild = \"{GUILD}\"\nowner = \"100000000000000001\"\n{picked}");
     let text = read(&hub.config_path()).replacen("[discord]\n", &format!("[discord]\n{known}"), 1);
     hub.write_config(&text);
@@ -798,7 +907,7 @@ fn voice_off_keeps_the_other_keys() {
         assert!(text.contains(line), "{line} missing:\n{text}");
     }
     assert!(!text.contains("enabled = true"), "{text}");
-    assert_eq!(creates(&fake), ["cataly-ops"]);
+    assert_eq!(creates(&fake), ["cataly-ops", "cataly-work"]);
 }
 
 #[cfg(feature = "voice")]
@@ -840,6 +949,47 @@ fn voice_on_stops_when_the_bot_cannot_join() {
     assert_eq!(creates(&fake), Vec::<String>::new());
 }
 
+/// A first Discord setup turns voice on by itself only when it can: a key file open to others or a
+/// voice channel the bot may not join is shown, and the text setup still applies.
+#[cfg(feature = "voice")]
+#[test]
+fn first_discord_setup_goes_on_without_voice_when_voice_cannot_start() {
+    for loose_key in [true, false] {
+        let (hub, fake) = sandbox(false);
+        let token = hub.private_file("discord-token", TOKEN);
+        fake.join(GUILD, "home");
+        fake.named(LEAD, "cataly", 0, GUILD);
+        let key = voice_key(&hub);
+        if loose_key {
+            std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
+        } else {
+            let general = "500000000000000020";
+            fake.named(general, "General", 2, GUILD);
+            fake.overwrites(
+                general,
+                json!([{ "id": GUILD, "type": 0, "allow": "0", "deny": (1u64 << 20).to_string() }]),
+            );
+        }
+        let (ok, done, stderr) = run_with(&hub, &script(&token), &["--yes"]);
+        assert!(ok, "{stderr}");
+        assert_eq!(done["applied"], true, "{done}");
+        let voice = item(&done, "voice")["value"].as_str().unwrap().to_string();
+        let why = if loose_key {
+            "open to others"
+        } else {
+            "denies the bot Connect"
+        };
+        assert!(
+            voice.starts_with("not enabled") && voice.contains(why),
+            "{voice}"
+        );
+        let text = read(&hub.config_path());
+        assert!(!text.contains("[voice]"), "{text}");
+        assert!(text.contains("[discord]"), "{text}");
+        assert!(!creates(&fake).iter().any(|name| name == "Cataly"));
+    }
+}
+
 const CATEGORY_ID: &str = "500000000000000020";
 
 /// The categories (channel type 4) created.
@@ -861,14 +1011,14 @@ fn scripted() -> (TestHub, FakeDiscord, Vec<String>) {
 }
 
 #[test]
-fn a_fresh_server_gets_one_category_holding_both_new_channels() {
+fn a_fresh_server_gets_one_category_holding_the_new_channels() {
     let (hub, fake, flags) = scripted();
     let (ok, done, stderr) = run_with(&hub, &flags, &[]);
     assert!(ok, "{stderr}");
     assert_eq!(done["applied"], true);
     assert_eq!(categories(&fake).len(), 1);
     assert_eq!(categories(&fake)[0]["name"], "Cataly");
-    assert_eq!(creates(&fake), ["cataly", "cataly-ops"]);
+    assert_eq!(creates(&fake), ["cataly", "cataly-ops", "cataly-work"]);
     assert_eq!(done["discord"]["category"]["state"], "created", "{done}");
     let category = done["discord"]["category"]["id"].as_str().unwrap();
     let posts = fake.calls("POST", "/guilds/");
@@ -884,11 +1034,11 @@ fn a_second_run_makes_no_second_category_and_no_second_channel() {
     let (hub, fake, flags) = scripted();
     let (ok, _, stderr) = run_with(&hub, &flags, &[]);
     assert!(ok, "{stderr}");
-    assert_eq!(fake.calls("POST", "/guilds/").len(), 3);
+    assert_eq!(fake.calls("POST", "/guilds/").len(), 4);
     let (ok, again, stderr) = run_with(&hub, &flags, &[]);
     assert!(ok, "{stderr}");
     assert_eq!(again["action"], "keep", "{again}");
-    assert_eq!(fake.calls("POST", "/guilds/").len(), 3);
+    assert_eq!(fake.calls("POST", "/guilds/").len(), 4);
     assert_eq!(again["discord"]["category"]["state"], "existing", "{again}");
     assert!(fake.calls("PATCH", "/channels/").is_empty());
 }
@@ -903,7 +1053,7 @@ fn an_existing_category_is_reused() {
     assert!(categories(&fake).is_empty(), "no second category");
     assert_eq!(done["discord"]["category"]["state"], "existing", "{done}");
     let posts = fake.calls("POST", "/guilds/");
-    assert_eq!(posts.len(), 2);
+    assert_eq!(posts.len(), 3);
     for post in &posts {
         assert_eq!(post.body["parent_id"], CATEGORY_ID, "{:?}", post.body);
     }
@@ -927,6 +1077,7 @@ fn existing_channels_are_never_moved_and_need_no_category() {
     let (hub, fake, flags) = scripted();
     fake.named(LEAD, "cataly", 0, GUILD);
     fake.named(OPS, "cataly-ops", 0, GUILD);
+    fake.forum(WORK, "cataly-work", &TAGS);
     let (ok, done, stderr) = run_with(&hub, &flags, &[]);
     assert!(ok, "{stderr}");
     assert_eq!(done["applied"], true);
@@ -943,11 +1094,232 @@ fn a_missing_channel_goes_in_the_category_and_the_existing_one_stays() {
     fake.named(LEAD, "cataly", 0, GUILD);
     let (ok, done, stderr) = run_with(&hub, &flags, &[]);
     assert!(ok, "{stderr}");
-    assert_eq!(creates(&fake), ["cataly-ops"]);
+    assert_eq!(creates(&fake), ["cataly-ops", "cataly-work"]);
     let category = done["discord"]["category"]["id"].as_str().unwrap();
     assert_eq!(
         fake.calls("POST", "/guilds/")[1].body["parent_id"],
         category
     );
     assert!(fake.calls("PATCH", "/channels/").is_empty());
+}
+
+/// Only the forum is missing: it goes beside the home channel (here at the root, like it), so two
+/// categories named Cataly, which stop a run that makes text channels, do not stop this one.
+#[test]
+fn a_lone_missing_forum_goes_beside_the_home_channel() {
+    let (hub, fake, flags) = scripted();
+    fake.named(LEAD, "cataly", 0, GUILD);
+    fake.named(OPS, "cataly-ops", 0, GUILD);
+    fake.named(CATEGORY_ID, "Cataly", 4, GUILD);
+    fake.named("500000000000000021", "cataly", 4, GUILD);
+    let (ok, done, stderr) = run_with(&hub, &flags, &[]);
+    assert!(ok, "{stderr}");
+    assert_eq!(done["applied"], true);
+    assert_eq!(creates(&fake), ["cataly-work"]);
+    assert!(categories(&fake).is_empty(), "no category made");
+    let posts = fake.calls("POST", "/guilds/");
+    assert!(
+        posts[0].body.get("parent_id").is_none_or(Value::is_null),
+        "{:?}",
+        posts[0].body
+    );
+}
+
+/// A server that refuses the forum: setup notes it and finishes the rest; the config names no
+/// forum, and work sessions open their threads on the owner's messages.
+#[test]
+fn a_refused_forum_is_noted_and_setup_goes_on() {
+    let (hub, fake, flags) = scripted();
+    fake.named(LEAD, "cataly", 0, GUILD);
+    fake.named(OPS, "cataly-ops", 0, GUILD);
+    fake.refuse_forums();
+    let (ok, done, stderr) = run_with(&hub, &flags, &[]);
+    assert!(ok, "{stderr}");
+    assert_eq!(done["applied"], true);
+    assert_eq!(creates(&fake), ["cataly-work"], "tried once");
+    let notes = done["notes"].as_array().unwrap();
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.as_str().unwrap().starts_with("#cataly-work not made")),
+        "{done}"
+    );
+    let text = read(&hub.config_path());
+    assert!(text.contains(&format!("channels = [\"{LEAD}\"]")), "{text}");
+    assert!(!text.contains("home ="), "{text}");
+    let check = hub.cli(&["config", "check"]);
+    assert!(check.status.success(), "{check:?}");
+}
+
+#[test]
+fn setup_posts_one_greeting_and_panel_when_the_hub_starts_later() {
+    let (mut hub, fake, flags) = scripted();
+    with_channels(&hub, &fake, &[LEAD, WORK], OPS);
+    let config = read(&hub.config_path()).replace(&format!("home = \"{LEAD}\"\n"), "");
+    hub.write_config(&format!("{config}\n[update]\ncheck = false\n"));
+    fake.named(LEAD, "cataly", 0, GUILD);
+    fake.named(OPS, "cataly-ops", 0, GUILD);
+    fake.forum(WORK, "cataly-work", &TAGS);
+
+    let (ok, _, stderr) = run_with(&hub, &flags, &[]);
+    assert!(ok, "{stderr}");
+    assert!(fake.creates().is_empty(), "setup itself sends no messages");
+
+    let held = fake.hold_create(LEAD);
+    hub.start();
+    assert_greeting(&fake, LEAD, "설정 완료, 여기에 말하면 됩니다");
+    fake.wait(Duration::from_secs(10), |f| {
+        f.bot_messages(OPS)
+            .iter()
+            .any(|message| message["flags"] == COMPONENTS_V2)
+            .then_some(())
+    });
+
+    hub.crash();
+    drop(held);
+    let config = read(&hub.config_path())
+        .replace(&format!("home = \"{LEAD}\""), &format!("home = \"{WORK}\""));
+    hub.write_config(&config);
+    hub.start();
+    hub.until(Duration::from_secs(10), || {
+        let connection = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
+        let sent: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM event_deliveries d JOIN events e ON e.id = d.event_id \
+             WHERE e.kind = 'setup.completed' AND d.state = 'sent'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        (sent == 1).then_some(())
+    });
+    assert!(
+        fake.bot_messages(WORK).is_empty(),
+        "a safe replay stays at the approved home"
+    );
+    let (ok, _, stderr) = run_with(&hub, &flags, &["--log-level", "debug"]);
+    assert!(ok, "{stderr}");
+    assert_eq!(
+        hub.event_kinds()
+            .iter()
+            .filter(|kind| kind.as_str() == "setup.completed")
+            .count(),
+        1,
+        "restarting and applying setup again do not queue another greeting"
+    );
+    assert_eq!(fake.bot_messages(LEAD).len(), 1);
+    assert!(hub.stop().success());
+}
+
+#[test]
+fn confirmed_setup_greets_the_configured_home_of_a_running_hub_without_a_config_edit() {
+    let (mut hub, fake) = sandbox(false);
+    hub.fixture("omp", "rpc", Some(""));
+    let token = hub.private_file("discord-token", TOKEN);
+    let home = "500000000000000031";
+    with_channels(&hub, &fake, &[home, LEAD, WORK], OPS);
+    fake.named(home, "my-home", 0, GUILD);
+    fake.named(LEAD, "cataly", 0, GUILD);
+    fake.named(OPS, "cataly-ops", 0, GUILD);
+    fake.forum(WORK, "cataly-work", &["In progress", "Needs you", "Done"]);
+    let config = read(&hub.config_path()).replace(
+        "[discord]\n",
+        &format!(
+            "[discord]\ntoken_file = \"{}\"\nprofile = false\nremote_approvals = true\n",
+            token.display(),
+        ),
+    );
+    hub.write_config(&format!(
+        "{config}\n[hub]\nlanguage = \"en\"\n[update]\ncheck = false\n\
+         [cataly]\nmodel = \"{MODEL}\"\n[setup]\nservice = false\nbackup = false\n\
+         [jobs.health]\nkind = \"health\"\ndestinations = [\"cataly-ops\"]\n"
+    ));
+    let before = read(&hub.config_path());
+    let flags = script(&token);
+    hub.start();
+    hub.until(Duration::from_secs(20), || {
+        let lead = hub.json(&["chat", "status", "--json"]);
+        (lead["phase"] == "live").then_some(())
+    });
+
+    let (ok, preview, stderr) = run_with(&hub, &flags, &[]);
+    assert!(ok, "{stderr}");
+    assert_eq!(preview["applied"], false);
+    let reloaded = hub.cli(&["config", "reload"]);
+    assert!(reloaded.status.success(), "{reloaded:?}");
+    assert!(
+        !hub.event_kinds()
+            .iter()
+            .any(|kind| kind == "setup.completed")
+    );
+
+    let (ok, done, stderr) = run_with(&hub, &flags, &["--yes"]);
+    assert!(ok, "{stderr}");
+    assert_eq!(done["applied"], true);
+    assert_eq!(read(&hub.config_path()), before);
+    assert_greeting(&fake, home, "Setup complete. You can talk to me here.");
+    assert!(
+        fake.bot_messages(LEAD).is_empty(),
+        "home beats the channel name"
+    );
+    assert!(hub.stop().success());
+    assert_eq!(read(&hub.root.join("bin/omp-data/prompts")), "");
+}
+
+#[test]
+fn failed_setup_does_not_greet_on_the_next_hub_start() {
+    let (mut hub, fake) = sandbox(true);
+    let token = hub.private_file("discord-token", TOKEN);
+    fake.join(GUILD, "home");
+    fake.named(LEAD, "cataly", 0, GUILD);
+    fake.named(OPS, "cataly-ops", 0, GUILD);
+    let config = read(&hub.config_path());
+    hub.write_config(&format!("{config}\n[update]\ncheck = false\n"));
+    let manager = if cfg!(target_os = "macos") {
+        "launchctl"
+    } else {
+        "systemctl"
+    };
+    std::fs::write(
+        hub.root.join("bin").join(manager),
+        "#!/bin/sh\necho 'service refused in the fixture' >&2\nexit 42\n",
+    )
+    .unwrap();
+
+    let (ok, _, stderr) = json_run(
+        &hub,
+        &[
+            "--yes",
+            "--discord-token-file",
+            token.to_str().unwrap(),
+            "--backup",
+            "off",
+            "--service",
+            "on",
+        ],
+    );
+    assert!(
+        !ok && stderr.contains("service refused in the fixture"),
+        "{stderr}"
+    );
+
+    hub.start();
+    let reloaded = hub.cli(&["config", "reload"]);
+    assert!(reloaded.status.success(), "{reloaded:?}");
+    assert!(
+        !hub.event_kinds()
+            .iter()
+            .any(|kind| kind == "setup.completed")
+    );
+    assert_eq!(fake.bot_messages(LEAD), [] as [Value; 0]);
+    assert!(hub.stop().success());
+}
+
+fn assert_greeting(fake: &FakeDiscord, channel: &str, wording: &str) {
+    let messages = fake.wait(Duration::from_secs(10), |f| {
+        let messages = f.bot_messages(channel);
+        (!messages.is_empty()).then_some(messages)
+    });
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    assert_eq!(messages[0]["content"], wording);
 }

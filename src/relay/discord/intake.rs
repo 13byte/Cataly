@@ -16,10 +16,10 @@ use super::gateway::{self, Gateway, Handler, WsUrl};
 use super::questions::Cards;
 use super::tap::{DISPATCHES, Seen, Tap};
 use super::types::{self, Gate};
-use super::{DONE, Rest, RestError, SEEN, Snowflake, nonce};
+use super::{DONE, Rest, RestError, SEEN, SEEN_BEFORE, Snowflake, nonce};
 use crate::config::{Config, DiscordSettings};
 use crate::host::lead::{Events, Lead};
-use crate::host::{Runtime, SessionEvent};
+use crate::host::{Runtime, SessionEvent, Status};
 use crate::jobs::event::{Emit, EventKind, Severity};
 use crate::log;
 pub(crate) use crate::relay::intake::Shared;
@@ -29,6 +29,7 @@ use crate::relay::text::{self, Checks, DISCORD_LIMIT};
 use crate::relay::{Facts, Inbound, PartOutcome, Relay};
 use crate::store::Store;
 use crate::store::relay::{Arrived, QueueRow, RelayDone, RelayWrite};
+use crate::sys::backoff::Backoff;
 use crate::sys::now_ms;
 
 /// The relay's store key.
@@ -45,9 +46,10 @@ const TICK: Duration = Duration::from_secs(3);
 const IDLE_TICK: Duration = Duration::from_secs(30);
 /// Typing lasts about 10 s on Discord; it is renewed while a turn runs.
 const TYPING_EVERY: Duration = Duration::from_secs(8);
+/// Typing shows for one turn at most as long as an owner message counts as owed (DISC-OUT req. 34).
+const TYPING_MAX: Duration = Duration::from_mins(30);
 /// Catch-up retry backoff (DISC-IN req. 34).
-const CATCH_UP_FIRST: Duration = Duration::from_secs(2);
-const CATCH_UP_MAX: Duration = Duration::from_secs(30);
+const CATCH_UP_BACKOFF: Backoff = Backoff::new(Duration::from_secs(2), Duration::from_secs(30));
 /// The REST client for a config.
 pub(crate) type RestFor = Arc<dyn Fn(&Config) -> Result<Arc<Rest>, String> + Send + Sync>;
 
@@ -74,7 +76,14 @@ pub(crate) struct DiscordRelay {
     pub(crate) checks: Checks,
     /// `[discord] follow_threads`: only then may an answer go into a thread started from its request.
     pub(crate) follow_threads: bool,
+    /// Read for when a request's seen mark was recorded.
+    pub(crate) store: Store,
+    /// Seen marks recorded before this time were 0.2.10's 👀, taken off with the ⏳.
+    pub(crate) eyes_until_ms: i64,
 }
+
+/// The meta key holding when a hub first marked requests with ⏳ rather than 0.2.10's 👀.
+const HOURGLASS_SINCE: &str = "discord_hourglass_since_ms";
 
 fn id(text: &str) -> Result<Snowflake, String> {
     Snowflake::parse(text).ok_or_else(|| format!("'{text}' is not a Discord ID"))
@@ -165,20 +174,34 @@ impl Relay for DiscordRelay {
             .map_err(|e| e.to_string())
     }
 
-    /// ✅ first, then the 👀 goes, so the request never shows neither.
+    /// Add ✅ before removing ⏳ so the request always has a mark. A request 0.2.10 marked loses its
+    /// 👀 too.
     async fn done(&self, room: &str, message: &str) -> Result<(), String> {
-        let (channel, message) = (id(room)?, id(message)?);
+        let (channel, message_id) = (id(room)?, id(message)?);
         self.rest
-            .react(channel, message, DONE)
+            .react(channel, message_id, DONE)
             .await
             .map_err(|e| e.to_string())?;
         // Debug builds only: the crash test of a stop between the two steps.
         #[cfg(debug_assertions)]
         crate::sys::fault::point("done_before_unseen");
         self.rest
-            .unreact(channel, message, SEEN)
+            .unreact(channel, message_id, SEEN)
             .await
-            .map_err(|e| format!("the seen mark was not removed: {e}"))
+            .map_err(|e| format!("the seen mark was not removed: {e}"))?;
+        let (room, message, until) = (room.to_string(), message.to_string(), self.eyes_until_ms);
+        let eyes = self
+            .store
+            .read(move |r| r.read_marked_before(NAME, &room, &message, until))
+            .await
+            .map_err(|e| e.to_string())?;
+        if eyes {
+            self.rest
+                .unreact(channel, message_id, SEEN_BEFORE)
+                .await
+                .map_err(|e| format!("0.2.10's seen mark was not removed: {e}"))?;
+        }
+        Ok(())
     }
 
     async fn typing(&self, room: &str) -> Result<(), String> {
@@ -412,7 +435,7 @@ pub(crate) struct Intake<T: Runtime> {
     started_ms: i64,
     /// When the current connection was established, for the catch-up latency.
     established: Mutex<Option<Instant>>,
-    catch_up_backoff: Mutex<(Duration, Option<Instant>)>,
+    catch_up_backoff: Mutex<(Backoff, Option<Instant>)>,
     turn_running: AtomicBool,
     /// A turn ended (no continuation) since the last turn start.
     turn_ended: AtomicBool,
@@ -440,6 +463,27 @@ impl<T: Runtime> Intake<T> {
 
 fn str_field<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
     v.get(key).and_then(Value::as_str)
+}
+
+/// When a hub first marked requests with ⏳, written on that first start and kept: a request whose
+/// seen mark was recorded before it carries 0.2.10's 👀.
+async fn hourglass_since(store: &Store) -> Result<i64, String> {
+    let kept = store
+        .read(|r| r.meta(HOURGLASS_SINCE))
+        .await
+        .map_err(|e| e.to_string())?;
+    if let Some(ms) = kept.and_then(|v| v.parse().ok()) {
+        return Ok(ms);
+    }
+    let now = now_ms();
+    store
+        .lead(crate::store::lead::LeadWrite::Meta {
+            key: HOURGLASS_SINCE.into(),
+            value: now.to_string(),
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(now)
 }
 
 impl<T: Runtime> Intake<T> {
@@ -470,6 +514,7 @@ impl<T: Runtime> Intake<T> {
                 "intake state belongs to bot {account} and owner {was}; `cataly discord reset` starts afresh"
             )));
         }
+        let eyes_until_ms = hourglass_since(&env.store).await.map_err(Stop::Retry)?;
         let (scope, unreadable) = listed(&rest, &settings.channels).await?;
         let gateway_url = if settings.api_base.is_some() {
             let url = rest
@@ -487,6 +532,8 @@ impl<T: Runtime> Intake<T> {
                 bot,
                 checks: config.outgoing.clone(),
                 follow_threads: settings.follow_threads,
+                store: env.store.clone(),
+                eyes_until_ms,
             }),
             crate::relay::pipeline::Parts {
                 store: env.store.clone(),
@@ -528,7 +575,7 @@ impl<T: Runtime> Intake<T> {
             wake: Notify::new(),
             started_ms: now_ms(),
             established: Mutex::new(None),
-            catch_up_backoff: Mutex::new((CATCH_UP_FIRST, None)),
+            catch_up_backoff: Mutex::new((CATCH_UP_BACKOFF, None)),
             turn_running: AtomicBool::new(false),
             turn_ended: AtomicBool::new(false),
             typed: Mutex::new(None),
@@ -543,9 +590,6 @@ impl<T: Runtime> Intake<T> {
 
     async fn recover(self: &Arc<Self>) -> Result<(), Stop> {
         self.close_left_open().await;
-        if !self.shared.presses_recovered.swap(true, Ordering::SeqCst) {
-            self.tell_untold_presses().await;
-        }
         self.baseline_listed().await?;
         // A queue left from before is drained after a full catch-up read (DISC-IN req. 28).
         let waiting = self
@@ -638,18 +682,16 @@ impl<T: Runtime> Intake<T> {
         self.settings.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Whether `new` differs from the running settings in the watched channels, home and `others`
-    /// only.
+    /// Whether `new` differs from the running settings in the watched channels and home only.
     fn rooms_only(&self, new: &DiscordSettings) -> bool {
         let now = self.settings();
         let mut same = new.clone();
         same.channels.clone_from(&now.channels);
         same.home = now.home;
-        same.others.clone_from(&now.others);
         same == *now
     }
 
-    /// Applies a new list of watched channels (and `others`) on the running connection (the ops
+    /// Applies a new list of watched channels on the running connection (the ops
     /// panel's picker or `config reload`). An added channel is checked like a listed one at start
     /// and read from the moment the config was applied (or its newest message, if older), so a
     /// message sent while this runs is caught up; its threads are followed from the next listing,
@@ -657,8 +699,7 @@ impl<T: Runtime> Intake<T> {
     /// so its queued messages are dropped. One the bot cannot read leaves scope alone.
     async fn rewatch(&self, new: &DiscordSettings) -> Result<(), Stop> {
         let unchanged = {
-            let mut now = self.settings();
-            now.others.clone_from(&new.others);
+            let now = self.settings();
             now.channels == new.channels && now.home == new.home
         };
         if unchanged {
@@ -770,6 +811,12 @@ impl<T: Runtime> Intake<T> {
         loop {
             self.round().await;
             let tick = if self.busy().await { TICK } else { IDLE_TICK };
+            // The next typing renewal is waited for itself, not found by the next tick. A renewal
+            // still due after the round found no room to show in: the tick looks again.
+            let tick = match self.typing_wait() {
+                Some(wait) if !wait.is_zero() => wait.min(tick),
+                _ => tick,
+            };
             // The stop first: a wake-up ready beside it starts no new round.
             tokio::select! {
                 biased;
@@ -779,7 +826,14 @@ impl<T: Runtime> Intake<T> {
                 () = self.lanes.approvals.notified() => {}
                 event = events.recv() => match event {
                     Ok(event) => self.on_event(&event).await,
-                    Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    // Events were missed, a turn's end among them perhaps: the session says
+                    // whether a turn runs.
+                    Err(broadcast::error::RecvError::Lagged(_)) => self.turn_running.store(
+                        self.lead
+                            .snapshot()
+                            .is_some_and(|s| s.status == Status::Working),
+                        Ordering::Release,
+                    ),
                     Err(broadcast::error::RecvError::Closed) => events = self.lead.follow(),
                 },
                 () = tokio::time::sleep(tick) => {}
@@ -805,8 +859,9 @@ impl<T: Runtime> Intake<T> {
     }
 
     /// Whether the round should come back soon: queue, answers, typing or catch-up work is open.
+    /// A turn past [`TYPING_MAX`] shows no typing, so it alone keeps no fast round.
     async fn busy(&self) -> bool {
-        self.turn_running.load(Ordering::Acquire)
+        self.typing_wait().is_some()
             || self
                 .store
                 .read(|r| {
@@ -832,9 +887,13 @@ impl<T: Runtime> Intake<T> {
                 *self.typed.lock().unwrap_or_else(PoisonError::into_inner) = None;
                 self.wake.notify_one();
             }
-            SessionEvent::DialogOpened { .. }
-            | SessionEvent::DialogClosed { .. }
-            | SessionEvent::Stopped { .. } => {
+            // The session failed or stopped: no turn runs any more, so typing stops with it.
+            SessionEvent::Fault { .. } | SessionEvent::Stopped { .. } => {
+                self.turn_running.store(false, Ordering::Release);
+                *self.typed.lock().unwrap_or_else(PoisonError::into_inner) = None;
+                self.wake.notify_one();
+            }
+            SessionEvent::DialogOpened { .. } | SessionEvent::DialogClosed { .. } => {
                 self.wake.notify_one();
             }
             _ => {}
@@ -864,17 +923,21 @@ impl<T: Runtime> Intake<T> {
         self.typing().await;
     }
 
-    /// Renews the typing indicator while a lead turn runs (DESIGN 12.2 C4).
+    /// How long until typing shows again: `None` when no turn runs or the turn is past
+    /// [`TYPING_MAX`].
+    fn typing_wait(&self) -> Option<Duration> {
+        typing_wait(
+            Instant::now(),
+            self.turn_running.load(Ordering::Acquire),
+            self.lead.turn_started(),
+            *self.typed.lock().unwrap_or_else(PoisonError::into_inner),
+        )
+    }
+
+    /// Renews the typing indicator while a lead turn runs (DESIGN 12.2 C4), for at most
+    /// [`TYPING_MAX`] of one turn.
     async fn typing(self: &Arc<Self>) {
-        if !self.turn_running.load(Ordering::Acquire) {
-            return;
-        }
-        let due = self
-            .typed
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_none_or(|t| t.elapsed() >= TYPING_EVERY);
-        if !due {
+        if self.typing_wait() != Some(Duration::ZERO) {
             return;
         }
         let Some((room, message)) = self.pipeline.typing_room().await else {
@@ -1035,7 +1098,7 @@ impl<T: Runtime> Intake<T> {
                 *self
                     .catch_up_backoff
                     .lock()
-                    .unwrap_or_else(PoisonError::into_inner) = (CATCH_UP_FIRST, None);
+                    .unwrap_or_else(PoisonError::into_inner) = (CATCH_UP_BACKOFF, None);
                 if let Some(at) = self
                     .established
                     .lock()
@@ -1062,8 +1125,8 @@ impl<T: Runtime> Intake<T> {
             .catch_up_backoff
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let wait = backoff.0;
-        *backoff = ((wait * 2).min(CATCH_UP_MAX), Some(Instant::now() + wait));
+        let wait = backoff.0.next_delay();
+        backoff.1 = Some(Instant::now() + wait);
         drop(backoff);
         log::info(
             "catch-up read retried later",
@@ -1199,11 +1262,6 @@ impl<T: Runtime> Intake<T> {
             return true;
         };
         let gate = types::gate(raw, self.owner);
-        let others = self.settings().others.contains(&room);
-        if others {
-            self.track_others(raw, room, message, gate == Gate::Pass)
-                .await;
-        }
         match gate {
             Gate::Pass => {
                 if read_at.is_some() && self.scope().catching_up.contains_key(&room) {
@@ -1424,7 +1482,6 @@ impl<T: Runtime> Intake<T> {
             self.pipeline.taken(row).await?;
             return Ok(Step::Done);
         }
-        let inbound = self.ledger_answer(row, inbound).await;
         let previous = self
             .store
             .read(|r| r.meta("owner_last_ms"))
@@ -1514,7 +1571,7 @@ impl<T: Runtime> Handler for Arc<Intake<T>> {
         *self
             .catch_up_backoff
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) = (CATCH_UP_FIRST, None);
+            .unwrap_or_else(PoisonError::into_inner) = (CATCH_UP_BACKOFF, None);
         self.shared.set(|h| {
             h.state = "connected".into();
             h.connected_ms = Some(now_ms());
@@ -1564,5 +1621,62 @@ impl<T: Runtime> Handler for Arc<Intake<T>> {
             }
             None => h.state = "connected".into(),
         });
+    }
+}
+
+/// How long from `now` until typing shows again: zero when it is due, `None` when no turn runs or
+/// the turn (started at `started`) reaches [`TYPING_MAX`] before the next renewal. A renewal comes
+/// [`TYPING_EVERY`] after the last typing (`typed`); with none, at once.
+fn typing_wait(
+    now: Instant,
+    running: bool,
+    started: Option<Instant>,
+    typed: Option<Instant>,
+) -> Option<Duration> {
+    let next = typed.map_or(now, |t| (t + TYPING_EVERY).max(now));
+    let capped = started.is_some_and(|s| next.saturating_duration_since(s) >= TYPING_MAX);
+    (running && !capped).then(|| next.saturating_duration_since(now))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Typing is renewed exactly every 8 s while a turn runs, and stops once that turn has run for
+    /// 30 minutes or when no turn runs.
+    #[test]
+    fn typing_is_renewed_during_a_turn_for_at_most_thirty_minutes() {
+        let start = Instant::now();
+        let secs = Duration::from_secs;
+        let at = |m: u64, s: u64| start + Duration::from_mins(m) + secs(s);
+        let started = Some(start);
+        assert_eq!(
+            typing_wait(start, true, started, None),
+            Some(Duration::ZERO)
+        );
+        // The wait runs to the renewal itself, not to the next 3 s round.
+        assert_eq!(
+            typing_wait(at(0, 5), true, started, Some(start)),
+            Some(secs(3))
+        );
+        assert_eq!(
+            typing_wait(at(0, 8), true, started, Some(start)),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(
+            typing_wait(at(0, 11), true, started, Some(start)),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(
+            typing_wait(at(29, 51), true, started, Some(at(29, 43))),
+            Some(Duration::ZERO)
+        );
+        // A renewal that would fall at 30 minutes or later is not waited for.
+        assert_eq!(
+            typing_wait(at(29, 53), true, started, Some(at(29, 52))),
+            None
+        );
+        assert_eq!(typing_wait(at(30, 0), true, started, None), None);
+        assert_eq!(typing_wait(start, false, started, None), None);
     }
 }

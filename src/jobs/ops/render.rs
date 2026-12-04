@@ -4,6 +4,7 @@
 //! in, a message body goes out, within Discord's component and embed limits.
 
 pub(crate) mod models;
+pub(crate) mod work;
 
 use std::fmt::Write as _;
 
@@ -11,7 +12,8 @@ use serde_json::{Value, json};
 
 use crate::config::Language;
 use crate::jobs::event::field;
-use crate::jobs::owner::pressure::Causes;
+use crate::jobs::owner::pressure::Low;
+use crate::lanes::ThreadStatus;
 
 pub(crate) const BANNER: &str = "panel-banner.jpg";
 pub(crate) const THUMB: &str = "panel-thumb.jpg";
@@ -65,28 +67,13 @@ pub(crate) enum Level {
     Act,
 }
 
-/// The host as the pressure rules see it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum HostState {
-    /// Below the ready line: heavy compute is welcome.
-    Ready,
-    Busy,
-    /// Failing these checks: over the alert line, short of memory or of disk.
-    Alert(Causes),
-    /// Still in alert, but the checks that raised it pass again: the pressure job's next tick
-    /// clears it.
-    Recovering,
-}
-
+/// The host's figures; the health job tells when it is low.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Host {
     pub(crate) load: Option<f64>,
     pub(crate) memory_free: Option<f64>,
     pub(crate) disk_free_gb: Option<f64>,
     pub(crate) sessions: usize,
-    /// `0` when there is no maximum.
-    pub(crate) max_sessions: u32,
-    pub(crate) state: HostState,
 }
 
 /// One provider's worst limit, or one limit in the usage table.
@@ -130,6 +117,8 @@ pub(crate) struct People {
     pub(crate) models: Vec<String>,
     /// Every configured worker (docs/design/workers.md 3).
     pub(crate) workers: Vec<WorkerLine>,
+    pub(crate) work: Vec<work::Line>,
+    pub(crate) work_error: Option<String>,
 }
 
 /// One worker on the panel: what the hub knows of it, and its lanes.
@@ -158,6 +147,8 @@ impl Default for People {
             waiting: 0,
             models: Vec::new(),
             workers: Vec::new(),
+            work: Vec::new(),
+            work_error: None,
         }
     }
 }
@@ -195,7 +186,7 @@ fn resources_text(r: &crate::worker::link::Resources, lang: Language) -> String 
     )
 }
 
-/// `🛰️ linux-box 🟢 연결됨 · Cataly 0.2.9 · 레인 1/2 · 부하 15% · …`: its name, state, Cataly
+/// `🛰️ linux-box 🟢 연결됨 · Cataly 0.2.9 · 작업 세션 1/2 · 부하 15% · …`: its name, state, Cataly
 /// version (when known), lanes, and its load, memory and disk while it is reachable.
 fn worker_line(w: &WorkerLine, lang: Language) -> String {
     use crate::worker::link::State;
@@ -204,8 +195,8 @@ fn worker_line(w: &WorkerLine, lang: Language) -> String {
         let _ = write!(line, " · Cataly {}", plain(v));
     }
     let _ = match lang {
-        Language::Korean => write!(line, " · 레인 {}/{}", w.lanes, w.view.lanes_max),
-        Language::English => write!(line, " · lanes {}/{}", w.lanes, w.view.lanes_max),
+        Language::Korean => write!(line, " · 작업 세션 {}/{}", w.lanes, w.view.lanes_max),
+        Language::English => write!(line, " · work sessions {}/{}", w.lanes, w.view.lanes_max),
     };
     if let Some(r) = &w.view.resources
         && matches!(w.view.state, State::Online | State::Idle)
@@ -222,8 +213,8 @@ fn worker_line(w: &WorkerLine, lang: Language) -> String {
 
 /// The panel's worker lines with their details buttons: one per shown worker, then `🛰️ 외 3대`
 /// for the rest.
-fn worker_rows(workers: &[WorkerLine], lang: Language) -> Vec<(String, String)> {
-    let shown = workers.get(..WORKERS_SHOWN).unwrap_or(workers);
+fn worker_rows(workers: &[WorkerLine], lang: Language, limit: usize) -> Vec<(String, String)> {
+    let shown = workers.get(..limit).unwrap_or(workers);
     let mut rows: Vec<(String, String)> = shown
         .iter()
         .map(|w| (worker_line(w, lang), format!("{WORKER}{}", w.view.name)))
@@ -267,6 +258,8 @@ pub(crate) struct Panel {
     /// `None` when no usage data was read.
     pub(crate) limits: Option<Vec<Limit>>,
     pub(crate) people: People,
+    /// `None` when the unanswered-message count could not be read.
+    pub(crate) unanswered: Option<i64>,
     pub(crate) voice: Option<super::voice::Voice>,
     pub(crate) jobs: usize,
     pub(crate) issues: Vec<Issue>,
@@ -368,30 +361,24 @@ fn plain(text: &str) -> String {
 
 /// Why the panel is not green, most important first.
 enum Reason<'a> {
-    Disk,
-    Memory,
-    Load,
     Held,
     /// Jobs failing twice or more in a row.
     Failing(Vec<&'a str>),
     /// Jobs held until the owner acknowledges them.
     Ack(Vec<&'a str>),
-    Recovering,
     Limit(&'a Limit),
     /// Jobs with one failure.
     Erring(Vec<&'a str>),
     LeadError,
     /// The lead restarting on its kept conversation.
     LeadRecovering,
-    Busy,
 }
 
 /// The reasons named after the summary; the rest are counted.
 const REASONS_SHOWN: usize = 4;
 
 impl Panel {
-    /// Red only when the owner must act: the host in alert, a job failing or waiting for an ack,
-    /// or the lead held.
+    /// Red only when the owner must act: a job failing or waiting for an ack, or the lead held.
     pub(crate) fn level(&self) -> Level {
         self.reasons().first().map_or(Level::Fine, |(l, _)| *l)
     }
@@ -441,17 +428,6 @@ impl Panel {
     /// Every reason the panel is not green, the most serious first.
     fn reasons(&self) -> Vec<(Level, Reason<'_>)> {
         let mut out = Vec::new();
-        if let HostState::Alert(c) = self.host.state {
-            for (on, r) in [
-                (c.disk, Reason::Disk),
-                (c.memory, Reason::Memory),
-                (c.load, Reason::Load),
-            ] {
-                if on {
-                    out.push((Level::Act, r));
-                }
-            }
-        }
         if self.people.lead == LeadState::Held {
             out.push((Level::Act, Reason::Held));
         }
@@ -470,9 +446,6 @@ impl Panel {
         if !ack.is_empty() {
             out.push((Level::Act, Reason::Ack(ack)));
         }
-        if self.host.state == HostState::Recovering {
-            out.push((Level::Watch, Reason::Recovering));
-        }
         for l in self.limits.iter().flatten() {
             if self.used_by_a_session(&l.provider) && l.percent.is_some_and(|p| p >= HIGH_LIMIT) {
                 out.push((Level::Watch, Reason::Limit(l)));
@@ -488,9 +461,6 @@ impl Panel {
         if self.people.lead == LeadState::Recovering {
             out.push((Level::Watch, Reason::LeadRecovering));
         }
-        if self.host.state == HostState::Busy {
-            out.push((Level::Watch, Reason::Busy));
-        }
         out
     }
 
@@ -502,32 +472,15 @@ impl Panel {
         })
     }
 
-    /// The reasons after the summary, in a few words each: `디스크 여유 3 GB · 작업 실패 (github)`.
+    /// The reasons after the summary, in a few words each: `작업 실패 (github) · openai 한도 92%`.
     fn reason_words(&self, lang: Language) -> String {
-        let h = &self.host;
         let names = |jobs: &[&str]| jobs.iter().map(|j| plain(j)).collect::<Vec<_>>().join(", ");
         let reasons = self.reasons();
         let mut words: Vec<String> = reasons
             .iter()
             .take(REASONS_SHOWN)
             .map(|(_, r)| match r {
-                Reason::Disk => {
-                    let d = h
-                        .disk_free_gb
-                        .map_or_else(|| "?".to_string(), |d| format!("{d:.0} GB"));
-                    format!("{} {d}", t(lang, "디스크 여유", "disk free"))
-                }
-                Reason::Memory => {
-                    let m = h
-                        .memory_free
-                        .map_or_else(|| "?".to_string(), |m| percent(m, 5.0));
-                    format!("{} {m}", t(lang, "메모리 여유", "memory free"))
-                }
-                Reason::Load => {
-                    let l = h.load.map_or_else(|| "?".to_string(), |l| percent(l, 5.0));
-                    format!("{} {l}", t(lang, "서버 부하", "host load"))
-                }
-                Reason::Held => t(lang, "리드 보류", "lead held").into(),
+                Reason::Held => t(lang, "Cataly 보류", "Cataly held").into(),
                 Reason::Failing(jobs) => {
                     format!("{} ({})", t(lang, "작업 실패", "job failing"), names(jobs))
                 }
@@ -536,7 +489,6 @@ impl Panel {
                     t(lang, "작업 확인 필요", "job needs your ack"),
                     names(jobs)
                 ),
-                Reason::Recovering => t(lang, "서버 회복 중", "host recovering").into(),
                 Reason::Limit(l) => {
                     let p = l
                         .percent
@@ -546,9 +498,8 @@ impl Panel {
                 Reason::Erring(jobs) => {
                     format!("{} ({})", t(lang, "작업 오류", "job error"), names(jobs))
                 }
-                Reason::LeadError => t(lang, "리드 오류", "lead error").into(),
-                Reason::LeadRecovering => t(lang, "리드 복구 중", "lead recovering").into(),
-                Reason::Busy => t(lang, "서버 바쁨", "host busy").into(),
+                Reason::LeadError => t(lang, "Cataly 오류", "Cataly error").into(),
+                Reason::LeadRecovering => t(lang, "Cataly 복구 중", "Cataly recovering").into(),
             })
             .collect();
         if reasons.len() > REASONS_SHOWN {
@@ -565,12 +516,11 @@ impl Panel {
 /// The reasons after the summary stay within about two lines.
 const REASONS_MAX: usize = 160;
 
-/// The host's alert causes as short labels, the most serious first: `디스크 부족 · 과부하`.
-pub(crate) fn cause_labels(c: Causes, lang: Language) -> String {
+/// What the host is low on, as short labels: `디스크 부족 · 메모리 부족`.
+pub(crate) fn low_labels(low: Low, lang: Language) -> String {
     [
-        (c.disk, t(lang, "디스크 부족", "low disk")),
-        (c.memory, t(lang, "메모리 부족", "low memory")),
-        (c.load, t(lang, "과부하", "overloaded")),
+        (low.disk, t(lang, "디스크 부족", "low disk")),
+        (low.memory, t(lang, "메모리 부족", "low memory")),
     ]
     .iter()
     .filter(|(on, _)| *on)
@@ -581,28 +531,18 @@ pub(crate) fn cause_labels(c: Causes, lang: Language) -> String {
 
 fn host_value(h: &Host, lang: Language) -> String {
     let mut out = String::new();
-    let alert;
-    let state = match h.state {
-        HostState::Ready => t(lang, "여유", "ready"),
-        HostState::Busy => t(lang, "바쁨", "busy"),
-        HostState::Recovering => t(lang, "회복 중", "recovering"),
-        HostState::Alert(c) => {
-            alert = cause_labels(c, lang);
-            alert.as_str()
-        }
-    };
     match h.load {
         Some(l) => {
             let _ = writeln!(
                 out,
-                "{} {} {} · {state}",
+                "{} {} {}",
                 t(lang, "부하", "Load"),
                 bar(l),
                 percent(l, 5.0)
             );
         }
         None => {
-            let _ = writeln!(out, "{} ? · {state}", t(lang, "부하", "Load"));
+            let _ = writeln!(out, "{} ?", t(lang, "부하", "Load"));
         }
     }
     let memory = h
@@ -617,18 +557,8 @@ fn host_value(h: &Host, lang: Language) -> String {
         t(lang, "메모리 여유", "Memory free"),
         t(lang, "디스크 여유", "disk free"),
     );
-    let max = if h.max_sessions > 0 {
-        format!("/{}", h.max_sessions)
-    } else {
-        String::new()
-    };
-    let _ = write!(out, "{} {}{max}", t(lang, "세션", "Sessions"), h.sessions);
+    let _ = write!(out, "{} {}", t(lang, "세션", "Sessions"), h.sessions);
     out
-}
-
-/// The host on one line, for a pressure alert.
-pub(crate) fn host_line(h: &Host, lang: Language) -> String {
-    host_value(h, lang).replace('\n', " · ")
 }
 
 /// The body of a job alert: the failures in a row and the last reason.
@@ -681,7 +611,7 @@ fn usage_value(limits: Option<&[Limit]>, lang: Language) -> String {
     lines.join("\n")
 }
 
-fn people_value(p: &People, lang: Language) -> String {
+pub(crate) fn people_value(p: &People, unanswered: Option<i64>, lang: Language) -> String {
     let lead = match p.lead {
         LeadState::Working => t(lang, "작업 중", "working"),
         LeadState::Idle => t(lang, "대기", "idle"),
@@ -709,16 +639,17 @@ fn people_value(p: &People, lang: Language) -> String {
         let on = t(lang, "대체 중", "on fallback");
         format!(" ({on}: {}, {cause})", name(&f.model))
     });
-    match lang {
-        Language::Korean => format!(
-            "리드: {lead}{model}{fallback}\n레인: 실행 {} · 대기 {}",
-            p.running, p.waiting
-        ),
-        Language::English => format!(
-            "Lead: {lead}{model}{fallback}\nLanes: {} running · {} waiting",
-            p.running, p.waiting
-        ),
-    }
+    // The lanes in the words their threads show.
+    let working = ThreadStatus::Working.word(lang);
+    let needs = ThreadStatus::NeedsYou.word(lang);
+    let unanswered = unanswered.map_or_else(|| "?".to_string(), |n| n.to_string());
+    format!(
+        "Cataly: {lead}{model}{fallback}\n{}: {working} {} · {needs} {}\n{} {unanswered}",
+        t(lang, "작업 세션", "Work sessions"),
+        p.running,
+        p.waiting,
+        t(lang, "답 안 한 메시지", "Unanswered messages")
+    )
 }
 
 fn jobs_value(jobs: usize, issues: &[Issue], lang: Language) -> String {
@@ -800,8 +731,8 @@ pub(crate) fn panel(p: &Panel, lang: Language, version: &str) -> Value {
     let section = |title: &str, body: String| format!("### {title}\n{body}");
     let mut host = section(t(lang, "🖥️ 서버", "🖥️ Host"), host_value(&p.host, lang));
     let mut people = section(
-        t(lang, "👥 리드와 레인", "👥 Lead and lanes"),
-        people_value(&p.people, lang),
+        t(lang, "👥 Cataly와 작업 세션", "👥 Cataly and work sessions"),
+        people_value(&p.people, p.unanswered, lang),
     );
     let mut usage_title = format!("### {}", t(lang, "🔋 사용량", "🔋 Usage"));
     let mut usage = usage_value(p.limits.as_deref(), lang);
@@ -819,7 +750,9 @@ pub(crate) fn panel(p: &Panel, lang: Language, version: &str) -> Value {
         .map(|v| section(t(lang, "🎙️ 음성", "🎙️ Voice"), plain(&v.text(lang))));
     let mut last = footer(p.pin_refused, lang, version);
     // Each shown worker's line beside its details button; the rest share one.
-    let mut workers = worker_rows(&p.people.workers, lang);
+    let mut work = work::rows(&p.people.work, p.people.work_error.as_deref(), lang);
+    let worker_limit = if work.is_empty() { WORKERS_SHOWN } else { 1 };
+    let mut workers = worker_rows(&p.people.workers, lang, worker_limit);
     let mut all = vec![
         &mut header,
         &mut host,
@@ -832,6 +765,7 @@ pub(crate) fn panel(p: &Panel, lang: Language, version: &str) -> Value {
     ];
     all.extend(voice.as_mut());
     all.extend(workers.iter_mut().map(|(text, _)| text));
+    all.extend(work.iter_mut().map(|(text, _)| text));
     fit_texts(&mut all, TEXT_TOTAL_MAX - STAMP_GROWTH);
     let mute = if p.muted_until_ms.is_some() {
         button(
@@ -859,6 +793,9 @@ pub(crate) fn panel(p: &Panel, lang: Language, version: &str) -> Value {
         separator(),
         text_display(&people),
     ];
+    parts.extend(work.into_iter().map(|(text, control)| {
+        json!({ "type": 9, "components": [text_display(&text)], "accessory": control })
+    }));
     parts.extend(workers.iter().map(|(text, id)| {
         json!({ "type": 9, "components": [text_display(text)],
             "accessory": button(details, "🔎", id, SECONDARY) })
@@ -1082,12 +1019,12 @@ pub(crate) fn worker_details(w: &WorkerLine, lang: Language, checking: bool) -> 
     });
     lines.push(format!("OMP: {}", known(v.omp.as_deref())));
     let mut count = match lang {
-        Language::Korean => format!("레인: {}/{}", w.lanes, v.lanes_max),
-        Language::English => format!("Lanes: {}/{}", w.lanes, v.lanes_max),
+        Language::Korean => format!("작업 세션: {}/{}", w.lanes, v.lanes_max),
+        Language::English => format!("Work sessions: {}/{}", w.lanes, v.lanes_max),
     };
     if w.lost > 0 {
         let _ = match lang {
-            Language::Korean => write!(count, " (다시 연결을 기다리는 레인 {})", w.lost),
+            Language::Korean => write!(count, " (다시 연결을 기다리는 작업 세션 {})", w.lost),
             Language::English => write!(count, " ({} waiting for it to reconnect)", w.lost),
         };
     }
@@ -1153,7 +1090,7 @@ fn worker_times(v: &crate::worker::link::View, lang: Language, lines: &mut Vec<S
 }
 
 /// The select of the workers the panel only counts, for their details; ephemeral. Discord shows
-/// 25 at most; `cataly worker list` shows every worker.
+/// 25 at most; `cataly status workers` shows every worker.
 pub(crate) fn worker_picker(rest: &[WorkerLine], lang: Language) -> Value {
     let options: Vec<Value> = rest
         .iter()
@@ -1181,9 +1118,9 @@ pub(crate) fn worker_picker(rest: &[WorkerLine], lang: Language) -> Value {
         let _ = match lang {
             Language::Korean => write!(
                 text,
-                " 목록에 없는 {left}대는 `cataly worker list`로 볼 수 있어요."
+                " 목록에 없는 {left}대는 `cataly status workers`로 볼 수 있어요."
             ),
-            Language::English => write!(text, " `cataly worker list` shows the other {left}."),
+            Language::English => write!(text, " `cataly status workers` shows the other {left}."),
         };
     }
     json!({ "type": 4, "data": {
@@ -1349,44 +1286,18 @@ pub(crate) fn line(r: &Recent, lang: Language) -> String {
     let ko = lang == Language::Korean;
     let pick = |k: String, e: String| if ko { k } else { e };
     match r.kind.as_str() {
-        "pressure.alert" => {
-            let c = Causes::parse(&field(r.fields.as_deref(), "cause").unwrap_or_default());
-            match (c.disk, c.memory, c.load) {
-                (true, false, false) => t(
-                    lang,
-                    "💾 디스크 여유가 5분 넘게 부족해요",
-                    "💾 Disk space low for 5+ minutes",
-                )
-                .into(),
-                (false, true, false) => t(
-                    lang,
-                    "🧠 메모리 여유가 5분 넘게 부족해요",
-                    "🧠 Memory low for 5+ minutes",
-                )
-                .into(),
-                (false, false, true) => t(
-                    lang,
-                    "🔥 서버 부하가 5분 넘게 높아요",
-                    "🔥 Host load high for 5+ minutes",
-                )
-                .into(),
-                // An alert stored before its cause was recorded.
-                (false, false, false) => t(
-                    lang,
-                    "⚠️ 서버 점검이 5분 넘게 실패해요",
-                    "⚠️ Host checks failing for 5+ minutes",
-                )
-                .into(),
+        "host.low" => {
+            let low = Low::parse(&field(r.fields.as_deref(), "cause").unwrap_or_default());
+            match (low.disk, low.memory) {
+                (true, false) => t(lang, "💾 디스크 여유가 부족해요", "💾 Disk space low").into(),
+                (false, true) => t(lang, "🧠 메모리 여유가 부족해요", "🧠 Memory low").into(),
                 _ => pick(
-                    format!(
-                        "🔥 서버 문제가 5분 넘게 계속돼요: {}",
-                        cause_labels(c, lang)
-                    ),
-                    format!("🔥 Host trouble for 5+ minutes: {}", cause_labels(c, lang)),
+                    format!("⚠️ 서버 여유가 부족해요: {}", low_labels(low, lang)),
+                    format!("⚠️ Host low: {}", low_labels(low, lang)),
                 ),
             }
         }
-        "pressure.clear" => t(lang, "✅ 서버 정상으로 돌아옴", "✅ Host back to normal").into(),
+        "host.cleared" => t(lang, "✅ 서버 여유 돌아옴", "✅ Host has room again").into(),
         "quota.level" => {
             let (p, pc) = (get(r, "provider"), get(r, "percent"));
             pick(
@@ -1512,6 +1423,7 @@ pub(crate) fn detail(r: &Recent, lang: Language) -> String {
         }
         "pr.merged" => get(r, "commit"),
         "items.new" => get(r, "title"),
+        "host.low" => get(r, "detail"),
         _ => String::new(),
     }
 }
@@ -1527,8 +1439,6 @@ pub(crate) mod tests {
                 memory_free: Some(62.0),
                 disk_free_gb: Some(210.4),
                 sessions: 3,
-                max_sessions: 20,
-                state: HostState::Ready,
             },
             limits: Some(vec![
                 Limit {
@@ -1556,7 +1466,10 @@ pub(crate) mod tests {
                     "anthropic/claude-sonnet-5".into(),
                 ],
                 workers: Vec::new(),
+                work: Vec::new(),
+                work_error: None,
             },
+            unanswered: Some(2),
             voice: None,
             jobs: 5,
             issues: Vec::new(),
@@ -1641,16 +1554,16 @@ pub(crate) mod tests {
             worker_sections(&panel(&p, Language::Korean, "x")),
             [
                 line(
-                    "🛰️ linux-box 🟢 연결됨 · Cataly 0.2.9 · 레인 1/2",
+                    "🛰️ linux-box 🟢 연결됨 · Cataly 0.2.9 · 작업 세션 1/2",
                     "linux-box"
                 ),
-                line("🛰️ mac-mini ⚪ 쉬는 중 · 레인 0/2", "mac-mini"),
+                line("🛰️ mac-mini ⚪ 쉬는 중 · 작업 세션 0/2", "mac-mini"),
                 line(
-                    "🛰️ old-box ⛔ 연결 거부 · Cataly 0.2.9 · 레인 1/2",
+                    "🛰️ old-box ⛔ 연결 거부 · Cataly 0.2.9 · 작업 세션 1/2",
                     "old-box"
                 ),
                 line(
-                    "🛰️ laptop 🟡 다시 연결 중 · Cataly 0.2.9 · 레인 2/2",
+                    "🛰️ laptop 🟡 다시 연결 중 · Cataly 0.2.9 · 작업 세션 2/2",
                     "laptop"
                 ),
             ]
@@ -1658,7 +1571,7 @@ pub(crate) mod tests {
         let en = worker_sections(&panel(&p, Language::English, "x"));
         assert_eq!(
             en[3].0,
-            "🛰️ laptop 🟡 reconnecting · Cataly 0.2.9 · lanes 2/2"
+            "🛰️ laptop 🟡 reconnecting · Cataly 0.2.9 · work sessions 2/2"
         );
         // The button names the worker by its config name, whatever its display name.
         p.people.workers[0].view.display = "Linux Box".into();
@@ -1666,7 +1579,7 @@ pub(crate) mod tests {
         assert_eq!(
             ko[0],
             line(
-                "🛰️ Linux Box 🟢 연결됨 · Cataly 0.2.9 · 레인 1/2",
+                "🛰️ Linux Box 🟢 연결됨 · Cataly 0.2.9 · 작업 세션 1/2",
                 "linux-box"
             )
         );
@@ -1715,15 +1628,15 @@ pub(crate) mod tests {
         assert_eq!(
             lines(Language::Korean),
             [
-                "🛰️ cue ⚪ 쉬는 중 (연결 가능) · Cataly 0.2.9 · 레인 0/2 · 부하 15% · 메모리 여유 60% \
+                "🛰️ cue ⚪ 쉬는 중 (연결 가능) · Cataly 0.2.9 · 작업 세션 0/2 · 부하 15% · 메모리 여유 60% \
                  · 디스크 여유 120 GB",
-                "🛰️ gone 🔴 연결 끊김 · Cataly 0.2.9 · 레인 0/2",
-                "🛰️ new ⚪ 쉬는 중 · Cataly 0.2.9 · 레인 0/2",
+                "🛰️ gone 🔴 연결 끊김 · Cataly 0.2.9 · 작업 세션 0/2",
+                "🛰️ new ⚪ 쉬는 중 · Cataly 0.2.9 · 작업 세션 0/2",
             ]
         );
         assert_eq!(
             lines(Language::English)[0],
-            "🛰️ cue ⚪ idle (reachable) · Cataly 0.2.9 · lanes 0/2 · load 15% · memory free 60% · \
+            "🛰️ cue ⚪ idle (reachable) · Cataly 0.2.9 · work sessions 0/2 · load 15% · memory free 60% · \
              disk free 120 GB"
         );
         let mut later = p.clone();
@@ -1770,7 +1683,7 @@ pub(crate) mod tests {
              프로토콜: 워커 2 · 브리지 1\n\
              OS: linux x86\\_64\n\
              OMP: omp/19.1.1\n\
-             레인: 2/2 (다시 연결을 기다리는 레인 1)\n\
+             작업 세션: 2/2 (다시 연결을 기다리는 작업 세션 1)\n\
              마지막 연결: <t:1795660000:R>\n\
              마지막 확인: 없음\n\
              저장소 1개 · Tailscale 사용"
@@ -1795,7 +1708,7 @@ pub(crate) mod tests {
              Protocols: worker 2 · bridge 1\n\
              OS: linux x86\\_64\n\
              OMP: omp/19.1.1\n\
-             Lanes: 0/2\n\
+             Work sessions: 0/2\n\
              Last seen: never\n\
              Last checked: never\n\
              Repositories: 1 · Tailscale off"
@@ -1822,7 +1735,7 @@ pub(crate) mod tests {
         assert!(ko.contains("\n상태: ⚪ 쉬는 중 (연결 가능)\n"), "{ko}");
         assert!(
             ko.contains(
-                "\n레인: 0/2\n\
+                "\n작업 세션: 0/2\n\
                  부하: `▰▱▱▱▱▱▱▱` 15% · 메모리 여유 60% · 디스크 여유 ? · <t:1795660200:R>\n\
                  마지막 연결: <t:1795660000:R>\n\
                  마지막 확인: <t:1795660200:R>\n"
@@ -1869,7 +1782,7 @@ pub(crate) mod tests {
             body["data"]["content"]
                 .as_str()
                 .unwrap()
-                .ends_with("`cataly worker list` shows the other 5.")
+                .ends_with("`cataly status workers` shows the other 5.")
         );
     }
 
@@ -1945,9 +1858,10 @@ pub(crate) mod tests {
             "-# Cataly 상황판 · 🕒 갱신 ",
             "\n## 🟡 살펴볼 것이 있어요\nopenai-codex 한도 97%\n",
             "### 🖥️ 서버\n부하 `▰▰▰▱▱▱▱▱` 40%",
-            "세션 3/20",
-            "### 👥 리드와 레인\n리드: 작업 중 · claude-opus-5-5",
-            "레인: 실행 2 · 대기 1",
+            "세션 3",
+            "### 👥 Cataly와 작업 세션\nCataly: 작업 중 · claude-opus-5-5",
+            "작업 세션: 진행 2 · 확인 필요 1",
+            "답 안 한 메시지 2",
             "### 🛠️ 작업\n✅ 모두 정상 (5개)",
             "### 📮 최근\n- 🐙 새 PR me/app#12 · <t:1700000000:R>",
             "<t:1800000000:R>",
@@ -1983,8 +1897,9 @@ pub(crate) mod tests {
             "-# Cataly status · 🕒 updated ",
             "## 🟡 Worth a look\nopenai-codex limit 97%",
             "### 🖥️ Host",
-            "### 👥 Lead and lanes\nLead: working",
-            "2 running · 1 waiting",
+            "### 👥 Cataly and work sessions\nCataly: working",
+            "Work sessions: In progress 2 · Needs you 1",
+            "Unanswered messages 2",
             "✅ all fine (5)",
             "🐙 New PR me/app#12",
         ] {
@@ -2020,19 +1935,20 @@ pub(crate) mod tests {
         asleep.people.lead = LeadState::Asleep;
         asleep.people.model = None;
         for (lang, want) in [
-            (Language::Korean, "리드: 쉬는 중\n"),
-            (Language::English, "Lead: asleep\n"),
+            (Language::Korean, "Cataly: 쉬는 중\n"),
+            (Language::English, "Cataly: asleep\n"),
         ] {
             let body = panel(&asleep, lang, "x");
             assert_eq!(container(&body)["accent_color"], GREEN);
             assert!(texts(&body).contains(want), "{want}");
         }
-        calm.host.state = HostState::Busy;
+        // A busy host is numbers only: the panel stays green.
+        calm.host.load = Some(900.0);
         assert_eq!(
             container(&panel(&calm, Language::Korean, "x"))["accent_color"],
-            AMBER
+            GREEN
         );
-        assert!(header(&calm, Language::Korean).ends_with("\n## 🟡 살펴볼 것이 있어요\n서버 바쁨"));
+        assert!(header(&calm, Language::Korean).ends_with("\n## 🟢 모두 정상"));
         calm.muted_until_ms = Some(1_700_000_360_000);
         let muted = panel(&calm, Language::Korean, "x");
         assert!(header(&calm, Language::Korean).ends_with("\n🔕 알림 꺼짐 · <t:1700000360:t>까지"));
@@ -2054,11 +1970,11 @@ pub(crate) mod tests {
         for (lang, want) in [
             (
                 Language::Korean,
-                "리드: 대기 · claude-opus-5-5 (대체 중: deepseek-v4.1-flash, Refusal (cyber))\n",
+                "Cataly: 대기 · claude-opus-5-5 (대체 중: deepseek-v4.1-flash, Refusal (cyber))\n",
             ),
             (
                 Language::English,
-                "Lead: idle · claude-opus-5-5 (on fallback: deepseek-v4.1-flash, Refusal (cyber))\n",
+                "Cataly: idle · claude-opus-5-5 (on fallback: deepseek-v4.1-flash, Refusal (cyber))\n",
             ),
         ] {
             let text = texts(&panel(&p, lang, "x"));
@@ -2071,7 +1987,7 @@ pub(crate) mod tests {
         });
         let text = texts(&panel(&p, Language::Korean, "x"));
         assert!(
-            text.contains("리드: 대기 · claude-opus-5-5 (대체 중: gpt-6-astra, 한도)\n"),
+            text.contains("Cataly: 대기 · claude-opus-5-5 (대체 중: gpt-6-astra, 한도)\n"),
             "{text}"
         );
     }
@@ -2080,11 +1996,7 @@ pub(crate) mod tests {
     #[test]
     fn the_headline_names_what_needs_the_owner() {
         let mut p = sample();
-        p.host.state = HostState::Alert(Causes {
-            disk: false,
-            memory: false,
-            load: true,
-        });
+        p.host.load = Some(900.0);
         p.people.lead = LeadState::Held;
         p.issues = vec![
             Issue {
@@ -2105,13 +2017,13 @@ pub(crate) mod tests {
         );
         assert!(
             header(&p, Language::Korean).ends_with(
-                "\n## 🔴 확인이 필요해요\n서버 부하 40% · 리드 보류 · 작업 실패 (backup) · openai-codex 한도 97% · 외 1개"
+                "\n## 🔴 확인이 필요해요\nCataly 보류 · 작업 실패 (backup) · openai-codex 한도 97% · 작업 오류 (mail)"
             ),
             "{}",
             header(&p, Language::Korean)
         );
         assert!(header(&p, Language::English).ends_with(
-            "\n## 🔴 Needs you\nhost load 40% · lead held · job failing (backup) · openai-codex limit 97% · 1 more"
+            "\n## 🔴 Needs you\nCataly held · job failing (backup) · openai-codex limit 97% · job error (mail)"
         ));
         // One job with one failure is worth a look, not red.
         let mut p = sample();
@@ -2125,7 +2037,7 @@ pub(crate) mod tests {
         assert_eq!(p.level(), Level::Watch);
         assert!(
             header(&p, Language::English)
-                .ends_with("\n## 🟡 Worth a look\njob error (mail) · lead error")
+                .ends_with("\n## 🟡 Worth a look\njob error (mail) · Cataly error")
         );
     }
 
@@ -2350,10 +2262,10 @@ pub(crate) mod tests {
     fn sessions_count_the_lead_and_the_time_is_relative() {
         let p = spent_elsewhere();
         for (lang, want, updated) in [
-            (Language::Korean, "세션 1/20", "-# Cataly 상황판 · 🕒 갱신 "),
+            (Language::Korean, "세션 1", "-# Cataly 상황판 · 🕒 갱신 "),
             (
                 Language::English,
-                "Sessions 1/20",
+                "Sessions 1",
                 "-# Cataly status · 🕒 updated ",
             ),
         ] {
@@ -2375,7 +2287,7 @@ pub(crate) mod tests {
     }
 
     /// Every red or yellow reason is named after the summary, most serious first, in both languages;
-    /// the host label names its cause.
+    /// the host is numbers only and never colours the panel.
     #[test]
     #[allow(clippy::too_many_lines)]
     fn the_summary_names_every_reason() {
@@ -2384,7 +2296,6 @@ pub(crate) mod tests {
             p.limits = Some(Vec::new());
             p
         };
-        let cause = |disk, memory, load| Causes { disk, memory, load };
         let issue = |job: &str, failures, needs_ack| Issue {
             job: job.into(),
             failures,
@@ -2410,68 +2321,30 @@ pub(crate) mod tests {
         let p = calm();
         assert_eq!(head(&p, Language::Korean), "🟢 모두 정상");
         assert_eq!(head(&p, Language::English), "🟢 All fine");
-        // The live panel of the report: 20 % load, 3 GB of disk free.
-        let mut disk = calm();
-        disk.host.load = Some(20.0);
-        disk.host.memory_free = Some(75.0);
-        disk.host.disk_free_gb = Some(3.2);
-        disk.host.state = HostState::Alert(cause(true, false, false));
-        assert_eq!(disk.level(), Level::Act);
-        assert_eq!(
-            head(&disk, Language::Korean),
-            "🔴 확인이 필요해요: 디스크 여유 3 GB"
-        );
-        assert_eq!(
-            head(&disk, Language::English),
-            "🔴 Needs you: disk free 3 GB"
-        );
-        let ko = host(&disk, Language::Korean);
+        // Little disk and memory under a high load: the numbers, and still green.
+        let mut low = calm();
+        low.host.load = Some(172.0);
+        low.host.memory_free = Some(8.0);
+        low.host.disk_free_gb = Some(3.2);
+        assert_eq!(low.level(), Level::Fine);
+        let ko = host(&low, Language::Korean);
         assert!(
-            ko.contains("20% · 디스크 부족") && !ko.contains("과부하"),
+            ko.contains("170%\n메모리 여유 10% · 디스크 여유 3 GB"),
             "{ko}"
         );
-        assert!(host(&disk, Language::English).contains("20% · low disk"));
-        let mut memory = calm();
-        memory.host.memory_free = Some(8.0);
-        memory.host.state = HostState::Alert(cause(false, true, false));
-        assert_eq!(
-            head(&memory, Language::Korean),
-            "🔴 확인이 필요해요: 메모리 여유 10%"
-        );
-        assert_eq!(
-            head(&memory, Language::English),
-            "🔴 Needs you: memory free 10%"
-        );
-        assert!(host(&memory, Language::Korean).contains("· 메모리 부족"));
-        assert!(host(&memory, Language::English).contains("· low memory"));
-        let mut load = calm();
-        load.host.load = Some(172.0);
-        load.host.state = HostState::Alert(cause(false, false, true));
-        assert_eq!(
-            head(&load, Language::Korean),
-            "🔴 확인이 필요해요: 서버 부하 170%"
-        );
-        assert_eq!(
-            head(&load, Language::English),
-            "🔴 Needs you: host load 170%"
-        );
-        assert!(host(&load, Language::Korean).contains("· 과부하"));
-        assert!(host(&load, Language::English).contains("· overloaded"));
+        assert!(host(&low, Language::English).contains("170%\nMemory free 10% · disk free 3 GB"));
         // Several at once: all named, the most serious first; red before yellow.
-        let mut many = disk.clone();
-        many.host.load = Some(172.0);
-        many.host.state = HostState::Alert(cause(true, false, true));
+        let mut many = low.clone();
         many.issues = vec![issue("github", 3, false), issue("mail", 1, false)];
         many.people.lead = LeadState::Held;
         assert_eq!(
             head(&many, Language::Korean),
-            "🔴 확인이 필요해요: 디스크 여유 3 GB · 서버 부하 170% · 리드 보류 · 작업 실패 (github) · 외 1개"
+            "🔴 확인이 필요해요: Cataly 보류 · 작업 실패 (github) · 작업 오류 (mail)"
         );
         assert_eq!(
             head(&many, Language::English),
-            "🔴 Needs you: disk free 3 GB · host load 170% · lead held · job failing (github) · 1 more"
+            "🔴 Needs you: Cataly held · job failing (github) · job error (mail)"
         );
-        assert!(host(&many, Language::Korean).contains("디스크 부족 · 과부하"));
         let mut jobs = calm();
         jobs.issues = vec![issue("github", 2, false), issue("backup", 0, true)];
         assert_eq!(
@@ -2486,9 +2359,12 @@ pub(crate) mod tests {
         on_hold.people.lead = LeadState::Held;
         assert_eq!(
             head(&on_hold, Language::Korean),
-            "🔴 확인이 필요해요: 리드 보류"
+            "🔴 확인이 필요해요: Cataly 보류"
         );
-        assert_eq!(head(&on_hold, Language::English), "🔴 Needs you: lead held");
+        assert_eq!(
+            head(&on_hold, Language::English),
+            "🔴 Needs you: Cataly held"
+        );
         // Yellow.
         let mut limit = spent_elsewhere();
         for l in limit.limits.iter_mut().flatten() {
@@ -2505,80 +2381,49 @@ pub(crate) mod tests {
             "🟡 Worth a look: anthropic limit 100%"
         );
         let mut watch = calm();
-        watch.host.state = HostState::Busy;
         watch.issues = vec![issue("mail", 1, false)];
         watch.people.lead = LeadState::Error;
         assert_eq!(
             head(&watch, Language::Korean),
-            "🟡 살펴볼 것이 있어요: 작업 오류 (mail) · 리드 오류 · 서버 바쁨"
+            "🟡 살펴볼 것이 있어요: 작업 오류 (mail) · Cataly 오류"
         );
         assert_eq!(
             head(&watch, Language::English),
-            "🟡 Worth a look: job error (mail) · lead error · host busy"
+            "🟡 Worth a look: job error (mail) · Cataly error"
         );
-        let mut recovering = calm();
-        recovering.host.state = HostState::Recovering;
-        assert_eq!(
-            head(&recovering, Language::Korean),
-            "🟡 살펴볼 것이 있어요: 서버 회복 중"
-        );
-        assert_eq!(
-            head(&recovering, Language::English),
-            "🟡 Worth a look: host recovering"
-        );
-        assert!(host(&recovering, Language::Korean).contains("· 회복 중"));
-        assert!(host(&recovering, Language::English).contains("· recovering"));
         let mut restarting = calm();
         restarting.people.lead = LeadState::Recovering;
         assert_eq!(
             head(&restarting, Language::Korean),
-            "🟡 살펴볼 것이 있어요: 리드 복구 중"
+            "🟡 살펴볼 것이 있어요: Cataly 복구 중"
         );
         assert_eq!(
             head(&restarting, Language::English),
-            "🟡 Worth a look: lead recovering"
+            "🟡 Worth a look: Cataly recovering"
         );
     }
 
-    /// The recent line of a host alert names its cause.
+    /// The recent line of a low host names what is low.
     #[test]
-    fn a_host_alert_line_names_its_cause() {
-        let alert = |cause: Option<&str>| Recent {
+    fn a_host_low_line_names_its_cause() {
+        let low = |cause: &str| Recent {
             at_ms: 0,
-            kind: "pressure.alert".into(),
-            job: "host".into(),
-            fields: cause.map(|c| format!(r#"{{"reasons":"x","cause":"{c}"}}"#)),
-            text: "host under pressure: x".into(),
+            kind: "host.low".into(),
+            job: "health".into(),
+            fields: Some(format!(r#"{{"cause":"{cause}","detail":"x"}}"#)),
+            text: "host low: x".into(),
         };
         for (cause, ko, en) in [
+            ("disk", "💾 디스크 여유가 부족해요", "💾 Disk space low"),
+            ("memory", "🧠 메모리 여유가 부족해요", "🧠 Memory low"),
             (
-                Some("disk"),
-                "💾 디스크 여유가 5분 넘게 부족해요",
-                "💾 Disk space low for 5+ minutes",
-            ),
-            (
-                Some("memory"),
-                "🧠 메모리 여유가 5분 넘게 부족해요",
-                "🧠 Memory low for 5+ minutes",
-            ),
-            (
-                Some("load"),
-                "🔥 서버 부하가 5분 넘게 높아요",
-                "🔥 Host load high for 5+ minutes",
-            ),
-            (
-                Some("disk,load"),
-                "🔥 서버 문제가 5분 넘게 계속돼요: 디스크 부족 · 과부하",
-                "🔥 Host trouble for 5+ minutes: low disk · overloaded",
-            ),
-            (
-                None,
-                "⚠️ 서버 점검이 5분 넘게 실패해요",
-                "⚠️ Host checks failing for 5+ minutes",
+                "disk,memory",
+                "⚠️ 서버 여유가 부족해요: 디스크 부족 · 메모리 부족",
+                "⚠️ Host low: low disk · low memory",
             ),
         ] {
-            assert_eq!(line(&alert(cause), Language::Korean), ko);
-            assert_eq!(line(&alert(cause), Language::English), en);
+            assert_eq!(line(&low(cause), Language::Korean), ko);
+            assert_eq!(line(&low(cause), Language::English), en);
         }
     }
 }

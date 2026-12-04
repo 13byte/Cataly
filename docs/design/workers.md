@@ -28,7 +28,7 @@ Tailscale claims cite their public documentation (Sources at the end). Estimates
   by Git origin; the worker uses its own clone and a worktree at the requested commit; uncommitted hub
   edits are not carried, and the open says so.
 - **Checks where the facts are.** `command` and `file` run on the worker; `pr_merged`, `issue_closed`,
-  `web` and `pr_policy` run on the hub.
+  and `web` run on the hub.
 
 ## 2. Decisions and reasons
 
@@ -235,18 +235,14 @@ changes, because tools come from the hub.
   list, not an allow-list: the worker fetches with its own Git credentials.
 - **Not synced:** uncommitted edits and untracked files of the hub checkout. The open reply carries a
   warning when the hub checkout is dirty, and the thread shows the commit used.
-- A remote lane counts toward `[lanes] max` (the lead's span) and the worker's `lanes`, not toward
-  `[sessions] cap` (this machine's processes). The config key is `lanes`, not `slots`, because Slot
-  already means a named heavy-command right.
+- Remote starts use the selected worker's `lanes` cap instead of the hub's session admission check.
 
 ### 2.7 Done checks
 
-`command` runs through `exec` in the lane's worktree with today's bounds. `file` reads through `read`,
-relative to the worktree, and the hash or JSON field is checked on the hub. `pr_merged`, `issue_closed`,
-`web` and `pr_policy` stay on the hub with its `gh` login. The claim card names where each check ran. A
-worker can lie about its own `command` and `file` results (2.9); merges still need the owner's
-authorisation and `pr_merged` is read on the hub. File evidence in a report or step is read the same
-way: `stat`, `read` (8 MiB at most) and `stat` again on the worker, hashed on the hub.
+`command` runs through `exec` in the lane's worktree with its item timeout. The submission
+card names where each command ran and shows a masked excerpt. A worker can lie about its
+own output (2.9); it cannot confirm an owner item or authorise a merge. File evidence for
+a step uses `stat`, `read` (8 MiB at most) and `stat` again on the worker, hashed on the hub.
 The path must stay within the worker root without `..`; a symlink loop or an unreadable directory
 there reads as missing, as `stat` does not tell the reason.
 
@@ -310,8 +306,7 @@ there reads as missing, as `stat` does not tell the reason.
 - Other users on the worker: the 0700 socket directory and peer-credential check, as on the hub. Other
   hosts: nothing Cataly listens on; sshd is the only entry, optionally bound to the tailnet address,
   with `from=` limiting the hub key to the hub's tailnet IPs.
-- A lane's `cataly` CLI on a worker finds no hub; lanes use their `cataly_lane` tool. `cataly slot` on
-  a worker comes in phase 4.
+- A lane's `cataly` CLI on a worker finds no hub; lanes use their `cataly_lane` tool.
 
 ### 2.10 Rejected options
 
@@ -459,8 +454,8 @@ Sizes are product Rust lines plus test lines **[est.]**.
 3. **Survive drops, ~400 + 400.** Automatic reattach through `recover_one`, `serve.lock` takeover,
    host-key and incompatibility states, events, Linux container job, benchmarks recorded in
 4. **Worker capacity and accounts, ~500 + 300.** Per-worker quota (`omp usage --json` over `exec`, the
-   gate held per worker), admission from worker memory and disk, `cataly slot` on workers. `cataly
-   worker update` is built (2.8).
+   gate held per worker), admission from worker memory and disk. `cataly worker update` is built
+   (2.8).
 
 ## 7. Open questions for the owner
 

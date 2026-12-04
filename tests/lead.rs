@@ -77,7 +77,7 @@ fn lead_restarts_on_its_session_after_omp_exits() {
         events
             .iter()
             .filter(|e| {
-                e["kind"] == "lead.started" && e["text"].as_str().unwrap().contains("resumed")
+                e["kind"] == "chat.started" && e["text"].as_str().unwrap().contains("resumed")
             })
             .count()
     };
@@ -305,9 +305,9 @@ fn a_failed_probe_is_retried_and_the_lead_starts() {
 }
 
 /// Decision 15 writes early only what the caller knows was not written before (a relay message
-/// read live, or one its transcript lacks). A `lead send` with a request ID commits first: the
-/// crash point after an early write never fires, and a retry with the same ID after a crash finds
-/// its receipt, so the lead gets the message once.
+/// read live, or one its transcript lacks). A `chat.send` with a request ID commits first: the
+/// crash point after an early write never fires, and a retry through the old `lead.send` name
+/// after a crash finds the same receipt, so Cataly gets the message once.
 #[test]
 fn request_id_sends_commit_before_the_write() {
     let mut hub = TestHub::new("");
@@ -317,7 +317,7 @@ fn request_id_sends_commit_before_the_write() {
     let work = hub.root.join("work");
     std::fs::create_dir_all(&work).unwrap();
     hub.write_config(&format!(
-        "[omp]\npath = \"{}\"\n[lead]\nmodel = \"fake/primary\"\ncwd = \"{}\"\n",
+        "[omp]\npath = \"{}\"\n[cataly]\nmodel = \"fake/primary\"\ncwd = \"{}\"\n",
         omp.display(),
         work.display()
     ));
@@ -328,18 +328,17 @@ fn request_id_sends_commit_before_the_write() {
     hub.start();
     let lead = live(&hub, &Value::Null);
     let file = std::path::PathBuf::from(lead["session"]["session_file"].as_str().unwrap());
-    let send = |hub: &TestHub| {
-        hub.json(&[
-            "lead",
-            "send",
-            "hello once",
-            "--request-id",
-            "cli-1",
-            "--json",
-        ])
+    let send = |hub: &TestHub, method: &str| {
+        hub.request(
+            &serde_json::json!({
+                "v": 1, "id": 1, "method": method,
+                "params": { "text": "hello once", "request_id": "cli-1" }
+            })
+            .to_string(),
+        )
     };
-    let first = send(&hub);
-    assert!(first["inbox_id"].is_i64(), "{first}");
+    let first = send(&hub, "chat.send");
+    assert!(first["ok"]["inbox_id"].is_i64(), "{first}");
     assert!(
         hub.cli(&["status"]).status.success(),
         "the hub is still up: the write came after the commit"
@@ -348,9 +347,14 @@ fn request_id_sends_commit_before_the_write() {
     hub.env.clear();
     hub.start();
     live(&hub, &lead["session"]["pid"]);
-    let again = send(&hub);
-    assert_eq!(again["inbox_id"], first["inbox_id"], "{again}");
-    std::thread::sleep(Duration::from_secs(1));
+    let again = send(&hub, "lead.send");
+    assert_eq!(again["ok"]["inbox_id"], first["ok"]["inbox_id"], "{again}");
+    hub.until(Duration::from_secs(5), || {
+        let receipt = hub
+            .call("chat.receipt", serde_json::json!({ "request_id": "cli-1" }))
+            .unwrap();
+        (receipt["state"] == "delivered").then_some(())
+    });
     let entries = std::fs::read_to_string(&file)
         .unwrap()
         .matches("hello once")
@@ -409,10 +413,10 @@ fn a_session_child_is_refused_owner_methods_and_a_plain_shell_is_the_owner() {
         "child",
         Some(&format!(
             "{bin} config reload; echo \"reload=$?\"\n\
-             {bin} job enable x --ack; echo \"enable=$?\"\n\
+             {bin} job run x; echo \"run=$?\"\n\
              {bin} setup --yes --backup off; echo \"setup=$?\"\n\
              {bin} status --json > /dev/null; echo \"status=$?\"\n\
-             env -u CATALY_LAUNCH {bin} voice restart; echo \"untokened=$?\"\n\
+             env -u CATALY_LAUNCH {bin} discord reset; echo \"untokened=$?\"\n\
              echo done\n"
         )),
     );
@@ -431,7 +435,7 @@ fn a_session_child_is_refused_owner_methods_and_a_plain_shell_is_the_owner() {
             .ok()
             .filter(|t| t.contains("done"))
     });
-    for refused in ["reload=1", "enable=1", "setup=1", "untokened=1"] {
+    for refused in ["reload=1", "run=1", "setup=1", "untokened=1"] {
         assert!(text.contains(refused), "{refused}: {text}");
     }
     assert!(text.contains("status=0"), "{text}");
@@ -519,7 +523,7 @@ fn stays_awake(hub: &TestHub, pid: &Value, secs: u64) {
     }
 }
 
-/// The owner's lines carrying `marker` in a session file.
+/// User-role entries carrying `marker` in a session file.
 fn user_entries(file: &Value, marker: &str) -> usize {
     std::fs::read_to_string(file.as_str().unwrap())
         .unwrap()
@@ -604,7 +608,7 @@ fn an_idle_lead_sleeps_stays_asleep_over_a_restart_and_wakes_once_on_its_session
         (Value::from(0), Value::from(0))
     );
     assert!(
-        !hub.events().iter().any(|e| e["kind"] == "lead.refused"),
+        !hub.events().iter().any(|e| e["kind"] == "chat.refused"),
         "the resume was never refused"
     );
     assert!(hub.stop().success());
@@ -631,31 +635,35 @@ fn an_open_card_keeps_the_lead_awake() {
     assert!(hub.stop().success());
 }
 
-/// A delivery in doubt (written, never found in the session file) keeps the lead awake.
+/// An uncertain delivery remains visible but no longer prevents idle sleep.
 #[test]
-fn a_delivery_in_doubt_keeps_the_lead_awake() {
-    let mut hub = sleepy_hub(&["noentry"], "1s", "", "");
+fn a_delivery_in_doubt_does_not_keep_the_lead_awake() {
+    let mut hub = sleepy_hub(&[], "1s", "", "");
     hub.start();
-    let first = live(&hub, &Value::Null);
+    live(&hub, &Value::Null);
+    // Only the next turn, this delivery's, writes no entry; the later uncertainty notice can
+    // confirm. One-shot, so no removal races the turn on a slow runner.
+    hub.fixture("omp", "noentry-once", Some(""));
     assert!(hub.cli(&["lead", "send", "LOST-1"]).status.success());
     hub.until(Duration::from_secs(90), || {
         let v = lead_view(&hub);
         (v["in_doubt"].as_u64() > Some(0)).then_some(())
     });
-    stays_awake(&hub, &first["session"]["pid"], 4);
+    let view = asleep(&hub);
+    assert!(view["in_doubt"].as_u64() > Some(0), "{view}");
     assert!(hub.stop().success());
 }
 
-/// Opens a lane with one command check through the CLI.
-fn open_lane(hub: &TestHub, key: &str) -> std::process::Output {
+/// Opens a lane with one command check through the owner protocol.
+fn open_lane(hub: &TestHub, key: &str) -> Result<Value, String> {
     let params = serde_json::json!({
+        "op": "open",
         "key": key,
         "title": "Work",
         "brief": "Do the work.",
         "checks": [{ "kind": "command", "argv": ["true"] }],
-    })
-    .to_string();
-    hub.cli(&["lane", "open", "--json", "--params", &params])
+    });
+    hub.call("lane", params)
 }
 
 /// HOST req. 89 with the lead's slot reserved: the session cap never refuses the lead, here with two
@@ -675,13 +683,12 @@ fn the_lead_starts_while_lanes_fill_the_session_cap() {
             .then_some(())
     });
     for key in ["fill-1", "fill-2"] {
-        let opened = open_lane(&hub, key);
-        assert!(opened.status.success(), "{opened:?}");
+        open_lane(&hub, key).unwrap();
     }
     let config = std::fs::read_to_string(hub.config_path()).unwrap();
     hub.write_config(&config.replace("cap = 3", "cap = 2"));
     assert!(hub.cli(&["config", "reload"]).status.success());
-    let lanes = hub.json(&["lane", "list", "--json"]);
+    let lanes = hub.json(&["status", "lanes", "--json"]);
     let running = lanes
         .as_array()
         .unwrap()
@@ -712,22 +719,19 @@ fn a_lane_is_refused_when_the_lead_and_lanes_reach_the_session_cap() {
             .then_some(())
     });
     assert!(lead_view(&hub)["session"].is_null());
-    let first = open_lane(&hub, "slot-1");
-    assert!(first.status.success(), "{first:?}");
+    open_lane(&hub, "slot-1").unwrap();
     // The fake logs probe processes too; refusing the lane must add no process at all.
     let starts = omp_starts(&hub);
 
-    let second = open_lane(&hub, "slot-2");
-    assert!(!second.status.success(), "{second:?}");
-    let error = String::from_utf8_lossy(&second.stderr);
+    let error = open_lane(&hub, "slot-2").unwrap_err();
     assert!(error.contains("the session cap of 2 is reached"), "{error}");
-    let lanes = hub.json(&["lane", "list", "--json"]);
+    let lanes = hub.json(&["status", "lanes", "--json"]);
     assert_eq!(lanes.as_array().unwrap().len(), 1, "{lanes}");
     assert_eq!(omp_starts(&hub), starts, "the lane must not spawn");
     assert!(hub.stop().success());
 }
 
-/// An open lane keeps the lead awake, with the lead's inbox empty.
+/// An open lane keeps the lead awake even when there is nothing for the lead to do.
 #[test]
 fn an_open_lane_keeps_the_lead_awake() {
     let work = "/tmp";
@@ -739,21 +743,54 @@ fn an_open_lane_keeps_the_lead_awake() {
     );
     hub.start();
     let first = live(&hub, &Value::Null);
-    let params = serde_json::json!({
-        "key": "awake-1",
-        "title": "Work",
-        "brief": "Do the work.",
-        "checks": [{ "kind": "command", "argv": ["true"] }],
-    })
-    .to_string();
-    let opened = hub.cli(&["lane", "open", "--json", "--params", &params]);
-    assert!(opened.status.success(), "{opened:?}");
-    // The lane's start note (quiet: it waits for the lead's next turn, and alone would not keep
-    // the lead awake) shows the lane started.
+    open_lane(&hub, "awake-1").unwrap();
+    // Observe the lane itself, not a notification sent to the lead.
     hub.until(Duration::from_secs(20), || {
-        (lead_view(&hub)["notes"].as_u64() > Some(0)).then_some(())
+        hub.json(&["status", "lanes", "--json"])
+            .as_array()
+            .is_some_and(|lanes| {
+                lanes
+                    .iter()
+                    .any(|l| l["key"] == "awake-1" && l["live"] == true)
+            })
+            .then_some(())
     });
     stays_awake(&hub, &first["session"]["pid"], 4);
+    assert!(hub.stop().success());
+}
+
+#[test]
+fn the_lead_gets_the_proof_and_end_without_a_lane_start_notice() {
+    let mut hub = sleepy_hub(&[], "0s", "", "[lanes]\nmodel = \"fake/primary\"\n");
+    hub.start();
+    let first = live(&hub, &Value::Null);
+    let file = &first["session"]["session_file"];
+    let key = "proof-1";
+    let params = serde_json::json!({
+        "op": "open",
+        "key": key,
+        "title": "Work",
+        "brief": "Do the work.",
+        "cwd": hub.root.join("work"),
+        "checks": [{ "kind": "command", "argv": ["printf", "lead-proof-tail"] }],
+    });
+    hub.call("lane", params).unwrap();
+
+    // The note alone is longer than the event log's preview. The proof result must still get to
+    // the lead, not just the beginning of the note.
+    let submission = serde_json::json!({
+        "op": "submit",
+        "key": key,
+        "evidence": "long submission context ".repeat(24),
+    });
+    hub.call("lane", submission).unwrap();
+
+    hub.until(Duration::from_secs(20), || {
+        (user_entries(file, "[event work.ended]") == 1).then_some(())
+    });
+    assert_eq!(user_entries(file, "[event work.submitted]"), 1);
+    assert_eq!(user_entries(file, "lead-proof-tail"), 1);
+    assert_eq!(user_entries(file, "[event work.started]"), 0);
     assert!(hub.stop().success());
 }
 
@@ -764,14 +801,11 @@ fn quiet_notes_wait_through_a_sleep_and_go_with_the_first_turn() {
     let mut hub = sleepy_hub(&[], "2s", "", "");
     hub.start();
     let first = live(&hub, &Value::Null);
-    // An exit by itself brings the lead back on its session with a quiet resume note. The bridge
-    // hello of the resumed session is a connection, not a new conversation: the only recap is the
-    // fresh start's, still waiting with the resume note.
+    // An exit by itself brings the lead back on its session with a quiet resume note.
     kill(&first["session"]["pid"]);
     let second = live(&hub, &first["session"]["pid"]);
     let file = second["session"]["session_file"].clone();
-    let slept = asleep(&hub);
-    assert_eq!(slept["notes"], 2, "{slept}");
+    asleep(&hub);
     assert_eq!(user_entries(&file, "resume note"), 0);
     assert!(hub.cli(&["lead", "send", "WAKE-Q"]).status.success());
     let woke = live(&hub, &second["session"]["pid"]);
@@ -788,15 +822,11 @@ fn quiet_notes_wait_through_a_sleep_and_go_with_the_first_turn() {
         .find(|l| l.contains("\"role\":\"user\"") && l.contains("WAKE-Q"))
         .unwrap();
     assert!(
-        turn.contains("resume note") && turn.contains("[recap]"),
-        "one turn carries all: {turn}"
+        turn.contains("resume note"),
+        "one turn carries both: {turn}"
     );
     assert_eq!(user_entries(&file, "resume note"), 1);
-    assert_eq!(
-        user_entries(&file, "[recap]"),
-        1,
-        "the woken hello adds none"
-    );
+    assert_eq!(user_entries(&file, "[recap]"), 0, "no Cataly recap");
     assert!(hub.stop().success());
 }
 
@@ -905,6 +935,8 @@ fn wrapped(lead: &str, sleep: Option<&str>) -> Wrapped {
             "#!/bin/sh\n\
              d='{d}'\n\
              case \" $* \" in\n\
+             *' --version '*)\n\
+                 if [ -p \"$d/probe-gate\" ]; then cat \"$d/probe-gate\" > /dev/null; rm -f \"$d/probe-gate\"; fi ;;\n\
              *' --resume='*)\n\
                  echo \"$$ resume\" >> \"$d/starts\"\n\
                  if mv \"$d/withhold\" \"$d/withhold.used\" 2>/dev/null; then cat > /dev/null; exit 1; fi\n\
@@ -980,6 +1012,36 @@ fn original(w: &mut Wrapped) -> Value {
         (user_entries(&first["session"]["session_file"], "ORIGINAL") == 1).then_some(())
     });
     first
+}
+
+/// The owner's first `lead start` before the hub has probed OMP is refused and records nothing:
+/// it is no failed fresh start, so the lead is not held and starts by itself after the probe.
+#[test]
+fn a_start_before_the_omp_probe_is_refused_without_holding_the_lead() {
+    let mut w = wrapped("", None);
+    let gate = w.wrap.join("probe-gate");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&gate)
+            .status()
+            .unwrap()
+            .success()
+    );
+    w.hub.start();
+    let refused = w.hub.cli(&["lead", "start"]);
+    assert!(!refused.status.success(), "{refused:?}");
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("OMP has not been probed yet"),
+        "{refused:?}"
+    );
+    let view = lead_view(&w.hub);
+    assert_ne!(view["phase"], "held", "{view}");
+    assert!(view["notice"].is_null(), "{view}");
+    // The probe goes on once its `omp --version` may finish.
+    std::fs::write(&gate, "").unwrap();
+    live(&w.hub, &Value::Null);
+    assert_eq!(w.starts("fresh").len(), 1);
+    assert!(w.hub.stop().success());
 }
 
 fn held(hub: &TestHub, limit: u64) -> Value {
@@ -1385,7 +1447,11 @@ fn as_0_2_7_held(hub: &TestHub, file: &str) {
     db.execute_batch(
         "UPDATE lead_anchor SET hold = 'ambiguous lead binding history'; \
          ALTER TABLE outbox_parts DROP COLUMN files; DROP INDEX lanes_handle; \
-         DROP INDEX lanes_session; PRAGMA user_version = 12;",
+         DROP INDEX lanes_session; DROP INDEX event_deliveries_retry; \
+         ALTER TABLE outbox_parts DROP COLUMN retry_done; \
+         ALTER TABLE outbox_parts DROP COLUMN attempted_ms; \
+         ALTER TABLE event_deliveries DROP COLUMN retry_done; \
+         ALTER TABLE event_deliveries DROP COLUMN attempted_ms; PRAGMA user_version = 12;",
     )
     .unwrap();
 }
@@ -1468,8 +1534,7 @@ fn a_slow_wake_recovers_the_sleeping_session_and_delivers_once() {
     let mut w = wrapped("", Some("2s"));
     w.hub.start();
     let first = live(&w.hub, &Value::Null);
-    // An exit by itself brings the lead back on A with a quiet resume note, next to the fresh
-    // start's recap; the resumed session's hello adds none.
+    // An exit by itself brings the lead back on A with a quiet resume note.
     kill(&first["session"]["pid"]);
     let second = live(&w.hub, &first["session"]["pid"]);
     let (id, file) = (
@@ -1477,7 +1542,7 @@ fn a_slow_wake_recovers_the_sleeping_session_and_delivers_once() {
         second["session"]["session_file"].clone(),
     );
     assert_eq!(id, first["session"]["session_id"]);
-    assert_eq!(asleep(&w.hub)["notes"], 2);
+    asleep(&w.hub);
 
     w.arm("delay", "20");
     let resumes = w.starts("resume").len();
@@ -1527,7 +1592,7 @@ fn a_slow_wake_recovers_the_sleeping_session_and_delivers_once() {
     assert_eq!(user_entries(&file, "WAKE-SLOW"), 1);
     assert_eq!(user_entries(&file, "WAKE-LATE"), 1);
     assert_eq!(user_entries(&file, "resume note"), 1);
-    assert_eq!(user_entries(&file, "[recap]"), 1, "no wake added a recap");
+    assert_eq!(user_entries(&file, "[recap]"), 0, "no Cataly recap");
     assert_eq!(session_files(&file), 1, "no fresh conversation was made");
     assert!(w.hub.stop().success());
     w.no_orphans();
@@ -1603,13 +1668,13 @@ fn a_rejected_resume_stays_held_over_restarts_and_the_owner_is_told_once() {
         "보존",
         id.as_str().unwrap(),
         file.as_str().unwrap(),
-        "`cataly lead start`",
+        "`cataly chat start`",
         "업데이트나 허브 재시작만으로는",
     ] {
         assert!(notice.contains(part), "{part}: {v}");
     }
     let notices = w.hub.until(Duration::from_secs(10), || {
-        let n = told(&w.hub, "lead.held");
+        let n = told(&w.hub, "chat.held");
         (!n.is_empty()).then_some(n)
     });
     assert_eq!(notices.len(), 1, "{notices:?}");
@@ -1640,7 +1705,7 @@ fn a_rejected_resume_stays_held_over_restarts_and_the_owner_is_told_once() {
         assert_eq!(again["anchor"]["session_id"], id, "{again}");
         assert_eq!(again["notice"].as_str(), Some(notice.as_str()), "{again}");
         std::thread::sleep(Duration::from_secs(3));
-        assert_eq!(told(&w.hub, "lead.held").len(), 1, "told only once");
+        assert_eq!(told(&w.hub, "chat.held").len(), 1, "told only once");
         assert_eq!(
             w.starts("resume").len(),
             attempts,
@@ -1654,7 +1719,7 @@ fn a_rejected_resume_stays_held_over_restarts_and_the_owner_is_told_once() {
     let back = live(&w.hub, &Value::Null);
     assert_eq!(back["session"]["session_id"], id, "{back}");
     assert_eq!(back["session"]["session_file"], file, "{back}");
-    assert_eq!(told(&w.hub, "lead.held").len(), 1);
+    assert_eq!(told(&w.hub, "chat.held").len(), 1);
     assert!(w.hub.stop().success());
     w.no_orphans();
 }
@@ -1674,9 +1739,9 @@ fn a_slow_resume_tells_the_owner_at_15_s_once() {
     w.hub.until(Duration::from_secs(10), || {
         (!w.starts("resume").is_empty()).then_some(())
     });
-    assert_eq!(told(&w.hub, "lead.slow"), Vec::<Value>::new());
+    assert_eq!(told(&w.hub, "chat.slow"), Vec::<Value>::new());
     let slow = w.hub.until(Duration::from_secs(25), || {
-        let n = told(&w.hub, "lead.slow");
+        let n = told(&w.hub, "chat.slow");
         (!n.is_empty()).then_some(n)
     });
     let at = began.elapsed();
@@ -1687,7 +1752,7 @@ fn a_slow_resume_tells_the_owner_at_15_s_once() {
         "아직 실패가 아닙니다",
         "보존",
         id.as_str().unwrap(),
-        "`cataly lead status`",
+        "`cataly chat status`",
     ] {
         assert!(text.contains(part), "{part}: {text}");
     }
@@ -1703,8 +1768,8 @@ fn a_slow_resume_tells_the_owner_at_15_s_once() {
     let back = live(&w.hub, &Value::Null);
     assert_eq!(back["session"]["session_id"], id, "{back}");
     std::thread::sleep(Duration::from_secs(2));
-    assert_eq!(told(&w.hub, "lead.slow").len(), 1, "once");
-    assert_eq!(told(&w.hub, "lead.held"), Vec::<Value>::new());
+    assert_eq!(told(&w.hub, "chat.slow").len(), 1, "once");
+    assert_eq!(told(&w.hub, "chat.held"), Vec::<Value>::new());
     assert!(w.hub.stop().success());
     w.no_orphans();
 }
@@ -1870,82 +1935,60 @@ fn first_failed_start_retries_when_no_conversation_was_bound() {
     assert!(w.hub.stop().success());
 }
 
+/// O11: a model mismatch at a headless lead's start is reported (the event and `lead status`) and
+/// the lead keeps working: it binds as usual and takes the owner's message at once.
 #[test]
-fn a_startup_model_mismatch_keeps_the_session_fenced_until_owner_acceptance() {
+fn a_startup_model_mismatch_is_reported_and_the_lead_keeps_working() {
     let mut w = wrapped("", Some("1s"));
     let first = original(&mut w);
     assert!(w.hub.cli(&["lead", "stop"]).status.success());
     w.hub.fixture("omp", "model", Some("fake/other"));
     let out = w.hub.cli(&["lead", "start", "--fresh"]);
     assert!(out.status.success(), "{out:?}");
-    let fenced = live(&w.hub, &first["session"]["pid"]);
-    assert!(fenced["session"]["input_blocked"].as_bool().unwrap());
-    stays_awake(&w.hub, &fenced["session"]["pid"], 2);
+    let started = live(&w.hub, &first["session"]["pid"]);
+    assert_eq!(started["session"]["input_blocked"], false, "{started}");
+    let check = started["model_check"].as_str().unwrap_or_default();
+    assert!(check.starts_with("model mismatch"), "{started}");
     assert_eq!(
-        fenced["anchor"]["session_id"],
-        first["anchor"]["session_id"]
+        started["anchor"]["session_id"], started["session"]["session_id"],
+        "it binds as usual"
     );
-    assert_ne!(
-        fenced["session"]["session_id"],
-        first["session"]["session_id"]
+    let status = w.hub.cli(&["lead", "status"]);
+    let printed = String::from_utf8_lossy(&status.stdout);
+    assert!(
+        printed.contains("model    check: model mismatch"),
+        "{printed}"
     );
+    w.hub.until(Duration::from_secs(10), || {
+        (!told(&w.hub, "session.model_unexpected").is_empty()).then_some(())
+    });
+    assert_eq!(told(&w.hub, "session.fenced"), Vec::<Value>::new());
     assert!(
         w.hub
-            .cli(&["lead", "send", "AFTER-MODEL-ACCEPT"])
+            .cli(&["lead", "send", "ON-ANOTHER-MODEL"])
             .status
             .success()
     );
-    assert_eq!(
-        user_entries(&fenced["session"]["session_file"], "AFTER-MODEL-ACCEPT"),
-        0
-    );
     w.hub.until(Duration::from_secs(10), || {
-        w.hub
-            .events()
-            .iter()
-            .any(|e| e["kind"] == "session.fenced")
-            .then_some(())
+        (user_entries(&started["session"]["session_file"], "ON-ANOTHER-MODEL") == 1).then_some(())
     });
-    // #409: no wake is built for the fenced session, so none is recorded and superseded over and
-    // over.
-    let deliveries: i64 = store(&w.hub)
-        .query_row(
-            "SELECT COUNT(*) FROM deliveries WHERE session_id = ?1",
-            [fenced["session"]["session_id"].as_str().unwrap()],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(deliveries, 0);
-    let accepted = w.hub.cli(&["lead", "accept-model"]);
-    assert!(accepted.status.success(), "{accepted:?}");
-    w.hub.until(Duration::from_secs(10), || {
-        (user_entries(&fenced["session"]["session_file"], "AFTER-MODEL-ACCEPT") == 1).then_some(())
-    });
-    assert_eq!(
-        lead_view(&w.hub)["anchor"]["session_id"],
-        fenced["session"]["session_id"]
-    );
     assert!(w.hub.stop().success());
 }
 
-/// A resume fenced for a model mismatch is a recorded startup: its recovery episode ends, so a
-/// later exit of the fenced lead gets a fresh retry window instead of the old one.
+/// A resume on another model is a bound startup: its recovery episode ends, so a later exit gets
+/// a fresh retry window instead of the old one.
 #[test]
-fn a_fenced_resume_ends_its_recovery_episode() {
+fn a_resume_on_another_model_ends_its_recovery_episode() {
     let mut w = wrapped("", None);
     let first = original(&mut w);
     assert!(w.hub.cli(&["lead", "stop"]).status.success());
     w.hub.fixture("omp", "model", Some("fake/other"));
     let out = w.hub.cli(&["lead", "start"]);
     assert!(out.status.success(), "{out:?}");
-    let fenced = live(&w.hub, &first["session"]["pid"]);
-    assert!(
-        fenced["session"]["input_blocked"].as_bool().unwrap(),
-        "{fenced}"
-    );
-    let db = rusqlite::Connection::open(w.hub.state().join("cataly.db")).unwrap();
-    db.busy_timeout(Duration::from_secs(10)).unwrap();
-    let episode: String = db
+    let resumed = live(&w.hub, &first["session"]["pid"]);
+    assert_eq!(resumed["session"]["input_blocked"], false, "{resumed}");
+    assert!(resumed["model_check"].is_string(), "{resumed}");
+    let episode: String = store(&w.hub)
         .query_row(
             "SELECT state FROM startup_episodes WHERE target = 'lead'",
             [],
@@ -1957,12 +2000,11 @@ fn a_fenced_resume_ends_its_recovery_episode() {
 }
 
 /// HOST req. 27 with a thinking suffix: a fresh install whose bridge matches the hub verifies
-/// `fake/primary:high` (OMP runs `fake/primary` at high) and delivers. A bridge older than the hub
-/// fences the session as unverified at once, without a retry; the owner is told once, in his
-/// language, with the fix and the accept command, also over hub restarts; `lead accept-model`
-/// releases it.
+/// `fake/primary:high` (OMP runs `fake/primary` at high) and delivers. With a bridge older than the
+/// hub the model is unverified at once, without a retry; the lead keeps working (O11), and the owner
+/// is told once, in his language, with the fix and where the check shows, also over hub restarts.
 #[test]
-fn a_suffixed_model_verifies_and_an_old_bridge_is_fenced_unverified_once() {
+fn a_suffixed_model_verifies_and_an_old_bridge_is_reported_unverified_once() {
     let mut w = wrapped("", None);
     w.hub.write_config(
         &w.config
@@ -1977,60 +2019,58 @@ fn a_suffixed_model_verifies_and_an_old_bridge_is_fenced_unverified_once() {
     let asked = std::time::Instant::now();
     let out = w.hub.cli(&["lead", "start"]);
     assert!(out.status.success(), "{out:?}");
-    let fenced = live(&w.hub, &first["session"]["pid"]);
+    let started = live(&w.hub, &first["session"]["pid"]);
     assert!(
         asked.elapsed() < Duration::from_secs(15),
         "no deadline spent"
     );
-    assert_eq!(fenced["session"]["input_blocked"], true, "{fenced}");
-    let reason = fenced["session"]["reason"].as_str().unwrap_or_default();
-    assert!(reason.starts_with("model unverified"), "{fenced}");
+    assert_eq!(started["session"]["input_blocked"], false, "{started}");
+    let check = started["model_check"].as_str().unwrap_or_default();
+    assert!(check.starts_with("model unverified"), "{started}");
     assert_eq!(w.starts("resume").len(), 1, "never retried");
     let notices = w.hub.until(Duration::from_secs(10), || {
-        let n = told(&w.hub, "lead.held");
+        let n = told(&w.hub, "session.model_unverified");
         (!n.is_empty()).then_some(n)
     });
     let text = notices[0]["text"].as_str().unwrap();
     for part in [
         "`cataly update`",
-        "`cataly lead accept-model`",
-        "`cataly lead start`",
+        "`cataly chat start`",
+        "`cataly chat status`",
     ] {
         assert!(text.contains(part), "{part}: {text}");
     }
+    assert!(!text.contains("accept-model"), "{text}");
+    assert_eq!(told(&w.hub, "chat.held"), Vec::<Value>::new());
+    assert!(
+        w.hub
+            .cli(&["lead", "send", "UNVERIFIED-WORKS"])
+            .status
+            .success()
+    );
+    w.hub.until(Duration::from_secs(10), || {
+        (user_entries(&started["session"]["session_file"], "UNVERIFIED-WORKS") == 1).then_some(())
+    });
     for _ in 0..2 {
         assert!(w.hub.stop().success());
         w.hub.start();
         let again = live(&w.hub, &Value::Null);
-        assert_eq!(again["session"]["input_blocked"], true, "{again}");
+        assert_eq!(again["session"]["input_blocked"], false, "{again}");
         std::thread::sleep(Duration::from_secs(2));
-        assert_eq!(told(&w.hub, "lead.held").len(), 1, "told only once");
+        assert_eq!(
+            told(&w.hub, "session.model_unverified").len(),
+            1,
+            "told only once"
+        );
     }
-    assert!(
-        w.hub
-            .cli(&["lead", "send", "AFTER-ACCEPT"])
-            .status
-            .success()
-    );
-    let again = lead_view(&w.hub);
-    assert_eq!(
-        user_entries(&again["session"]["session_file"], "AFTER-ACCEPT"),
-        0
-    );
-    let accepted = w.hub.cli(&["lead", "accept-model"]);
-    assert!(accepted.status.success(), "{accepted:?}");
-    w.hub.until(Duration::from_secs(10), || {
-        (user_entries(&again["session"]["session_file"], "AFTER-ACCEPT") == 1).then_some(())
-    });
     assert!(w.hub.stop().success());
 }
 
 /// A lead whose extension never connects is not a failed start: when the shared deadline has
-/// almost run out, the session binds, fenced as unverified, without a retry; the owner is told
-/// once (also after a hub restart finds it again) with the fix and the accept command, and
-/// `lead accept-model` lets the same conversation go on.
+/// almost run out, the session binds with its model unverified, without a retry, and keeps
+/// working (O11); the owner is told once (also after a hub restart finds it again) with the fix.
 #[test]
-fn a_lead_whose_bridge_never_connects_is_bound_fenced_and_told_once() {
+fn a_lead_whose_bridge_never_connects_is_bound_working_and_told_once() {
     let mut w = wrapped("", None);
     w.hub.fixture("omp", "no-bridge", Some(""));
     w.hub.start();
@@ -2040,45 +2080,46 @@ fn a_lead_whose_bridge_never_connects_is_bound_fenced_and_told_once() {
             (v["phase"] == "live" && v["session"]["pid"].is_u64()).then_some(v)
         })
     };
-    let fenced = bound(&w.hub);
-    assert_eq!(fenced["session"]["input_blocked"], true, "{fenced}");
-    let reason = fenced["session"]["reason"].as_str().unwrap_or_default();
+    let started = bound(&w.hub);
+    assert_eq!(started["session"]["input_blocked"], false, "{started}");
+    let check = started["model_check"].as_str().unwrap_or_default();
     assert!(
-        reason.starts_with("model unverified") && reason.contains("didn't connect"),
-        "{fenced}"
+        check.starts_with("model unverified") && check.contains("didn't connect"),
+        "{started}"
     );
     assert_eq!(w.starts("fresh").len(), 1, "never retried");
     let notices = w.hub.until(Duration::from_secs(10), || {
-        let n = told(&w.hub, "lead.held");
+        let n = told(&w.hub, "session.model_unverified");
         (!n.is_empty()).then_some(n)
     });
     let text = notices[0]["text"].as_str().unwrap();
-    for part in ["`cataly update`", "`cataly lead accept-model`"] {
+    for part in ["`cataly update`", "`cataly chat status`"] {
         assert!(text.contains(part), "{part}: {text}");
     }
-    let file = fenced["session"]["session_file"].clone();
+    let file = started["session"]["session_file"].clone();
     assert!(
         w.hub
-            .cli(&["lead", "send", "AFTER-ACCEPT"])
+            .cli(&["lead", "send", "WITHOUT-BRIDGE"])
             .status
             .success()
     );
-    assert_eq!(user_entries(&file, "AFTER-ACCEPT"), 0);
-    let accepted = w.hub.cli(&["lead", "accept-model"]);
-    assert!(accepted.status.success(), "{accepted:?}");
     w.hub.until(Duration::from_secs(10), || {
-        (user_entries(&file, "AFTER-ACCEPT") == 1).then_some(())
+        (user_entries(&file, "WITHOUT-BRIDGE") == 1).then_some(())
     });
     assert!(w.hub.stop().success());
     w.hub.start();
     let again = bound(&w.hub);
     assert_eq!(
-        again["session"]["session_id"], fenced["session"]["session_id"],
+        again["session"]["session_id"], started["session"]["session_id"],
         "{again}"
     );
-    assert_eq!(again["session"]["input_blocked"], true, "{again}");
+    assert_eq!(again["session"]["input_blocked"], false, "{again}");
     std::thread::sleep(Duration::from_secs(2));
-    assert_eq!(told(&w.hub, "lead.held").len(), 1, "told only once");
+    assert_eq!(
+        told(&w.hub, "session.model_unverified").len(),
+        1,
+        "told only once"
+    );
     assert!(w.hub.stop().success());
 }
 
@@ -2149,7 +2190,7 @@ fn a_wake_after_a_lifted_hold_begins_a_fresh_episode_and_delivers() {
     let status = hub.cli(&["lead", "status"]);
     let status = String::from_utf8_lossy(&status.stdout);
     assert!(
-        status.contains("lead     held (The lead's conversation is recorded in more than one"),
+        status.contains("Cataly   held (Cataly's conversation is recorded in more than one"),
         "{status}"
     );
     assert!(
@@ -2355,7 +2396,7 @@ fn a_refusal_fallback_ends_at_the_next_turn() {
     });
     assert_eq!(
         fell["text"],
-        "lead session fell back from fake/primary to fake/backup until its next turn: \
+        "Cataly session fell back from fake/primary to fake/backup until its next turn: \
          Request failed: Refusal (cyber): Cyber safeguards flagged this message."
     );
     assert!(hub.cli(&["lead", "send", "NEXT-TURN"]).status.success());
@@ -2372,7 +2413,10 @@ fn a_refusal_fallback_ends_at_the_next_turn() {
         .filter(|e| e["kind"] == "session.fallback_recovered")
         .collect();
     assert_eq!(restored.len(), 1, "{restored:?}");
-    assert_eq!(restored[0]["text"], "lead session is back on fake/primary");
+    assert_eq!(
+        restored[0]["text"],
+        "Cataly session is back on fake/primary"
+    );
     assert!(hub.stop().success());
 }
 
@@ -2449,7 +2493,7 @@ fn a_rate_limit_fallback_keeps_its_cooldown() {
         "{status}"
     );
     assert!(
-        status.contains("; OMP returns when the limit's cooldown ends"),
+        status.contains("; OMP controls the return under your retry settings"),
         "{status}"
     );
     let fell = hub.until(Duration::from_secs(10), || {
@@ -2461,7 +2505,7 @@ fn a_rate_limit_fallback_keeps_its_cooldown() {
         fell["text"]
             .as_str()
             .unwrap()
-            .starts_with("lead session fell back from fake/primary to fake/backup until the limit's cooldown ends: "),
+            .starts_with("Cataly session fell back from fake/primary to fake/backup until OMP returns under your retry settings: "),
         "{fell}"
     );
     assert!(hub.cli(&["lead", "send", "NEXT-TURN"]).status.success());

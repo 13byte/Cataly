@@ -21,6 +21,7 @@ use crate::log;
 use crate::params as p;
 use crate::store::Store;
 use crate::store::lead::LeadWrite;
+use crate::sys::backoff::Backoff;
 use crate::sys::command::{self, Exit, KILL_GRACE};
 
 /// A line longer than this is not filtered; it goes to a private file (WS req. 72).
@@ -359,6 +360,7 @@ impl Streams {
             .join(format!("{}.err", spec.name));
         let _ = crate::sys::fs::ensure_private_dir(&self.files.join("streams"));
         let mut attempt = spec.used;
+        let backoff = Backoff::new(Duration::from_secs(spec.delay_s), Duration::from_secs(3600));
         loop {
             let ended = match command::attach(
                 &spec.argv,
@@ -389,8 +391,8 @@ impl Streams {
                     .await;
                 return;
             }
-            let wait =
-                Duration::from_secs(spec.delay_s.saturating_mul(1 << attempt.min(10)).min(3600));
+            // Keep both the existing ten doublings and the one-hour delay cap.
+            let wait = backoff.delay_at(attempt.min(10));
             attempt += 1;
             spec.used = attempt;
             self.keep_progress(&spec).await;

@@ -1,10 +1,9 @@
 //! Slack (SLACK-01 to SLACK-10, SLACK-12, DISC-OUT-14): one installed app in Socket Mode, taking part
-//! either as its bot user or as a member through the app's user token. Slack's Events API delivers
-//! both bot events and events on behalf of users to an app's Socket Mode connection, so no public
-//! endpoint is needed for either role.
+//! as its bot user. Slack's Events API delivers bot events to an app's Socket Mode connection, so no
+//! public endpoint is needed.
 //!
 //! - Tokens (SLACK req. 35): one owner-only file holding `app=xapp-…` (opens the socket) and
-//!   `api=xoxb-…` (app) or `api=xoxp-…` (member). Only the hub reads it.
+//!   `api=xoxb-…`. Only the hub reads it.
 //! - Start (SLACK req. 36): `auth.test` names the workspace and the account; 10 s, then unhealthy and
 //!   tried again in the background. State is bound to (workspace/account, owner).
 //! - Intake (SLACK req. 38-44): Socket Mode events for DMs, group DMs, mentions, and replies in
@@ -22,8 +21,8 @@
 //! - Posts (SLACK req. 45-47): a post answers in the request's thread and records that thread; the
 //!   answer must carry the channel and a `digits.digits` timestamp, else it is uncertain. Uploads
 //!   allocate a ticket whose URL must be https on exactly `files.slack.com` under Slack's upload path
-//!   before any byte is sent. The seen mark is the `eyes` reaction, replaced by `white_check_mark`
-//!   once the answer is posted (SLACK req. 48).
+//!   before any byte is sent. The receipt is `hourglass_flowing_sand`, replaced by
+//!   `white_check_mark` once the answer is posted (SLACK req. 48).
 
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -43,15 +42,17 @@ use super::pipeline::Pipeline;
 use super::text::{self, Checks};
 use super::{Facts, Inbound, PartOutcome, Relay};
 use crate::config::Config;
-use crate::config::relays::{SlackRole, slack_channel};
+use crate::config::relays::slack_channel;
 use crate::host::Runtime;
 use crate::log;
 use crate::store::Store;
 use crate::store::relay::{Arrived, PositionRow, QueueRow, RelayWrite};
+use crate::sys::backoff::Backoff;
 use crate::sys::now_ms;
 
 /// The relay's store key.
 pub(crate) const NAME: &str = "slack";
+const SEEN: &str = "hourglass_flowing_sand";
 /// The real Web API; tests use a loopback base instead.
 pub(crate) const API: &str = "https://slack.com/api";
 /// Answer parts (Slack advises 4,000 characters per message).
@@ -161,7 +162,7 @@ struct Tokens {
     api: String,
 }
 
-fn tokens(text: &str, role: SlackRole) -> Result<Tokens, String> {
+fn tokens(text: &str) -> Result<Tokens, String> {
     let mut app = None;
     let mut api = None;
     for line in text
@@ -178,13 +179,9 @@ fn tokens(text: &str, role: SlackRole) -> Result<Tokens, String> {
     let app = app
         .filter(|t| t.starts_with("xapp-"))
         .ok_or("the Slack token file needs app=xapp-… (the app-level token for Socket Mode)")?;
-    let prefix = match role {
-        SlackRole::App => "xoxb-",
-        SlackRole::Member => "xoxp-",
-    };
     let api = api
-        .filter(|t| t.starts_with(prefix))
-        .ok_or_else(|| format!("the Slack token file needs api={prefix}… for this role"))?;
+        .filter(|t| t.starts_with("xoxb-"))
+        .ok_or("the Slack token file needs api=xoxb-… (the app's bot token)")?;
     let shape = |t: &str| t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
     if !shape(&app) || !shape(&api) {
         return Err("a Slack token holds characters a token never has".into());
@@ -241,7 +238,7 @@ impl Api {
             config_file,
             "slack-tokens",
         );
-        let tokens = tokens(&intake::read_secret(&path)?, config.slack.role)?;
+        let tokens = tokens(&intake::read_secret(&path)?)?;
         let base = match &config.slack.api_base {
             Some(b) => b.clone(),
             None => Base::parse(API)?,
@@ -774,14 +771,14 @@ impl Relay for SlackRelay {
     }
 
     async fn seen(&self, room: &str, message: &str) -> Result<(), String> {
-        self.react("reactions.add", room, message, "eyes").await
+        self.react("reactions.add", room, message, SEEN).await
     }
 
-    /// `white_check_mark` first, then the eyes go, so the request never shows neither.
+    /// Add the check mark before removing the hourglass.
     async fn done(&self, room: &str, message: &str) -> Result<(), String> {
         self.react("reactions.add", room, message, "white_check_mark")
             .await?;
-        self.react("reactions.remove", room, message, "eyes")
+        self.react("reactions.remove", room, message, SEEN)
             .await
             .map_err(|e| format!("the seen mark was not removed: {e}"))
     }
@@ -978,7 +975,7 @@ struct Socket<T: Runtime> {
 
 impl<T: Runtime> Socket<T> {
     async fn run(self, mut shutdown: watch::Receiver<bool>) -> Stop {
-        let mut backoff = BACKOFF_FIRST;
+        let mut backoff = Backoff::new(BACKOFF_FIRST, BACKOFF_MAX);
         loop {
             let started = Instant::now();
             let down = self.connect(&mut shutdown).await;
@@ -994,14 +991,12 @@ impl<T: Runtime> Socket<T> {
                     });
                 }
             }
-            if started.elapsed() >= Duration::from_secs(60) {
-                backoff = BACKOFF_FIRST;
-            }
+            backoff.reset_after(started.elapsed(), Duration::from_secs(60));
+            let wait = backoff.next_delay();
             tokio::select! {
-                () = tokio::time::sleep(backoff) => {}
+                () = tokio::time::sleep(wait) => {}
                 _ = shutdown.changed() => return Stop::Shutdown,
             }
-            backoff = (backoff * 2).min(BACKOFF_MAX);
         }
     }
 
@@ -1341,10 +1336,10 @@ mod tests {
             state_dir: dir.to_path_buf(),
             make: make(),
         });
-        let threads = Arc::new(crate::relay::discord::threads::DiscordThreads {
-            config: config.clone(),
-            rest: Arc::new(|_| panic!("socket tests must not call Discord")),
-        });
+        let threads = Arc::new(crate::relay::discord::threads::DiscordThreads::new(
+            config.clone(),
+            Arc::new(|_| panic!("socket tests must not call Discord")),
+        ));
         let live = Arc::clone(&lead);
         let lanes = crate::lanes::Lanes::new(crate::lanes::Env {
             config: config.clone(),
@@ -1771,15 +1766,13 @@ mod tests {
     }
 
     #[test]
-    fn token_file_names_both_tokens_for_the_role() {
+    fn token_file_names_both_tokens_of_the_app() {
         let app = format!("xapp-{}", "1-A1-1-abc");
         let bot = format!("xoxb-{}", "1-2-abc");
         let user = format!("xoxp-{}", "1-2-abc");
-        let file = format!("app={app}\napi={bot}\n");
-        assert!(tokens(&file, SlackRole::App).is_ok());
-        assert!(tokens(&file, SlackRole::Member).is_err());
-        assert!(tokens(&format!("app={app}\napi={user}"), SlackRole::Member).is_ok());
-        assert!(tokens(&format!("api={bot}"), SlackRole::App).is_err());
+        assert!(tokens(&format!("app={app}\napi={bot}\n")).is_ok());
+        assert!(tokens(&format!("app={app}\napi={user}")).is_err());
+        assert!(tokens(&format!("api={bot}")).is_err());
         assert_eq!(encode("a b&c"), "a%20b%26c");
     }
 }

@@ -17,6 +17,7 @@ use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::relay::http::{self, Io};
+use crate::sys::backoff::Backoff;
 
 /// Largest incoming frame (DISC-IN req. 17).
 const FRAME_MAX: usize = 1024 * 1024;
@@ -214,7 +215,7 @@ impl Gateway {
         mut shutdown: watch::Receiver<bool>,
     ) -> Option<String> {
         let mut session: Option<Session> = None;
-        let mut backoff = BACKOFF_FIRST;
+        let mut backoff = Backoff::new(BACKOFF_FIRST, BACKOFF_MAX);
         let mut last_identify: Option<Instant> = None;
         loop {
             if *shutdown.borrow() {
@@ -235,10 +236,8 @@ impl Gateway {
             };
             let why = format!("{end:?}");
             handler.link(Some(&why));
-            if started.elapsed() >= STABLE {
-                backoff = BACKOFF_FIRST;
-            }
-            let mut wait = backoff;
+            backoff.reset_after(started.elapsed(), STABLE);
+            let mut wait = backoff.next_delay();
             match end {
                 End::Shutdown => return None,
                 End::Fatal(reason) => return Some(reason),
@@ -261,7 +260,6 @@ impl Gateway {
                 () = sleep(wait) => {}
                 _ = shutdown.changed() => return None,
             }
-            backoff = (backoff * 2).min(BACKOFF_MAX);
         }
     }
 

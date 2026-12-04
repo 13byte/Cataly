@@ -1,6 +1,6 @@
 # Telegram, Slack and voice: behaviour spec
 
-Behaviour spec used to write Cataly 0.2; see docs/provenance.md.
+Behaviour spec written for Cataly 0.2.0 and edited up to 0.2.10; for what changed in 0.2.11, see `CHANGELOG.md`. Origin: `docs/provenance.md`.
 
 ## Purpose
 
@@ -123,13 +123,13 @@ Totals: KEEP 36, SIMPLIFY 12, MERGE 3, DROP 11 (62 capabilities).
 5. MSG-03 An unreadable or invalid saved position: start without it and say so once. A failed
    position write: stop that platform's intake, show it unhealthy, re-check every 60 s; never poll
    past an unsaved position.
-6. MSG-04 Each admitted new message (not edits) gets one "eyes" reaction, sent in parallel with
-   hand-off, which shows while the request is worked on. Once its answer is posted a done reaction
-   replaces it, as on Discord (DISC-OUT req. 30): Slack adds `white_check_mark`, then removes the
-   eyes (`no_reaction` counts as removed); Telegram sets 👌 (U+1F44C) in their place, because a bot
-   sets one reaction per message and ✅ is not among the emoji the Bot API lets a bot set
-   (`ReactionTypeEmoji`). A failure is logged once per platform per run; the message is still
-   delivered and the done reaction is not tried again.
+6. MSG-04 Each admitted new message (not edits) gets a receipt reaction in parallel with
+   hand-off. Once the answer is posted, Slack adds `white_check_mark` (✅), then removes
+   `hourglass_flowing_sand` (⏳); `no_reaction` counts as removed. Telegram sets ✍ on receipt
+   and replaces it with 👌: a bot sets one reaction per message, and neither ⏳ nor ✅ is a
+   standard [Bot API reaction](https://core.telegram.org/bots/api#reactiontypeemoji).
+   A failure is logged once per platform per run; the message is still delivered and the done
+   reaction is not tried again.
 7. MSG-05 A send names platform, account, conversation, optional sub-conversation, text, and
    optionally a reply target, an edit target or a file. Only the daemon performs sends.
 8. MSG-05 Each send ends as exactly one of: confirmed (all created message IDs), rejected (nothing
@@ -252,8 +252,8 @@ Totals: KEEP 36, SIMPLIFY 12, MERGE 3, DROP 11 (62 capabilities).
     and under Slack's upload path, else refuse before sending bytes. Send bytes without following
     redirects; require 200. Complete into the channel (optional thread, title defaults to the
     name); the completion must list the same file ID, else uncertain.
-48. SLACK-12 Admitted new messages get the "eyes" reaction, replaced by `white_check_mark` (added
-    first, then the eyes removed) once their answer is posted, when the app has the reactions
+48. SLACK-12 Admitted new messages get `hourglass_flowing_sand`, replaced by `white_check_mark`
+    (added first, then the hourglass removed) once their answer is posted, when the app has the reactions
     scope; without it receipts are skipped and status says so once.
 
 ### Voice (VOICE)
@@ -429,3 +429,10 @@ Totals: KEEP 36, SIMPLIFY 12, MERGE 3, DROP 11 (62 capabilities).
 3. Voice: drop WebRTC and provider standby, keeping WebSocket with idle close and wake?
 4. Telegram sends: restrict to your DM and the configured group/topic?
 5. Voice notes: transcribe Telegram and Discord voice notes automatically, or only on request?
+
+## Naming correspondence in 0.2.11
+
+The lead is now **Cataly**. A separate lane is a **work session**, not a separate relay or bot.
+The realtime voice tools use `pass_to_cataly` and the `work` part of `read_status`.
+
+See the [0.2.11 naming guide](../docs/config.md#names-in-0211) for current names and compatibility.

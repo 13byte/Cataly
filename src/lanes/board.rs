@@ -1,18 +1,14 @@
-//! Ops panel publication and lane status reads for the panel and voice. The panel is edited at
-//! most once a minute and only when its body changed; a change of moving numbers alone waits for
-//! the quarter hour. An uncertain creation stays in doubt until the lead supplies the found message
-//! ID; it is never created twice.
+//! Ops panel publication and work-session status. An uncertain create is reconciled against
+//! message history before another create; a failed history read is never treated as absence.
 
 use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
 
 use super::docs::{self, BOARD};
 use super::record::Record;
-use super::{BoxFut, Lanes};
-use crate::host::{Control, Runtime, Status};
-use crate::params as p;
+use super::{BoxFut, Lanes, ThreadStatus};
+use crate::host::{Control, Runtime};
 use crate::store::Store;
 pub(crate) const EVERY_MS: i64 = 60_000;
 /// A body whose gist is unchanged (only numbers that move on their own differ) waits this long.
@@ -20,6 +16,11 @@ pub(crate) const QUIET_MS: i64 = 15 * 60_000;
 
 /// What the board needs from a messenger.
 pub(crate) trait Board: Send + Sync {
+    fn board_find<'a>(
+        &'a self,
+        channel: &'a str,
+        before: Option<&'a str>,
+    ) -> BoxFut<'a, Result<Found, String>>;
     /// Creates a message; `Err((uncertain, why))`.
     fn board_create<'a>(
         &'a self,
@@ -58,6 +59,12 @@ pub(crate) trait Board: Send + Sync {
     }
 }
 
+pub(crate) enum Found {
+    Message(String),
+    Absent,
+    More(String),
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Post {
     pub(crate) message: Option<String>,
@@ -69,6 +76,8 @@ pub(crate) struct Post {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub(crate) gist: String,
     pub(crate) attempts: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) search_before: Option<String>,
 }
 
 /// One step for one destination; returns the post to store, or `None` when nothing is due. `write`
@@ -85,20 +94,51 @@ where
     F: FnOnce(Post) -> Fut,
     Fut: Future<Output = bool>,
 {
-    if post.state.is_some() || post.body == body || now - post.at_ms < EVERY_MS {
+    let mut prior = post.clone();
+    if prior.state.is_some() {
+        match board
+            .board_find(channel, prior.search_before.as_deref())
+            .await
+        {
+            Ok(Found::Message(id)) => {
+                prior.message = Some(id);
+                prior.state = None;
+                prior.search_before = None;
+                prior.body.clear();
+                prior.at_ms = 0;
+            }
+            Ok(Found::Absent) => {
+                prior.state = None;
+                prior.search_before = None;
+                prior.body.clear();
+                prior.at_ms = 0;
+            }
+            Ok(Found::More(before)) => {
+                return Some(Post {
+                    search_before: Some(before),
+                    ..prior
+                });
+            }
+            Err(error) => {
+                crate::log::warn("panel history not read", &[("error", &error)]);
+                return None;
+            }
+        }
+    }
+    if prior.body == body || now - prior.at_ms < EVERY_MS {
         return None;
     }
     let mut next = Post {
         body: body.to_string(),
         at_ms: now,
-        ..post.clone()
+        ..prior.clone()
     };
-    if let Some(id) = &post.message {
+    if let Some(id) = &prior.message {
         if let Err(e) = board.board_edit(channel, id, body).await {
             crate::log::warn("board edit failed", &[("channel", &channel), ("error", &e)]);
             return Some(Post {
                 at_ms: now,
-                ..post.clone()
+                ..prior.clone()
             });
         }
         return Some(next);
@@ -170,7 +210,7 @@ pub(crate) async fn publish<B: Board + ?Sized>(
             return None;
         }
     };
-    if post.state.is_some() || (!force && content(&post.body) == content(body)) {
+    if post.state.is_none() && !force && content(&post.body) == content(body) {
         return None;
     }
     let gist = crate::config::sha256_hex(gist.as_bytes());
@@ -179,20 +219,25 @@ pub(crate) async fn publish<B: Board + ?Sized>(
     } else {
         QUIET_MS
     };
-    if now - post.at_ms < wait {
+    if post.state.is_none() && now - post.at_ms < wait {
         return Some(post.at_ms + wait);
     }
     if force {
         post.body.clear();
     }
     let created = post.message.is_none();
+    let mut stored = version;
     let (s, k) = (store.clone(), key.to_string());
+    let revision = &mut stored;
     let write = |pending: Post| async move {
-        docs::put(&s, BOARD, &k, &pending, Some(version))
+        let saved = docs::put(&s, BOARD, &k, &pending, Some(*revision))
             .await
-            .is_ok()
+            .is_ok();
+        if saved {
+            *revision += 1;
+        }
+        saved
     };
-    let stored = version + i64::from(created);
     let mut posted = step(board, channel, &post, body, now, write).await?;
     if posted.body == body {
         posted.gist = gist;
@@ -209,38 +254,55 @@ pub(crate) async fn publish<B: Board + ?Sized>(
     None
 }
 
-/// The lanes as the ops panel counts them.
+/// The lanes as the ops panel counts them, by the status their threads show ([`ThreadStatus`]).
 #[derive(Debug, Default)]
 pub(crate) struct OpsCounts {
-    /// Open lanes whose session is working.
+    /// Open lanes in progress.
     pub(crate) running: usize,
-    /// The other open lanes.
+    /// The other open lanes: they need the owner.
     pub(crate) waiting: usize,
     /// The model of each live lane session (`provider/id`, or the requested selector until OMP
     /// names one).
     pub(crate) models: Vec<String>,
     /// Per worker: its open lanes, and how many of them are lost and wait for it to come back.
     pub(crate) workers: std::collections::HashMap<String, (usize, usize)>,
+    pub(crate) work: Vec<crate::jobs::ops::render::work::Line>,
+    pub(crate) work_error: Option<String>,
 }
 
 impl<R: Runtime> Lanes<R> {
     /// Lanes for the ops panel.
     pub(crate) async fn ops_counts(&self) -> OpsCounts {
-        let rows = self
-            .env
-            .store
-            .read(|r| r.lanes(true))
-            .await
-            .unwrap_or_default();
+        let rows = match self.env.store.read(|r| r.lanes(true)).await {
+            Ok(rows) => rows,
+            Err(error) => {
+                return OpsCounts {
+                    work_error: Some(error.to_string()),
+                    ..OpsCounts::default()
+                };
+            }
+        };
         let mut counts = OpsCounts::default();
         for row in &rows {
-            if self
-                .session(&row.key)
-                .is_some_and(|s| s.snapshot().status == Status::Working)
+            let rec = serde_json::from_str::<Record>(&row.record).ok();
+            if let Some(rec) = &rec {
+                counts.work.push(crate::jobs::ops::render::work::Line {
+                    key: rec.key.clone(),
+                    run: rec.run_id.clone(),
+                    title: rec.title.clone(),
+                    status: ThreadStatus::of(rec.state),
+                });
+            } else {
+                counts.work_error =
+                    Some(format!("work session {} has an unreadable record", row.key));
+            }
+            if rec
+                .as_ref()
+                .is_some_and(|r| ThreadStatus::of(r.state) == ThreadStatus::Working)
             {
                 counts.running += 1;
             }
-            if let Ok(rec) = serde_json::from_str::<Record>(&row.record)
+            if let Some(rec) = rec
                 && let Some(worker) = rec.worker
             {
                 let on = counts.workers.entry(worker).or_default();
@@ -283,7 +345,7 @@ impl<R: Runtime> Lanes<R> {
                 Some(s) => format!(
                     "{}: {}, agent {} since {}{}",
                     rec.key,
-                    rec.status(),
+                    rec.status(self.cfg().hub.language),
                     format!("{:?}", s.status).to_lowercase(),
                     crate::jobs::instant_text(s.updated_ms),
                     if s.dialogs.is_empty() {
@@ -295,14 +357,14 @@ impl<R: Runtime> Lanes<R> {
                 None => format!(
                     "{}: {}, no live agent, opened {}",
                     rec.key,
-                    rec.status(),
+                    rec.status(self.cfg().hub.language),
                     crate::jobs::instant_text(rec.opened_ms)
                 ),
             };
             let _ = writeln!(text, "{line}");
         }
         if rows.is_empty() {
-            text.push_str("no open lanes\n");
+            text.push_str("no open work sessions\n");
         }
         for other in others {
             let _ = writeln!(text, "{other}");
@@ -351,36 +413,6 @@ impl<R: Runtime> Lanes<R> {
             lines.join("\n")
         })
     }
-
-    /// The lead found the message of an uncertain creation (EVR req. 53).
-    pub(super) async fn board_found(&self, input: &Value) -> Result<Value, String> {
-        let dest = p::DESTINATION.some(input)?;
-        let message = p::MESSAGE.some(input)?;
-        let valid = if dest.starts_with("telegram:") {
-            message.parse::<i64>().is_ok_and(|m| m > 0)
-        } else if dest.starts_with("slack:") {
-            crate::relay::slack::valid_ts(message)
-        } else {
-            message.chars().all(|c| c.is_ascii_digit()) && (17..=20).contains(&message.len())
-        };
-        if !valid {
-            return Err("message must be the found message's ID (Slack: its timestamp)".into());
-        }
-        let (mut post, v) = docs::get::<Post>(&self.env.store, BOARD, dest)
-            .await?
-            .ok_or_else(|| format!("no board post for {dest}"))?;
-        if post.state.is_none() {
-            return Err("that board post is not in doubt".into());
-        }
-        post.state = None;
-        post.message = Some(message.to_string());
-        docs::put(&self.env.store, BOARD, dest, &post, Some(v)).await?;
-        // The body may have changed while in doubt: the next pass edits the found message.
-        self.nudge.notify_one();
-        Ok(json!(format!(
-            "board post for {dest} is message {message}; later updates edit it"
-        )))
-    }
 }
 
 #[cfg(test)]
@@ -392,9 +424,18 @@ mod tests {
     struct Fake {
         calls: Mutex<Vec<String>>,
         answer: Mutex<Option<Result<String, (bool, String)>>>,
+        found: Mutex<Option<Result<Found, String>>>,
     }
 
     impl Board for Fake {
+        fn board_find<'a>(
+            &'a self,
+            _c: &'a str,
+            _before: Option<&'a str>,
+        ) -> BoxFut<'a, Result<Found, String>> {
+            let found = self.found.lock().unwrap().take();
+            Box::pin(async move { found.unwrap_or_else(|| Err("history unavailable".into())) })
+        }
         fn board_create<'a>(
             &'a self,
             _c: &'a str,
@@ -429,10 +470,9 @@ mod tests {
         true
     }
 
-    /// Acceptance check 6: created once, edited on change at most once a minute, never recreated
-    /// after an uncertain create.
+    /// Unknown history cannot trigger a create; finding the original edits that same message.
     #[tokio::test]
-    async fn created_once_edited_per_minute_never_recreated_in_doubt() {
+    async fn created_once_and_reconciled_after_a_lost_acknowledgement() {
         let fake = Fake::default();
         let p0 = Post::default();
         let p1 = step(&fake, "c", &p0, "one", 100_000, ok).await.unwrap();
@@ -458,6 +498,20 @@ mod tests {
         assert_eq!(d.state.as_deref(), Some("doubt"));
         assert!(step(&fake, "c", &d, "three", 900_000, ok).await.is_none());
         assert_eq!(fake.calls.lock().unwrap().len(), 1);
+        *fake.found.lock().unwrap() = Some(Ok(Found::Message("700000000000000099".into())));
+        let recovered = step(&fake, "c", &d, "three", 900_001, ok).await.unwrap();
+        assert_eq!(recovered.message.as_deref(), Some("700000000000000099"));
+        assert!(recovered.state.is_none());
+        assert_eq!(
+            fake.calls.lock().unwrap().as_slice(),
+            ["create one", "edit 700000000000000099 three"]
+        );
+        // Only a complete successful search proving absence permits a new create.
+        *fake.found.lock().unwrap() = Some(Ok(Found::Absent));
+        *fake.answer.lock().unwrap() = Some(Ok("700000000000000100".into()));
+        let replaced = step(&fake, "c", &d, "four", 960_002, ok).await.unwrap();
+        assert_eq!(replaced.message.as_deref(), Some("700000000000000100"));
+        assert_eq!(fake.calls.lock().unwrap().last().unwrap(), "create four");
         // A clear refusal clears the pending mark, so a later pass may try again.
         let fake = Fake::default();
         *fake.answer.lock().unwrap() = Some(Err((false, "403".into())));

@@ -1,4 +1,4 @@
-//! `[voice]` (VOICE-01, VOICE req. 49-50) and `[transcribe]` (VOICE-24, OJ-32).
+//! `[voice]` (VOICE-01, VOICE req. 49-50).
 //!
 //! Voice is off unless `enabled = true`. Any missing or invalid voice setting refuses voice alone
 //! and names the field; the rest of the configuration still applies. A build without the `voice`
@@ -11,9 +11,6 @@ use std::path::PathBuf;
 use toml::Value;
 
 use super::{ConfigError, Section};
-
-/// Default transcription download cap: 25 MiB (VOICE req. 86).
-pub(crate) const TRANSCRIBE_MAX: u64 = 25 * 1024 * 1024;
 
 /// What `[voice]` says.
 #[derive(Debug, Clone, Default)]
@@ -45,43 +42,6 @@ pub(crate) struct VoiceOn {
     pub(crate) settings: cataly_voice::Settings,
     /// Default `<config dir>/secrets/voice-key`.
     pub(crate) key_file: Option<PathBuf>,
-}
-
-/// `[transcribe]`: the owner's command (the file path is appended) and the download cap.
-#[derive(Debug, Clone)]
-pub(crate) struct TranscribeSettings {
-    pub(crate) command: Vec<String>,
-    pub(crate) max_bytes: u64,
-}
-
-impl Default for TranscribeSettings {
-    fn default() -> Self {
-        Self {
-            command: Vec::new(),
-            max_bytes: TRANSCRIBE_MAX,
-        }
-    }
-}
-
-pub(super) fn parse_transcribe(
-    errors: &mut Vec<ConfigError>,
-    root: &mut Section<'_>,
-    out: &mut TranscribeSettings,
-) {
-    let Some(mut t) = root.table(errors, "transcribe") else {
-        return;
-    };
-    if let Some(argv) = t.strings(errors, "command") {
-        if argv.first().is_none_or(String::is_empty) {
-            errors.push(t.error("command", "expected a program and its arguments"));
-        } else {
-            out.command = argv;
-        }
-    }
-    if let Some(mib) = t.integer(errors, "max_mib", 1, 1024) {
-        out.max_bytes = u64::try_from(mib).unwrap_or(25) * 1024 * 1024;
-    }
-    t.finish(errors);
 }
 
 /// Every `[voice]` key. Misspellings are load errors whether or not voice is on.

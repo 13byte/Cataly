@@ -66,8 +66,7 @@ pub(crate) async fn run(
     let started = Instant::now();
     // Keep the old log open: a new owner request replaces it atomically and reports its own
     // outcome. The old updater may still append its final result after this hub starts.
-    let mut outcome_log =
-        std::fs::File::open(jobs.ctx().event_log.with_file_name("update.log")).ok();
+    let mut outcome_log = std::fs::File::open(&jobs.ctx().update_log).ok();
     let mut memory = load(&jobs).await?;
     let mut watched = BTreeSet::new();
     let mut pending = None;
@@ -388,33 +387,33 @@ pub(crate) fn resumed_text(language: Language, resumed: Option<Resumed>) -> Stri
     let settled = resumed.settled();
     let korean = language == Language::Korean;
     let lead = match resumed.lead_start {
-        None if resumed.lead && korean => Some("lead가 실행 중입니다.".to_string()),
-        None if resumed.lead => Some("The lead is running.".to_string()),
+        None if resumed.lead && korean => Some("Cataly가 실행 중입니다.".to_string()),
+        None if resumed.lead => Some("Cataly is running.".to_string()),
         None => None,
         Some(how) => {
             let lost = |ko: &str, en: &str| {
                 if korean {
-                    format!("lead는 이전 대화를 이어가지 못해 새로 시작했습니다({ko}).")
+                    format!("Cataly는 이전 대화를 이어가지 못해 새로 시작했습니다({ko}).")
                 } else {
                     format!(
-                        "The lead could not continue its earlier conversation and started fresh ({en})."
+                        "Cataly could not continue its earlier conversation and started fresh ({en})."
                     )
                 }
             };
             Some(match (how, korean) {
-                (LeadStart::Resumed, true) => "lead를 이어서 열었습니다.".into(),
-                (LeadStart::Resumed, false) => "Resumed the lead.".into(),
-                (LeadStart::First, true) => "lead를 새로 시작했습니다(이전 대화 없음).".into(),
+                (LeadStart::Resumed, true) => "Cataly를 이어서 열었습니다.".into(),
+                (LeadStart::Resumed, false) => "Resumed Cataly.".into(),
+                (LeadStart::First, true) => "Cataly를 새로 시작했습니다(이전 대화 없음).".into(),
                 (LeadStart::First, false) => {
-                    "Started the lead fresh (no earlier conversation).".into()
+                    "Started Cataly fresh (no earlier conversation).".into()
                 }
-                (LeadStart::Asked, true) => "lead를 요청대로 새로 시작했습니다.".into(),
-                (LeadStart::Asked, false) => "Started the lead fresh, as asked.".into(),
+                (LeadStart::Asked, true) => "Cataly를 요청대로 새로 시작했습니다.".into(),
+                (LeadStart::Asked, false) => "Started Cataly fresh, as asked.".into(),
                 (LeadStart::RolledOver, true) => {
-                    "lead 대화 기록이 커져 인계 메모와 함께 새 대화로 전환했습니다.".into()
+                    "Cataly 대화 기록이 커져 인계 메모와 함께 새 대화로 전환했습니다.".into()
                 }
                 (LeadStart::RolledOver, false) => {
-                    "Started a new lead conversation with a handoff from the previous one.".into()
+                    "Started a new Cataly conversation with a handoff from the previous one.".into()
                 }
                 (LeadStart::Gone, _) => lost("대화 기록 파일이 없음", "its transcript is gone"),
                 (LeadStart::Unverified, _) => lost(
@@ -433,33 +432,33 @@ pub(crate) fn resumed_text(language: Language, resumed: Option<Resumed>) -> Stri
     let names = resumed.lane_names.join(", ");
     let lanes = match (n, names.is_empty(), korean) {
         (0, _, _) => None,
-        (n, true, true) => Some(format!("lane {n}개를 이어서 열었습니다.")),
-        (n, false, true) => Some(format!("lane {n}개를 이어서 열었습니다: {names}.")),
-        (1, true, false) => Some("Resumed 1 lane.".into()),
-        (1, false, false) => Some(format!("Resumed 1 lane: {names}.")),
-        (n, true, false) => Some(format!("Resumed {n} lanes.")),
-        (n, false, false) => Some(format!("Resumed {n} lanes: {names}.")),
+        (n, true, true) => Some(format!("작업 세션 {n}개를 이어서 열었습니다.")),
+        (n, false, true) => Some(format!("작업 세션 {n}개를 이어서 열었습니다: {names}.")),
+        (1, true, false) => Some("Resumed 1 work session.".into()),
+        (1, false, false) => Some(format!("Resumed 1 work session: {names}.")),
+        (n, true, false) => Some(format!("Resumed {n} work sessions.")),
+        (n, false, false) => Some(format!("Resumed {n} work sessions: {names}.")),
     };
     let list = |names: &[String]| names.join(", ");
     let recovering = match (resumed.lanes_recovering.len(), korean) {
         (0, _) => None,
         (n, true) => Some(format!(
-            "lane {n}개를 복구하는 중입니다(작업과 worktree는 보존됨): {}.",
+            "작업 세션 {n}개를 복구하는 중입니다(작업과 worktree는 보존됨): {}.",
             list(&resumed.lanes_recovering)
         )),
         (n, false) => Some(format!(
-            "Recovering {n} lane(s), work and worktrees kept: {}.",
+            "Recovering {n} work session(s), work and worktrees kept: {}.",
             list(&resumed.lanes_recovering)
         )),
     };
     let held = match (resumed.lanes_held.len(), korean) {
         (0, _) => None,
         (n, true) => Some(format!(
-            "lane {n}개가 보류되었습니다(작업과 worktree는 보존됨): {}. `cataly lane list`로 확인하세요.",
+            "작업 세션 {n}개가 보류되었습니다(작업과 worktree는 보존됨): {}. `cataly status work`로 확인하세요.",
             list(&resumed.lanes_held)
         )),
         (n, false) => Some(format!(
-            "{n} lane(s) held, work and worktrees kept: {}; see `cataly lane list`.",
+            "{n} work session(s) held, work and worktrees kept: {}; see `cataly status work`.",
             list(&resumed.lanes_held)
         )),
     };
@@ -484,19 +483,19 @@ pub(crate) fn resumed_text(language: Language, resumed: Option<Resumed>) -> Stri
 fn not_running(korean: bool, resumed: &Resumed) -> String {
     if resumed.lead_recovering {
         return if korean {
-            "lead는 이전 대화를 복구하는 중입니다(대화와 작업은 보존됨).".into()
+            "Cataly는 이전 대화를 복구하는 중입니다(대화와 작업은 보존됨).".into()
         } else {
-            "The lead is still recovering its earlier conversation, which is kept with its work."
+            "Cataly is still recovering its earlier conversation, which is kept with its work."
                 .into()
         };
     }
     if let Some(since) = resumed.lead_asleep_ms {
         let since = super::instant_text(since);
         return if korean {
-            format!("lead는 쉬는 중입니다({since}부터). 필요할 때 같은 대화로 깨어납니다.")
+            format!("Cataly는 쉬는 중입니다({since}부터). 필요할 때 같은 대화로 깨어납니다.")
         } else {
             format!(
-                "The lead is asleep (since {since}) and wakes on the same conversation when it is needed."
+                "Cataly is asleep (since {since}) and wakes on the same conversation when it is needed."
             )
         };
     }
@@ -511,19 +510,19 @@ fn not_running(korean: bool, resumed: &Resumed) -> String {
         });
         return if korean {
             format!(
-                "lead가 보류되었습니다. {what} 대화와 작업은 보존되어 있습니다. {todo} 업데이트만으로는 보류가 풀리지 않습니다."
+                "Cataly가 보류되었습니다. {what} 대화와 작업은 보존되어 있습니다. {todo} 업데이트만으로는 보류가 풀리지 않습니다."
             )
         } else {
             format!(
-                "The lead is held. {what} Its conversation and work are kept. {todo} An update does not lift the hold by itself."
+                "Cataly is held. {what} Its conversation and work are kept. {todo} An update does not lift the hold by itself."
             )
         };
     }
     match (&resumed.lead_reason, korean) {
-        (Some(reason), true) => format!("lead는 실행 중이 아닙니다: {reason}."),
-        (Some(reason), false) => format!("The lead is not running: {reason}."),
-        (None, true) => "lead는 실행 중이 아닙니다.".into(),
-        (None, false) => "The lead is not running.".into(),
+        (Some(reason), true) => format!("Cataly는 실행 중이 아닙니다: {reason}."),
+        (Some(reason), false) => format!("Cataly is not running: {reason}."),
+        (None, true) => "Cataly는 실행 중이 아닙니다.".into(),
+        (None, false) => "Cataly is not running.".into(),
     }
 }
 
@@ -712,7 +711,7 @@ mod tests {
             event.text,
             format!(
                 "{v} 버전으로 업데이트했습니다. 주인님, 감사합니다!\n{older} -> {v}\n\
-                 lead를 이어서 열었습니다. lane 2개를 이어서 열었습니다: build, docs."
+                 Cataly를 이어서 열었습니다. 작업 세션 2개를 이어서 열었습니다: build, docs."
             )
         );
         // The owner's 0.1.1 update: the lead started fresh, so the message says so and why.
@@ -726,7 +725,7 @@ mod tests {
         let event = updated(older, fresh, &config).unwrap();
         assert!(
             event.text.ends_with(
-                "\nlead는 이전 대화를 이어가지 못해 새로 시작했습니다(대화 기록이 재개 검사를 통과하지 못함)."
+                "\nCataly는 이전 대화를 이어가지 못해 새로 시작했습니다(대화 기록이 재개 검사를 통과하지 못함)."
             ),
             "{}",
             event.text
@@ -751,7 +750,7 @@ mod tests {
         assert_eq!(
             event.text,
             format!(
-                "Updated to {v}. Thank you, Master!\n{older} -> {v}\nResumed the lead. Resumed 1 lane: build."
+                "Updated to {v}. Thank you, Master!\n{older} -> {v}\nResumed Cataly. Resumed 1 work session: build."
             )
         );
         assert_eq!(
@@ -765,7 +764,7 @@ mod tests {
                     ..Resumed::default()
                 })
             ),
-            "The lead could not continue its earlier conversation and started fresh (its transcript is gone)."
+            "Cataly could not continue its earlier conversation and started fresh (its transcript is gone)."
         );
         // A 0.1.1 hub reports only that the lead runs: never claimed as resumed.
         let old_hub = Some(Resumed {
@@ -777,7 +776,7 @@ mod tests {
         });
         assert_eq!(
             resumed_text(Language::Korean, old_hub),
-            "lead가 실행 중입니다. lane 2개를 이어서 열었습니다."
+            "Cataly가 실행 중입니다. 작업 세션 2개를 이어서 열었습니다."
         );
         let event = updated(newer, None, &english).unwrap();
         assert!(event.text.starts_with("Rolled back to "), "{}", event.text);
@@ -807,21 +806,21 @@ mod tests {
         assert_eq!(event.kind, "update.done");
         assert!(
             event.text.ends_with(
-                "\nlead는 실행 중이 아닙니다: the session cap of 1 is reached. \
-                 lane 1개를 이어서 열었습니다: build."
+                "\nCataly는 실행 중이 아닙니다: the session cap of 1 is reached. \
+                 작업 세션 1개를 이어서 열었습니다: build."
             ),
             "{}",
             event.text
         );
-        assert!(!event.text.contains("lead를 이어서"), "{}", event.text);
+        assert!(!event.text.contains("Cataly를 이어서"), "{}", event.text);
         let other = Some(Resumed {
             lead_start: Some(LeadStart::NotRunning),
-            lead_reason: Some("memory admission holds the start: memory".into()),
+            lead_reason: Some("the OMP executable was not found".into()),
             ..Resumed::default()
         });
         assert_eq!(
             resumed_text(Language::English, other),
-            "The lead is not running: memory admission holds the start: memory."
+            "Cataly is not running: the OMP executable was not found."
         );
         let asleep = Some(Resumed {
             lead_start: Some(LeadStart::NotRunning),
@@ -831,11 +830,11 @@ mod tests {
         });
         assert_eq!(
             resumed_text(Language::Korean, asleep.clone()),
-            "lead는 쉬는 중입니다(2027-01-15T08:00:00Z부터). 필요할 때 같은 대화로 깨어납니다."
+            "Cataly는 쉬는 중입니다(2027-01-15T08:00:00Z부터). 필요할 때 같은 대화로 깨어납니다."
         );
         assert_eq!(
             resumed_text(Language::English, asleep),
-            "The lead is asleep (since 2027-01-15T08:00:00Z) and wakes on the same conversation \
+            "Cataly is asleep (since 2027-01-15T08:00:00Z) and wakes on the same conversation \
              when it is needed."
         );
     }
@@ -876,14 +875,14 @@ mod tests {
                 ),
                 "update-outcome",
             );
-            let log = ctx.event_log.with_file_name("update.log");
+            let log = &ctx.update_log;
             let message = "discord:600000000000000001/800000000000000004";
             let header =
                 format!("update started on the owner's message {message}: update cataly\n");
             let ending =
                 format!("cataly: {outcome}: the replacement did not start; check the service\n");
-            std::fs::write(&log, format!("{header}{}\n", "진행".repeat(20_000))).unwrap();
-            let mut writer = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+            std::fs::write(log, format!("{header}{}\n", "진행".repeat(20_000))).unwrap();
+            let mut writer = std::fs::OpenOptions::new().append(true).open(log).unwrap();
             let mut appended = !late;
             if appended {
                 writer.write_all(ending.as_bytes()).unwrap();
@@ -1006,9 +1005,9 @@ mod tests {
         for part in [
             "최종 결과",
             "보류",
-            "lead를 시작했지만 준비되기 전에 멈췄어요.",
+            "Cataly를 시작했지만 준비되기 전에 멈췄어요.",
             "보존",
-            "`cataly lead start`",
+            "`cataly chat start`",
             "업데이트만으로는",
         ] {
             assert!(last.text.contains(part), "{part}: {}", last.text);
@@ -1033,8 +1032,8 @@ mod tests {
         });
         assert_eq!(
             recovering,
-            "The lead is still recovering its earlier conversation, which is kept with its work. \
-             Recovering 1 lane(s), work and worktrees kept: build. The final result follows when it is known."
+            "Cataly is still recovering its earlier conversation, which is kept with its work. \
+             Recovering 1 work session(s), work and worktrees kept: build. The final result follows when it is known."
         );
         let held = english(Resumed {
             lead_start: Some(LeadStart::NotRunning),
@@ -1045,17 +1044,15 @@ mod tests {
         });
         assert!(
             held.starts_with(
-                "The lead is held. Cataly tried to restart the lead, but it did not come up within the set time (5 minutes). \
-                 Its conversation and work are kept. Run `cataly lead start` to try again."
+                "Cataly is held. Cataly tried to restart, but did not come up within the set time (5 minutes). \
+                 Its conversation and work are kept. Run `cataly chat start` to try again."
             ),
             "{held}"
         );
         assert!(!held.contains("recovery is held"), "{held}");
         assert!(held.contains("An update does not lift the hold by itself."));
-        assert!(
-            held.ends_with(
-                "1 lane(s) held, work and worktrees kept: docs; see `cataly lane list`."
-            )
-        );
+        assert!(held.ends_with(
+            "1 work session(s) held, work and worktrees kept: docs; see `cataly status work`."
+        ));
     }
 }
