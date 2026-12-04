@@ -1,6 +1,6 @@
 # OMP extension: behaviour spec
 
-Behaviour spec used to write Cataly 0.2; see docs/provenance.md.
+Behaviour spec written for Cataly 0.2.0 and edited up to 0.2.10; for what changed in 0.2.11, see `CHANGELOG.md`. Origin: `docs/provenance.md`.
 
 ## Purpose
 

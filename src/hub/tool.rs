@@ -39,9 +39,12 @@ pub(crate) fn definition(name: &str) -> Value {
     lists the saved resets; with it spends that one, once per owner message, only when the owner named it; message). \
     secret.show (text, message: the owner's message asking to see it unmasked; it goes to him alone by direct \
     message). Work sessions: \
-    work.open (key, title, request or request_file, checks: list of {kind: command, argv, expected_exit?, pattern?, timeout?} \
-    or {kind: owner, text}, thread? or thread_from? discord:<room>/<message> (a message in a work session's thread starts a new thread beside it), \
-    kickoff? (with thread_from: one line posted first in the new thread), cwd?, model?, origin?, look_only?, \
+    work.open (key, title, origin: the owner's message the work comes from (his words as you received them start the \
+    session; write no request of your own), note? (one line of yours after them, such as what you already found), \
+    checks: list of {kind: command, argv, expected_exit?, pattern?, timeout?} \
+    or {kind: owner, text}, thread? or thread_from? discord:<room>/<message> (a message in a work session's thread starts a new thread beside it; \
+    without origin it names the owner's message), \
+    kickoff? (with thread_from: one line posted first in the new thread), cwd?, model?, look_only?, \
     worktree? {path, branch, base} (the session works there), worker? (a configured worker from work.workers, only on \
     evidence: the owner named it or a platform only it has, or the repository is listed for it), \
     expires_hours? (worker-offline wait), message?: owner's word to bypass the session or worker cap), \

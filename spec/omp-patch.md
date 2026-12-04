@@ -1,6 +1,6 @@
 # OMP patch removal: behaviour spec
 
-Behaviour spec used to write Cataly 0.2; see docs/provenance.md.
+Behaviour spec written for Cataly 0.2.0 and edited up to 0.2.10; for what changed in 0.2.11, see `CHANGELOG.md`. Origin: `docs/provenance.md`.
 
 ## Purpose
 
@@ -245,6 +245,6 @@ paginate for results that do not exist.
 
 ## Naming correspondence in 0.2.11
 
-A lane is now called a **work session**. Its briefing is the `request` or `request_file` supplied to `work.open`. These names do not change the OMP interfaces described above.
+A lane is now called a **work session**. It starts from the owner's own message named by `origin` or `thread_from` in `work.open`, not from a briefing Cataly writes. These names do not change the OMP interfaces described above.
 
 See the [0.2.11 naming guide](../docs/config.md#names-in-0211) for current names and compatibility.

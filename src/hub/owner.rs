@@ -97,8 +97,12 @@ pub(crate) fn cited(text: &str) -> Option<(&str, &str, &str)> {
 
 /// The owner's word the op's `message` names, or why there is none.
 pub(crate) async fn word(store: &Store, input: &Value) -> Result<Word, String> {
-    let named = p::MESSAGE.text(input).ok_or(CITE)?;
-    let (relay, room, message) = cited(named).ok_or(CITE)?;
+    word_at(store, p::MESSAGE.text(input).ok_or(CITE)?, CITE).await
+}
+
+/// The owner's word `named` cites; `cite` says what to send when `named` is no message reference.
+async fn word_at(store: &Store, named: &str, cite: &str) -> Result<Word, String> {
+    let (relay, room, message) = cited(named).ok_or(cite)?;
     let (relay, room, message) = (relay.to_string(), room.to_string(), message.to_string());
     let found = {
         let (relay, room, message) = (relay.clone(), room.clone(), message.clone());
@@ -125,6 +129,35 @@ pub(crate) async fn word(store: &Store, input: &Value) -> Result<Word, String> {
             admitted_ms,
         }),
     }
+}
+
+/// The owner's request `named` cites, as `<relay>:<room>/<message>` and as it was handed to the
+/// lead: his words, the attachments as data and the context lines, without the lead's own answer
+/// instructions. Once that hand-off is no longer kept, his words as the owed reply holds them (the
+/// first 500 UTF-16 units).
+pub(crate) async fn request(store: &Store, named: &str) -> Result<(String, String), String> {
+    const CITE_ORIGIN: &str = "origin: the owner's message the work comes from, as you received \
+                               it (discord:<room>/<message> or [discord <room>/<message>])";
+    let word = word_at(store, named, CITE_ORIGIN).await?;
+    let request_id = format!("{}:{}:{}", word.relay, word.room, word.message);
+    let handed = store
+        .read(move |r| r.received_text(crate::host::inbox::LEAD, &request_id))
+        .await
+        .map_err(|e| e.to_string())?;
+    let text = if let Some(text) = handed {
+        text.lines()
+            .filter(|l| !l.starts_with("[answer] "))
+            .collect::<Vec<_>>()
+            .join("\n")
+    } else {
+        let quoted: Vec<String> = word.text.lines().map(|l| format!("> {l}")).collect();
+        format!(
+            "[{}] request from the owner (authenticated)\nThe owner wrote:\n{}",
+            word.tag(),
+            quoted.join("\n")
+        )
+    };
+    Ok((word.tag(), text))
 }
 
 /// Spends `word` on `what` once: the same owner message never runs it a second time.

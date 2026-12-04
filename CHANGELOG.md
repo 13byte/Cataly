@@ -7,7 +7,7 @@
 - Your main conversation is Cataly; separate repository conversations are work sessions.
   Use `cataly chat ...`, `cataly work ...`, and `cataly status chat|work`, with `[cataly]` and
   `[work]` settings. Setup uses `--model` and `--cwd`; worker capacity uses `work`.
-  Tools use `cataly`, `cataly_work`, `work.*`, `request` and `request_file`.
+  Tools use `cataly`, `cataly_work` and `work.*`.
   The old command, operation, argument and setting names still work with warnings for one version.
   Older extensions keep their executable tool names until restarted with the new extension.
   The control protocol stays compatible when updating the CLI without restarting the hub.
@@ -15,6 +15,11 @@
   names, Cataly keeps a private copy of the original and changes only those spellings.
   Existing saved sessions, queued work, database fields and recovery paths are kept.
   New conversation and work-session events use `chat.*` and `work.*`; old event records stay readable.
+- A work session now starts from your own message. Cataly names it in `work.open` (`origin`, or
+  `thread_from`), and the session gets its text as Cataly received it, plus at most one line of
+  Cataly's (`note`). Cataly no longer writes a request for it; `request` and `request_file` from
+  Cataly still work with a warning for one version, and `cataly work open` still takes the request
+  you type.
 - Status is in the ops panel and `cataly status [area]`; choose `chat`, `work [key]`, a messenger,
   `voice`, `jobs`, `workers`, or `stats`. Work-session rows share the panel's renderer.
   `work.status` replaces `lane.list` and `lane.board`. Separate status/list commands are now
@@ -1308,6 +1313,10 @@ The first public release. Releases now come from `github.com/vntrevx/Cataly`, fo
 - Everything from 0.1.x carries over: one-command `cataly setup`, the lead and lanes resuming
   across updates and restarts, the `#cataly-ops` status panel and alerts, watch jobs, Discord,
   Telegram and Slack rooms, and Discord voice.
+
+The 0.1.x entries below were internal builds of this product and were never published. The npm
+packages `cataly@0.1.3` and `cataly@0.1.4` (2026-11-21) are the earlier, separate product, not
+these versions.
 
 ## 0.1.5 (2026-11-26)
 

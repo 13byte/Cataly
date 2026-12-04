@@ -33,6 +33,7 @@ mod status;
 mod supervisor;
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -64,6 +65,8 @@ const READ_MAX: usize = 40;
 const WAKE_TEXT: usize = 500;
 /// The kickoff line the lead gives a new thread, in characters.
 const KICKOFF_MAX: usize = 1000;
+/// Cataly's one line after the owner's request in a work session's start, in characters.
+const NOTE_MAX: usize = 300;
 
 pub(crate) type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -660,7 +663,7 @@ impl<R: Runtime> Lanes<R> {
         let key = || p::KEY.some(input);
         let text = |t: String| Ok(json!(t));
         match op {
-            "open" => self.open(input).await,
+            "open" => self.open(&caller, input).await,
             "status" => self.status(p::KEY.text(input), p::ALL.flag(input)).await,
             "history" | "reports" => self.ledger(op, key()?).await,
             "stop" => {
@@ -1094,8 +1097,50 @@ impl<R: Runtime> Lanes<R> {
             .map(Some)
     }
 
+    /// The work's words are the owner's (no brief from Cataly): `origin`, else `thread_from`,
+    /// names his message, and its text as handed over goes into `stored` as the request, with
+    /// Cataly's optional one-line `note`. A request of Cataly's own stays accepted for one version.
+    async fn owner_words(
+        &self,
+        caller: &Caller,
+        input: &Value,
+        thread_from: Option<&str>,
+        stored: &mut Value,
+    ) -> Result<(), String> {
+        let note = match p::NOTE.text(input) {
+            None => None,
+            Some(text) => Some(Self::note_line(text)?),
+        };
+        let written = [p::REQUEST, p::REQUEST_FILE]
+            .iter()
+            .any(|param| param.raw(stored).is_some());
+        if written {
+            if note.is_some() {
+                return Err("note goes with origin: the owner's words start the session".into());
+            }
+            if *caller == Caller::Lead {
+                p::deprecated(p::REQUEST.name(), p::ORIGIN.name());
+            }
+            return Ok(());
+        }
+        let source = p::ORIGIN.text(input).or(thread_from).ok_or(
+            "give origin: the owner's message the work comes from; his words start the work session",
+        )?;
+        let (tag, mut text) = crate::hub::owner::request(&self.env.store, source).await?;
+        if let Some(note) = &note {
+            let _ = write!(text, "\n\nCataly's note: {note}");
+        }
+        if let Some(m) = stored.as_object_mut() {
+            m.insert(p::REQUEST.name().to_string(), json!(text));
+            if p::ORIGIN.raw(input).is_some() {
+                m.insert(p::ORIGIN.name().to_string(), json!(tag));
+            }
+        }
+        Ok(())
+    }
+
     /// Validation, dedupe, then the start (LANE req. 1-16).
-    async fn open(self: &Arc<Self>, input: &Value) -> Result<Value, String> {
+    async fn open(self: &Arc<Self>, caller: &Caller, input: &Value) -> Result<Value, String> {
         let thread_from = p::THREAD_FROM.text(input).map(str::to_string);
         let kickoff = match p::KICKOFF.text(input) {
             None => None,
@@ -1106,6 +1151,7 @@ impl<R: Runtime> Lanes<R> {
         p::THREAD_FROM.clear(&mut stored);
         p::KICKOFF.clear(&mut stored);
         p::MESSAGE.clear(&mut stored);
+        p::NOTE.clear(&mut stored);
         for (param, old) in [
             (p::REQUEST, record::LEGACY_REQUEST),
             (p::REQUEST_FILE, record::LEGACY_REQUEST_FILE),
@@ -1114,6 +1160,8 @@ impl<R: Runtime> Lanes<R> {
                 p::deprecated(old, param.name());
             }
         }
+        self.owner_words(caller, input, thread_from.as_deref(), &mut stored)
+            .await?;
         let open: OpenInput =
             p::parse::<OpenInput>(&stored).map_err(|e| format!("work.open: {e}"))?;
         let config = self.cfg();
@@ -1344,6 +1392,17 @@ impl<R: Runtime> Lanes<R> {
             self.post_kickoff(&key, &thread, &text).await;
         }
         Ok((outcome, note))
+    }
+
+    /// Cataly's note on an opening: one line, so the owner's words stay the request.
+    fn note_line(text: &str) -> Result<String, String> {
+        let text = text.trim();
+        if text.is_empty() || text.contains('\n') || text.chars().count() > NOTE_MAX {
+            return Err(format!(
+                "note must be one line of 1 to {NOTE_MAX} characters"
+            ));
+        }
+        Ok(text.to_string())
     }
 
     /// The lead's kickoff line for a new thread: one line, only with `thread_from`.
