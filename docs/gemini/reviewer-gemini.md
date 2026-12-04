@@ -30,8 +30,8 @@ project's own reviewers, never a replacement for them.
      agy-run uses `gemini-4-carbon-high` and moves to `gemini-4-neon-xhigh` by itself when Carbon
      cannot be used.
 4. Return agy-run's output (stdout) **unchanged**: the first `[agy-run] model=…` line (which model
-   did the review, and why if it fell back), agy's answer, and the final `[agy-run] …` line. No
-   summary, no extra judgement, no second review.
+   did the review, and why if it fell back), agy's answer, the `[agy-run] mode=…` status line
+   and any `[agy-run]` reason lines after it. No summary, no extra judgement, no second review.
 5. On failure (exit 3 quota, 4 agy failed or gave no answer, 124 time limit) report the exit code,
    the `[agy-run]` lines and the last lines of `stderr.log` in the run folder. Rerun once only
    after exit 4 when the brief itself was clearly wrong (a path, the format). Never rerun after

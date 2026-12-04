@@ -47,14 +47,17 @@ install -m 644 docs/gemini/reviewer-gemini.md "$AGENT_DIR/agents/"
 install -m 644 docs/gemini/gemini-task/SKILL.md "$AGENT_DIR/skills/gemini-task/"
 ```
 
-> **Warning: without bubblewrap the filesystem protections are off.** If `bwrap` is missing or
-> does not work, or `AGY_RUN_ISOLATE=none` is set (and always on macOS), agy-run still runs, but
-> the filesystem is not made read-only, no folder is hidden and the environment is not cleared;
-> only agy's own sandbox and permission rules remain. Check the last line of any run's output:
-> `isolate=bwrap` means the protections were on, `isolate=none` means they were not.
+> **Warning: without bubblewrap the filesystem protections are off.** With the default
+> `AGY_RUN_ISOLATE=auto`, if `bwrap` is missing or does not work (on macOS it is never there),
+> agy-run still runs, but the filesystem is not made read-only, no folder is hidden and the
+> environment is not cleared; only agy's own sandbox and permission rules remain. The same holds
+> with `AGY_RUN_ISOLATE=none`. (`AGY_RUN_ISOLATE=bwrap` without a working `bwrap` fails instead.)
+> Check the status line of a run that completed (the `[agy-run] mode=…` line; a failed run adds
+> its reason lines after it): `isolate=bwrap` means the protections were on, `isolate=none` means
+> they were not.
 >
 > ```sh
-> agy-run task -- "Reply with ok" | tail -n 1    # look for isolate=bwrap sandbox=on
+> agy-run task -- "Reply with ok" | grep '^\[agy-run\] mode='    # look for sandbox=on isolate=bwrap
 > ```
 
 The reviewer agent runs on OMP's `smol` model role: all it does is write a brief, run one
@@ -77,8 +80,9 @@ agy-run task --add-dir ./papers -- "Summarise papers/guide.pdf in ten lines."
 agy-run usage                                                      # quota left
 ```
 
-The first line of the output names the model that did the work; the last line gives status,
-time, tool steps, tokens, quota left and the run folder.
+The first line of the output names the model that did the work; the status line after the
+answer (`[agy-run] mode=…`) gives status, time, tool steps, tokens, quota left, sandbox and
+isolation, and the run folder. A run that fails adds `[agy-run]` lines with the reason after it.
 
 ## Default models
 
@@ -123,7 +127,7 @@ time, tool steps, tokens, quota left and the run folder.
   run in the clone; tools that write caches elsewhere in your home (cargo's registry, for one)
   fail there, while npm, bun and XDG caches go to `/tmp`.
 - **Quota first.** It reads `agy usage` and does not start when the model group's 5-hour or
-  weekly quota is below 5% (`--min-quota`); it then prints its first and last lines and exits 3.
+  weekly quota is below 5% (`--min-quota`); it then prints its first line and status line and exits 3.
 - **Run folder.** The prompt, the settings, every step agy took (`stream.ndjson`), agy's log, its
   stderr and the result, readable only by you.
 
@@ -140,7 +144,7 @@ agy's sandbox works again, and the bubblewrap layer adds its own limits: the fil
 read-only except the run folder, the task folder and `~/.gemini`; `/tmp` is private; `~/.config`,
 `~/.cache`, `~/.local/state`, `$XDG_RUNTIME_DIR`, OMP's folders, credential folders and the
 reviewed checkout are hidden; the environment is cleared except `PATH`, `HOME`, the user,
-locale and terminal. The last output line says `sandbox=on` when agy's sandbox could run
+locale and terminal. The status line says `sandbox=on` when agy's sandbox could run
 (`sandbox=?` where agy-run cannot tell, for example on macOS).
 
 Inside bubblewrap, `~/.gemini` stays writable because agy keeps its state and its sign-in there;
@@ -149,5 +153,5 @@ only agy's own sandbox keeps commands away from it.
 Where agy's sandbox is not available (`sandbox=off`), commands are refused and agy can only read
 and write files with its own tools. `AGY_RUN_ISOLATE=none` skips bubblewrap.
 
-Without bubblewrap (`isolate=none` on the last line) none of the bubblewrap protections above
+Without bubblewrap (`isolate=none` on the status line) none of the bubblewrap protections above
 apply; see the warning under "Install".
