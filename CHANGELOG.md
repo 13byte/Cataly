@@ -120,9 +120,12 @@
   the script they call (`agy-run`), for owners with a Google AI Pro or Ultra plan. Each call hands
   one whole job to the unmodified Antigravity CLI in headless mode (`agy -p`) and takes back only
   its result, which the Antigravity terms allow; agy is never used as a model behind OMP's own
-  loop. Reviews run in a throwaway copy of the repository; every run turns off AI credit spending
-  and denies publishing commands, and on Linux runs agy inside bubblewrap when agy's own sandbox is
-  unavailable. Nothing in Cataly changes; see `docs/gemini/README.md` to install the files.
+  loop. Reviews default to Gemini 4 Carbon and move to Gemini 4 Neon only when Carbon cannot be
+  used; tasks default to Gemini 4 Neon. Reviews run in a throwaway clone of the repository. Every
+  run keeps shell commands inside agy's terminal sandbox, turns off AI credit spending and denies
+  publishing commands; on Linux with bubblewrap, agy runs inside it, which also lets agy's sandbox
+  work where AppArmor restricts user namespaces. Nothing in Cataly changes; see
+  `docs/gemini/README.md` to install the files.
 
 ## 0.2.10 (2026-11-30)
 

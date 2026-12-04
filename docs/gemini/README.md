@@ -5,8 +5,8 @@ the Antigravity CLI (`agy`). This folder holds three optional files for OMP:
 
 | File | What it is |
 | --- | --- |
-| `agy-run` | A small shell script that runs `agy -p` once for one job and prints only its result. |
-| `reviewer-gemini.md` | An OMP agent: a third reviewer beside your others. It hands a whole review to agy, which reads and runs the code itself. |
+| `agy-run` | A shell script that runs `agy -p` for one job and prints only its result. |
+| `reviewer-gemini.md` | An OMP agent: a reviewer beside your others. It hands a whole review to agy, which reads and runs the code itself. |
 | `gemini-task/SKILL.md` | An OMP skill: hand one whole job to Gemini (web research, long PDFs, screenshots, comparing drafts). |
 
 Cataly itself does not change. The hub runs stock OMP, and OMP finds agents and skills in its
@@ -24,22 +24,25 @@ softwareâ€¦" and "Can I use Antigravity CLI headless mode from another harnessâ€
   as a raw model proxy for an external agent loop; sharing, pooling or reselling an account.
 
 So these files give agy **one whole job** and take back **only its result**. agy reads files,
-runs commands and reads the web with its own tools. Nothing here reads agy's answer and runs tools
-for it, signs OMP in to an Antigravity provider, or registers agy as an OMP model or fallback.
+runs commands and searches the web with its own tools. Nothing here reads agy's answer and runs
+tools for it, signs OMP in to an Antigravity provider, or registers agy as an OMP model or
+fallback.
 
 ## Requirements
 
 - `agy` installed and signed in once interactively (headless runs use the cached sign-in).
-  Gemini 4 Neon, the default model here, needs Google AI Pro or Ultra; on other plans pass
-  `--model gemini-4-hydrogen-high` or set `AGY_REVIEW_MODEL` and `AGY_TASK_MODEL`.
-- `git` and `jq`. On Linux, `bwrap` (bubblewrap) is strongly recommended (see below).
+  Gemini 4 Carbon and Gemini 4 Neon, the defaults here, need a paid Google AI Pro plan, Google AI
+  Ultra or Gemini Enterprise; on other plans set `AGY_REVIEW_MODEL`, `AGY_TASK_MODEL` or pass
+  `--model gemini-4-hydrogen-high`.
+- `bash`, `git` (2.25 or newer) and `jq`. `timeout` (or `gtimeout`) is used when present.
+- On Linux, `bwrap` (bubblewrap); see "Sandbox" below.
 
 ## Install
 
 ```sh
 AGENT_DIR=${PI_CODING_AGENT_DIR:-$HOME/.omp/agent}
+mkdir -p ~/.local/bin "$AGENT_DIR/agents" "$AGENT_DIR/skills/gemini-task"
 install -m 755 docs/gemini/agy-run ~/.local/bin/agy-run      # any folder on PATH
-mkdir -p "$AGENT_DIR/agents" "$AGENT_DIR/skills/gemini-task"
 install -m 644 docs/gemini/reviewer-gemini.md "$AGENT_DIR/agents/"
 install -m 644 docs/gemini/gemini-task/SKILL.md "$AGENT_DIR/skills/gemini-task/"
 ```
@@ -56,46 +59,62 @@ From a shell:
 
 ```sh
 agy-run review --repo . --rev HEAD -- "Review git diff main..HEAD for bugs."
-agy-run review --repo .  -- "Review my uncommitted changes."     # working tree as it is
+agy-run review --repo . -- "Review my uncommitted changes."      # the working tree as it is
 agy-run task --add-dir ./papers -- "Summarise papers/guide.pdf in ten lines."
-agy-run usage                                                     # quota left
+agy-run usage                                                      # quota left
 ```
+
+The first line of the output names the model that did the work; the last line gives status,
+time, tool steps, tokens, quota left and the run folder.
 
 ## Default models
 
-- Review: `gemini-4-neon-xhigh`. Gemini 4 Neon is the top Gemini model in Antigravity (the
-  default model and the default Orchestrator planner on Pro and Ultra, 512K context), and `xhigh`
-  is its highest reasoning effort. A review is worth the depth.
-- Task: `gemini-4-neon-high`, which balances time and quota; pass `--model` per job.
-
-See [Choose a model](https://antigravity.google/docs/models) for the current list.
+- Review: `gemini-4-carbon-high` (Gemini 4 Carbon at its highest effort). When Carbon cannot be
+  used at all (it is not in `agy models`, or agy refuses the model before doing any work), the
+  same review runs once more on `gemini-4-neon-xhigh` (Gemini 4 Neon, the top Gemini model in
+  Antigravity, at its highest effort), and the first line of the output says so. A quota limit
+  is reported, never worked around with another model.
+- Task: `gemini-4-neon-high`, which balances time and quota. Ask for Carbon and the caller
+  passes `--model gemini-4-carbon-high`.
+- Override with `--model`, or set `AGY_REVIEW_MODEL`, `AGY_REVIEW_FALLBACK_MODEL` and
+  `AGY_TASK_MODEL`. See [Choose a model](https://antigravity.google/docs/models).
 
 ## What agy-run does on every run
 
-- **One run, one job.** `agy -p` with `--output-format stream-json`, a time limit
-  (`--print-timeout`, 40 minutes for a review and 30 for a task by default) and
-  `--disable-slash-commands`.
-- **Settings for that session only** (`--settings`, never saved): `toolPermission:
-  "always-proceed"`, because nobody can answer a permission prompt in headless mode (a prompt is
-  refused and the run often ends with no answer); `useG1Credits: false`, so it never spends AI
-  credits; `allowNonWorkspaceAccess: false`; deny rules for publishing and remote commands
-  (`git push`, `gh`, `glab`, `ssh`, `scp`, `sudo`, `npm publish`, `cargo publish`,
-  `docker push`). Deny rules hold in every mode.
-- **Review in a copy.** `review` clones the repository (`git clone --shared`) into the run folder
-  at the commit given, or at HEAD plus your uncommitted and untracked files, denies file edits, and
-  deletes the copy afterwards. Builds and tests run in the copy; your checkout is never touched.
-- **Isolation on Linux.** agy's own terminal sandbox needs unprivileged user namespaces. Where
-  AppArmor restricts them (Ubuntu's `kernel.apparmor_restrict_unprivileged_userns = 1`), agy logs
-  "Terminal sandbox unavailable" and runs commands unconfined. With `bwrap` available, agy-run then
-  runs agy itself inside bubblewrap: the whole filesystem read-only except the workspace, the run
-  folder, `~/.gemini` and a private `/tmp`, with common credential folders hidden. Other files stay
-  readable, so keep secrets out of what you pass with `--add-dir`. `AGY_RUN_ISOLATE=none` turns
-  this off (only agy's permission rules then apply).
+- **One job.** `agy -p` with `--output-format stream-json`, a time limit (`--print-timeout`,
+  40 minutes for a review and 30 for a task by default) and `--disable-slash-commands`. Nothing
+  is fed back to agy.
+- **Settings for that session only** (`--settings`, never saved):
+  `toolPermission: "proceed-in-sandbox"` with `enableTerminalSandbox: true`, so every shell
+  command runs in agy's terminal sandbox and any command that would need to leave it is refused
+  (headless mode cannot ask you); `useG1Credits: false`, so it never spends AI credits;
+  `allowNonWorkspaceAccess: false`; deny rules for publishing and remote commands (`git push`,
+  `gh`, `glab`, `ssh`, `scp`, `sudo`, `npm publish`, `cargo publish`, `docker push`). A task also
+  allows `read_url(*)`, which opens the web to agy and the sandbox's network to commands; a review
+  keeps commands offline unless you pass `--network`.
+- **Review in a copy.** `review` clones the repository into the run folder with the same
+  branches and tags, at the commit given or at HEAD plus your staged, unstaged and untracked
+  changes and the files of checked-out submodules. It denies agy's file-write tools and deletes
+  the copy afterwards. Builds and tests run in the copy.
 - **Quota first.** It reads `agy usage` and does not start when the model group's 5-hour or
   weekly quota is below 5% (`--min-quota`).
-- **Only the result back.** stdout is agy's final answer plus one `[agy-run]` line (status,
-  model, seconds, tool steps, tokens, quota left, run folder). The run folder keeps the prompt, the
-  settings, every step agy took (`stream.ndjson`), stderr and the result.
+- **Run folder.** The prompt, the settings, every step agy took (`stream.ndjson`), agy's log, its
+  stderr and the result, readable only by you.
 
 Exit codes: 0 answer received, 2 usage error, 3 quota too low or exhausted, 4 agy failed or gave
-no answer, 124 time limit.
+no answer, 124 time limit (a partial answer is still printed), 130 interrupted.
+
+## Sandbox
+
+agy's terminal sandbox keeps commands inside the workspace and temp folders, away from agy's own
+credentials. On Linux it needs unprivileged user namespaces. Where AppArmor restricts them
+(Ubuntu's `kernel.apparmor_restrict_unprivileged_userns = 1`) agy cannot start the sandbox, but
+bubblewrap is allowed to. So on Linux with `bwrap`, agy-run starts agy inside bubblewrap, where
+agy's sandbox works again, and the bubblewrap layer adds its own limits: the filesystem is
+read-only except the run folder, the task folder and `~/.gemini`; `/tmp` is private; `~/.config`,
+`~/.cache`, `~/.local/state`, `$XDG_RUNTIME_DIR`, OMP's folders, credential folders and the
+reviewed checkout are hidden; the environment is cleared except `PATH`, `HOME`, the user,
+locale and terminal. The last output line says `sandbox=on` when agy's sandbox ran.
+
+Where agy's sandbox is not available (`sandbox=off`), commands are refused and agy can only read
+and write files with its own tools. `AGY_RUN_ISOLATE=none` skips bubblewrap.

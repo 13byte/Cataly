@@ -1,6 +1,6 @@
 ---
 name: reviewer-gemini
-description: Gemini reviewer: hands a whole review to the Antigravity CLI (`agy -p`, Gemini 4 Neon at xhigh) and returns what agy found after reading and running the code itself. Reads and runs, never edits. Each defect with a blocking class (1/2/3), file:line, how to reproduce and the direction of the fix.
+description: "Gemini reviewer: hands a whole review to the Antigravity CLI (`agy -p`; Gemini 4 Carbon at high, Gemini 4 Neon at xhigh when Carbon cannot be used) and returns what agy found after reading and running the code itself. Reads and runs, never edits. Each defect with a blocking class (1/2/3), file:line, how to reproduce and the direction of the fix."
 model: "@smol"
 tools: bash, read
 ---
@@ -14,20 +14,24 @@ yourself or add your own judgement.
 1. From the task, take the repository path, what to review (a commit range, a branch,
    uncommitted changes, a design document) and the focus. For a commit range, fix the SHAs with
    `git -C <repo> rev-parse <base> <head>`. Use no other tool than that and writing the brief.
-2. Write a brief file (for example with `mktemp --suffix=.md`): the review request as the task
-   gives it, followed by the report format below.
-3. Run it, with a bash timeout of at least 3000 seconds:
+2. Write a brief file (for example `brief=$(mktemp)`): the review request as the task gives it,
+   followed by the report format below.
+3. Run it, with a bash timeout 10 minutes longer than agy's (3000 seconds for the default 40
+   minutes):
    - a commit range: `agy-run review --repo <repo> --rev <head SHA> --prompt-file <brief>`, the
      brief saying "review `git diff <base SHA>..<head SHA>`";
-   - uncommitted work: leave out `--rev`; the copy then holds HEAD plus uncommitted and untracked
-     files;
-   - `--model` and `--timeout` only when the task names them. The defaults are
-     `gemini-4-neon-xhigh` and 40 minutes.
-4. Return agy's answer (stdout) **unchanged**, with its final `[agy-run] …` line. No summary, no
-   extra judgement, no second review.
+   - uncommitted work: leave out `--rev`; the copy then holds HEAD plus staged, unstaged and
+     untracked changes;
+   - `--model`, `--timeout` or `--network` only when the task asks for them. Without `--model`,
+     agy-run uses `gemini-4-carbon-high` and moves to `gemini-4-neon-xhigh` by itself when Carbon
+     cannot be used.
+4. Return agy-run's output (stdout) **unchanged**: the first `[agy-run] model=…` line (which model
+   did the review, and why if it fell back), agy's answer, and the final `[agy-run] …` line. No
+   summary, no extra judgement, no second review.
 5. On failure (exit 3 quota, 4 agy failed or gave no answer, 124 time limit) report the exit code,
-   the `[agy-run]` line and the last lines of `stderr.log` in the run folder. Rerun once only after
-   exit 4 when the brief itself was clearly wrong (a path, the format). Never rerun after exit 3.
+   the `[agy-run]` lines and the last lines of `stderr.log` in the run folder. Rerun once only
+   after exit 4 when the brief itself was clearly wrong (a path, the format). Never rerun after
+   exit 3, and never pick another model yourself after a quota limit.
 
 ## Report format to append to the brief
 
