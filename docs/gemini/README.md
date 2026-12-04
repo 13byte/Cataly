@@ -53,8 +53,8 @@ install -m 644 docs/gemini/gemini-task/SKILL.md "$AGENT_DIR/skills/gemini-task/"
 > environment is not cleared; only agy's own sandbox and permission rules remain. The same holds
 > with `AGY_RUN_ISOLATE=none`. (`AGY_RUN_ISOLATE=bwrap` without a working `bwrap` fails instead.)
 > Check the status line of a run that completed (the `[agy-run] mode=…` line; a run that fails
-> after starting adds its reason lines after it): `isolate=bwrap` means the protections were on, `isolate=none` means
-> they were not.
+> after starting adds its reason lines after it): `isolate=bwrap` means the protections were
+> on, `isolate=none` means they were not.
 >
 > ```sh
 > agy-run task -- "Reply with ok" | grep '^\[agy-run\] mode='    # look for sandbox=on isolate=bwrap
@@ -84,7 +84,9 @@ The first line of the output names the model that did the work; the status line 
 answer (`[agy-run] mode=…`) gives status, time, tool steps, tokens, quota left, sandbox and
 isolation, and the run folder. A run that fails after starting adds `[agy-run]` lines with the
 reason after it; a run refused for quota before it starts ends at the status line
-(`status=QUOTA`) and gives the reason on stderr.
+(`status=QUOTA`) and gives the reason on stderr. If agy-run itself is interrupted (a signal to
+its process, exit 130), it stops agy and exits without printing these lines; other failures
+before agy starts (a usage error, a clone that fails) print their reason on stderr only.
 
 ## Default models
 

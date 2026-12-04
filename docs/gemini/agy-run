@@ -59,14 +59,16 @@
 # Output: a first line "[agy-run] model=<model that did the work>" (with the fallback reason if
 # any), agy's answer, then the status line "[agy-run] mode=… status=… model=… seconds=…
 # tool_steps=… tokens=… quota_left=… sandbox=… isolate=… run=<folder>"; a run that fails after
-# starting adds "[agy-run]" reason lines after it. The run folder keeps prompt.txt,
+# starting adds "[agy-run]" reason lines after it. If agy-run itself gets a signal it stops agy
+# and exits 130 without these lines; failures before agy starts print their reason on stderr
+# only. The run folder keeps prompt.txt,
 # settings.json, stream.ndjson (every step agy took), stderr.log, agy.log, result.json and
 # response.md.
 #
 # Exit: 0 answer received; 2 usage error; 3 quota below --min-quota or exhausted; 4 agy failed
 # or gave no answer (see stderr.log); 124 time limit (any partial answer is printed);
 # 130 interrupted. A run refused for quota before it starts prints its first line and status
-# line and leaves the reason in stderr.log in the run folder.
+# line and gives the reason on stderr and in stderr.log in the run folder.
 #
 # Needs bash, git 2.35 or newer, jq and agy (signed in once interactively). `timeout` or
 # `gtimeout` is used when present as a backstop to agy's own --print-timeout.

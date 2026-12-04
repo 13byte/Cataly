@@ -108,12 +108,14 @@ agy-run task --add-dir "$PWD/drafts" -- \
 ## Failures and quota
 
 - Exit codes: 0 answer received; 2 usage error; 3 quota too low or exhausted (it does not start
-  below `--min-quota`, 5% by default); 4 agy failed or gave no answer (`stderr.log` says why);
-  124 time limit (any partial answer is printed); 130 interrupted.
+  below `--min-quota`, 5% by default); 4 agy failed or gave no answer (the `[agy-run]` reason
+  lines, agy-run's own stderr or the run folder's `stderr.log` say why); 124 time limit (any
+  partial answer is printed); 130 interrupted.
 - Quota: `agy-run usage` shows the 5-hour and weekly quota left for each model group and when
   they reset.
 - On 3: report the reset time and stop. Do not buy credits, turn on overage, or switch to another
   model, account or provider to get around it.
-- On 4: read `stderr.log` and the `error` in `result.json`, fix the brief or `--add-dir`, and try
-  once more. Report it if the same failure repeats.
+- On 4: read the `[agy-run]` reason lines, agy-run's stderr, the run folder's `stderr.log` and
+  the `error` in `result.json`, fix the brief or `--add-dir`, and try once more. Report it if
+  the same failure repeats.
 - On 124: split the job or raise `--timeout`, and hand it over as a new job.
