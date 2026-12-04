@@ -81,9 +81,29 @@ fn startup_note(hub: &TestHub) -> Value {
 }
 
 /// Drain the quiet startup notice via an owner turn so a later Discord message is alone in its
-/// wake. The early hand-off path only takes batches with nothing else in them.
+/// wake. The early hand-off path only takes batches with nothing else in them. A resumed lead's
+/// start also queues its resume note, which may come after the restart notice; both must be in the
+/// inbox before the owner note, or the one left behind waits for a wake that never comes.
 fn startup_notice_delivered(hub: &TestHub, text: &str) {
+    startup_notes_delivered(hub, false, text);
+}
+
+fn startup_notes_delivered(hub: &TestHub, resumed: bool, text: &str) {
     startup_note(hub);
+    if resumed {
+        hub.until(WAIT, || {
+            let inbox = hub.json(&["lead", "inbox", "--json"]);
+            inbox
+                .as_array()?
+                .iter()
+                .any(|row| {
+                    row["preview"]
+                        .as_str()
+                        .is_some_and(|preview| preview.starts_with("[resume note] "))
+                })
+                .then_some(())
+        });
+    }
     assert!(hub.cli(&["lead", "send", text]).status.success());
     let file = session_file(hub);
     hub.until(WAIT, || {
@@ -2489,7 +2509,7 @@ fn start_with_capacity_fixture(
     .unwrap();
     hub.start();
     ready(hub);
-    startup_notice_delivered(hub, "warm up again");
+    startup_notes_delivered(hub, true, "warm up again");
     db
 }
 
