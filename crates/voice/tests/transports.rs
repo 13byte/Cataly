@@ -808,6 +808,72 @@ async fn a_backend_answer_after_the_session_ended_is_still_recorded() {
     h.task.abort();
 }
 
+/// Client delegation: a late backend answer whose usage report cannot be priced (cached and
+/// written tokens above input) is not taken as free: voice is held, as for such a report from
+/// GPT-Live.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_backend_answer_with_unpriced_usage_holds_voice() {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let script = Script {
+        reply_ms: 300,
+        tools: vec![(
+            "read_status".into(),
+            r#"{"parts":["work"],"early_update":false}"#.into(),
+        )],
+        backend_gate: Some(Arc::clone(&gate)),
+        backend_usage: Some(serde_json::json!({"input_tokens": 10,
+            "input_tokens_details": {"cached_tokens": 8, "cache_write_tokens": 3},
+            "output_tokens": 100})),
+        ..Script::default()
+    };
+    let host = FakeHost::new();
+    let mut h = harness(Transport::WebSocket, script, Arc::clone(&host), client_mode).await;
+    h.presence.send(true).unwrap();
+    assert!(
+        h.until(Duration::from_secs(10), |h| h.sessions() == 1)
+            .await
+    );
+    h.speak(600, true).await;
+    assert!(
+        h.until(Duration::from_secs(10), |h| h
+            .server
+            .log
+            .lock()
+            .unwrap()
+            .backend
+            .len()
+            == 1)
+            .await
+    );
+    h.presence.send(false).unwrap();
+    assert!(
+        h.until(Duration::from_secs(15), |h| h
+            .host
+            .seen
+            .lock()
+            .unwrap()
+            .posts
+            .iter()
+            .any(|(_, p)| p.contains("Voice session summary")))
+            .await
+    );
+    assert_eq!(host.seen.lock().unwrap().holds, Vec::<String>::new());
+    gate.notify_one();
+    assert!(
+        h.until(Duration::from_secs(5), |h| h
+            .host
+            .seen
+            .lock()
+            .unwrap()
+            .holds
+            .iter()
+            .any(|r| r.contains("cached and written tokens above input")))
+            .await,
+        "an unpriced backend answer holds voice"
+    );
+    h.task.abort();
+}
+
 /// Check 5: a lead reply counts as spoken only after acknowledgement, transcript coverage and
 /// drained playback in the same generation.
 async fn reply_proof(t: Transport) {

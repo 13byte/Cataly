@@ -80,6 +80,8 @@ pub struct Script {
     pub idle_audio: bool,
     /// When set, the fake backend (client delegation) answers only once this is notified.
     pub backend_gate: Option<Arc<tokio::sync::Notify>>,
+    /// The fake backend's usage report (default: 1000 input, 200 cached, 100 output tokens).
+    pub backend_usage: Option<Value>,
 }
 
 /// What the fake saw.
@@ -314,8 +316,10 @@ fn backend_answer(script: &Script, body: &Value) -> Result<Value, Value> {
             ));
         }
     }
-    let usage = json!({"input_tokens": 1000, "input_tokens_details": {"cached_tokens": 200},
-        "output_tokens": 100});
+    let usage = script.backend_usage.clone().unwrap_or_else(|| {
+        json!({"input_tokens": 1000, "input_tokens_details": {"cached_tokens": 200},
+            "output_tokens": 100})
+    });
     if called.is_empty() {
         let output: Vec<Value> = script
             .tools

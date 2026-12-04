@@ -1236,15 +1236,11 @@ impl<H: VoiceHost> Session<H> {
         });
     }
 
-    /// Client delegation: a backend request finished (its spending is already recorded). Its
-    /// calls run under the session's tool rules; an answer without calls goes back to GPT-Live
-    /// for that delegation.
+    /// Client delegation: a backend request finished (its spending is already recorded, or voice
+    /// held for an unpriced usage report). Its calls run under the session's tool rules; an answer
+    /// without calls goes back to GPT-Live for that delegation.
     fn on_step(&mut self, done: StepDone, now: Instant) {
         if done.session != self.serial || self.ended {
-            return;
-        }
-        if done.spend.is_none() {
-            self.fail("usage report with cached and written tokens above input".into());
             return;
         }
         let delegation = done.delegation;

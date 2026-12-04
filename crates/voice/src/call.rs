@@ -433,12 +433,18 @@ impl<H: VoiceHost> Core<H> {
     }
 
     /// A tool or client-delegation step finished. A backend request is paid for even when its
-    /// session ended meanwhile.
+    /// session ended meanwhile; one whose usage report cannot be priced holds voice, so no
+    /// unpriced spending goes on, whether or not its session still runs.
     async fn done(&mut self, done: Option<Done>) {
-        if let Some(Done::Step(step)) = &done
-            && let Some(spend) = step.spend.filter(|s| *s > 0.0)
-        {
-            self.record(0.0, spend).await;
+        if let Some(Done::Step(step)) = &done {
+            match step.spend {
+                Some(spend) if spend > 0.0 => self.record(0.0, spend).await,
+                Some(_) => {}
+                None => {
+                    self.fail("usage report with cached and written tokens above input")
+                        .await;
+                }
+            }
         }
         if let (Some(done), Some(s)) = (done, self.session.as_mut()) {
             s.on_done(done, Instant::now());
