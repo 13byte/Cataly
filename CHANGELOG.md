@@ -114,6 +114,16 @@
 - The npm packages name [cataly.dev](https://cataly.dev/) as their homepage, and every README links
   to it.
 
+### Gemini through the Antigravity CLI (optional)
+
+- `docs/gemini/` holds an OMP reviewer agent (`reviewer-gemini`), an OMP skill (`gemini-task`) and
+  the script they call (`agy-run`), for owners with a Google AI Pro or Ultra plan. Each call hands
+  one whole job to the unmodified Antigravity CLI in headless mode (`agy -p`) and takes back only
+  its result, which the Antigravity terms allow; agy is never used as a model behind OMP's own
+  loop. Reviews run in a throwaway copy of the repository; every run turns off AI credit spending
+  and denies publishing commands, and on Linux runs agy inside bubblewrap when agy's own sandbox is
+  unavailable. Nothing in Cataly changes; see `docs/gemini/README.md` to install the files.
+
 ## 0.2.10 (2026-11-30)
 
 ### Upgrade notes
