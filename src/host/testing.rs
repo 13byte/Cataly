@@ -56,6 +56,9 @@ pub(crate) struct FakeState {
     pub(crate) change_proof: bool,
     /// Refuse `set_model`, as OMP refuses a model it cannot run.
     pub(crate) refuse_model: bool,
+    /// Refuse this many `goal` commands, as OMP refuses a change before it has restored a resumed
+    /// session's goal.
+    pub(crate) goal_refusals: u32,
     /// Keep `get_state` replies back until `Fake::release_states`.
     pub(crate) hold_states: bool,
     /// The replies kept back, each answering the state when it was asked.
@@ -124,6 +127,7 @@ impl Fake {
             resolution_version: Some(super::model::VERSION),
             change_proof: true,
             refuse_model: false,
+            goal_refusals: 0,
         });
         fake.dir = Some(dir);
         fake
@@ -363,6 +367,7 @@ fn answer(command: &Value, state: &Arc<Mutex<FakeState>>) -> Vec<Value> {
         }
         "set_model" if st.refuse_model => vec![json!({"type": "response", "id": id,
             "command": kind, "success": false, "error": "model not available"})],
+        "goal" => goal(command, &mut st),
         "set_model" => {
             st.model = (
                 command["provider"].as_str().unwrap_or_default().into(),
@@ -385,6 +390,25 @@ fn answer(command: &Value, state: &Arc<Mutex<FakeState>>) -> Vec<Value> {
         "extension_ui_response" => Vec::new(),
         _ => vec![response(id, kind, json!({}))],
     }
+}
+
+/// A `goal` command: refused while refusals remain (a readback never is), else pause and resume
+/// take effect.
+fn goal(command: &Value, st: &mut FakeState) -> Vec<Value> {
+    let (id, op) = (&command["id"], command["op"].as_str());
+    if st.goal_refusals > 0 && op != Some("get") {
+        st.goal_refusals -= 1;
+        return vec![
+            json!({"type": "response", "id": id, "command": "goal", "success": false,
+            "error": "There is no paused goal to resume."}),
+        ];
+    }
+    match op {
+        Some("pause") => st.goal = Some("paused"),
+        Some("resume") => st.goal = Some("active"),
+        _ => {}
+    }
+    vec![response(id, "goal", json!({}))]
 }
 
 /// Appends a user entry with `text` to the session file, as OMP does when it takes input in.
@@ -485,6 +509,7 @@ pub(crate) fn bridged(handle: &str) -> Arc<Links> {
         resolution_version: Some(super::model::VERSION),
         change_proof: true,
         refuse_model: false,
+        goal_refusals: 0,
         hold_states: false,
         held: Vec::new(),
         awaiting: false,

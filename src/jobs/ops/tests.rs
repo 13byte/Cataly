@@ -28,6 +28,18 @@ impl Fake {
 }
 
 impl Board for Fake {
+    fn board_find<'a>(
+        &'a self,
+        _c: &'a str,
+        _before: Option<&'a str>,
+    ) -> BoxFut<'a, Result<crate::lanes::board::Found, String>> {
+        let found = self.calls().into_iter().rev().find_map(|(call, body)| {
+            call.strip_prefix("create ")
+                .filter(|_| body.contains("ops:refresh"))
+                .map(|id| crate::lanes::board::Found::Message(id.to_owned()))
+        });
+        Box::pin(async move { Ok(found.unwrap_or(crate::lanes::board::Found::Absent)) })
+    }
     fn board_create<'a>(
         &'a self,
         _c: &'a str,
@@ -656,6 +668,8 @@ fn the_live_omp_usage_renders_named_providers_and_green() {
         waiting: 0,
         models: vec!["anthropic/claude-opus-5-5".into()],
         workers: Vec::new(),
+        work: Vec::new(),
+        work_error: None,
     };
     p.host.sessions = p.people.models.len();
     for (lang, words) in [

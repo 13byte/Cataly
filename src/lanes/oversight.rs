@@ -1,10 +1,5 @@
-//! Reports, steps and the lane pass (EVR-01 to EVR-20; WS-10 to WS-21; COORD-06): report
-//! acceptance with evidence novelty, the lead's wake line and the thread relay (each report at
-//! once), the lane's last words of a turn without a report, step records, and the pass over every
-//! open lane for claims, dialog holds and held messages. The pass sleeps until the next deadline
-//! (at most [`BACKSTOP`]) and wakes early on events.
+//! Report delivery, turn-end posting, proof settlement and the pass over open work sessions.
 
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,7 +7,7 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 
 use super::attach;
-use super::evidence::{self, ReportInput};
+use super::evidence::{self, Needs, ReportInput};
 use super::record::{Record, State};
 use super::{Lanes, Posted};
 use crate::host::dialogs::GoalStatus;
@@ -28,7 +23,7 @@ use crate::sys::now_ms;
 const BACKSTOP: Duration = Duration::from_mins(1);
 
 impl<R: Runtime> Lanes<R> {
-    /// One report (EVR req. 1-8, 14-22): checked, evidence read, stored, then relayed.
+    /// Stores a lane's message, then tells the lead and posts it to the thread.
     pub(super) async fn report(
         self: &Arc<Self>,
         rec: &Record,
@@ -36,62 +31,59 @@ impl<R: Runtime> Lanes<R> {
     ) -> Result<String, String> {
         let r: ReportInput = p::parse::<ReportInput>(input).map_err(|e| format!("report: {e}"))?;
         evidence::check_report(&r)?;
-        let mut items = Vec::new();
-        for f in &r.files {
-            items.push(evidence::place_file_item(&rec.place(), Path::new(&rec.cwd), f).await?);
-        }
-        items.extend(evidence::tool_items(&r.calls, r.facts.as_ref())?);
         let uploads = attach::of_report(rec, &r.attach)?;
-        let total = items.len();
-        let stored = if uploads.is_empty() {
-            json!({ "files": r.files, "calls": r.calls })
-        } else {
-            json!({ "files": r.files, "calls": r.calls, "attach": uploads })
-        }
-        .to_string();
+        let needs = r.needs.map(evidence::Needs::as_str);
+        let text = r.text.trim();
+        let stored =
+            json!({ "files": [], "calls": [], "attach": uploads, "needs": needs }).to_string();
+        // Keep the old report row readable after a rollback. Its kind is no longer a policy input.
+        let kind = "progress".to_string();
         let write = LaneWrite::Report {
             key: rec.key.clone(),
             run_id: rec.run_id.clone(),
-            kind: r.kind.clone(),
-            text: r.text.trim().to_string(),
-            summary: r.summary.clone(),
+            kind: kind.clone(),
+            text: text.to_string(),
+            summary: None,
             evidence: stored.clone(),
-            items,
+            items: Vec::new(),
             relay: "not posted".into(),
         };
-        let (number, new_items) = match self
+        let number = match self
             .env
             .store
             .lanes(write)
             .await
             .map_err(|e| e.to_string())?
         {
-            LaneDone::Report { number, new_items } => (number, new_items),
+            LaneDone::Report { number, .. } => number,
             other => return Err(format!("report not stored: {other:?}")),
         };
         let id = format!("{}#{number}", rec.key);
-        let shown = evidence::cut(&evidence::display(r.text.trim()), super::WAKE_TEXT);
-        self.emit(
-            Emit::new(
-                EventKind::LaneReport,
-                Severity::Info,
-                r.kind != "progress",
-                &rec.key,
-            )
-            .with("lane", &rec.key)
-            .with("kind", &r.kind)
-            .with("report", &id)
-            .with("text", &shown),
+        let shown = evidence::cut(
+            &evidence::display(&crate::sys::secrets::mask(text)),
+            super::WAKE_TEXT,
         );
+        let event = Emit::new(
+            EventKind::WorkMessage,
+            Severity::Info,
+            needs.is_some(),
+            &rec.key,
+        )
+        .with("lane", &rec.key)
+        .with("text", shown);
+        self.emit(match needs {
+            Some(who) => event.with("needs", who),
+            None => event,
+        });
         let row = ReportRow {
             key: rec.key.clone(),
             number,
             run_id: rec.run_id.clone(),
             at_ms: now_ms(),
-            kind: r.kind.clone(),
-            text: r.text.trim().to_string(),
-            summary: r.summary.clone(),
-            new_items,
+            kind,
+            text: text.to_string(),
+            summary: None,
+            new_items: 0,
             relay: "not posted".into(),
             evidence: stored,
         };
@@ -105,26 +97,21 @@ impl<R: Runtime> Lanes<R> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(rec.key.clone(), posted);
-        let (lanes, rec) = (Arc::clone(self), rec.clone());
+        let (lanes, rec, needs) = (Arc::clone(self), rec.clone(), r.needs);
         tokio::spawn(async move {
             if let Some(mut before) = before {
                 // A sender dropped without finishing (a panicked post) also lets the next one go.
                 let _ = before.wait_for(|finished| *finished).await;
             }
-            lanes.relay(&rec, &row).await;
+            lanes.relay(&rec, &row, needs).await;
             let _ = done.send(true);
         });
-        let attached = match (total, new_items) {
-            (0, _) => "nothing attached".to_string(),
-            (_, 0) => "all attached items were seen before".to_string(),
-            (m, n) => format!("{n} of {m} attached items count as new"),
-        };
         let files = match uploads.len() {
             0 => String::new(),
             n => format!("; {n} file(s) attached for the thread post"),
         };
         Ok(format!(
-            "report {id} recorded at {}; {attached}{files}",
+            "report {id} recorded at {}{files}",
             crate::jobs::instant_text(at)
         ))
     }
@@ -152,54 +139,35 @@ impl<R: Runtime> Lanes<R> {
             .into_iter()
             .find(|r| r.kind == "progress" && r.relay == "not posted")
         {
-            self.relay(&rec, &row).await;
+            self.relay(&rec, &row, None).await;
         }
     }
 
-    /// Posts a report to the lane's thread by policy (EVR req. 19-24); each report at most once.
-    async fn relay(&self, rec: &Record, row: &ReportRow) {
-        let settings = self.cfg().lanes.clone();
-        let held = if rec.thread.is_none() {
-            Some("no thread")
-        } else if !settings.post_kinds.contains(&row.kind) {
-            Some("kind not posted automatically")
-        } else if !settings.post_raw && row.summary.is_none() {
-            Some("no owner summary")
-        } else {
-            None
-        };
+    /// Posts a stored message to its thread at most once.
+    async fn relay(&self, rec: &Record, row: &ReportRow, needs: Option<Needs>) {
         let set = |relay: String| LaneWrite::Relay {
             key: row.key.clone(),
             number: row.number,
             relay,
         };
-        if let Some(reason) = held {
-            if rec.thread.is_some() {
-                self.alert(
-                    &rec.key,
-                    "report held",
-                    &format!("report {}#{}: {reason}", row.key, row.number),
-                    false,
-                )
-                .await;
-            }
-            let _ = self.env.store.lanes(set(format!("held: {reason}"))).await;
-            return;
-        }
         let Some(thread) = rec
             .thread
             .as_deref()
             .and_then(|t| t.strip_prefix("discord:"))
         else {
+            let _ = self.env.store.lanes(set("held: no thread".into())).await;
             return;
         };
-        let body = if settings.post_raw {
-            row.summary.as_deref().unwrap_or(&row.text)
-        } else {
-            row.summary.as_deref().unwrap_or_default()
+        let mark = match needs {
+            None => "",
+            Some(Needs::Owner) => "[needs: owner] ",
+            Some(Needs::Lead) => "[needs: cataly] ",
         };
         let (files, left_out) = attach::load(&attach::of_evidence(&row.evidence));
-        let text = format!("Lane update: {}{left_out}", evidence::thread_text(body));
+        let text = format!(
+            "Work session update: {mark}{}{left_out}",
+            evidence::thread_text(&row.text)
+        );
         let seed = format!("lane-report:{}:{}", row.key, row.number);
         let outcome = self.env.threads.post(thread, &text, &seed, &files).await;
         let relay = match &outcome {
@@ -256,86 +224,7 @@ impl<R: Runtime> Lanes<R> {
         }
     }
 
-    /// A step record (EVR req. 30-32).
-    pub(super) async fn step(
-        &self,
-        rec: &Record,
-        run: Option<String>,
-        input: &Value,
-    ) -> Result<String, String> {
-        let field = |param: &crate::params::Param, max: usize| -> Result<String, String> {
-            let t = param.text(input).unwrap_or_default();
-            if t.is_empty() || t.chars().count() > max {
-                return Err(format!("{} must hold 1 to {max} characters", param.name()));
-            }
-            Ok(t.to_string())
-        };
-        let name = field(&p::NAME, 200)?;
-        let result = field(&p::RESULT, 1000)?;
-        let evidence_ref = field(&p::EVIDENCE, 1000)?;
-        let receipts = p::RECEIPTS.list(input);
-        if receipts
-            .iter()
-            .any(|r| r.is_empty() || r.chars().count() > 500)
-        {
-            return Err("each receipt holds 1 to 500 characters".into());
-        }
-        let key = rec.key.clone();
-        let step_name = name.clone();
-        if let Some(earlier) = self
-            .env
-            .store
-            .read(move |r| r.step(&key, &step_name))
-            .await
-            .map_err(|e| e.to_string())?
-        {
-            // Repeated steps do not read evidence again (EVR req. 31). The writer still checks
-            // atomically in case another call records this name after the read.
-            return if earlier.result == result
-                && earlier.evidence == evidence_ref
-                && earlier.receipts == receipts
-            {
-                Ok(format!("step '{name}' unchanged (recorded before)"))
-            } else {
-                Err(format!("step '{name}' is recorded with other content"))
-            };
-        }
-        let mut items = Vec::new();
-        for f in p::FILES.list(input) {
-            items.push(evidence::place_file_item(&rec.place(), Path::new(&rec.cwd), &f).await?);
-        }
-        let calls = p::CALLS.list(input);
-        items.extend(evidence::tool_items(&calls, p::FACTS.raw(input))?);
-        let unverified = run.is_none();
-        let write = LaneWrite::Step {
-            key: rec.key.clone(),
-            name: name.clone(),
-            run_id: run,
-            result,
-            evidence: evidence_ref,
-            receipts,
-            items,
-        };
-        match self
-            .env
-            .store
-            .lanes(write)
-            .await
-            .map_err(|e| e.to_string())?
-        {
-            LaneDone::Step { stored: true, .. } => Ok(format!(
-                "step '{name}' recorded{}",
-                if unverified { " (run unverified)" } else { "" }
-            )),
-            LaneDone::Step { stored: false, .. } => {
-                Ok(format!("step '{name}' unchanged (recorded before)"))
-            }
-            LaneDone::Refused(why) => Err(why),
-            other => Err(format!("step not stored: {other:?}")),
-        }
-    }
-
-    /// The lane pass task (COORD-06): closing after the objection window, dialog notices, held
+    /// The lane pass task: proof settlement, dialog notices, held
     /// messages, lost worker lanes and queued launches.
     pub(crate) async fn run(
         self: Arc<Self>,
@@ -358,16 +247,10 @@ impl<R: Runtime> Lanes<R> {
             if *stop.borrow() {
                 return Ok(());
             }
-            let next = self.pass().await;
+            self.pass().await;
             self.reattach().await;
             self.queue_sweep().await;
-            let now = now_ms();
-            let sleep = next
-                .map_or(BACKSTOP, |at| {
-                    Duration::from_millis(u64::try_from(at - now).unwrap_or(0))
-                })
-                .min(BACKSTOP)
-                // A lane waiting for a worker that failed is tried again when its minute is over.
+            let sleep = BACKSTOP
                 .min(
                     crate::worker::link::registry()
                         .and_then(|w| w.next_retry())
@@ -383,54 +266,41 @@ impl<R: Runtime> Lanes<R> {
         }
     }
 
-    /// One evaluation of every open lane; returns the earliest next deadline.
-    async fn pass(self: &Arc<Self>) -> Option<i64> {
+    /// Supervise each open lane; changes wake this pass without waiting for the backstop.
+    async fn pass(self: &Arc<Self>) {
         let rows = match self.env.store.read(|r| r.lanes(true)).await {
             Ok(rows) => rows,
             Err(e) => {
                 log::warn("oversight pass skipped", &[("error", &e)]);
-                return None;
-            }
-        };
-        let mut next: Option<i64> = None;
-        let mut soonest = |at: Option<i64>| {
-            if let Some(at) = at {
-                next = Some(next.map_or(at, |n| n.min(at)));
+                return;
             }
         };
         for row in rows {
             let Ok(rec) = serde_json::from_str::<Record>(&row.record) else {
                 continue;
             };
-            soonest(self.oversee(&rec).await);
+            self.oversee(&rec).await;
         }
-        next
     }
 
-    /// One lane: a claim past its window settles, a dialog set is told, held messages are
-    /// handled. Returns the lane's next deadline.
-    async fn oversee(self: &Arc<Self>, rec: &Record) -> Option<i64> {
-        let now = now_ms();
+    /// Resume a submitted close as soon as its session is idle and its inbox is clear.
+    async fn oversee(self: &Arc<Self>, rec: &Record) {
         if rec.state == State::Claimed {
-            let at = rec.claim.as_ref()?.close_at_ms;
-            if now >= at {
-                self.settle(&rec.key).await;
-                // A postponed settle is retried every 30 s (LANE req. 56).
-                return Some(now + 30_000);
-            }
-            return Some(at);
+            self.start_proof(rec);
+            return;
         }
-        let session = self.session(&rec.key)?;
+        let Some(session) = self.session(&rec.key) else {
+            return;
+        };
         if rec.lost.is_some() || rec.intent.is_some() {
-            return None;
+            return;
         }
         let snap = session.snapshot();
         self.dialogs(rec, &snap.dialogs).await;
         if !matches!(rec.state, State::Running | State::Rejected) {
-            return None;
+            return;
         }
         self.held_back(rec, &session).await;
-        None
     }
 
     /// Dialog hold notices (WS req. 18): one per distinct set, cleared silently.
@@ -486,9 +356,9 @@ impl<R: Runtime> Lanes<R> {
                 &rec.key,
                 "messages undelivered",
                 &format!(
-                    "{waiting} message(s) from the owner or the lead wait undelivered: {why}. \
-                     Run cataly lane pause --params '{{\"key\":\"{key}\",\"reason\":\"resume terminal goal\"}}', then cataly lane resume --params '{{\"key\":\"{key}\"}}' to resume explicitly; a budget stop needs the owner.",
-                    key = rec.key
+                    "{waiting} message(s) from the owner or Cataly wait undelivered: {why}. \
+                     Ask the owner to reopen work session {}; a budget stop needs the owner.",
+                    rec.key
                 ),
                 true,
             )

@@ -121,6 +121,28 @@ impl Git<'_, '_> {
         }
         Ok(done.stdout)
     }
+
+    async fn stage(&self, home: bool) -> Result<(), String> {
+        self.ok(&["add", "-A"], LOCAL).await?;
+        if home {
+            // Older homes already track logs. Remove only index entries, keeping files and history.
+            // An exclude pathspec on `add` fails once the home ignores `logs`, so unstage after.
+            self.ok(
+                &[
+                    "rm",
+                    "--cached",
+                    "-r",
+                    "-f",
+                    "--ignore-unmatch",
+                    "--",
+                    ":(top)logs",
+                ],
+                LOCAL,
+            )
+            .await?;
+        }
+        Ok(())
+    }
 }
 
 /// Paths in `-z` output.
@@ -210,7 +232,7 @@ enum Found {
 
 async fn run(t: &Tick<'_>, b: &Backup, git: &Git<'_, '_>) -> Result<Found, String> {
     let own = own_files_not_ignored(t, b, git).await?;
-    git.ok(&["add", "-A"], LOCAL).await?;
+    git.stage(b.include_cataly).await?;
     let staged = nul_list(
         &git.ok(&["diff", "--cached", "--name-only", "-z"], LOCAL)
             .await?,
@@ -235,6 +257,9 @@ async fn run(t: &Tick<'_>, b: &Backup, git: &Git<'_, '_>) -> Result<Found, Strin
         })
         .collect();
     for path in &staged {
+        if b.include_cataly && (path == "logs" || path.starts_with("logs/")) {
+            continue; // Only staged removals from the index; the local files remain.
+        }
         let full = b.dir.join(path);
         let Ok(meta) = std::fs::symlink_metadata(&full) else {
             continue; // a staged deletion
@@ -756,6 +781,54 @@ mod tests {
             ],
         );
         assert_eq!(live_tick(&ctx, "bk").await, Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn home_backup_stops_tracking_logs_without_removing_local_files() {
+        let root = crate::sys::fs::tests::scratch("backup-home-logs");
+        let (remote, work) = repos(&root);
+        let cfg = format!(
+            "[jobs.bk]\nkind = \"backup\"\ndir = \"{}\"\nname = \"Backup\"\nemail = \"b@example.org\"\n\
+             include_cataly = true\npatterns = [\"LOCAL-ONLY\"]\n",
+            work.display()
+        );
+        let (ctx, _stop, _dir) = ctx_with(&cfg, "backup-home-logs-ctx");
+        let logs = work.join("logs");
+        std::fs::create_dir(&logs).unwrap();
+        std::fs::write(logs.join("events.jsonl"), "old event log\n").unwrap();
+        commit(&work, "legacy home backup");
+        git(&work, &["push", "-q", "origin", "main"]);
+        let old = git(&remote, &["rev-parse", "main"]);
+        std::fs::write(logs.join("events.jsonl"), "LOCAL-ONLY legacy log\n").unwrap();
+        std::fs::write(logs.join("hub.log"), "LOCAL-ONLY pre-staged log\n").unwrap();
+        git(&work, &["add", "--", "logs"]);
+        std::fs::write(logs.join("update.log"), "LOCAL-ONLY untracked log\n").unwrap();
+        std::fs::write(work.join("notes"), "still backed up\n").unwrap();
+
+        assert_eq!(live_tick(&ctx, "bk").await, Vec::<String>::new());
+
+        assert_eq!(
+            git(
+                &remote,
+                &["ls-tree", "-r", "--name-only", "main", "--", "logs"]
+            ),
+            ""
+        );
+        assert_eq!(
+            git(
+                &remote,
+                &["show", &format!("{}:logs/events.jsonl", old.trim())]
+            ),
+            "old event log\n"
+        );
+        assert_eq!(git(&remote, &["show", "main:notes"]), "still backed up\n");
+        for (name, text) in [
+            ("events.jsonl", "LOCAL-ONLY legacy log\n"),
+            ("hub.log", "LOCAL-ONLY pre-staged log\n"),
+            ("update.log", "LOCAL-ONLY untracked log\n"),
+        ] {
+            assert_eq!(std::fs::read_to_string(logs.join(name)).unwrap(), text);
+        }
     }
 
     #[tokio::test]

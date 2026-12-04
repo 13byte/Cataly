@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 
 use crate::config;
 use crate::jobs::instant_text;
-use crate::proto::{self, Events, JobList, Stats, Status, method};
+use crate::proto::{self, Events, JobList, Stats, Status, StatusArea, StatusParams, method};
 use crate::store::EventRecord;
 use crate::sys::paths::Paths;
 use args::{Invocation, Parsed};
@@ -83,7 +83,7 @@ pub(crate) fn main() -> ExitCode {
     if words.first().map(String::as_str) == Some("slot") {
         return ExitCode::from(retired_slot(words.get(1..).unwrap_or_default()));
     }
-    let parsed = match args::parse(&words) {
+    let parsed = match args::parse(&words, |warning| out::error_line(&warning)) {
         Ok(Invocation::Run(parsed)) => parsed,
         Ok(Invocation::Help(spec)) => {
             out::text(&help(spec, help_language()));
@@ -128,7 +128,7 @@ fn fail(code: u8, message: &str) -> u8 {
 enum Failure {
     Usage(String),
     Refused(String),
-    /// A distinct exit status with its message (a failed limits fetch exits 2, WS req. 38).
+    /// A command-specific exit status and its message.
     Status(u8, String),
     Client(ClientError),
 }
@@ -166,8 +166,19 @@ fn execute(p: &Parsed, paths: &Paths) -> Result<(), Failure> {
     if let Some(done) = worker::local(p, paths) {
         return done;
     }
+    if p.is(&["status"])
+        && p.flag("--install")
+        && (!p.args.is_empty() || p.flag("--all") || p.value("--dialog").is_some())
+    {
+        return Err(Failure::Usage(
+            "--install cannot be combined with a status area, --all or --dialog".into(),
+        ));
+    }
     if let Some(done) = install::run(p, paths) {
         return done;
+    }
+    if p.is(&["limits"]) {
+        return omp_usage(p, paths);
     }
     let mut hub = Client::connect(&paths.socket)?;
     if let Some(done) = owner_verbs(p, &mut hub, as_json) {
@@ -177,31 +188,8 @@ fn execute(p: &Parsed, paths: &Paths) -> Result<(), Failure> {
         return done;
     }
     match p.spec.path {
-        ["status"] => {
-            let reply = hub.call(method::STATUS, json!({}), CALL_TIMEOUT)?;
-            if as_json {
-                out::json(&reply);
-            } else {
-                print_status(&decode(reply)?, owner_language(paths));
-            }
-        }
-        ["stats"] => {
-            let reply = hub.call(method::STATS, json!({}), CALL_TIMEOUT)?;
-            if as_json {
-                out::json(&reply);
-            } else {
-                print_stats(&decode(reply)?);
-            }
-        }
+        ["status"] | ["chat", "status"] => status(p, &mut hub, paths, as_json)?,
         ["events"] => events(p, &mut hub, as_json)?,
-        ["job", "list"] => {
-            let reply = hub.call(method::JOB_LIST, json!({}), CALL_TIMEOUT)?;
-            if as_json {
-                out::json(&reply);
-            } else {
-                print_jobs(&decode(reply)?);
-            }
-        }
         ["job", "run"] => {
             let reply = hub.call(
                 method::JOB_RUN,
@@ -219,9 +207,6 @@ fn execute(p: &Parsed, paths: &Paths) -> Result<(), Failure> {
                     print_event(e);
                 }
             }
-        }
-        ["job", verb @ ("enable" | "disable")] => {
-            job_hold(p, &mut hub, *verb == "enable", as_json)?;
         }
         ["config", "reload"] => {
             let reply = hub.call(method::CONFIG_RELOAD, json!({}), CALL_TIMEOUT)?;
@@ -268,28 +253,10 @@ fn owner_only(paths: &Paths) -> Result<(), Failure> {
     }
 }
 
-/// `job enable` (resume, `--ack` after a broken-off run) and `job disable` (hold).
-fn job_hold(p: &Parsed, hub: &mut Client, enable: bool, as_json: bool) -> Result<(), Failure> {
-    let name = p.args.first().cloned().unwrap_or_default();
-    let (m, params) = if enable {
-        (
-            method::JOB_ENABLE,
-            json!({ "name": name, "ack": p.flag("--ack") }),
-        )
-    } else {
-        (method::JOB_DISABLE, json!({ "name": name }))
-    };
-    let reply = hub.call(m, params, CALL_TIMEOUT)?;
-    if as_json {
-        out::json(&reply);
-    } else {
-        let state = if enable { "resumed" } else { "on hold" };
-        out::line(&format!("job {name} {state}"));
-    }
-    Ok(())
-}
-
 fn events(p: &Parsed, hub: &mut Client, as_json: bool) -> Result<(), Failure> {
+    if let Some(id) = p.value("--body") {
+        return event_body(p, hub, id);
+    }
     let mut params = proto::EventsParams::default();
     if let Some(after) = p.value("--after") {
         params.after = Some(
@@ -363,6 +330,61 @@ fn events(p: &Parsed, hub: &mut Client, as_json: bool) -> Result<(), Failure> {
     Ok(())
 }
 
+fn event_body(p: &Parsed, hub: &mut Client, id: &str) -> Result<(), Failure> {
+    if p.flag("--json")
+        || p.flag("--follow")
+        || ["--after", "--since", "--limit"]
+            .iter()
+            .any(|flag| p.value(flag).is_some())
+    {
+        return Err(Failure::Usage(
+            "--body cannot be combined with listing or following flags".into(),
+        ));
+    }
+    let id = id
+        .parse::<i64>()
+        .ok()
+        .filter(|id| *id > 0)
+        .ok_or_else(|| Failure::Usage(format!("--body: '{id}' is not an event id")))?;
+    out::text(&read_text(hub, method::EVENTS_BODY, |offset, revision| {
+        json!(proto::EventBodyParams {
+            id,
+            offset,
+            revision: revision.map(str::to_string)
+        })
+    })?);
+    Ok(())
+}
+
+fn read_text(
+    hub: &mut Client,
+    method: &str,
+    params: impl Fn(usize, Option<&str>) -> Value,
+) -> Result<String, Failure> {
+    let mut body = String::new();
+    let mut offset = 0;
+    let mut revision: Option<String> = None;
+    loop {
+        let response: proto::TextPage =
+            decode(hub.call(method, params(offset, revision.as_deref()), CALL_TIMEOUT)?)?;
+        if let Some(expected) = &revision {
+            if response.revision != *expected {
+                return Err(Failure::Refused(
+                    "text changed during the read; start again".into(),
+                ));
+            }
+        } else {
+            revision = Some(response.revision);
+        }
+        body.push_str(&response.text);
+        match response.next {
+            Some(next) if next > offset && next == body.len() => offset = next,
+            Some(_) => return Err(Failure::Refused("unexpected text page offset".into())),
+            None => return Ok(body),
+        }
+    }
+}
+
 /// `10m`-style durations count back from now; anything else must be an instant with an offset.
 fn since_ms(text: &str) -> Option<i64> {
     if let Some(d) = config::parse_duration(text) {
@@ -391,6 +413,21 @@ fn config_check(path: &Path, as_json: bool) -> Result<(), Failure> {
             // Only reported: `config check` never writes the file.
             soon.extend(c.obsolete_hold().iter().map(|p| config::obsolete_notice(p)));
             soon.extend(c.retired.iter().map(|p| config::retired_notice(p)));
+            soon.extend(c.lanes.quiet_posts.iter().map(|p| {
+                format!(
+                    "{p} no longer keeps lane text out of its thread: reports and last words now \
+                     post there at once; it is ignored and can be deleted"
+                )
+            }));
+            if c.fallback.is_some() {
+                soon.push(
+                    "fallback still reaches OMP in this version only: move it to OMP's \
+                     retry.modelFallback, retry.fallbackOn, retry.fallbackChains and \
+                     retry.fallbackRevertPolicy, then delete [fallback]"
+                        .to_string(),
+                );
+            }
+            soon.extend(c.alias_warnings);
             if let config::voice::VoiceConfig::Refused(errors) = &c.voice {
                 soon.push(format!("voice stays off: {}", config::describe(errors)));
             }
@@ -470,6 +507,76 @@ fn help(spec: Option<&args::Spec>, language: config::Language) -> String {
         .unwrap_or_else(|| args::usage(spec))
 }
 
+fn status(p: &Parsed, hub: &mut Client, paths: &Paths, as_json: bool) -> Result<(), Failure> {
+    let typed = if p.is(&["chat", "status"]) {
+        "chat"
+    } else {
+        p.args.first().map_or("hub", String::as_str)
+    };
+    let area = serde_json::from_value::<StatusArea>(json!(typed)).map_err(|_| {
+        Failure::Usage(format!(
+            "unknown status area '{typed}'; see cataly status --help"
+        ))
+    })?;
+    let key = p.args.get(1).cloned();
+    let all = p.flag("--all");
+    let dialog = p.value("--dialog").map(str::to_string);
+    if (key.is_some() || all || dialog.is_some()) && area != StatusArea::Lanes {
+        return Err(Failure::Usage(
+            "only status work takes a key, --all or --dialog".into(),
+        ));
+    }
+    if p.value("--prefix").is_some() {
+        return Err(Failure::Usage("--prefix requires status --install".into()));
+    }
+    if dialog.is_some() && (key.is_none() || all) {
+        return Err(Failure::Usage(
+            "--dialog requires one work session key, without --all".into(),
+        ));
+    }
+    let params = StatusParams {
+        area,
+        key,
+        all,
+        summary: area == StatusArea::Hub && !as_json,
+        dialog,
+        offset: 0,
+        revision: None,
+    };
+    if params.dialog.is_some() {
+        out::line(&read_text(hub, method::STATUS, |offset, revision| {
+            json!(StatusParams {
+                offset,
+                revision: revision.map(str::to_string),
+                ..params.clone()
+            })
+        })?);
+        return Ok(());
+    }
+    let reply = hub.call(method::STATUS, json!(params), CALL_TIMEOUT)?;
+    match area {
+        StatusArea::Hub => show(reply, as_json, |s: Status| {
+            print_status(&s, owner_language(paths));
+        }),
+        StatusArea::Lead => show(reply, as_json, |v: Value| lead::print_view(&v)),
+        StatusArea::Lanes => show(reply, as_json, |rows: Vec<Value>| print_lanes(&rows)),
+        StatusArea::Discord | StatusArea::Telegram | StatusArea::Slack => {
+            show(reply, as_json, |v: Value| lead::print_relay(typed, &v))
+        }
+        StatusArea::Voice => show(reply, as_json, |v: Value| print_voice(&v)),
+        StatusArea::Workers => show(reply, as_json, |list: proto::WorkerList| {
+            if list.workers.is_empty() {
+                out::line("no workers configured");
+            }
+            for w in &list.workers {
+                out::line(&worker::describe(w));
+            }
+        }),
+        StatusArea::Jobs => show(reply, as_json, |list: JobList| print_jobs(&list)),
+        StatusArea::Stats => show(reply, as_json, |s: Stats| print_stats(&s)),
+    }
+}
+
 fn print_status(s: &Status, language: config::Language) {
     out::line(&format!(
         "hub {} running, pid {}, up {}",
@@ -498,12 +605,15 @@ fn print_status(s: &Status, language: config::Language) {
     if let Some(why) = &s.sessions_refused {
         out::line(&format!("sessions refused: {why}"));
     }
-    // Always shown, so a missing lead is never silent.
-    match &s.lead {
-        Some(lead) => out::line(&format!("lead     {lead}")),
-        None => out::line(
-            "lead     no lead configured: messages wait; set one with cataly setup --lead-model provider/id",
-        ),
+    if let Some(summary) = &s.summary {
+        out::line(summary);
+    } else if let Some(lead) = &s.lead {
+        out::line(&format!("Cataly   {lead}"));
+    }
+    if s.lead.is_none() {
+        out::line(
+            "Cataly   no chat model configured: messages wait; set one with cataly setup --model provider/id",
+        );
     }
     for report in &s.tools {
         lead::print_tools(report);
@@ -524,102 +634,166 @@ fn print_status(s: &Status, language: config::Language) {
     }
 }
 
-/// `cataly lane <op> [--params <json>]`: one request per lane operation; `op` and the JSON object's
-/// fields are the same as the lead's `lane.<op>` tool operations.
-fn lane(hub: &mut Client, p: &Parsed, as_json: bool) -> Result<(), Failure> {
-    // Reopen answers on binding, a terminal hold, or the first scheduled retry; recovery outlives the request.
-    const LANE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(240);
-    let mut params: Value = match p.value("--params") {
-        Some(text) => {
-            serde_json::from_str(text).map_err(|e| Failure::Usage(format!("--params: {e}")))?
+fn print_lanes(rows: &[Value]) {
+    let now = crate::sys::now_ms();
+    let suffix = if rows.len() == 1 { "" } else { "s" };
+    out::line(&format!("{} work session{suffix}", rows.len()));
+    for row in rows {
+        let field = |key| lead::text(row, key);
+        let key = field("key");
+        if row["state"] == "damaged" {
+            out::line(&format!("{key}  unknown (record damaged)"));
+            continue;
         }
-        None => json!({}),
-    };
-    let map = params
-        .as_object_mut()
-        .ok_or_else(|| Failure::Usage("--params must be a JSON object".into()))?;
-    let op = p.args.first().map_or("", String::as_str);
-    if let Some(key) = p.args.get(1) {
-        if op != "status" {
-            return Err(Failure::Usage(
-                "only lane status takes a positional key; use --params for other operations".into(),
-            ));
+        let report = &row["last_report"];
+        let report = report["at_ms"].as_i64().map_or_else(
+            || "no report".into(),
+            |at| format!("{}: {}", instant_text(at), lead::text(report, "text")),
+        );
+        let minutes = row["opened_ms"]
+            .as_i64()
+            .map_or(0, |at| (now - at) / 60_000);
+        out::line(&format!(
+            "{key} [{}] {} | {minutes}m | agent {} | goal {} | approvals {} | {report}",
+            field("thread"),
+            field("summary"),
+            field("agent"),
+            field("goal"),
+            field("approvals"),
+        ));
+        for detail in ["status", "delivery_doubt"] {
+            if let Some(text) = row[detail].as_str() {
+                out::line(&format!("  {text}"));
+            }
         }
-        if map.insert("key".into(), json!(key)).is_some() {
-            return Err(Failure::Usage("lane status key given twice".into()));
+        if let Some(dialogs) = row["dialogs"].as_array() {
+            for dialog in dialogs {
+                out::line(&format!("  dialog {dialog}"));
+            }
         }
     }
-    map.insert(
-        "op".into(),
-        json!(if op == "status" { "board" } else { op }),
-    );
-    let value = hub.call(method::LANE, params, LANE_TIMEOUT)?;
-    match value {
-        Value::String(text) if !as_json => out::line(&text),
-        other => out::json(&other),
-    }
-    Ok(())
 }
 
-/// `voice status`, `voice restart` and `voice reply`.
-fn voice(hub: &mut Client, p: &Parsed, verb: &str, as_json: bool) -> Result<(), Failure> {
-    let (m, params) = match verb {
-        "status" => (method::VOICE_STATUS, json!({})),
-        "restart" => (method::VOICE_RESTART, json!({})),
-        _ => (
-            method::VOICE_REPLY,
-            json!({
-                "request": p.args.first(),
-                "reply": p.args.get(1),
-                "subject": p.value("--subject"),
-            }),
-        ),
+/// Work-session controls for when the owner cannot reach Cataly or use a question card.
+fn lane_recovery(hub: &mut Client, p: &Parsed, op: &str, as_json: bool) -> Result<(), Failure> {
+    let key = p.args.first();
+    let params = if op == "interrupt" {
+        json!({ "op": op, "key": key, "revision": p.value("--revision") })
+    } else {
+        let text = p
+            .args
+            .get(2)
+            .ok_or_else(|| Failure::Usage("missing answer".into()))?;
+        let answer: Value = serde_json::from_str(text)
+            .map_err(|e| Failure::Usage(format!("the answer is not JSON: {e}")))?;
+        json!({ "op": op, "key": key, "dialog": p.args.get(1), "answer": answer })
+    };
+    let value = hub.call(method::LANE, params, Duration::from_secs(240))?;
+    show(value, as_json, |text: String| out::line(&text))
+}
+
+fn voice_reply(hub: &mut Client, p: &Parsed, as_json: bool) -> Result<(), Failure> {
+    let reply = hub.call(
+        method::VOICE_REPLY,
+        json!({
+            "request": p.args.first(),
+            "reply": p.args.get(1),
+            "subject": p.value("--subject"),
+        }),
+        CALL_TIMEOUT,
+    )?;
+    show(reply, as_json, |v: Value| {
+        out::line(&format!("reply queued for {}", lead::text(&v, "request")));
+    })
+}
+
+fn print_voice(v: &Value) {
+    let field = |k| lead::text(v, k);
+    let activity = if v.get("activity").is_some_and(Value::is_string) {
+        "activity"
+    } else {
+        "state"
+    };
+    out::line(&format!("voice    {}", field(activity)));
+    if v.get("reason").is_some_and(|r| !r.is_null()) {
+        out::line(&format!("reason   {}", field("reason")));
+    }
+    for k in ["transport", "held", "call", "present", "replies_waiting"] {
+        if v.get(k).is_some() {
+            out::line(&format!("{k:<8} {}", field(k)));
+        }
+    }
+    if let Some(t) = v.get("today").filter(|t| t.is_object()) {
+        out::line(&format!(
+            "today    {} s speech, {} sessions, {:.2} USD",
+            t["speech_seconds"].as_f64().unwrap_or(0.0).round(),
+            t["sessions"],
+            t["spend_usd"].as_f64().unwrap_or(0.0)
+        ));
+    }
+}
+
+/// 0.2.10's `pr follow` and `pr unfollow`, kept for one version.
+fn pr_follow(hub: &mut Client, p: &Parsed, verb: &str, as_json: bool) -> Result<(), Failure> {
+    let m = if verb == "follow" {
+        method::PR_FOLLOW
+    } else {
+        method::PR_UNFOLLOW
+    };
+    let params = json!({ "target": p.args.first(), "job": p.value("--job") });
+    let v = hub.call(m, params, CALL_TIMEOUT)?;
+    show(v, as_json, |v: Value| {
+        out::line(&format!(
+            "{verb}ing {}",
+            v.get("pr").and_then(Value::as_str).unwrap_or_default()
+        ));
+    })
+}
+
+/// 0.2.10's `job enable` and `job disable`, kept for one version.
+fn job_hold(hub: &mut Client, p: &Parsed, enable: bool, as_json: bool) -> Result<(), Failure> {
+    let name = p.args.first().cloned().unwrap_or_default();
+    let (m, params) = if enable {
+        (
+            method::JOB_ENABLE,
+            json!({ "name": name, "ack": p.flag("--ack") }),
+        )
+    } else {
+        (method::JOB_DISABLE, json!({ "name": name }))
     };
     let v = hub.call(m, params, CALL_TIMEOUT)?;
-    if as_json {
-        out::json(&v);
-        return Ok(());
-    }
-    let field = |k: &str| match v.get(k) {
-        Some(Value::String(s)) => s.clone(),
-        None | Some(Value::Null) => "-".into(),
-        Some(other) => other.to_string(),
-    };
-    match verb {
-        "status" => {
-            let activity = if v.get("activity").is_some_and(Value::is_string) {
-                "activity"
-            } else {
-                "state"
-            };
-            out::line(&format!("voice    {}", field(activity)));
-            if v.get("reason").is_some_and(|r| !r.is_null()) {
-                out::line(&format!("reason   {}", field("reason")));
-            }
-            for k in ["transport", "held", "call", "present", "replies_waiting"] {
-                if v.get(k).is_some() {
-                    out::line(&format!("{k:<8} {}", field(k)));
-                }
-            }
-            if let Some(t) = v.get("today").filter(|t| t.is_object()) {
-                out::line(&format!(
-                    "today    {} s speech, {} sessions, {:.2} USD",
-                    t["speech_seconds"].as_f64().unwrap_or(0.0).round(),
-                    t["sessions"],
-                    t["spend_usd"].as_f64().unwrap_or(0.0)
-                ));
-            }
-        }
-        "restart" => out::line(&match v.get("lifted").and_then(Value::as_str) {
-            Some(r) => format!("voice hold lifted ({r}); voice starts again"),
-            None => "voice starts again".into(),
-        }),
-        _ => out::line(&format!("reply queued for {}", field("request"))),
-    }
-    Ok(())
+    show(v, as_json, |_: Value| {
+        let state = if enable { "resumed" } else { "on hold" };
+        out::line(&format!("job {name} {state}"));
+    })
 }
 
-/// `health`, `limits`, `pr` and `lead` verbs; `None` for anything else.
+/// 0.2.10's `limits`, kept for one version: OMP's `usage`, which replaced it, run with the
+/// configured OMP (`--json` passed on). `--refresh` has no counterpart and reads now anyway.
+fn omp_usage(p: &Parsed, paths: &Paths) -> Result<(), Failure> {
+    let omp = config::load(&paths.config_file)
+        .map_or_else(|_| config::Config::default().omp.path, |c| c.omp.path);
+    let program = crate::omp::resolve(&omp)
+        .ok_or_else(|| Failure::Refused(format!("omp not found at '{omp}'; run omp usage")))?;
+    let mut command = std::process::Command::new(program);
+    command.arg("usage");
+    if p.flag("--json") {
+        command.arg("--json");
+    }
+    let status = command
+        .status()
+        .map_err(|e| Failure::Refused(format!("omp usage did not start: {e}")))?;
+    match status.code() {
+        Some(0) => Ok(()),
+        code => Err(Failure::Status(
+            code.and_then(|c| u8::try_from(c).ok())
+                .unwrap_or(exit::FAILED),
+            "omp usage failed".into(),
+        )),
+    }
+}
+
+/// Recovery and specialised owner verbs; `None` for anything else.
 fn owner_verbs(p: &Parsed, hub: &mut Client, as_json: bool) -> Option<Result<(), Failure>> {
     if let Some(done) = lead::verbs(p, hub, as_json) {
         return Some(done);
@@ -627,33 +801,23 @@ fn owner_verbs(p: &Parsed, hub: &mut Client, as_json: bool) -> Option<Result<(),
     if let Some(done) = lead::relay_verbs(p, hub, as_json) {
         return Some(done);
     }
-    let target = p.args.first().cloned();
     let result = match p.spec.path {
         ["health"] => health(hub, as_json),
-        ["lane"] => lane(hub, p, as_json),
-        ["voice", verb] => voice(hub, p, verb, as_json),
-        ["limits"] => limits(hub, p.flag("--refresh"), as_json),
-        ["pr", verb @ ("follow" | "unfollow")] => {
-            let m = if *verb == "follow" {
-                method::PR_FOLLOW
-            } else {
-                method::PR_UNFOLLOW
-            };
-            hub.call(
-                m,
-                json!({ "target": target, "job": p.value("--job") }),
-                CALL_TIMEOUT,
-            )
+        ["work", op @ ("interrupt" | "answer")] => lane_recovery(hub, p, op, as_json),
+        ["voice", "reply"] => voice_reply(hub, p, as_json),
+        ["pr", verb @ ("follow" | "unfollow")] => pr_follow(hub, p, verb, as_json),
+        ["job", verb @ ("enable" | "disable")] => job_hold(hub, p, *verb == "enable", as_json),
+        ["voice", "restart"] => hub
+            .call(method::VOICE_RESTART, json!({}), CALL_TIMEOUT)
             .map_err(Failure::from)
             .and_then(|v| {
                 show(v, as_json, |v: Value| {
-                    out::line(&format!(
-                        "{verb}ing {}",
-                        v.get("pr").and_then(Value::as_str).unwrap_or_default()
-                    ));
+                    out::line(&match v.get("lifted").and_then(Value::as_str) {
+                        Some(r) => format!("voice hold lifted ({r}); voice starts again"),
+                        None => "voice starts again".into(),
+                    });
                 })
-            })
-        }
+            }),
         ["pr", "list"] => hub
             .call(method::PR_LIST, json!({}), CALL_TIMEOUT)
             .map_err(Failure::from)
@@ -712,10 +876,11 @@ fn health(hub: &mut Client, as_json: bool) -> Result<(), Failure> {
                 .next
                 .as_deref()
                 .map_or_else(String::new, |n| format!("; next: {n}"));
+            let name = if c.name == "lead" { "Cataly" } else { &c.name };
             out::line(&format!(
                 "{:<5} {:<24} {}{next}{ignored}",
                 c.level.to_uppercase(),
-                c.name,
+                name,
                 c.detail
             ));
         }
@@ -726,55 +891,6 @@ fn health(hub: &mut Client, as_json: bool) -> Result<(), Failure> {
     Ok(())
 }
 
-fn limits(hub: &mut Client, refresh: bool, as_json: bool) -> Result<(), Failure> {
-    let reply = hub.call(method::LIMITS, json!({ "refresh": refresh }), CALL_TIMEOUT)?;
-    let view: proto::Limits = decode(reply.clone())?;
-    if as_json {
-        out::json(&reply);
-    } else {
-        if view.accounts.is_empty() {
-            out::line("no account data from OMP (nothing is shown as zero use)");
-        }
-        for a in &view.accounts {
-            out::line(&format!("{} account {}", a.provider, a.account));
-            for w in &a.windows {
-                let used = w
-                    .used_percent
-                    .map_or_else(|| "unknown".into(), |u| format!("{u:.0}%"));
-                let reset = w.reset_ms.map_or_else(
-                    || "reset unknown".into(),
-                    |r| format!("resets {}", instant_text(r)),
-                );
-                let room = w.headroom_percent.map_or_else(String::new, |h| {
-                    format!(", {h:.0} points to the warning level")
-                });
-                out::line(&format!("  {:<12} {used} used, {reset}{room}", w.label));
-            }
-            for n in &a.notes {
-                out::line(&format!("  note: {n}"));
-            }
-        }
-        if view.without_usage > 0 || view.disabled > 0 {
-            out::line(&format!(
-                "{} account(s) without usage data, {} disabled",
-                view.without_usage, view.disabled
-            ));
-        }
-        if view.stale {
-            out::line(&format!(
-                "stale: {}",
-                view.fetched_ms.map_or_else(
-                    || "never fetched".into(),
-                    |f| format!("fetched {}", instant_text(f))
-                )
-            ));
-        }
-    }
-    match view.error {
-        Some(e) => Err(Failure::Status(2, format!("limits fetch failed: {e}"))),
-        None => Ok(()),
-    }
-}
 fn mib(bytes: u64) -> String {
     format!(
         "{}.{} MiB",
@@ -873,7 +989,9 @@ fn print_event(e: &EventRecord) {
         e.severity,
         e.text
     ));
-    if let Some(path) = &e.body_path {
+    if e.body.is_some() || crate::jobs::event::submitted_proof(e).is_some() {
+        out::line(&format!("    body: cataly events --body {}", e.id));
+    } else if let Some(path) = &e.body_path {
         out::line(&format!("    body: {path}"));
     }
 }

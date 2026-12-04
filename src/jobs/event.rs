@@ -1,7 +1,7 @@
 //! The typed event (WS req. 2, DESIGN 6.1): kinds with their named fields, default wording, owner
 //! templates (OJ req. 13), and the one-line text rule.
 
-use crate::store::NewEvent;
+use crate::store::{EventRecord, NewEvent};
 
 /// Longest event text, in characters.
 pub(crate) const TEXT_MAX: usize = 400;
@@ -32,6 +32,8 @@ impl Severity {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EventKind {
     HubStarted,
+    HubResumed,
+    SetupCompleted,
     HubStalled,
     ConfigInvalid,
     ConfigValid,
@@ -84,30 +86,26 @@ pub(crate) enum EventKind {
     RelayStopped,
     /// A session's model is neither the requested one nor a fallback OMP reported (DESIGN 6.1).
     ModelUnexpected,
+    /// A headless session's model could not be checked; it keeps working on it (O11). Told once.
+    ModelUnverified,
     BridgeRefused,
     /// The owner returned after a long silence (OJ-20, OJ-21).
     Digest,
     /// A stream job's output line matched (WS-02).
     StreamLine,
     StreamEnded,
-    /// Lanes (LANE, EVR, WS oversight; milestone 3a).
+    WorkSubmitted,
+    WorkMessage,
+    WorkEnded,
+    /// Lane lifecycle and owner notices, not sent to the lead.
     LaneStarted,
-    LaneReport,
-    LaneClaimed,
-    LaneClosed,
-    LaneLost,
     LaneAlert,
-    LaneRecap,
     /// A queued launch became ready, held or expired (LANE req. 25).
     LaneQueued,
     /// A worker's connection dropped or failed (docs/design/workers.md 2.9); once per change.
     WorkerOffline,
     /// A worker answers again after it was offline; once per change.
     WorkerOnline,
-    /// The owner answered a question the lead recorded by pressing one of its buttons (EVR req. 37).
-    QuestionAnswered,
-    /// The daily owner-notes refresh request (COORD req. 49).
-    NotesRefresh,
     /// A newer stable release is out (IR req. 37).
     UpdateAvailable,
     /// The hub runs a newer version than its previous run.
@@ -128,12 +126,24 @@ type KindRow = (
     &'static str,
 );
 
-const KINDS: [KindRow; 68] = [
+const KINDS: [KindRow; 67] = [
     (
         EventKind::HubStarted,
         "hub.started",
         &["version", "jobs"],
         "hub {version} started with {jobs} jobs",
+    ),
+    (
+        EventKind::HubResumed,
+        "hub.resumed",
+        &["resumed", "owed", "notice"],
+        "{notice}",
+    ),
+    (
+        EventKind::SetupCompleted,
+        "setup.completed",
+        &["notice"],
+        "{notice}",
     ),
     (
         EventKind::HubStalled,
@@ -334,25 +344,25 @@ const KINDS: [KindRow; 68] = [
     ),
     (
         EventKind::LeadStarted,
-        "lead.started",
+        "chat.started",
         &["session", "model", "how"],
-        "lead started ({how}) on {model}, session {session}",
+        "Cataly started ({how}) on {model}, session {session}",
     ),
     (
         EventKind::LeadNotStarted,
-        "lead.refused",
+        "chat.refused",
         &["reason"],
-        "lead not started: {reason}",
+        "Cataly not started: {reason}",
     ),
     (
         EventKind::LeadSlow,
-        "lead.slow",
+        "chat.slow",
         &["notice", "session"],
         "{notice}",
     ),
     (
         EventKind::LeadHeld,
-        "lead.held",
+        "chat.held",
         &["notice", "reason", "session"],
         "{notice}",
     ),
@@ -423,6 +433,12 @@ const KINDS: [KindRow; 68] = [
         "{role} session runs on {model}, which OMP did not report as a fallback of {requested}",
     ),
     (
+        EventKind::ModelUnverified,
+        "session.model_unverified",
+        &["notice", "reason", "session"],
+        "{notice}",
+    ),
+    (
         EventKind::BridgeRefused,
         "bridge.refused",
         &["reason"],
@@ -448,49 +464,37 @@ const KINDS: [KindRow; 68] = [
     ),
     (
         EventKind::LaneStarted,
-        "lane.started",
+        "work.started",
         &["lane", "detail"],
-        "lane {lane} {detail}",
+        "work session {lane} {detail}",
     ),
     (
-        EventKind::LaneReport,
-        "lane.report",
-        &["lane", "kind", "report", "text"],
-        "lane {lane} {kind} report {report}: {text}",
+        EventKind::WorkSubmitted,
+        "work.submitted",
+        &["lane", "proof"],
+        "work session {lane} submitted: {proof}",
     ),
     (
-        EventKind::LaneClaimed,
-        "lane.claimed",
-        &["lane", "closes", "evidence"],
-        "lane {lane} claims completion ({evidence}); it closes at {closes} unless you object",
+        EventKind::WorkMessage,
+        "work.message",
+        &["lane", "text", "needs"],
+        "work session {lane}: {text}",
     ),
     (
-        EventKind::LaneClosed,
-        "lane.closed",
-        &["lane", "outcome", "detail"],
-        "lane {lane} closed {outcome}: {detail}",
-    ),
-    (
-        EventKind::LaneLost,
-        "lane.lost",
-        &["lane", "detail"],
-        "lane {lane} lost its process: {detail}; reopen it to continue",
+        EventKind::WorkEnded,
+        "work.ended",
+        &["lane", "reason"],
+        "work session {lane} ended: {reason}",
     ),
     (
         EventKind::LaneAlert,
-        "lane.alert",
-        &["lane", "what", "detail", "notice"],
+        "work.alert",
+        &["lane", "what", "detail", "notice", "to"],
         "{notice}",
     ),
     (
-        EventKind::LaneRecap,
-        "lane.recap",
-        &["detail"],
-        "lanes after the hub start: {detail}",
-    ),
-    (
         EventKind::LaneQueued,
-        "lane.queued",
+        "work.queued",
         &["lane", "detail"],
         "queued launch {lane} {detail}",
     ),
@@ -505,18 +509,6 @@ const KINDS: [KindRow; 68] = [
         "worker.online",
         &["worker"],
         "worker {worker} is back online",
-    ),
-    (
-        EventKind::QuestionAnswered,
-        "question.answered",
-        &["question", "text", "outcome"],
-        "the owner's button answers question {question}: {outcome} — {text}",
-    ),
-    (
-        EventKind::NotesRefresh,
-        "notes.refresh",
-        &["date", "procedure"],
-        "owner-notes refresh for {date}: follow {procedure}",
     ),
     (
         EventKind::UpdateAvailable,
@@ -561,6 +553,19 @@ impl EventKind {
     }
 
     pub(crate) fn from_name(name: &str) -> Option<Self> {
+        let old = match name {
+            "lead.started" => Some(Self::LeadStarted),
+            "lead.refused" => Some(Self::LeadNotStarted),
+            "lead.slow" => Some(Self::LeadSlow),
+            "lead.held" => Some(Self::LeadHeld),
+            "lane.started" => Some(Self::LaneStarted),
+            "lane.alert" => Some(Self::LaneAlert),
+            "lane.queued" => Some(Self::LaneQueued),
+            _ => None,
+        };
+        if old.is_some() {
+            return old;
+        }
         KINDS.iter().find(|r| r.1 == name).map(|r| r.0)
     }
 
@@ -636,12 +641,19 @@ impl Template {
             match part {
                 Part::Text(t) => out.push_str(t),
                 Part::Field(f) => {
-                    out.push_str(
-                        values
-                            .iter()
-                            .find(|(k, _)| k == f)
-                            .map_or("", |(_, v)| v.as_str()),
-                    );
+                    let value = values
+                        .iter()
+                        .find(|(k, _)| k == f)
+                        .map_or("", |(_, v)| v.as_str());
+                    match (*f, value) {
+                        ("role" | "target", "lead") => out.push_str("Cataly"),
+                        ("role", "lane") => out.push_str("work session"),
+                        ("target", target) if target.starts_with("lane:") => {
+                            out.push_str("work session ");
+                            out.push_str(target.trim_start_matches("lane:"));
+                        }
+                        _ => out.push_str(value),
+                    }
                 }
             }
         }
@@ -662,11 +674,8 @@ pub(crate) struct Emit {
     pub(crate) values: Vec<(&'static str, String)>,
     pub(crate) body: Option<String>,
     pub(crate) body_path: Option<String>,
-    /// A hub event worded for the owner, line breaks kept ([`owner_post`]).
+    /// A hub event worded for the owner and sent to the home room ([`owner_post`]).
     pub(crate) owner: bool,
-    /// The owner's event also goes to his home room; else only the store, the event log and the
-    /// lead get it.
-    pub(crate) home: bool,
 }
 
 impl Emit {
@@ -680,20 +689,11 @@ impl Emit {
             body: None,
             body_path: None,
             owner: false,
-            home: false,
         }
     }
 
     /// Sends a hub event to the owner's home room too ([`owner_post`]).
     pub(crate) fn for_owner(mut self) -> Self {
-        self.owner = true;
-        self.home = true;
-        self
-    }
-
-    /// Words a hub event for the owner as [`Emit::for_owner`] does, but posts it nowhere: the lead
-    /// hears it when its kind goes to the lead, and decides what to pass on.
-    pub(crate) fn for_owner_via_lead(mut self) -> Self {
         self.owner = true;
         self
     }
@@ -706,7 +706,7 @@ impl Emit {
     }
 }
 
-/// Words and routes an emit. Dry events go nowhere but the store and the event log.
+/// Words and routes an emit. Dry events are stored but not delivered.
 pub(crate) fn build(
     job: &str,
     emit: Emit,
@@ -768,14 +768,11 @@ pub(crate) fn owner_post(
     event
 }
 
-/// A hub event: routed nowhere but the store and the event log, except one for the owner
-/// ([`Emit::for_owner`]), which also goes to his home room. One for the owner through the lead
-/// ([`Emit::for_owner_via_lead`]) keeps the owner's wording and goes nowhere.
+/// A hub event is stored; one for the owner ([`Emit::for_owner`]) also goes to the home room.
 pub(crate) fn hub_post(emit: Emit, config: &crate::config::Config, at_ms: i64) -> NewEvent {
     if emit.owner {
         let template = emit.kind.default_wording();
-        let destinations = (!emit.home).then(Vec::new);
-        owner_post(emit, &template, destinations, config, at_ms)
+        owner_post(emit, &template, None, config, at_ms)
     } else {
         build("hub", emit, &[], false, &[], at_ms)
     }
@@ -797,6 +794,15 @@ fn fields_json(values: &[(&'static str, String)]) -> Option<String> {
 pub(crate) fn field(fields: Option<&str>, name: &str) -> Option<String> {
     let map: serde_json::Value = serde_json::from_str(fields?).ok()?;
     map.get(name)?.as_str().map(str::to_string)
+}
+
+/// The full proof attached to a work submission, rather than the short event preview.
+pub(crate) fn submitted_proof(event: &EventRecord) -> Option<String> {
+    if event.kind == EventKind::WorkSubmitted.name() {
+        field(event.fields.as_deref(), "proof")
+    } else {
+        None
+    }
 }
 
 /// Flattens control characters, line separators and bidirectional overrides to spaces and cuts to
@@ -840,6 +846,19 @@ mod tests {
         names.dedup();
         assert_eq!(names.len(), KINDS.len(), "names are unique");
         assert_eq!(EventKind::from_name("run.nope"), None);
+        for (old, new) in [
+            ("lead.started", "chat.started"),
+            ("lead.refused", "chat.refused"),
+            ("lead.slow", "chat.slow"),
+            ("lead.held", "chat.held"),
+            ("lane.started", "work.started"),
+            ("lane.alert", "work.alert"),
+            ("lane.queued", "work.queued"),
+        ] {
+            let kind = EventKind::from_name(old).unwrap();
+            assert_eq!(kind.name(), new);
+            assert_eq!(EventKind::from_name(new), Some(kind));
+        }
     }
 
     #[test]
@@ -881,18 +900,15 @@ mod tests {
         let alert = || {
             Emit::new(EventKind::LaneAlert, Severity::Warning, true, "l")
                 .with("lane", "l")
-                .with("what", "stall")
+                .with("what", "start held")
                 .with("detail", "first\nsecond")
-                .with("notice", "lane l stall: first\nsecond")
+                .with("notice", "lane l start held: first\nsecond")
         };
         let home = hub_post(alert().for_owner(), &config, 5);
         assert_eq!(home.destinations, [crate::config::HOME_DESTINATION]);
-        assert_eq!(home.text, "lane l stall: first\nsecond");
-        let lead = hub_post(alert().for_owner_via_lead(), &config, 5);
-        assert_eq!(lead.destinations, Vec::<String>::new());
-        assert_eq!(lead.text, home.text, "only the routing differs");
+        assert_eq!(home.text, "lane l start held: first\nsecond");
         let plain = hub_post(alert(), &config, 5);
         assert_eq!(plain.destinations, Vec::<String>::new());
-        assert_eq!(plain.text, "lane l stall: first second");
+        assert_eq!(plain.text, "lane l start held: first second");
     }
 }

@@ -12,6 +12,7 @@
 //! alerts while the panel keeps updating. Owner-only buttons refresh the panel, show the usage
 //! table and mute.
 
+mod recovery;
 pub(crate) mod render;
 pub(crate) mod voice;
 
@@ -36,7 +37,7 @@ use crate::lanes::docs::{self, BOARD};
 use crate::log;
 use crate::proto::JobView;
 use crate::relay::discord::{Rest, Snowflake, Upload, nonce};
-use crate::store::{EventRecord, Store};
+use crate::store::{EventRecord, Reads, Store};
 use crate::sys::now_ms;
 
 /// Coordination record kind of the ops room's state and the owner's mute.
@@ -408,6 +409,13 @@ impl PinTrack {
 struct NoPin<'a, B: Board + ?Sized>(&'a B);
 
 impl<B: Board + ?Sized> Board for NoPin<'_, B> {
+    fn board_find<'a>(
+        &'a self,
+        channel: &'a str,
+        before: Option<&'a str>,
+    ) -> BoxFut<'a, Result<crate::lanes::board::Found, String>> {
+        self.0.board_find(channel, before)
+    }
     fn board_create<'a>(
         &'a self,
         channel: &'a str,
@@ -607,6 +615,13 @@ fn channel_id(text: &str) -> Result<Snowflake, String> {
 }
 
 impl Board for Messages {
+    fn board_find<'a>(
+        &'a self,
+        channel: &'a str,
+        before: Option<&'a str>,
+    ) -> BoxFut<'a, Result<crate::lanes::board::Found, String>> {
+        Box::pin(self.find_panel(channel, before))
+    }
     fn board_create<'a>(
         &'a self,
         channel: &'a str,
@@ -784,8 +799,8 @@ async fn pass(ctx: &Arc<Ctx>, people: &PeopleFn) {
     turn.run(panel, events, &jobs, force).await;
 }
 
-/// The panel's facts: the host, usage, people, and jobs. The host is numbers only: the health job
-/// tells when it is low.
+/// The panel's facts: the host, usage, people, unanswered messages, and jobs. The host is
+/// numbers only: the health job tells when it is low.
 async fn gather(ctx: &Ctx, config: &Config, jobs: &[JobView], people: &PeopleFn) -> Panel {
     let limits = config
         .jobs
@@ -807,12 +822,18 @@ async fn gather(ctx: &Ctx, config: &Config, jobs: &[JobView], people: &PeopleFn)
         disk_free_gb: sample.disk_free_gb,
         sessions: people.models.len(),
     };
-    let read = ctx
-        .omp
-        .usage
-        .read(ctx.omp.path().as_deref(), config.limits.cache, false)
-        .await;
+    let read = ctx.omp.usage.read(ctx.omp.path().as_deref(), false).await;
     let limits = read.snapshot.map(|s| worst_per_provider(&s.usage.limits));
+    let unanswered = match ctx.store.read(Reads::owed_reply_count).await {
+        Ok(count) => Some(count),
+        Err(e) => {
+            log::warn(
+                "ops panel: unanswered messages unreadable",
+                &[("error", &e)],
+            );
+            None
+        }
+    };
     let issues = jobs
         .iter()
         .filter(|j| j.error_streak > 0 || j.needs_ack)
@@ -826,6 +847,7 @@ async fn gather(ctx: &Ctx, config: &Config, jobs: &[JobView], people: &PeopleFn)
         host,
         limits,
         people,
+        unanswered,
         voice,
         jobs: jobs.len(),
         issues,
@@ -879,7 +901,7 @@ impl Jobs {
         let observed = config
             .lead
             .as_ref()
-            .ok_or("the hub has no [lead] settings")?;
+            .ok_or("the hub has no [cataly] settings")?;
         if !authorized() {
             return Err(refusal(config.hub.language).into());
         }
@@ -900,9 +922,9 @@ impl Jobs {
             let on_disk = current
                 .lead
                 .as_ref()
-                .ok_or("[lead] was removed from the config")?;
+                .ok_or("Cataly's settings were removed from the config")?;
             if on_disk != observed || self.ctx.config().lead.as_ref() != Some(observed) {
-                return Err("[lead] settings changed during the model switch".into());
+                return Err("Cataly's settings changed during the model switch".into());
             }
             let thinking = expected
                 .thinking
@@ -911,17 +933,17 @@ impl Jobs {
             file::set_lead_model(text, &expected.model, thinking)
         })
         .map_err(|e| {
-            format!("Live lead model changed to {selected}. Saving [lead] failed ({e}).")
+            format!("Cataly's live model changed to {selected}. Saving its settings failed ({e}).")
         })?;
 
         self.reload().await.map_err(|e| {
             format!(
-                "Live lead model changed to {selected}. [lead] was saved and reload failed ({e})."
+                "Cataly's live model changed to {selected}. Its settings were saved, but reload failed ({e})."
             )
         })?;
         if self.ctx.config().lead.as_ref() != Some(&expected) {
             return Err(format!(
-                "Live lead model changed to {selected}. [lead] settings changed before the update applied."
+                "Cataly's live model changed to {selected}. Its settings changed before the update applied."
             ));
         }
         Ok(selected)
@@ -1005,7 +1027,7 @@ impl Jobs {
             render::WATCH => render::watch_picker(&config.discord.channels, lang),
             render::WORKERS => {
                 let workers = self.workers().await;
-                render::worker_picker(workers.get(render::WORKERS_SHOWN..).unwrap_or(&[]), lang)
+                render::worker_picker(&workers, lang)
             }
             render::WORKER_PICK => match values.first() {
                 Some(name) => self.worker_details(name).await,

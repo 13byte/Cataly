@@ -35,6 +35,8 @@ pub(crate) const API: &str = "https://discord.com/api/v10";
 const INPUT_MAX: usize = 256 * 1024;
 /// Discord's nonce length limit.
 const NONCE_LEN: usize = 25;
+/// Retry well inside Discord's short nonce deduplication window, never after an old restart.
+pub(crate) const NONCE_RETRY_MS: i64 = 60_000;
 /// Channel types that take no plain post: forum, media.
 const FORUM_TYPES: [u64; 2] = [15, 16];
 /// Channel types cached at most; the cache starts over when full (each lane thread adds one).
@@ -824,6 +826,31 @@ impl Rest {
         list(v, "Discord sent no message list")
     }
 
+    /// An empty history page alone does not prove absence when history permission is missing.
+    pub(crate) async fn history_readable(&self, channel: Snowflake) -> Result<(), String> {
+        let room = self
+            .channel(channel)
+            .await
+            .map_err(|error| error.to_string())?;
+        let parent = match room.get("type").and_then(Value::as_u64) {
+            Some(1 | 3) => None,
+            Some(10..=12) => Some(
+                room.get("parent_id")
+                    .and_then(Value::as_str)
+                    .and_then(Snowflake::parse)
+                    .ok_or("thread history has no parent")?,
+            ),
+            Some(_) => Some(channel),
+            None => return Err("unrecognized history channel".into()),
+        };
+        if let Some(parent) = parent {
+            self.readable(parent)
+                .await
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+
     /// Whether the bot may view the channel and read its history: one listing of its public
     /// archived threads, which needs both, for text and forum channels alike. Two is Discord's
     /// minimum page size. `Err` names the missing permission ([`RestError::missing_permission`]).
@@ -980,11 +1007,7 @@ impl Rest {
             json!({ "parse": [], "replied_user": false }),
         );
         put(&mut body, "enforce_nonce", json!(true));
-        let body = if files.is_empty() {
-            Body::Json(body)
-        } else {
-            form(&body, files)
-        };
+        let body = Body::message(body, files);
         let v = self
             .call_with(
                 "POST channels/messages",
@@ -1021,7 +1044,18 @@ impl Rest {
         &self,
         channel: Snowflake,
         message: Snowflake,
+        body: Value,
+    ) -> Result<(), RestError> {
+        self.edit_with(channel, message, body, &[]).await
+    }
+
+    /// Edits the same message when its replacement content needs an attachment.
+    pub(crate) async fn edit_with(
+        &self,
+        channel: Snowflake,
+        message: Snowflake,
         mut body: Value,
+        files: &[Upload<'_>],
     ) -> Result<(), RestError> {
         if body
             .get("content")
@@ -1037,11 +1071,11 @@ impl Rest {
         }
         put(&mut body, "allowed_mentions", json!({ "parse": [] }));
         let v = self
-            .call(
+            .call_with(
                 "PATCH channels/messages",
                 Method::PATCH,
                 &format!("/channels/{channel}/messages/{message}"),
-                Some(body),
+                Some(Body::message(body, files)),
                 Kind::Idempotent,
             )
             .await?;
@@ -1273,6 +1307,16 @@ enum Body {
     Json(Value),
     /// A `multipart/form-data` body and its content type with the boundary.
     Form(Vec<u8>, HeaderValue),
+}
+
+impl Body {
+    fn message(body: Value, files: &[Upload<'_>]) -> Self {
+        if files.is_empty() {
+            Self::Json(body)
+        } else {
+            form(&body, files)
+        }
+    }
 }
 
 /// A file uploaded with a message.

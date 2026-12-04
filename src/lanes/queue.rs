@@ -24,7 +24,7 @@ const REMOVED_INPUTS: [&str; 2] = ["ceilings", "priority"];
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Queued {
     pub(crate) key: String,
-    /// The open's inputs with the brief inline and the directory canonical.
+    /// The open's inputs with the request inline under its legacy key and the directory canonical.
     pub(crate) input: Value,
     /// Written empty for rollback; a pre-upgrade dependency launch stays held until cancelled.
     pub(crate) after: Vec<String>,
@@ -68,7 +68,7 @@ impl<R: Runtime> Lanes<R> {
     ) -> Result<Value, String> {
         let key = &valid.key;
         if self.row(key).await?.is_some() {
-            return Err(format!("the key {key} is already used by a lane"));
+            return Err(format!("the key {key} is already used by a work session"));
         }
         if docs::get::<Queued>(&self.env.store, QUEUED, key)
             .await?
@@ -83,10 +83,11 @@ impl<R: Runtime> Lanes<R> {
             return Err("expires_hours must be a positive number".into());
         }
         if let Some(m) = input.as_object_mut() {
-            for param in [p::BRIEF_FILE, p::REQUEST_ID, p::EXPIRES_HOURS] {
+            for param in [p::REQUEST, p::REQUEST_FILE, p::REQUEST_ID, p::EXPIRES_HOURS] {
                 m.remove(param.name());
             }
-            m.insert(p::BRIEF.name().to_string(), json!(valid.brief));
+            // Keep the queued input readable by the previous release.
+            m.insert(record::LEGACY_REQUEST.to_string(), json!(valid.brief));
             m.insert(
                 p::CWD.name().to_string(),
                 json!(valid.cwd.display().to_string()),
@@ -142,6 +143,7 @@ impl<R: Runtime> Lanes<R> {
                 m.remove(name);
             }
         }
+        p::REQUEST.rename_alias(&mut input, record::LEGACY_REQUEST)?;
         let open: OpenInput =
             p::parse::<OpenInput>(&input).map_err(|e| format!("queued input: {e}"))?;
         let valid = record::validate(&open, &self.cfg().lanes)?;
@@ -202,9 +204,7 @@ impl<R: Runtime> Lanes<R> {
                 continue;
             }
             let detail = match state.as_str() {
-                "ready" => {
-                    "is ready; start it with lane op start (the hub never starts it itself)".into()
-                }
+                "ready" => "is ready; use work.start to start it manually".into(),
                 "expired" => "expired; it can only be cancelled".into(),
                 held => format!("is {held}"),
             };
@@ -271,7 +271,7 @@ impl<R: Runtime> Lanes<R> {
     /// Cancels a queued launch; refused once a lane record exists (LANE req. 27).
     pub(super) async fn cancel_queued(&self, key: &str) -> Result<String, String> {
         if self.row(key).await?.is_some() {
-            return Err(format!("lane {key} exists; close it instead"));
+            return Err(format!("work session {key} exists; close it instead"));
         }
         docs::get::<Queued>(&self.env.store, QUEUED, key)
             .await?

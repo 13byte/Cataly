@@ -200,7 +200,7 @@ async fn beside(
     if forum && home.get("flags").and_then(Value::as_u64).unwrap_or(0) & (1 << 4) != 0 {
         return Err((
             false,
-            "the forum requires a tag on every post; no lane thread was made".into(),
+            "the forum requires a tag on every post; no work session thread was made".into(),
         ));
     }
     // An announcement channel takes announcement threads (10), others public threads (11).

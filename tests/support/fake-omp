@@ -37,7 +37,8 @@
 #                               as slow does); omp-data/hold-idle is consumed by a held turn to clear
 #                               streaming and emit session_settled without releasing its delayed final
 #                               answer;
-#                               omp-data/noentry answers the prompt and writes nothing; with omp-data/ask
+#                               omp-data/noentry answers the prompt and writes nothing
+#                               (omp-data/noentry-once: for the next turn only); with omp-data/ask
 #                               a message containing ASK opens the HTML `form` dialog stock OMP's ask
 #                               tool sends (omp-data/ask.json overrides the dialog frame), and the
 #                               turn ends when it is answered: "picked <choice>";
@@ -197,6 +198,7 @@ fallen() {
 # One turn of the `turns` fixture for the command line $1 with ID $2.
 turn() {
     [ -f "$dir/noentry" ] && return
+    mv "$dir/noentry-once" "$dir/noentry-once.used" 2>/dev/null && return
     if [ -f "$dir/busy" ]; then
         printf '%s\n' "$1" >> "$dir/queued"
         return

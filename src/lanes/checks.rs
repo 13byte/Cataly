@@ -1,151 +1,127 @@
-//! Done checks (EVR-32, EVR-39; EVR req. 54-58; LANE req. 4, 55): a lane's completion condition as a
-//! non-empty list of typed signals, parsed at open and read back live at every claim and close.
+//! Proof items are read at submission: commands run in the work session's directory, and owner
+//! items wait for confirmation.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::sys::command::{self, Output, Spec};
+use crate::sys::command::{self, Exit, Output, Spec};
+use crate::sys::secrets;
 use crate::worker::Place;
 
-/// GitHub reads and commands (EVR req. 57).
-pub(super) const LIMIT: Duration = Duration::from_secs(120);
-const WEB_LIMIT: Duration = Duration::from_secs(30);
+pub(super) mod storage;
+
+const DEFAULT_TIMEOUT: u64 = 30;
+// Use the worker exec ceiling for both placements, so an accepted timeout is never clamped.
+const MAX_TIMEOUT: u64 = Duration::from_hours(2).as_secs();
 const OUTPUT_CAP: u64 = 2 * 1024 * 1024;
 const DETAIL: usize = 120;
 
-/// One machine-checkable signal (EVR req. 54).
+/// One proof item accepted at open, or an unavailable item read from a stored record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Signal {
-    PrMerged {
-        repo: String,
-        number: u64,
-    },
-    IssueClosed {
-        repo: String,
-        number: u64,
-    },
     Command {
         argv: Vec<String>,
+        #[serde(default)]
+        expected_exit: u8,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pattern: Option<String>,
+        #[serde(default = "default_timeout")]
+        timeout: u64,
     },
-    File {
-        path: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        sha256: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        field: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        value: Option<Value>,
+    Owner {
+        text: String,
     },
-    Web {
-        url: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        status: Option<u16>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pattern: Option<String>,
-    },
-    /// Retained in stored records for rollback, but no longer accepted or run as a check.
-    PrPolicy {
-        repo: String,
-        number: u64,
-    },
+    #[serde(skip)]
+    Unavailable(Value),
 }
 
-const PR_POLICY_REMOVED: &str = "pr_policy is no longer supported; use a command check instead";
+const fn default_timeout() -> u64 {
+    DEFAULT_TIMEOUT
+}
 
-/// One signal's result (EVR req. 56).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+/// One proof result. An owner item has not passed until the owner confirms it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Outcome {
     pub(crate) signal: String,
     pub(crate) pass: bool,
     pub(crate) detail: String,
+    #[serde(default)]
+    pub(crate) owner: bool,
 }
 
-fn repo_ok(repo: &str) -> bool {
-    let mut parts = repo.split('/');
-    let ok = |p: Option<&str>| {
-        p.is_some_and(|p| {
-            !p.is_empty()
-                && p.chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-        })
-    };
-    ok(parts.next()) && ok(parts.next()) && parts.next().is_none()
+fn retired_kind(value: &Value) -> Option<&str> {
+    value
+        .get("kind")
+        .and_then(Value::as_str)
+        .filter(|kind| ["pr_merged", "issue_closed", "file", "web", "pr_policy"].contains(kind))
 }
 
 impl Signal {
-    fn name(&self) -> String {
+    pub(super) fn description(&self) -> String {
         match self {
-            Self::PrMerged { repo, number } => format!("pr_merged {repo}#{number}"),
-            Self::IssueClosed { repo, number } => format!("issue_closed {repo}#{number}"),
-            Self::Command { argv, .. } => format!("command {}", argv.first().map_or("", |a| a)),
-            Self::File { path, .. } => format!("file {path}"),
-            Self::Web { url, .. } => format!("web {url}"),
-            Self::PrPolicy { repo, number } => format!("pr_policy {repo}#{number}"),
+            Self::Unavailable(value) => value.to_string(),
+            Self::Command { .. } | Self::Owner { .. } => {
+                serde_json::to_string(self).unwrap_or_default()
+            }
         }
     }
 
-    fn invalid(&self) -> Option<String> {
-        match self {
-            Self::PrPolicy { .. } => Some(PR_POLICY_REMOVED.into()),
-            Self::PrMerged { repo, number } | Self::IssueClosed { repo, number } => {
-                (!repo_ok(repo) || *number == 0)
-                    .then(|| "expected repo owner/name and a positive number".into())
-            }
-            Self::Command { argv, pattern } => {
-                if argv.is_empty() || argv.iter().any(String::is_empty) {
-                    Some("argv must be a non-empty list of non-empty strings".into())
-                } else {
-                    pattern
-                        .as_deref()
-                        .and_then(|p| regex::Regex::new(p).err())
-                        .map(|e| format!("bad pattern: {e}"))
-                }
-            }
-            Self::File { path, sha256, .. } => {
-                if path.is_empty() {
-                    Some("path is empty".into())
-                } else if sha256
-                    .as_ref()
-                    .is_some_and(|h| h.len() != 64 || !h.chars().all(|c| c.is_ascii_hexdigit()))
-                {
-                    Some("sha256 must be 64 hex digits".into())
-                } else {
-                    None
-                }
-            }
-            Self::Web { url, pattern, .. } => split_url(url).err().or_else(|| {
-                pattern
-                    .as_deref()
-                    .and_then(|p| regex::Regex::new(p).err())
-                    .map(|e| format!("bad pattern: {e}"))
-            }),
+    fn from_input(value: &Value) -> Result<Self, String> {
+        if let Some(kind) = retired_kind(value) {
+            return Err(format!(
+                "{kind} is no longer supported; use a command or owner check instead"
+            ));
         }
+        let signal = Self::deserialize(value).map_err(|e| e.to_string())?;
+        match &signal {
+            Self::Command {
+                argv,
+                pattern,
+                timeout,
+                ..
+            } => {
+                if argv.first().is_none_or(String::is_empty)
+                    || argv.iter().any(|a| a.contains('\0'))
+                {
+                    return Err("argv needs a program and must not contain NUL bytes".into());
+                }
+                if !(1..=MAX_TIMEOUT).contains(timeout) {
+                    return Err(format!(
+                        "timeout must be between 1 and {MAX_TIMEOUT} seconds"
+                    ));
+                }
+                if let Some(pattern) = pattern {
+                    regex::Regex::new(pattern).map_err(|e| format!("bad pattern: {e}"))?;
+                }
+            }
+            Self::Owner { text } if text.trim().is_empty() => {
+                return Err("owner check text must not be blank".into());
+            }
+            Self::Owner { .. } => {}
+            Self::Unavailable(_) => return Err("stored checks are not accepted as input".into()),
+        }
+        Ok(signal)
     }
 }
 
-/// Parses a completion condition; every invalid signal is named (LANE req. 4, EVR req. 55).
+/// Parses an open's non-empty proof list and reports every invalid item.
 pub(crate) fn parse(value: &Value) -> Result<Vec<Signal>, String> {
     let list = value
         .as_array()
-        .ok_or("the done checks must be a list of signals")?;
+        .ok_or("checks must be a list of proof items")?;
     if list.is_empty() {
-        return Err("the done checks list no signal".into());
+        return Err("checks must not be empty".into());
     }
     let mut out = Vec::new();
     let mut errors = Vec::new();
     for (i, item) in list.iter().enumerate() {
-        match serde_json::from_value::<Signal>(item.clone()) {
-            Ok(signal) => match signal.invalid() {
-                None => out.push(signal),
-                Some(why) => errors.push(format!("signal {}: {why}", i + 1)),
-            },
-            Err(e) => errors.push(format!("signal {}: {e}", i + 1)),
+        match Signal::from_input(item) {
+            Ok(signal) => out.push(signal),
+            Err(e) => errors.push(format!("signal {}: {}", i + 1, excerpt(&e))),
         }
     }
     if errors.is_empty() {
@@ -155,285 +131,177 @@ pub(crate) fn parse(value: &Value) -> Result<Vec<Signal>, String> {
     }
 }
 
-fn cut(text: &str) -> String {
-    let flat: String = text
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect();
-    let mut out: String = flat.chars().take(DETAIL).collect();
-    if flat.chars().count() > DETAIL {
+fn excerpt(text: &str) -> String {
+    let masked = secrets::mask(text);
+    let mut chars = masked.chars().map(|c| if c.is_control() { ' ' } else { c });
+    let mut out: String = chars.by_ref().take(DETAIL).collect();
+    if chars.next().is_some() {
         out.pop();
         out.push('…');
     }
     out
 }
 
-/// Origin plus path-and-query of an http(s) URL.
-fn split_url(url: &str) -> Result<(String, String), String> {
-    let scheme = if url.starts_with("https://") {
-        "https://"
-    } else if url.starts_with("http://") {
-        "http://"
-    } else {
-        return Err("the URL must start with https://".into());
-    };
-    let rest = url.get(scheme.len()..).unwrap_or_default();
-    let at = rest.find(['/', '?']).unwrap_or(rest.len());
-    let (authority, path) = rest.split_at(at);
-    if authority.is_empty() || authority.contains('@') || url.contains('#') {
-        return Err("the URL needs a host and no credentials or fragment".into());
-    }
-    let path = if path.starts_with('/') {
-        path.to_string()
-    } else {
-        format!("/{path}")
-    };
-    Ok((format!("{scheme}{authority}"), path))
-}
-
-/// Git and gh run with their redirecting variables removed and the C locale (LANE req. 60).
+/// Git and proof commands use the C locale and do not prompt for Git credentials.
 pub(crate) const CLEAN_ENV: [(&str, &str); 2] = [("LC_ALL", "C"), ("GIT_TERMINAL_PROMPT", "0")];
 
-async fn run(
+async fn command_check(
     place: &Place,
-    argv: &[String],
     cwd: &Path,
-    limit: Duration,
-) -> Result<(bool, String), String> {
-    let finished = place
+    argv: &[String],
+    expected_exit: u8,
+    pattern: Option<&str>,
+    timeout: u64,
+) -> (bool, String) {
+    let pattern = match pattern.map(regex::Regex::new).transpose() {
+        Ok(re) => re,
+        Err(e) => return (false, format!("bad pattern: {e}")),
+    };
+    let done = match place
         .run(&Spec {
             argv,
             cwd: Some(cwd),
             env: &CLEAN_ENV,
-            timeout: limit,
+            timeout: Duration::from_secs(timeout),
             kill_grace: command::KILL_GRACE,
             output_cap: OUTPUT_CAP,
             output: Output::Capture,
         })
-        .await?;
-    if finished.timed_out {
-        return Err(format!("no answer within {} s", limit.as_secs()));
-    }
-    Ok((
-        finished.success(),
-        String::from_utf8_lossy(&finished.stdout).into_owned(),
-    ))
-}
+        .await
+    {
+        Ok(done) => done,
+        Err(error) => return (false, error),
+    };
 
-/// One GitHub read, spoken as the owner jobs speak to `gh` (`jobs::owner::gh_api`), bounded here.
-pub(crate) async fn gh(path: &str, cwd: &Path) -> Result<Value, String> {
-    gh_args(&crate::jobs::owner::gh_api(path), cwd).await
-}
-
-/// One bounded `gh` call with the shared environment; the answer is read as JSON.
-pub(crate) async fn gh_args(args: &[&str], cwd: &Path) -> Result<Value, String> {
-    let words: Vec<String> = std::iter::once("gh")
-        .chain(args.iter().copied())
-        .map(str::to_string)
-        .collect();
-    let env: Vec<(&str, &str)> = CLEAN_ENV
-        .iter()
-        .chain(&crate::jobs::owner::GH_ENV)
-        .copied()
-        .collect();
-    let done = command::run(&Spec {
-        argv: &words,
-        cwd: Some(cwd),
-        env: &env,
-        timeout: LIMIT,
-        kill_grace: command::KILL_GRACE,
-        output_cap: OUTPUT_CAP,
-        output: Output::Capture,
-    })
-    .await
-    .map_err(|e| e.to_string())?;
-    if done.timed_out {
-        return Err(format!("no answer within {} s", LIMIT.as_secs()));
-    }
-    crate::jobs::owner::gh_answer(args, &done)
-}
-
-fn resolve(path: &str, cwd: &Path) -> PathBuf {
-    if let Some(rest) = path.strip_prefix("~/") {
-        std::env::var_os("HOME").map_or_else(|| cwd.join(path), |h| PathBuf::from(h).join(rest))
+    let stdout = String::from_utf8_lossy(&done.stdout);
+    let complete = !done.pipes_held && u64::try_from(done.stdout.len()) == Ok(done.stdout_bytes);
+    let (pass, status) = if done.timed_out {
+        (false, format!("no answer within {timeout} s"))
+    } else if done.cancelled {
+        (false, "command cancelled".into())
     } else {
-        cwd.join(path)
-    }
-}
-
-fn field<'a>(value: &'a Value, path: &str) -> Option<&'a Value> {
-    path.split('.')
-        .filter(|p| !p.is_empty())
-        .try_fold(value, |v, part| match part.parse::<usize>() {
-            Ok(i) => v.get(i),
-            Err(_) => v.get(part),
-        })
-}
-
-/// Where a lane's checks run (docs/design/workers.md 2.7): `command` and `file` where the lane works,
-/// in its directory; `pr_merged`, `issue_closed` and `web` on the hub, with its `gh` login, from
-/// `hub_dir`.
-pub(crate) struct Site<'a> {
-    pub(crate) place: &'a Place,
-    pub(crate) cwd: &'a Path,
-    pub(crate) hub_dir: &'a Path,
-}
-
-/// This machine, for lanes that run here.
-static HERE: Place = Place::Local;
-
-impl Site<'_> {
-    /// A lane on this machine: everything runs here, in its directory.
-    pub(crate) fn local(cwd: &Path) -> Site<'_> {
-        Site {
-            place: &HERE,
-            cwd,
-            hub_dir: cwd,
-        }
-    }
-
-    /// Where `signal` runs.
-    fn of(&self, signal: &Signal) -> &str {
-        match signal {
-            Signal::Command { .. } | Signal::File { .. } => self.place.name(),
-            _ => Place::Local.name(),
-        }
-    }
-}
-
-/// A `file` signal's bytes against its hash and JSON field, checked here wherever they were read.
-fn file(
-    bytes: &[u8],
-    sha256: Option<&str>,
-    key: Option<&str>,
-    value: Option<&Value>,
-) -> Result<String, String> {
-    if let Some(want) = sha256 {
-        let got = crate::config::sha256_hex(bytes);
-        if !got.eq_ignore_ascii_case(want) {
-            return Err(format!("hash {}", got.get(..12).unwrap_or_default()));
-        }
-    }
-    if let Some(key) = key {
-        let doc: Value = serde_json::from_slice(bytes).map_err(|_| "not JSON".to_string())?;
-        let got = field(&doc, key);
-        if got != value {
-            return Err(format!(
-                "{key} is {}",
-                got.map_or("absent".into(), Value::to_string)
-            ));
-        }
-    }
-    Ok("present".into())
-}
-
-/// One signal read back live.
-async fn check(signal: &Signal, site: &Site<'_>) -> Result<String, String> {
-    let (cwd, hub) = (site.cwd, site.hub_dir);
-    match signal {
-        Signal::PrPolicy { .. } => Err(PR_POLICY_REMOVED.into()),
-        Signal::PrMerged { repo, number } => {
-            let pr = gh(&format!("repos/{repo}/pulls/{number}"), hub).await?;
-            let merged = pr.get("merged").and_then(Value::as_bool) == Some(true);
-            match pr.get("merge_commit_sha").and_then(Value::as_str) {
-                Some(sha) if merged => Ok(format!("merged as {sha}")),
-                _ => Err("not merged".into()),
+        match done.exit {
+            Exit::Code(actual) if actual != i32::from(expected_exit) => {
+                (false, format!("exit {actual}, expected {expected_exit}"))
             }
-        }
-        Signal::IssueClosed { repo, number } => {
-            let issue = gh(&format!("repos/{repo}/issues/{number}"), hub).await?;
-            match issue.get("state").and_then(Value::as_str) {
-                Some("closed") => Ok("closed".into()),
-                other => Err(format!("state {}", other.unwrap_or("unknown"))),
+            Exit::Code(_) if pattern.is_some() && !complete => {
+                (false, "stdout incomplete; cannot verify pattern".into())
             }
-        }
-        Signal::Command { argv, pattern } => {
-            let (ok, out) = run(site.place, argv, cwd, LIMIT).await?;
-            if !ok {
-                return Err("exited with a failure".into());
+            Exit::Code(_) if pattern.is_some_and(|p| !p.is_match(&stdout)) => {
+                (false, "output does not match".into())
             }
-            match pattern.as_deref().map(regex::Regex::new) {
-                Some(Ok(re)) if !re.is_match(&out) => Err("output does not match".into()),
-                Some(Err(e)) => Err(format!("bad pattern: {e}")),
-                _ => Ok("exit 0".into()),
-            }
+            Exit::Code(actual) => (true, format!("exit {actual}")),
+            Exit::Signal(signal) => (false, format!("ended by signal {signal}")),
+            Exit::Unknown => (false, "exit status unknown".into()),
         }
-        Signal::File {
-            path,
-            sha256,
-            field: key,
-            value,
-        } => {
-            let bytes = match site.place {
-                Place::Local => {
-                    std::fs::read(resolve(path, cwd)).map_err(|e| format!("not readable: {e}"))?
+    };
+    // An incomplete stream may end in the middle of a secret that the masker cannot recognize.
+    let detail = if !complete {
+        status
+    } else if !stdout.is_empty() {
+        format!("{status}: {stdout}")
+    } else if !pass && !done.truncated && !done.stderr.is_empty() {
+        format!("{status}: {}", String::from_utf8_lossy(&done.stderr))
+    } else {
+        status
+    };
+    (pass, detail)
+}
+
+/// How a stored 0.2.10 `file` check is still proved after the update, so a work session open at
+/// the update can finish (new opens refuse `file`): a bare path by its existence (`test -e`, where
+/// the session runs); one that also named a hash or a JSON field by the owner.
+enum StoredFile {
+    Exists(String),
+    Owner(String),
+}
+
+fn stored_file(value: &Value) -> Option<StoredFile> {
+    if value.get("kind").and_then(Value::as_str) != Some("file") {
+        return None;
+    }
+    let path = value.get("path").and_then(Value::as_str)?.to_string();
+    Some(
+        if ["sha256", "field", "value"]
+            .iter()
+            .any(|k| value.get(k).is_some())
+        {
+            StoredFile::Owner(format!("Confirm the stored file check: {value}"))
+        } else {
+            StoredFile::Exists(path)
+        },
+    )
+}
+
+/// A local path as 0.2.10's `file` check read it: `~/` from the hub's home, else from `cwd`.
+fn resolve(path: &str, cwd: &Path) -> std::path::PathBuf {
+    match path.strip_prefix("~/") {
+        Some(rest) => {
+            std::env::var_os("HOME").map_or_else(|| cwd.join(path), |h| Path::new(&h).join(rest))
+        }
+        None => cwd.join(path),
+    }
+}
+
+/// Reads each proof item live, preserving its place in the list.
+pub(super) async fn run_all(signals: &[Signal], place: &Place, cwd: &Path) -> Vec<Outcome> {
+    let futures = signals.iter().map(|signal| async move {
+        let (label, pass, detail, owner) = match signal {
+            Signal::Command {
+                argv,
+                expected_exit,
+                pattern,
+                timeout,
+            } => {
+                let program = argv.first().map_or("", String::as_str);
+                let label = match place {
+                    Place::Local => format!("command {program}"),
+                    Place::Worker(_) => format!("command {program} ({})", place.name()),
+                };
+                let (pass, detail) = command_check(
+                    place,
+                    cwd,
+                    argv,
+                    *expected_exit,
+                    pattern.as_deref(),
+                    *timeout,
+                )
+                .await;
+                (label, pass, detail, false)
+            }
+            Signal::Owner { text } => ("owner confirmation".into(), false, text.clone(), true),
+            Signal::Unavailable(value) => match stored_file(value) {
+                Some(StoredFile::Exists(path)) => {
+                    let target = match place {
+                        Place::Local => resolve(&path, cwd).display().to_string(),
+                        Place::Worker(_) => path.clone(),
+                    };
+                    let argv = ["test".to_string(), "-e".into(), target];
+                    let (pass, detail) =
+                        command_check(place, cwd, &argv, 0, None, DEFAULT_TIMEOUT).await;
+                    (format!("file {path}"), pass, detail, false)
                 }
-                // On a worker the path is the worktree's; its home is not the hub's.
-                Place::Worker(_) => site
-                    .place
-                    .read(&cwd.join(path), crate::worker::FILE_MAX)
-                    .await
-                    .map_err(|e| format!("not readable: {e}"))?,
-            };
-            file(&bytes, sha256.as_deref(), key.as_deref(), value.as_ref())
-        }
-        Signal::Web {
-            url,
-            status,
-            pattern,
-        } => {
-            let (origin, path) = split_url(url)?;
-            let base = crate::relay::http::Base::parse(&origin)?;
-            let req = crate::relay::http::Request {
-                method: hyper::Method::GET,
-                path: &path,
-                headers: Vec::new(),
-                json: None,
-                kind: crate::relay::http::Kind::Read,
-            };
-            let policy = crate::relay::http::Policy {
-                attempt: WEB_LIMIT,
-                attempts: 1,
-                budget: WEB_LIMIT,
-            };
-            let resp = match crate::relay::http::call(&base, &req, policy, |_| {}).await {
-                crate::relay::http::Outcome::Done(r) | crate::relay::http::Outcome::Rejected(r) => {
-                    r
-                }
-                crate::relay::http::Outcome::RateLimited(_) => return Err("rate limited".into()),
-                crate::relay::http::Outcome::Uncertain(e)
-                | crate::relay::http::Outcome::Failed(e) => {
-                    return Err(e);
-                }
-            };
-            let want = status.unwrap_or(200);
-            if resp.status != want {
-                return Err(format!("status {}", resp.status));
-            }
-            match pattern.as_deref().map(regex::Regex::new) {
-                Some(Ok(re)) if !re.is_match(&String::from_utf8_lossy(&resp.body)) => {
-                    Err("body does not match".into())
-                }
-                Some(Err(e)) => Err(format!("bad pattern: {e}")),
-                _ => Ok(format!("status {want}")),
-            }
-        }
-    }
-}
-
-/// Reads every signal back live, in parallel (EVR req. 56). A worker lane's signals name where they
-/// ran (docs/design/workers.md 2.7).
-pub(crate) async fn run_all(signals: &[Signal], site: &Site<'_>) -> Vec<Outcome> {
-    let futures = signals.iter().map(|s| async move {
-        let result = check(s, site).await;
-        let signal = match site.place {
-            Place::Local => s.name(),
-            Place::Worker(_) => format!("{} ({})", s.name(), site.of(s)),
+                Some(StoredFile::Owner(text)) => ("owner confirmation".into(), false, text, true),
+                None => (
+                    "stored check".into(),
+                    false,
+                    retired_kind(value).map_or_else(
+                        || "stored proof is unavailable; use a command or owner check".into(),
+                        |kind| {
+                            format!(
+                                "{kind} is no longer supported; use a command or owner check instead"
+                            )
+                        },
+                    ),
+                    false,
+                ),
+            },
         };
         Outcome {
-            signal,
-            pass: result.is_ok(),
-            detail: cut(&result.unwrap_or_else(|e| e)),
+            signal: excerpt(&label),
+            pass,
+            detail: excerpt(&detail),
+            owner,
         }
     });
     futures_util::future::join_all(futures).await
@@ -444,56 +312,88 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    use crate::sys::fs::tests::scratch;
+
     #[test]
-    fn conditions_parse_or_name_each_bad_signal() {
-        let ok = parse(&json!([
-            { "kind": "pr_merged", "repo": "o/r", "number": 3 },
-            { "kind": "command", "argv": ["true"] },
-            { "kind": "file", "path": "a.json", "field": "v", "value": 1 },
-            { "kind": "web", "url": "https://example.com/x?y=1", "status": 200 }
-        ]))
-        .unwrap();
-        assert_eq!(ok.len(), 4);
+    fn input_accepts_only_command_and_owner_proof_with_valid_options() {
+        let valid = json!([
+            {"kind": "command", "argv": ["true"]},
+            {"kind": "command", "argv": ["test", ""], "expected_exit": 7, "pattern": "^ok$", "timeout": 7200},
+            {"kind": "owner", "text": "Review the screenshot"}
+        ]);
+        let signals = parse(&valid).unwrap();
+        assert!(matches!(
+            signals.first(),
+            Some(Signal::Command {
+                expected_exit: 0,
+                timeout: 30,
+                ..
+            })
+        ));
+        for bad in [
+            json!({"kind": "command", "argv": []}),
+            json!({"kind": "command", "argv": ["true"], "pattern": "["}),
+            json!({"kind": "command", "argv": ["true"], "expected_exit": 0.5}),
+            json!({"kind": "command", "argv": ["true"], "expected_exit": -1}),
+            json!({"kind": "command", "argv": ["true"], "timeout": 0}),
+            json!({"kind": "command", "argv": ["true"], "timeout": 7201}),
+            json!({"kind": "command", "argv": ["true"], "timeout": 1.5}),
+            json!({"kind": "owner", "text": "  "}),
+            json!({"kind": "owner", "text": "Look", "argv": ["true"]}),
+            json!({"kind": "pr_merged", "repo": "o/r", "number": 3}),
+            json!({"kind": "issue_closed", "repo": "o/r", "number": 3}),
+            json!({"kind": "file", "path": "a.json"}),
+            json!({"kind": "web", "url": "https://example.com"}),
+            json!({"kind": "pr_policy", "repo": "o/r", "number": 3}),
+        ] {
+            let error = parse(&json!([valid[0], bad])).unwrap_err();
+            assert!(error.contains("signal 2"), "{bad}: {error}");
+        }
         assert!(parse(&json!([])).is_err());
         assert!(parse(&json!("merged")).is_err());
-        let err = parse(&json!([
-            { "kind": "pr_merged", "repo": "bad", "number": 3 },
-            { "kind": "nope" },
-            { "kind": "command", "argv": [] }
-        ]))
-        .unwrap_err();
-        assert!(
-            err.contains("signal 1") && err.contains("signal 2") && err.contains("signal 3"),
-            "{err}"
-        );
     }
 
     #[tokio::test]
-    async fn a_stored_policy_check_stays_readable_but_cannot_pass() {
-        let stored = json!([{"kind": "pr_policy", "repo": "o/r", "number": 7}]);
-        let checks: Vec<Signal> = serde_json::from_value(stored.clone()).unwrap();
-        let site = Site::local(Path::new("."));
-        let out = run_all(&checks, &site).await;
-        assert!(!out[0].pass);
-        assert!(out[0].detail.contains("no longer supported"));
-        assert_eq!(serde_json::to_value(checks).unwrap(), stored);
-    }
-
-    /// Local signals only: a GitHub signal would run the real `gh` with the user's login.
-    #[tokio::test]
-    async fn signals_read_back_live() {
-        let dir = crate::sys::fs::tests::scratch("checks");
-        std::fs::write(dir.join("a.json"), r#"{"v":{"n":2}}"#).unwrap();
+    async fn commands_prove_the_observed_exit_and_stdout_in_the_lane_directory() {
+        let dir = scratch("proof-cwd");
+        std::fs::write(dir.join("proof.txt"), "ready").unwrap();
         let signals = parse(&json!([
-            { "kind": "command", "argv": ["true"] },
-            { "kind": "command", "argv": ["false"] },
-            { "kind": "file", "path": "a.json", "field": "v.n", "value": 2 },
-            { "kind": "file", "path": "a.json", "field": "v.n", "value": 3 }
+            {"kind": "command", "argv": ["/bin/sh", "-c", "cat proof.txt; exit 7"], "expected_exit": 7, "pattern": "^ready$"},
+            {"kind": "command", "argv": ["/bin/sh", "-c", "printf ready; exit 7"], "pattern": "^ready$"},
+            {"kind": "command", "argv": ["/bin/sh", "-c", "printf ready"], "pattern": "^not ready$"},
+            {"kind": "owner", "text": "Review the screenshot"}
         ]))
         .unwrap();
-        let out = run_all(&signals, &Site::local(&dir)).await;
-        let pass: Vec<bool> = out.iter().map(|o| o.pass).collect();
-        assert_eq!(pass, [true, false, true, false]);
-        assert!(out.iter().all(|o| o.detail.chars().count() <= DETAIL));
+        let out = run_all(&signals, &Place::Local, &dir).await;
+        assert_eq!(
+            out.iter().map(|o| (o.pass, o.owner)).collect::<Vec<_>>(),
+            [(true, false), (false, false), (false, false), (false, true)]
+        );
+        assert!(out[0].detail.contains("ready"));
+        assert!(out[1].detail.contains("exit 7, expected 0"));
+        assert!(out[2].detail.contains("output does not match"));
+        assert_eq!(out[3].detail, "Review the screenshot");
+    }
+
+    #[tokio::test]
+    async fn timeouts_and_failed_commands_keep_bounded_masked_diagnostics() {
+        let dir = scratch("proof-masking");
+        let token = format!("ghp_{}", "x".repeat(100));
+        let line = format!("{} {token} {}", "a".repeat(72), "z".repeat(160));
+        let signals = parse(&json!([
+            {"kind": "command", "argv": ["/bin/sh", "-c", "printf '%s' \"$1\"; exit 1", "sh", line]},
+            {"kind": "command", "argv": ["/bin/sh", "-c", "printf '%s' \"$1\" >&2; exit 1", "sh", line]},
+            {"kind": "command", "argv": ["/bin/sh", "-c", "printf waiting; exec sleep 10"], "timeout": 1},
+            {"kind": "command", "argv": [dir.join(token)]}
+        ]))
+        .unwrap();
+        let out = run_all(&signals, &Place::Local, &dir).await;
+        for item in [&out[0], &out[1]] {
+            assert!(!item.pass);
+            assert!(item.detail.contains("[masked] z"), "{item:?}");
+            assert_eq!(item.detail.chars().count(), DETAIL);
+        }
+        assert!(!out[2].pass && out[2].detail.contains("within 1 s: waiting"));
+        assert!(!out[3].pass && !out[3].detail.contains("ghp_"));
     }
 }

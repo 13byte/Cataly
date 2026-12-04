@@ -5,7 +5,6 @@
 pub(crate) mod cron;
 pub(crate) mod event;
 pub(crate) mod memory;
-pub(crate) mod notes;
 pub(crate) mod ops;
 pub(crate) mod owner;
 mod route;
@@ -107,12 +106,13 @@ pub(crate) struct Ctx {
     /// When the config in force was applied (Unix ms).
     config_applied_ms: std::sync::atomic::AtomicI64,
     pub(crate) files_dir: PathBuf,
-    pub(crate) event_log: PathBuf,
+    pub(crate) update_log: PathBuf,
     /// The config file; its directory holds `secrets/`.
     pub(crate) config_file: PathBuf,
     pub(crate) omp: Arc<Omp>,
     pub(crate) shutdown: watch::Receiver<bool>,
     config_error: Mutex<Option<String>>,
+    config_reload: AsyncMutex<()>,
     /// The Discord client, rebuilt when the token or settings change.
     discord: Mutex<Option<(String, Arc<Rest>)>>,
     command_slots: Semaphore,
@@ -128,7 +128,7 @@ pub(crate) struct Ctx {
 /// Where the engine keeps and finds its files.
 pub(crate) struct Files {
     pub(crate) dir: PathBuf,
-    pub(crate) event_log: PathBuf,
+    pub(crate) update_log: PathBuf,
     pub(crate) config_file: PathBuf,
 }
 
@@ -150,11 +150,12 @@ impl Ctx {
             config_digest: Mutex::new(crate::config::file_digest(&files.config_file)),
             config_applied_ms: std::sync::atomic::AtomicI64::new(now_ms()),
             files_dir: files.dir,
-            event_log: files.event_log,
+            update_log: files.update_log,
             config_file: files.config_file,
             omp,
             shutdown,
             config_error: Mutex::new(None),
+            config_reload: AsyncMutex::new(()),
             discord: Mutex::new(None),
             command_slots: Semaphore::new(COMMAND_SLOTS),
             destination_slots: Arc::new(Semaphore::new(DESTINATION_SLOTS)),
@@ -451,7 +452,7 @@ impl Jobs {
         }
         if row.needs_ack && !ack {
             return Err(JobsError::Refused(format!(
-                "job '{name}' had a run broken off; resume it with --ack (that occurrence is not repeated)"
+                "job '{name}' had a run broken off; acknowledgement is required to resume it (that occurrence is not repeated)"
             )));
         }
         let now = now_ms();
@@ -487,9 +488,15 @@ impl Jobs {
     /// returns the number of jobs applied.
     pub(crate) async fn reload(&self) -> Result<usize, String> {
         let ctx = &self.ctx;
-        let digest = crate::config::file_digest(&ctx.config_file);
-        match crate::config::load(&ctx.config_file) {
+        let _reload = ctx.config_reload.lock().await;
+        let state = ctx
+            .files_dir
+            .parent()
+            .ok_or("the job files have no state directory")?;
+        let loaded = crate::config::session::profile_migration::load(state, &ctx.config_file);
+        match loaded {
             Ok(config) => {
+                let digest = crate::config::file_digest(&ctx.config_file);
                 let jobs = config.jobs.len();
                 log::set_level(config.hub.log_level);
                 ctx.config_applied_ms
@@ -507,8 +514,7 @@ impl Jobs {
                 log::info("config reloaded", &[("jobs", &jobs)]);
                 Ok(jobs)
             }
-            Err(errors) => {
-                let text = crate::config::describe(&errors);
+            Err(text) => {
                 *ctx.config_error
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner) = Some(text.clone());
@@ -738,7 +744,7 @@ pub(crate) mod tests {
         crate::sys::fs::ensure_private_dir(&files).unwrap();
         let paths = Files {
             dir: files,
-            event_log: dir.join("events.jsonl"),
+            update_log: dir.join("update.log"),
             config_file: dir.join("config.toml"),
         };
         let ctx = Ctx::new(store, config_tx, paths, Omp::new(), stop_rx);
