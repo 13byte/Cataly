@@ -719,7 +719,7 @@ path. The values come from the specs; the main ones:
 | `gh` / git local / git push | 60 s (GitHub reads in done checks 120 s) / 60 s / 300 s |
 | Job commands | per job (default 30 s, max 1 day) |
 | Bridge: connect / report tool / job tool / shell veto / stop gate | 1 s / 10 s / 5 s / 2 s / 1 s |
-| Session file reads | header 64 KiB (1 MiB for reopen); replies start at retained request/search offsets or the last 8 MiB, searching the unread prefix within 2 s; a spent head-search budget holds only unresolved tags; delivery-marker search whole file within 10 s; file ≤ 64 MiB |
+| Session file reads | header 64 KiB (1 MiB for reopen); replies start at retained request/search offsets or the last 8 MiB, searching the unread prefix within 2 s; delivery-marker search whole file within 10 s; over 64 MiB, only positive reply or marker evidence in the last 8 MiB is usable |
 | Release check / install downloads | 15 s, 1 MiB / connect 10 s, 120 s per asset, binary ≤ 128 MiB |
 
 ### 9.5 No panics
@@ -901,14 +901,16 @@ is not a target: there is no service manager or OMP build path for it in this de
 | --- | --- |
 | Program folder | `$XDG_DATA_HOME/cataly` or `~/.local/share/cataly`: `versions/<v>/{cataly, cataly.ts}` (read-only), `current` link, version records, lock, staging |
 | Command | `~/.local/bin/cataly` → `current/cataly` |
+| Managed hub executable | `<program folder>/bin/cataly`, a verified copy at a stable path |
 | Extension link | `<OMP agent dir>/extensions/cataly.ts` → `current/cataly.ts` (agent dir from `PI_CODING_AGENT_DIR` when set, else `~/.omp/agent`) |
 | Config and secrets | `$XDG_CONFIG_HOME/cataly` or `~/.config/cataly` |
 | State | `$XDG_STATE_HOME/cataly` or `~/.local/state/cataly` |
 | Service (optional, explicit command) | systemd user unit / `~/Library/LaunchAgents/` agent |
 
 Installing never starts the hub, writes config, enables a service or touches OMP other than the one extension
-link (IR requirement 20). Activation is one atomic rename of `current`, which switches binary and extension
-together; running OMP sessions keep the extension they loaded and the hello catches skew.
+link (IR requirement 20). One atomic rename of `current` switches the command link and extension;
+the managed hub's verified executable is installed at its stable path by a separate atomic rename.
+Running processes keep their executable and the extension they loaded; the hello catches skew.
 
 **npm and Bun installs.** The npm package `cataly` holds only a launcher (`bin/cataly.js`, Node 18+ or Bun)
 that runs the binary of the platform package `cataly-<target>` (an optional dependency with `os`/`cpu` set,
@@ -981,8 +983,12 @@ rest on the registry's own integrity check, not on the release signature (11.4).
   A successful `ci` run on that exact commit that ran every job the release's own `ci` call would run (targets,
   `cargo deny`, build and both contract jobs on all four targets; a push to `main` or a dispatch with `os` =
   `all`) is reused and linked from the run; otherwise the full CI runs. Each build job uploads its binary and
-  notices as the artifact `binary-<target>` and reports the binary's SHA-256 as the check-run annotation
-  `sha256 cataly-<version>-<target>`. The workflow signs and publishes nothing.
+  notices as the artifact `binary-<target>` and reports the final binary's SHA-256 as the check-run annotation
+  `sha256 cataly-<version>-<target>`. For a stable macOS privacy identity, configure `CATALY_MACOS_TEAM_ID`
+  and the `CATALY_MACOS_CERTIFICATE` (base64 PKCS#12) and `CATALY_MACOS_CERTIFICATE_PASSWORD` secrets. The
+  macOS jobs code-sign with the verified Developer ID Application identity and the fixed identifier
+  `dev.cataly.hub` after the reproducibility comparison and before calculating the digest. Without those
+  settings, the workflow warns that the executable does not have a stable privacy identity. It does not publish.
 - The release key stays on the owner's machine (`~/.config/cataly-release`); the public key is compiled into
   the binary and printed in `install.sh`. `scripts/publish.sh <version> [--prerelease] [--dry-run]
   [--notes <file>]`, run in a clean checkout of the tag, requires the tag's release run to have succeeded on

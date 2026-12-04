@@ -359,7 +359,9 @@ async fn from_folder(
     );
     match (new, old) {
         (Some(n), Some(o)) if n == o => {
-            let result = layout_ops::place(l, staged).and_then(|_| layout_ops::create_links(l));
+            let result = layout_ops::place(l, staged)
+                .and_then(|_| layout_ops::create_links(l))
+                .and_then(|()| layout_ops::sync_runtime(l).map(drop));
             match result {
                 Ok(()) => Outcome::Done(say.already_installed(&current)),
                 Err(e) => Outcome::Held(e),
@@ -489,14 +491,15 @@ async fn restart_switch(
     if let Err(e) = layout_ops::switch(l, version)
         .and_then(|()| layout_ops::settle_records(l, Some(was)).map(drop))
     {
-        let e = if l.current_version().as_deref() == Some(was) {
-            match rollback_config::restore(config, &paths.config_file) {
-                Ok(()) => e,
-                Err(restore) => format!("{e}; {restore}"),
-            }
-        } else {
-            e
-        };
+        if l.current_version().as_deref() == Some(was) {
+            return match rollback_config::restore(config, &paths.config_file) {
+                Ok(()) if start_and_wait(l, paths, was, say).await.is_ok() => Outcome::Held(e),
+                Ok(()) => Outcome::NeedsAttention(say.not_started_again(&e)),
+                Err(restore) => Outcome::NeedsAttention(
+                    say.stopped_see_status_install(&format!("{e}; {restore}")),
+                ),
+            };
+        }
         return Outcome::NeedsAttention(say.stopped_see_status_install(&e));
     }
     match start_and_wait(l, paths, version, say).await {
@@ -779,14 +782,16 @@ async fn preflight(candidate: &Path, paths: &Paths) -> Outcome {
     }
 }
 
-/// Starts the hub through the user service Cataly created, else detached, and waits for it.
+/// Starts the hub through the user service Cataly created, else detached from the runtime, and
+/// waits for it.
 async fn start_and_wait(l: &Layout, paths: &Paths, version: &str, say: Say) -> Result<(), String> {
     if l.service_marker().exists() {
         rewrite_service(l, version).await?;
         crate::sys::service::start().await?;
     } else {
         use std::os::unix::process::CommandExt;
-        std::process::Command::new(l.binary_of(version))
+        layout_ops::sync_runtime(l)?;
+        std::process::Command::new(l.hub_command())
             .arg("hub")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -1304,14 +1309,17 @@ async fn refresh_service(paths: &Paths) -> Outcome {
         }
     };
     let done = match service_inputs(paths, &config) {
-        Ok((path_line, env_path, _)) => {
-            let unit = crate::sys::service::Unit {
-                command: &l.service_command(),
-                path: &path_line,
-                env_file: &env_path,
-            };
-            crate::sys::service::refresh(&l, &unit).await
-        }
+        Ok((path_line, env_path, _)) => match layout_ops::sync_runtime(&l) {
+            Ok(_) => {
+                let unit = crate::sys::service::Unit {
+                    command: &l.hub_command(),
+                    path: &path_line,
+                    env_file: &env_path,
+                };
+                crate::sys::service::refresh(&l, &unit).await
+            }
+            Err(e) => Err(e),
+        },
         Err(e) => Err(e),
     };
     match done {
@@ -1361,8 +1369,9 @@ pub(super) async fn enable_service(
     config: &crate::config::Config,
 ) -> Result<(PathBuf, Vec<String>), String> {
     let (path_line, env_path, keys) = service_inputs(paths, config)?;
+    layout_ops::sync_runtime(l)?;
     let unit = crate::sys::service::Unit {
-        command: &l.service_command(),
+        command: &l.hub_command(),
         path: &path_line,
         env_file: &env_path,
     };
@@ -1425,7 +1434,8 @@ async fn check(p: &Parsed, paths: &Paths) -> Result<(), Failure> {
     Ok(())
 }
 
-/// `cataly status --install` (IR req. 31): repairs records only; reports the rest with a command.
+/// `cataly status --install` (IR req. 31): repairs records and the runtime only; reports the rest
+/// with a command.
 fn status(p: &Parsed) -> Result<(), Failure> {
     let l = layout(p).map_err(Failure::Refused)?;
     let locked = lock::acquire(&l.lock());
@@ -1443,6 +1453,7 @@ fn status(p: &Parsed) -> Result<(), Failure> {
     if p.flag("--json") {
         out::json(&json!({
             "root": l.root.display().to_string(),
+            "runtime": l.hub_command().display().to_string(),
             "current": current,
             "previous": previous,
             "repaired": repaired,
@@ -1463,7 +1474,7 @@ fn status(p: &Parsed) -> Result<(), Failure> {
             }
         }
         for r in &repaired {
-            out::line(&format!("repaired record: {r}"));
+            out::line(&format!("repaired: {r}"));
         }
         for pr in &problems {
             out::line(&format!(
@@ -1878,7 +1889,26 @@ mod tests {
             package: None,
         };
         layout_ops::prepare_root(&layout).unwrap();
-        // Missing binaries reproduce the two start errors without running another hub.
+        // Binaries whose interpreter is missing fail to start without running another hub; the
+        // switch still checks and copies them into the runtime.
+        let binary = "#!/nonexistent/cataly-interpreter\n";
+        for version in ["new", "old"] {
+            let folder = layout.version_dir(version);
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join(layout_ops::BINARY), binary).unwrap();
+            layout
+                .write_record(&layout_ops::Record {
+                    version: version.into(),
+                    commit: "c".into(),
+                    target: release::TARGET.into(),
+                    binary_sha256: release::sha256(binary.as_bytes()),
+                    extension_sha256: String::new(),
+                    source: "test".into(),
+                    installed_ms: 0,
+                    role: "kept".into(),
+                })
+                .unwrap();
+        }
         let english = Say(Language::English);
         let outcome =
             restart_switch(&layout, &paths, "new", "old", Instant::now(), english, None).await;

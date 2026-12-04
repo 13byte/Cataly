@@ -311,6 +311,8 @@ params! {
     ALL: "all", Type::Flag, "include closed and inactive ones", [Lead], false;
     /// A message's idempotency key.
     ID: "id", Type::Text, "work.send: a stable message ID", [Lead], false;
+    /// An inbox entry's number.
+    INDEX: "index", Type::Int, "inbox.confirm: the entry's number as op inbox lists it", [Lead], false;
     /// A voice reply's subject.
     TITLE: "title", Type::Text, "voice.reply: the subject", [Lead], false;
     /// The work session's existing thread.
@@ -318,7 +320,7 @@ params! {
     /// The text of the operation.
     TEXT: "text", Type::Text, "the report or answer text", [Lead, Lane], false;
     /// Another room to answer in.
-    ROOM: "room", Type::Text, "another room to post the answer in", [Lead], false;
+    ROOM: "room", Type::Text, "answer: another room to post the answer in; relay.recover: the held room as <relay>:<id>", [Lead], false;
     /// Files posted as Discord attachments.
     ATTACH: "attach", Type::Texts, "files to show as Discord attachments (images inline): at most 10, 24 MiB together; relative to your working directory", [Lead, Lane], false;
     /// A message ID.

@@ -1,7 +1,8 @@
 //! The optional user service (IR req. 40, DESIGN 11.2): a systemd user unit on Linux, a launchd agent
-//! on macOS. It runs the hub through the command link, restarts it 5 s after a failure, and is
-//! written, enabled, started, stopped and removed only by explicit commands. The service manager is
-//! driven through its own command line under the bounded subprocess rules.
+//! on macOS. It runs the hub from the runtime (`sys::install`), whose path every version shares, or
+//! from an npm or Bun package's binary, restarts it 5 s after a failure, and is written, enabled,
+//! started, stopped and removed only by explicit commands. The service manager is driven through
+//! its own command line under the bounded subprocess rules.
 //!
 //! A service starts with the manager's bare environment, so the definition carries what the hub
 //! needs: a PATH holding the folders of the tools it runs, absolute XDG config/state/data homes

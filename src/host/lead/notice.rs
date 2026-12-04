@@ -105,6 +105,8 @@ pub(crate) enum Cause {
     Binding,
     /// The conversation's transcript is missing or did not verify.
     Transcript,
+    /// The pinned conversation exceeds the supported size for an exact resume.
+    TranscriptSize,
     /// A requested fresh conversation did not bind.
     Fresh,
     /// Another OMP holds the session, or its lease is unknown.
@@ -123,7 +125,7 @@ pub(crate) enum Cause {
 
 impl Cause {
     #[cfg(test)]
-    const ALL: [Self; 15] = [
+    const ALL: [Self; 16] = [
         Self::Exhausted,
         Self::Rejected,
         Self::Stopped,
@@ -132,6 +134,7 @@ impl Cause {
         Self::Ambiguous,
         Self::Binding,
         Self::Transcript,
+        Self::TranscriptSize,
         Self::Fresh,
         Self::InUse,
         Self::Target,
@@ -159,6 +162,8 @@ impl Cause {
             Self::Ambiguous
         } else if has("binding could not be committed") || has("binding conflicts") {
             Self::Binding
+        } else if has("session file exceeds 64 MiB") {
+            Self::TranscriptSize
         } else if has("transcript") {
             Self::Transcript
         } else if has("fresh") && has("did not bind") {
@@ -236,6 +241,10 @@ impl Cause {
                 "Cataly의 대화 파일이 없거나 확인되지 않았어요.",
                 "대화 파일을 되돌린 뒤 `cataly chat start`를 실행하세요.",
             ),
+            Self::TranscriptSize => (
+                "lead 대화 파일이 64 MiB를 넘어 이 대화로 재개할 수 없어요.",
+                "설정에 `[lead] session_id`가 있으면 지운 뒤 `cataly lead start`를 실행하세요. 원본을 보존하고 인계 메모와 함께 새 대화를 열어요.",
+            ),
             Self::Fresh => (
                 "요청한 새 Cataly 대화가 시작되지 않았어요.",
                 "새 대화를 다시 시도하려면 `cataly chat start --fresh`, 이전 대화로 돌아가려면 `cataly chat start`를 실행하세요.",
@@ -300,6 +309,10 @@ impl Cause {
             Self::Transcript => (
                 "Cataly's conversation file is missing or could not be verified.",
                 "Restore the file, then run `cataly chat start`.",
+            ),
+            Self::TranscriptSize => (
+                "The lead's conversation file exceeds the 64 MiB resume limit.",
+                "Remove `[lead] session_id` if set, then run `cataly lead start` to retain the original file and hand off to a new conversation.",
             ),
             Self::Fresh => (
                 "The new Cataly conversation you asked for did not start.",
@@ -600,9 +613,10 @@ mod tests {
     }
 
     /// The hold-reason producers' code, without their tests.
-    const PRODUCERS: [&str; 9] = [
+    const PRODUCERS: [&str; 11] = [
         include_str!("../lead.rs"),
         include_str!("sleep.rs"),
+        include_str!("rollover.rs"),
         include_str!("startup.rs"),
         include_str!("../../store/host/anchor.rs"),
         include_str!("../../store/host/episode.rs"),
@@ -610,6 +624,7 @@ mod tests {
         include_str!("../../store/migrations/0013_lead_anchor_history.sql"),
         include_str!("../../omp/probe.rs"),
         include_str!("../../omp/extension.rs"),
+        include_str!("../../omp/transcript.rs"),
     ];
 
     /// `cause|reason`, one per line, exactly as the producer's code writes it.
@@ -622,6 +637,7 @@ Stopped|startup retry cancelled
 Ownership|lead exit ownership is unknown; conversation retained, automatic recovery held
 Ownership|an earlier unbound lead attempt has unknown process ownership; held until its exit is reconciled
 Ownership|lead process ownership is not proven terminated: {evidence:?}; conversation retained
+Ownership|lead rollover: previous process ownership is unknown; conversation retained
 Restarts|more than {RESTART_LIMIT} restarts within 10 minutes, held until `cataly lead start`
 Ambiguous|ambiguous lead binding history
 Ambiguous|'ambiguous lead binding history: lead session '
@@ -630,13 +646,13 @@ Binding|binding could not be committed: {error}; input held; cleanup {stopped:?}
 Binding|lead binding conflicts with previously proven identity
 Transcript|the transcript of lead session {id} did not verify for an exact resume: {detail}; conversation retained
 Transcript|the transcript for lead {id} is missing or is not a regular file: {file}; retained, never replaced
+TranscriptSize|session file exceeds 64 MiB
 Fresh|a fresh lead attempt did not bind; the old conversation is retained and held. Choose `cataly lead start --fresh` to retry fresh or `cataly lead start` to resume old
 Fresh|fresh start did not bind; choose `lead start --fresh` or `lead start` to resume old
 InUse|lead session {id} is held by a running OMP; conversation retained
 InUse|lead session {id} has an unknown lease; conversation retained
 InUse|is held by another OMP
 InUse|has an unknown lease
-Target|lead target changed during recovery; scheduled retry cancelled
 Target|lead anchor changed during recovery; held
 Target|session_id={id} conflicts with --fresh; remove the pin before requesting a different conversation
 Target|required lead identity differs from {id}; held

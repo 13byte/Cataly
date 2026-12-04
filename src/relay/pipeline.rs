@@ -1110,10 +1110,12 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
         }
     }
 
-    /// The lead's one notice of the batch `delivery` to `target` in doubt, stored before the queue
-    /// item goes, so a stop in between cannot lose it. It is the notice the lead's inbox, or for a
-    /// lane the lanes (after their fence), make just after the doubt commits, under the same
-    /// identity, so it is made once. For a lane the lanes' own handling is made sure of first.
+    /// The lead's notice of the batch `delivery` to `target` in doubt, stored before the queue item
+    /// goes, so a stop in between cannot lose it. For the lead it is the inbox's one notice of what
+    /// is in doubt there, made or brought up to date as the inbox makes it just after the doubt
+    /// commits ([`inbox::Mailbox::notify_in_doubt`]). For a lane it is the notice the lanes make
+    /// after their fence, under the same identity, so it is made once; the lanes' own handling is
+    /// made sure of first.
     async fn inbox_notice(
         &self,
         row: &QueueRow,
@@ -1157,6 +1159,13 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
             }
         }
         let tool_answers = self.lead.tool_answers();
+        if target == inbox::LEAD && !rows.is_empty() {
+            return self
+                .lead
+                .notify_relay_doubt()
+                .await
+                .map_err(|e| format!("the in-doubt notice was not stored: {e}"));
+        }
         let text = if rows.is_empty() {
             // Written, but the batch's records were not stored: only the tag names it.
             let mut text = format!(
@@ -1169,8 +1178,6 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
                 text.push_str(inbox::no_reply(tool_answers));
             }
             text
-        } else if target == inbox::LEAD {
-            inbox::in_doubt_notice(inbox::LEAD, &rows, reason, tool_answers)
         } else {
             inbox::lane_in_doubt_notice(target, &rows, reason)
         };
@@ -1381,6 +1388,12 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
                 )
                 .await
                 .map_err(|e| e.to_string())?;
+                self.archived_replies(
+                    &file,
+                    waiting.iter().copied().chain(later.as_ref()),
+                    &mut replies,
+                )
+                .await?;
                 let later_reply = later.as_ref().and_then(|_| replies.pop());
                 for (h, reply) in waiting.iter().zip(replies) {
                     self.settle_reply(h, reply, worked).await?;
@@ -1394,6 +1407,66 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
             }
         }
         self.post_answers().await
+    }
+
+    /// A rollover can bind the successor before a relay reads the previous turn's final answer.
+    /// Look up that request's recorded delivery rather than searching unrelated conversations.
+    async fn archived_replies<'a>(
+        &self,
+        current: &std::path::Path,
+        rows: impl Iterator<Item = &'a HandoffRow>,
+        replies: &mut [Reply],
+    ) -> Result<(), String> {
+        if !replies
+            .iter()
+            .any(|r| matches!(r, Reply::NotFound | Reply::Pending))
+        {
+            return Ok(());
+        }
+        let since = now_ms() - OWED_WINDOW_MS;
+        let files = self
+            .store
+            .read(move |r| r.retired_answer_files(R::NAME, since))
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut groups: HashMap<&str, Vec<_>> = HashMap::new();
+        for (row, reply) in rows
+            .zip(replies)
+            .filter(|(_, r)| matches!(r, Reply::NotFound | Reply::Pending))
+        {
+            if let Some(file) = files
+                .get(&row.request_id)
+                .filter(|file| std::path::Path::new(file) != current)
+            {
+                groups.entry(file).or_default().push((row, reply));
+            }
+        }
+        for (file, group) in groups {
+            let tags = group
+                .iter()
+                .map(|(row, _)| Self::tag(&row.room, &row.message))
+                .collect();
+            let archived =
+                transcript::read_replies(file.into(), tags, Self::prefix(), true, Arc::default())
+                    .await;
+            match archived {
+                Ok(archived) => {
+                    for ((_, reply), mut found) in group.into_iter().zip(archived) {
+                        if let Reply::Answer { open, .. } = &mut found {
+                            *open = false;
+                        }
+                        if !matches!(found, Reply::NotFound | Reply::Pending) {
+                            *reply = found;
+                        }
+                    }
+                }
+                Err(error) => log::warn(
+                    "archived lead answer could not be read",
+                    &[("error", &error)],
+                ),
+            }
+        }
+        Ok(())
     }
 
     /// Posts the answers being posted, one delivery at a time in request order (DISC-OUT req. 28).

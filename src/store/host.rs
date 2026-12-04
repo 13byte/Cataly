@@ -31,9 +31,17 @@ const FINISHED_KEEP_MS: i64 = 7 * 24 * 3600 * 1000;
 /// recaps, digests): a new one retires the undelivered earlier one with the same identity instead of
 /// being refused as a repeat, and it may come again after delivery.
 pub(crate) const LATEST_PREFIX: &str = "latest:";
+/// Identity prefix of the notices about one delivery in doubt (a lane's batch, a relay's hand-off):
+/// such a notice in doubt raises no notice of its own (COORD req. 20).
+pub(crate) const IN_DOUBT_PREFIX: &str = "in-doubt:";
+/// Identity of the lead's one notice about its entries in doubt: a newer one replaces it while it
+/// waits, and it may come again once delivered.
+pub(crate) const IN_DOUBT_NOTICE: &str = "latest:in-doubt";
+/// Durable rollover memo, sent ahead of ordinary queued work in the successor.
+pub(crate) const HANDOFF_PREFIX: &str = "lead-handoff:";
 /// Undelivered messages per target that are not the owner's. Overflow rule: admitting one more
 /// retires the oldest undelivered non-owner message (state `failed`, kept 7 days for its receipt).
-/// Owner messages are never retired and do not count.
+/// Owner messages and the rollover memo are never retired and do not count.
 pub(crate) const INBOX_CAP: i64 = 200;
 
 /// One session record (HOST req. 6, 69).
@@ -248,6 +256,10 @@ pub(crate) enum HostWrite {
         state: String,
         detail: Option<String>,
     },
+    /// Records positive transcript evidence only if the batch is still in doubt.
+    ConfirmDoubted {
+        id: String,
+    },
     /// Ends a target's unsent rows: they belonged to a run that is over (a closed lane's notes).
     Retire {
         target: String,
@@ -386,6 +398,7 @@ pub(super) fn write(
             Ok(HostDone::Admitted(admitted))
         }
         HostWrite::Resolve { id, state, detail } => resolve(tx, id, state, detail.as_deref(), now),
+        HostWrite::ConfirmDoubted { id } => confirm_doubted(tx, id, now),
         HostWrite::Retire { target } => tx
             .execute(
                 "UPDATE inbox SET state = 'failed', updated_ms = ?2 \
@@ -419,6 +432,25 @@ pub(super) fn write(
             )
             .map(HostDone::Rows),
     }
+}
+
+fn confirm_doubted(tx: &Transaction<'_>, id: &str, now: i64) -> rusqlite::Result<HostDone> {
+    let doubted: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM deliveries WHERE id = ?1 AND target = ?2 AND state = 'in_doubt' \
+         AND EXISTS (SELECT 1 FROM inbox WHERE delivery_id = ?1 AND state = 'in_doubt'))",
+        params![id, crate::host::inbox::LEAD],
+        |row| row.get(0),
+    )?;
+    if !doubted {
+        return Ok(HostDone::Rows(0));
+    }
+    resolve(
+        tx,
+        id,
+        "delivered",
+        Some("its entry was found in the session file"),
+        now,
+    )
 }
 
 fn steer_receipt(
@@ -571,12 +603,18 @@ fn admit(tx: &Transaction<'_>, a: &Admit, now: i64) -> rusqlite::Result<Admitted
             }
         }
     }
-    if !a.owner {
+    if !a.owner
+        && !a
+            .identity
+            .as_deref()
+            .is_some_and(|i| i.starts_with(HANDOFF_PREFIX))
+    {
         tx.execute(
             "UPDATE inbox SET state = 'failed', updated_ms = ?3 WHERE id IN ( \
                  SELECT id FROM inbox WHERE target = ?1 AND state = 'pending' AND owner = 0 \
+                 AND (identity IS NULL OR substr(identity, 1, length(?4)) <> ?4) \
                  ORDER BY id DESC LIMIT -1 OFFSET ?2)",
-            params![a.target, INBOX_CAP - 1, now],
+            params![a.target, INBOX_CAP - 1, now, HANDOFF_PREFIX],
         )?;
     }
     tx.execute(
@@ -749,6 +787,17 @@ impl Reads {
             .optional()
     }
 
+    /// One delivery, `None` for an unknown ID.
+    pub(crate) fn delivery(&self, id: &str) -> rusqlite::Result<Option<DeliveryRow>> {
+        self.0
+            .query_row(
+                &format!("SELECT {DELIVERY_COLUMNS} FROM deliveries WHERE id = ?1"),
+                [id],
+                delivery_from_row,
+            )
+            .optional()
+    }
+
     /// The receipt a request ID left, `None` for an unknown ID.
     pub(crate) fn receipt(
         &self,
@@ -820,6 +869,21 @@ pub(crate) struct StoredReceipt {
     pub(crate) digest: String,
 }
 
+/// Where a target's notices under one identity stand.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct NoticeState {
+    /// The newest one not yet written: its text and whether it wakes the target.
+    pub(crate) pending: Option<(String, bool)>,
+    /// One is written and not confirmed yet.
+    pub(crate) sent: bool,
+    /// One is in doubt, and no batch written to the target after it was confirmed.
+    pub(crate) doubted: bool,
+    /// When one that wakes the target was last written.
+    pub(crate) woke_ms: Option<i64>,
+}
+
+type DoubtedEntry = (InboxRow, Option<String>);
+
 impl Reads {
     /// Deliveries of a target still `sent` (written, not yet confirmed), oldest first.
     pub(crate) fn sent_deliveries(&self, target: &str) -> rusqlite::Result<Vec<DeliveryRow>> {
@@ -827,6 +891,88 @@ impl Reads {
             "SELECT {DELIVERY_COLUMNS} FROM deliveries WHERE target = ?1 AND state = 'sent' ORDER BY sent_ms"
         ))?;
         stmt.query_map([target], delivery_from_row)?.collect()
+    }
+
+    /// Where the target's notices under `identity` stand. Only a pending notice's text is read.
+    pub(crate) fn notice_state(
+        &self,
+        target: &str,
+        identity: &str,
+    ) -> rusqlite::Result<NoticeState> {
+        let mut stmt = self.0.prepare(
+            "SELECT i.state, i.urgent, CASE WHEN i.state = 'pending' THEN i.text END, d.sent_ms \
+             FROM inbox i LEFT JOIN deliveries d ON d.id = i.delivery_id WHERE i.target = ?1 \
+             AND i.identity = ?2 AND i.state IN ('pending', 'sent', 'in_doubt') ORDER BY i.id DESC",
+        )?;
+        let rows = stmt.query_map(params![target, identity], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, bool>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<i64>>(3)?,
+            ))
+        })?;
+        let mut state = NoticeState::default();
+        let mut doubted_ms: Option<i64> = None;
+        for row in rows {
+            let (s, urgent, text, written) = row?;
+            match s.as_str() {
+                "pending" => state.pending = state.pending.or(text.map(|t| (t, urgent))),
+                "sent" => state.sent = true,
+                _ => doubted_ms = doubted_ms.max(written),
+            }
+        }
+        if let Some(at) = doubted_ms {
+            state.doubted = !self.0.query_row(
+                "SELECT EXISTS (SELECT 1 FROM deliveries WHERE target = ?1 AND state = 'delivered' \
+                 AND sent_ms > ?2)",
+                params![target, at],
+                |r| r.get::<_, bool>(0),
+            )?;
+        }
+        state.woke_ms = self.0.query_row(
+            "SELECT MAX(d.sent_ms) FROM inbox i JOIN deliveries d ON d.id = i.delivery_id \
+             WHERE i.target = ?1 AND i.identity = ?2 AND i.urgent = 1",
+            params![target, identity],
+            |r| r.get(0),
+        )?;
+        Ok(state)
+    }
+
+    /// The target's in-doubt entries that are not notices about deliveries in doubt, oldest first:
+    /// how many there are, and the first `limit` with each text cut to `chars` characters and the
+    /// reason its batch is in doubt.
+    pub(crate) fn doubted_entries(
+        &self,
+        target: &str,
+        limit: u32,
+        chars: u32,
+    ) -> rusqlite::Result<(i64, Vec<DoubtedEntry>)> {
+        let mut stmt = self.0.prepare(
+            "SELECT i.id, i.sender, substr(i.text, 1, ?3), i.urgent, i.owner, i.identity, i.state, \
+             i.delivery_id, i.created_ms, d.detail, COUNT(*) OVER () \
+             FROM inbox i LEFT JOIN deliveries d ON d.id = i.delivery_id \
+             WHERE i.target = ?1 AND i.state = 'in_doubt' AND (i.identity IS NULL \
+             OR (i.identity <> ?4 AND substr(i.identity, 1, length(?5)) <> ?5)) \
+             ORDER BY i.id LIMIT ?2",
+        )?;
+        let mut count = 0;
+        let rows = stmt
+            .query_map(
+                params![target, limit, chars, IN_DOUBT_NOTICE, IN_DOUBT_PREFIX],
+                |r| {
+                    let reason: Option<String> = r.get(9)?;
+                    Ok((inbox_from_row(r)?, reason, r.get::<_, i64>(10)?))
+                },
+            )?
+            .map(|row| {
+                row.map(|(entry, reason, total)| {
+                    count = total;
+                    (entry, reason)
+                })
+            })
+            .collect::<rusqlite::Result<_>>()?;
+        Ok((count, rows))
     }
 }
 

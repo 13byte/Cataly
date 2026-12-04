@@ -49,6 +49,11 @@ pub struct FakeModel {
     arrivals: Arc<Mutex<Vec<Instant>>>,
 }
 
+/// Context window of every fake model: a real model's size. OMP switches to a fallback only when
+/// the lead's system prompt and tools fit the candidate beside its reserve, so a small window
+/// would decide which model a test reaches as the lead's prompt grows.
+pub const CONTEXT_WINDOW: u32 = 200_000;
+
 /// The `models.yml` naming this provider with the given model IDs.
 pub fn models_yml(port: u16, ids: &[&str]) -> String {
     let mut text = format!(
@@ -57,9 +62,10 @@ pub fn models_yml(port: u16, ids: &[&str]) -> String {
     for id in ids {
         let _ = std::fmt::Write::write_fmt(
             &mut text,
-            format_args!("      - id: {id}\n        name: Fake {id}\n"),
+            format_args!(
+                "      - id: {id}\n        name: Fake {id}\n        contextWindow: {CONTEXT_WINDOW}\n        maxTokens: 1024\n"
+            ),
         );
-        text.push_str("        contextWindow: 32768\n        maxTokens: 1024\n");
     }
     text
 }

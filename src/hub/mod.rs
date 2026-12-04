@@ -332,14 +332,8 @@ pub(crate) fn run(paths: &Paths) -> ExitCode {
             return ExitCode::from(exit::FAILED);
         }
     };
-    for dir in [&paths.logs_dir, &paths.files_dir, &paths.runtime_dir] {
-        if let Err(e) = ensure_private_dir(dir) {
-            refuse(&format!("cataly hub: {e}"));
-            return ExitCode::from(exit::FAILED);
-        }
-    }
-    if let Err(e) = log::to_file(paths.hub_log()) {
-        refuse(&format!("cataly hub: hub log: {e}"));
+    if let Err(error) = prepare_runtime(&paths) {
+        refuse(&format!("cataly hub: {error}"));
         return ExitCode::from(exit::FAILED);
     }
     // A panic is logged with its location; the task's supervisor counts it and restarts the task.
@@ -421,18 +415,43 @@ pub(crate) fn run(paths: &Paths) -> ExitCode {
 
 /// Runs this hub again in this process after its orderly stop (the owner's `hub.restart` with no
 /// service manager to restart it, `sys::service::restart`). The lock and socket go with the old
-/// image's descriptors (all close on exec). Returns only when the new image cannot start.
+/// image's descriptors (all close on exec). Run from the runtime, the hub restarts on the version a
+/// switch has since put there. Returns only when the new image cannot start.
 fn restart() -> ExitCode {
     use std::os::unix::process::CommandExt;
     log::info("hub restarting in place", &[]);
-    let error = match std::env::current_exe() {
+    let error = match crate::sys::install::running_exe() {
         Ok(exe) => std::process::Command::new(exe)
             .args(std::env::args_os().skip(1))
-            .exec(),
+            .exec()
+            .to_string(),
         Err(e) => e,
     };
     refuse(&format!("cataly hub: restart: {error}"));
     ExitCode::from(exit::FAILED)
+}
+
+fn prepare_runtime(paths: &Paths) -> Result<(), String> {
+    for dir in [&paths.logs_dir, &paths.files_dir, &paths.runtime_dir] {
+        ensure_private_dir(dir).map_err(|error| error.to_string())?;
+    }
+    log::to_file(paths.hub_log()).map_err(|error| format!("hub log: {error}"))?;
+    catch_up_runtime()
+}
+
+/// A hub started from a stale runtime repairs the interrupted switch and re-execs the verified
+/// executable at the same path (and PID) before it can serve the newer command and extension.
+fn catch_up_runtime() -> Result<(), String> {
+    use std::os::unix::process::CommandExt;
+    let Some(behind) = crate::sys::install::runtime_behind()? else {
+        return Ok(());
+    };
+    log::info("hub executable recovered", &[("version", &behind.version)]);
+    let error = std::process::Command::new(&behind.run)
+        .args(std::env::args_os().skip(1))
+        .env(crate::sys::install::RUNTIME_SYNCED, &behind.version)
+        .exec();
+    Err(format!("verified hub executable did not start: {error}"))
 }
 
 /// Signal handlers first (an early TERM is still graceful), then the control socket. `Err` is the
@@ -991,7 +1010,7 @@ fn hub_events(jobs: &Jobs) -> Events {
 /// before intake starts ([`crate::store::relay::RelayWrite::ReleaseDoubts`]); nothing is resent.
 async fn release_doubt_holds(store: &Store) {
     use crate::store::relay::{RelayDone, RelayWrite};
-    match store.relay(RelayWrite::ReleaseDoubts).await {
+    match store.relay(RelayWrite::ReleaseDoubts { only: None }).await {
         Ok(RelayDone::Released(rooms)) => {
             for (relay, room) in rooms {
                 log::info(

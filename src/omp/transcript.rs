@@ -24,6 +24,8 @@ const HEADER_BYTES: u64 = 64 * 1024;
 const REOPEN_HEADER_BYTES: u64 = 1024 * 1024;
 /// Largest session file read at all.
 const FILE_LIMIT: u64 = 64 * 1024 * 1024;
+/// Leave room for the last in-flight turn before the lead's transcript reaches `FILE_LIMIT`.
+pub(crate) const LEAD_ROLLOVER_BYTES: u64 = 56 * 1024 * 1024;
 /// The initial reply-search window and the longest entry a reply or marker search parses.
 const SEARCH_TAIL: u64 = 8 * 1024 * 1024;
 /// The total reply-read budget, including a search outside the tail.
@@ -358,6 +360,18 @@ pub(crate) fn exact(
 }
 
 fn exact_checked(path: &Path, root: &Path, session: &str, folder: &Folder) -> Result<Transcript> {
+    let (handle, recorded, _) = exact_header(path, root, session, folder, Some(FILE_LIMIT))?;
+    read_branch(handle, recorded)
+}
+
+/// Verify the file and its header independently of the size of its conversation history.
+fn exact_header(
+    path: &Path,
+    root: &Path,
+    session: &str,
+    folder: &Folder,
+    limit: Option<u64>,
+) -> Result<(File, PathBuf, u64)> {
     let name = path
         .file_name()
         .and_then(std::ffi::OsStr::to_str)
@@ -404,7 +418,7 @@ fn exact_checked(path: &Path, root: &Path, session: &str, folder: &Folder) -> Re
     if !info.is_file() || info.uid() != uid || info.nlink() != 1 || info.mode() & write_mask != 0 {
         return Err(TranscriptError::Verification(VerificationCheck::FileSafety));
     }
-    if info.len() > FILE_LIMIT {
+    if limit.is_some_and(|limit| info.len() > limit) {
         return Err(TranscriptError::TooLarge);
     }
     let Some(head) = header(&mut handle, REOPEN_HEADER_BYTES)? else {
@@ -436,7 +450,7 @@ fn exact_checked(path: &Path, root: &Path, session: &str, folder: &Folder) -> Re
     }
     check_siblings(&file, session, write_mask)?;
     handle.seek(SeekFrom::Start(0))?;
-    read_branch(handle, recorded)
+    Ok((handle, recorded, info.len()))
 }
 /// Generated sibling headers can redirect OMP's target; every such sibling must be readable.
 fn check_siblings(file: &Path, session: &str, write_mask: u32) -> Result<()> {
@@ -561,6 +575,7 @@ pub(crate) enum Found {
 /// Looks for `marker` in the text of a user `message` entry anywhere in `path`: the newest 8 MiB
 /// first, where a delivery usually is, then the rest. A marker quoted by the assistant or a tool
 /// does not count. Absence needs every line of the file read and parsed within [`MARKER_BUDGET`].
+/// On an oversized file only the bounded tail is checked, which can prove presence, not absence.
 pub(crate) fn find_marker(path: &Path, marker: &str) -> Result<Found> {
     let started = Instant::now();
     let mut file = match read_only(path) {
@@ -572,12 +587,9 @@ pub(crate) fn find_marker(path: &Path, marker: &str) -> Result<Found> {
     if !info.is_file() {
         return Err(TranscriptError::Io("not a regular file".into()));
     }
-    if info.len() > FILE_LIMIT {
-        return Err(TranscriptError::TooLarge);
-    }
     let start = info.len().saturating_sub(SEARCH_TAIL);
     file.seek(SeekFrom::Start(start))?;
-    let mut tail = BufReader::new(file);
+    let mut tail = BufReader::new(file.take(info.len() - start));
     // A tail that starts mid-file begins inside a line; the head part reads that line whole.
     let boundary = if start > 0 {
         start + u64::try_from(tail.skip_until(b'\n')?).unwrap_or(u64::MAX)
@@ -593,8 +605,11 @@ pub(crate) fn find_marker(path: &Path, marker: &str) -> Result<Found> {
     if let Some(found) = scan.lines(&mut tail)? {
         return Ok(found);
     }
+    if info.len() > FILE_LIMIT {
+        return Ok(Found::Unknown(TranscriptError::TooLarge.to_string()));
+    }
     if boundary > 0 {
-        let mut file = tail.into_inner();
+        let mut file = tail.into_inner().into_inner();
         file.seek(SeekFrom::Start(0))?;
         if let Some(found) = scan.lines(&mut BufReader::new(file.take(boundary)))? {
             return Ok(found);
@@ -1206,13 +1221,32 @@ pub(crate) async fn read_replies(
     offsets: Arc<Mutex<ReplyOffsets>>,
 ) -> Result<Vec<Reply>> {
     tokio::task::spawn_blocking(move || {
-        replies(
-            &path,
-            &tags,
-            &prefix,
-            settled,
-            &mut offsets.lock().unwrap_or_else(PoisonError::into_inner),
-        )
+        let mut offsets = offsets.lock().unwrap_or_else(PoisonError::into_inner);
+        match replies(&path, &tags, &prefix, settled, &mut offsets) {
+            Err(TranscriptError::TooLarge) => {
+                // A turn already in flight can cross the hard limit before rollover. A tagged
+                // answer entirely in the bounded tail still proves the reply.
+                let started = Instant::now();
+                let mut file = read_only(&path)?;
+                let len = file.metadata()?.len();
+                let start = len.saturating_sub(SEARCH_TAIL);
+                file.seek(SeekFrom::Start(start))?;
+                let mut tail = BufReader::new(file.take(len - start));
+                let start = start + u64::try_from(tail.skip_until(b'\n')?).unwrap_or(u64::MAX);
+                let scan = message_lines(&mut tail, start, started, None)?;
+                if !scan.complete {
+                    return Ok(vec![Reply::Pending; tags.len()]);
+                }
+                Ok(replies_from_entries(
+                    &scan.entries,
+                    &tags,
+                    &prefix,
+                    settled,
+                    &mut ReplyOffsets::default(),
+                ))
+            }
+            result => result,
+        }
     })
     .await
     .map_err(|e| TranscriptError::Io(format!("reply task: {e}")))?
@@ -1314,6 +1348,32 @@ pub(crate) async fn verify_exact(
     tokio::task::spawn_blocking(move || exact_checked(&path, &root, &session, &folder))
         .await
         .map_err(|e| TranscriptError::Io(format!("verify task: {e}")))?
+}
+
+/// An unpinned local lead can retire a verified transcript instead of reopening it.
+pub(crate) enum LeadTranscript {
+    Resume(Transcript),
+    Retire { cwd: PathBuf },
+}
+
+/// Verifies the lead binding even when its history is too big to read. Retirement does not
+/// parse, mutate, or resume that history, and still requires all path and header checks.
+pub(crate) async fn inspect_lead(
+    path: PathBuf,
+    root: PathBuf,
+    session: String,
+    folder: Folder,
+) -> Result<LeadTranscript> {
+    tokio::task::spawn_blocking(move || {
+        let (handle, cwd, len) = exact_header(&path, &root, &session, &folder, None)?;
+        if len >= LEAD_ROLLOVER_BYTES {
+            Ok(LeadTranscript::Retire { cwd })
+        } else {
+            read_branch(handle, cwd).map(LeadTranscript::Resume)
+        }
+    })
+    .await
+    .map_err(|e| TranscriptError::Io(format!("verify task: {e}")))?
 }
 
 /// A session file larger than this is an issue for spend reading (WS req. 34).
@@ -1952,6 +2012,29 @@ mod tests {
                 .unwrap()
                 .complete
         );
+    }
+
+    #[test]
+    fn oversized_transcript_proves_only_a_marker_found_in_its_tail() {
+        use std::io::Write as _;
+
+        let dir = crate::sys::fs::tests::scratch("oversized-marker");
+        let path = dir.join("s.jsonl");
+        File::create(&path)
+            .unwrap()
+            .set_len(FILE_LIMIT + 1)
+            .unwrap();
+        let mut tail = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(
+            tail,
+            "\n{{\"type\":\"message\",\"message\":{{\"role\":\"user\",\"content\":\"exact-marker\"}}}}"
+        )
+        .unwrap();
+        assert_eq!(find_marker(&path, "exact-marker"), Ok(Found::Yes));
+        assert!(matches!(
+            find_marker(&path, "not-found"),
+            Ok(Found::Unknown(_))
+        ));
     }
 
     #[test]

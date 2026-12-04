@@ -409,6 +409,12 @@ pub(crate) fn resumed_text(language: Language, resumed: Option<Resumed>) -> Stri
                 }
                 (LeadStart::Asked, true) => "Cataly를 요청대로 새로 시작했습니다.".into(),
                 (LeadStart::Asked, false) => "Started Cataly fresh, as asked.".into(),
+                (LeadStart::RolledOver, true) => {
+                    "Cataly 대화 기록이 커져 인계 메모와 함께 새 대화로 전환했습니다.".into()
+                }
+                (LeadStart::RolledOver, false) => {
+                    "Started a new Cataly conversation with a handoff from the previous one.".into()
+                }
                 (LeadStart::Gone, _) => lost("대화 기록 파일이 없음", "its transcript is gone"),
                 (LeadStart::Unverified, _) => lost(
                     "대화 기록이 재개 검사를 통과하지 못함",

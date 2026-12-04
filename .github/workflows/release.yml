@@ -6,13 +6,15 @@ name: release
 # otherwise the full CI runs here. Then each target builds twice on its native runner, the two
 # binaries must be identical, and the job uploads the binary and its notices as the artifact
 # binary-<target> and reports its SHA-256 as the annotation "sha256 cataly-<version>-<target>".
-# Nothing is signed or published here: the owner keeps the signing key on his machine and runs
-# `sh scripts/publish.sh <version>`, which checks this run and those digests, signs with
-# scripts/release.sh, and publishes the GitHub release and the npm packages.
+# macOS builds may be code-signed after the reproducibility check. The owner keeps the separate
+# checksum signing key on his machine and runs `sh scripts/publish.sh <version>`, which checks
+# this run and those digests, signs with scripts/release.sh, and publishes the release and npm packages.
 #
 # The owner provides, once:
 #   variable CATALY_RELEASE_KEY  the release public key, 64 hex digits; compiled into the binary and
 #                                printed in install.sh
+# To preserve macOS privacy grants across releases: variable CATALY_MACOS_TEAM_ID and secrets
+# CATALY_MACOS_CERTIFICATE (base64 PKCS#12) and CATALY_MACOS_CERTIFICATE_PASSWORD.
 
 on:
   push:
@@ -168,6 +170,14 @@ jobs:
           done
           cmp "$RUNNER_TEMP/cataly-1" "$RUNNER_TEMP/cataly-2"
           echo "reproducible: two builds are identical"
+      - name: Sign the macOS executable for a stable privacy identity
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          CATALY_MACOS_TEAM_ID: ${{ vars.CATALY_MACOS_TEAM_ID }}
+          CATALY_MACOS_CERTIFICATE: ${{ secrets.CATALY_MACOS_CERTIFICATE }}
+          CATALY_MACOS_CERTIFICATE_PASSWORD: ${{ secrets.CATALY_MACOS_CERTIFICATE_PASSWORD }}
+        run: bash scripts/macos-code-sign.sh "$RUNNER_TEMP/cataly-1"
       - name: Executable format and version report (IR req. 23, 44)
         shell: bash
         run: |

@@ -29,7 +29,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use support::model::{FakeModel, models_yml};
+use support::model::{CONTEXT_WINDOW, FakeModel, models_yml};
 use support::{LeadBridge, TestHub};
 
 const CASE: Duration = Duration::from_secs(30);
@@ -879,7 +879,7 @@ fn a_refusal_fallback_ends_at_the_next_turn() {
     // Claude on the Anthropic messages API beside the chain's backup.
     let models = format!(
         "{}  claudish:\n    baseUrl: http://127.0.0.1:{}/v1\n    api: anthropic-messages\n    auth: none\n    \
-         models:\n      - id: claude\n        name: Fake Claude\n        contextWindow: 32768\n        maxTokens: 1024\n",
+         models:\n      - id: claude\n        name: Fake Claude\n        contextWindow: {CONTEXT_WINDOW}\n        maxTokens: 1024\n",
         models_yml(sandbox.model.port, &["backup"]),
         sandbox.model.port
     );

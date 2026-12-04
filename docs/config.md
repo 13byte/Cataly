@@ -189,9 +189,10 @@ A new file also gets `[hub] log_level = "info"` and `[omp] path = "omp"`.
 ### `cataly service enable`
 
 Writes and starts the user service (systemd user unit on Linux, launchd agent on macOS). It runs
-`~/.local/bin/cataly hub` for an `install.sh` install, and the binary inside the platform package
-(`…/node_modules/cataly-<platform>/cataly hub`) for an npm or Bun install: both paths stay the same
-across updates, and `cataly service refresh`, which update runs, writes the same one. A service
+`$XDG_DATA_HOME/cataly/runtime/cataly hub` (by default `~/.local/share/cataly/runtime/cataly hub`) for an
+`install.sh` install, and the binary inside the platform package (`…/node_modules/cataly-<platform>/cataly hub`)
+for an npm or Bun install. The first refresh after upgrading an older install switches it to the
+stable executable path. `cataly service refresh`, which update runs, keeps that path thereafter. A service
 does not see your shell's environment, so it:
 
 - sets `[omp] path` to the absolute path of OMP when the config names it bare;
@@ -218,6 +219,11 @@ On macOS, refresh boots the launchd agent out and bootstraps the rewritten one, 
 an agent only when it is bootstrapped. When launchd refuses the rewritten agent, refresh puts the
 previous one back, bootstraps it and fails with launchd's message; if that one is refused too, the
 message says the service is not loaded and gives the `launchctl bootstrap` command that loads it.
+
+macOS privacy grants belong to the executable's identity as well as its path. After the first refresh
+you may need to approve Accessibility or Files and Folders again for the new path. Future releases must
+also use the same Apple Developer ID team and signing identifier; unsigned or ad-hoc signed builds can
+still require another approval. Cataly's signed download checksums do not provide an Apple identity.
 
 ## Value formats
 
@@ -372,9 +378,14 @@ Starting and resuming Cataly. These limits are fixed, not settings:
   `cataly chat start` to resume the same conversation; `cataly chat start --fresh` starts a new
   one only if that is what you want. `cataly chat status` and `cataly health` show the target,
   the attempt, the last cleanup and lease answer, the inbox counts and, while held, the same text.
-- Cataly starts a new conversation by itself only the very first time. After a fresh start you
-  asked for fails, the old conversation stays recorded and held until you choose
-  `cataly chat start --fresh` (try fresh again) or `cataly chat start` (resume the old one).
+- Without `session_id`, Cataly starts a new conversation on first use and rolls over at
+  56 MiB. The hub waits for a running turn and any dialog to finish, saves a handoff with the
+  messages still awaiting a reply, then starts a new conversation on the same runtime and in the
+  same folder. The old transcript stays on disk, and the hub can make the same handoff on startup
+  if the old file is already too large to resume. New messages wait; written deliveries are not
+  replayed into a different conversation. A pinned conversation is never replaced automatically.
+- After a fresh start you asked for fails, the old conversation stays recorded and held until you
+  choose `cataly chat start --fresh` (try fresh again) or `cataly chat start` (resume the old one).
 - Messages wait, untouched, until the conversation is confirmed, and then go once. A message
   written to Cataly just before its OMP stopped is looked up in the whole conversation file.
   It is written again, once at most and under its original ID, only when the complete file proves
@@ -382,6 +393,10 @@ Starting and resuming Cataly. These limits are fixed, not settings:
   reported in doubt instead (`cataly chat inbox` lists it, and you decide). Your own messages from
   Discord, Telegram or Slack are the exception: one in doubt is written once more under its
   original ID, so it may reach Cataly twice but is never lost, and its room never waits for it.
+- Cataly uses the `cataly` tool's ops `inbox` and `inbox.confirm` to review uncertain messages
+  and confirm only those found in their original transcript. The shell's administrative commands
+  stay restricted. `relay.recover` can reopen one room held for a legacy uncertainty or
+  transcript search failure, without replaying its message; it releases no other hold.
 
 ## `[fallback]` (moving to OMP)
 

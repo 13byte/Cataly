@@ -21,6 +21,7 @@
 //! input. A replay needs proof that the old process is gone and its complete transcript lacks
 //! the entry, with the exact same conversation bound again. The retry is recorded before writing.
 //! Otherwise the outcome stays uncertain: a marker in prompt text is not receiver deduplication.
+//! The lead hears of its uncertain entries through one notice ([`Mailbox::notify_in_doubt`]).
 
 use std::fmt::Write as _;
 use std::time::{Duration, Instant};
@@ -29,7 +30,10 @@ use serde::Serialize;
 
 use super::{Control, DeliverOutcome, Delivery, Status, Timing};
 use crate::omp::transcript::{self, Found};
-use crate::store::host::{Admit, Admitted, DeliveryRow, HostDone, HostWrite, InboxRow};
+use crate::store::host::{
+    Admit, Admitted, DeliveryRow, HANDOFF_PREFIX, HostDone, HostWrite, IN_DOUBT_NOTICE,
+    IN_DOUBT_PREFIX, InboxRow,
+};
 use crate::store::{Store, StoreError};
 use crate::sys::now_ms;
 
@@ -50,8 +54,13 @@ const RECHECKS: [Duration; 3] = [
 const LEFT_KEEP_MS: i64 = 24 * 60 * 60 * 1000;
 /// Sender label of the hub's own notices.
 pub(crate) const HUB_SENDER: &str = "cataly";
-/// Identity prefix of in-doubt notices: such a batch in doubt raises no further notice.
-const IN_DOUBT_PREFIX: &str = "in-doubt:";
+/// The lead's notice of its entries in doubt wakes it at most this often; in between, a notice waits
+/// for its next wake. The owner's in-doubt alarm keeps the same cadence (COORD req. 20).
+const ALARM_EVERY_MS: i64 = 15 * 60 * 1000;
+/// Entries the lead's notice of its entries in doubt names; it counts the rest.
+const NOTICE_LISTED: u32 = 20;
+/// Characters of an entry's text its preview needs: 60 shown, one more to tell it was cut.
+const PREVIEW_READ: u32 = 61;
 /// Identity prefix of notes that may reach a quota-blocked lead.
 pub(crate) const QUOTA_PREFIX: &str = "quota-blocked:";
 /// Largest delivered text, including its envelope.
@@ -102,7 +111,7 @@ pub(crate) struct Receipt {
     pub(crate) reason: Option<String>,
 }
 
-/// An inbox entry as `cataly lead inbox` lists it (COORD req. 21).
+/// An inbox entry as `cataly chat inbox` lists it (COORD req. 21).
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct Listed {
     pub(crate) index: usize,
@@ -121,7 +130,8 @@ pub(crate) enum Note {
     Sent { written: Option<Instant> },
     /// A batch was found in the session file this long after it was written.
     Confirmed { after_ms: i64 },
-    /// A batch is in doubt; `notify` unless it was itself an in-doubt notice.
+    /// A batch is in doubt; `notify` when it carries an entry that is not itself a notice about
+    /// deliveries in doubt.
     InDoubt {
         delivery: String,
         rows: Vec<InboxRow>,
@@ -839,16 +849,64 @@ impl Mailbox {
         self.resolve(id, "in_doubt", Some(reason.clone())).await?;
         let owned = id.to_string();
         let rows = self.store.read(move |r| r.inbox_rows_of(&owned)).await?;
-        let notify = !rows.iter().all(|r| {
-            r.identity
-                .as_deref()
-                .is_some_and(|i| i.starts_with(IN_DOUBT_PREFIX))
-        });
+        let notify = !rows.iter().all(is_notice);
         Ok(Note::InDoubt {
             delivery: id.to_string(),
             rows,
             reason,
             notify,
+        })
+    }
+
+    /// The lead's one notice about its entries in doubt (COORD req. 20), stored when due. One
+    /// notice stands for every entry in doubt: a waiting one is brought up to date, and one being
+    /// written covers what went in doubt since (the `cataly` tool's op `inbox` lists them all). It wakes
+    /// the lead at most every [`ALARM_EVERY_MS`] and waits for its next wake in between. While one
+    /// is in doubt, only the next alarm follows it unless a batch written after it was confirmed:
+    /// its own failure raises no notice sooner, and what goes in doubt after a batch reached the
+    /// lead again is told.
+    pub(crate) async fn notify_in_doubt(&self, tool_answers: bool) -> Result<Told, String> {
+        let target = self.target.clone();
+        let (state, count, entries) = self
+            .store
+            .read(move |r| {
+                let state = r.notice_state(&target, IN_DOUBT_NOTICE)?;
+                let (count, entries) = r.doubted_entries(&target, NOTICE_LISTED, PREVIEW_READ)?;
+                Ok((state, count, entries))
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        if entries.is_empty() || state.sent {
+            return Ok(Told::Covered);
+        }
+        let alarm = state
+            .woke_ms
+            .is_none_or(|at| now_ms() - at >= ALARM_EVERY_MS);
+        let waiting_wakes = state.pending.as_ref().is_some_and(|(_, urgent)| *urgent);
+        if state.pending.is_none() && state.doubted && !alarm {
+            return Ok(Told::Covered);
+        }
+        let urgent = waiting_wakes || alarm;
+        let text = in_doubt_notice(&self.target, count, &entries, tool_answers);
+        if state
+            .pending
+            .is_some_and(|(waiting, wakes)| waiting == text && wakes == urgent)
+        {
+            return Ok(Told::Covered);
+        }
+        self.admit(&Message {
+            sender: HUB_SENDER.into(),
+            text,
+            urgent,
+            owner: false,
+            identity: Some(IN_DOUBT_NOTICE.into()),
+            request_id: None,
+        })
+        .await?;
+        Ok(if urgent && !waiting_wakes {
+            Told::Alarmed
+        } else {
+            Told::Noted
         })
     }
 
@@ -1057,7 +1115,7 @@ impl Mailbox {
             let target = self.target.clone();
             self.store.read(move |r| r.inbox_open(&target)).await?
         };
-        let rows: Vec<InboxRow> = open
+        let mut rows: Vec<InboxRow> = open
             .into_iter()
             .filter(|r| r.state == "pending" && may_go(r.owner, r.identity.as_deref()))
             .collect();
@@ -1065,6 +1123,14 @@ impl Mailbox {
         if !rows.iter().any(|r| r.urgent || r.owner) && !extra.is_some_and(|m| m.urgent || m.owner)
         {
             return Ok(None);
+        }
+        if let Some(index) = rows.iter().position(|row| {
+            row.identity
+                .as_deref()
+                .is_some_and(|i| i.starts_with(HANDOFF_PREFIX))
+        }) && let Some(prefix) = rows.get_mut(..=index)
+        {
+            prefix.rotate_right(1);
         }
         let now = now_ms();
         let mut parts: Vec<(&str, i64, &str)> = rows
@@ -1173,19 +1239,43 @@ impl Receipt {
     }
 }
 
-/// The lead's one notice about an in-doubt batch (COORD req. 20).
-pub(crate) fn in_doubt_notice(
+/// What came of the lead's notice about its entries in doubt ([`Mailbox::notify_in_doubt`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Told {
+    /// Nothing stored: nothing is in doubt but notices, a notice being written or waiting
+    /// unchanged covers it, or the last one is in doubt and the next alarm is not due.
+    Covered,
+    /// Stored without a new alarm: a quiet note for the lead's next wake, or the update of one
+    /// that waits.
+    Noted,
+    /// Stored to wake the lead: this period's alarm.
+    Alarmed,
+}
+
+/// The text of the lead's notice about its entries in doubt (COORD req. 20): how many, then the
+/// first of them under the batch each went in and why it is in doubt, each with its sender, queue
+/// time and preview. `entries` come oldest first, their texts cut to [`PREVIEW_READ`] characters.
+fn in_doubt_notice(
     target: &str,
-    rows: &[InboxRow],
-    reason: &str,
+    count: i64,
+    entries: &[(InboxRow, Option<String>)],
     tool_answers: bool,
 ) -> String {
     let mut text = format!(
-        "[in-doubt delivery] {} message(s) for {target} may or may not have arrived ({reason}). \
-         They are kept and will not be resent:",
-        rows.len()
+        "[in-doubt delivery] {count} message(s) for {target} may or may not have arrived. They \
+         are kept and will not be resent:"
     );
-    for row in rows {
+    let mut batch = None;
+    for (row, reason) in entries {
+        if row.delivery_id.as_deref() != batch {
+            batch = row.delivery_id.as_deref();
+            let _ = write!(
+                text,
+                "\nbatch {}: {}",
+                batch.unwrap_or("unrecorded"),
+                reason.as_deref().unwrap_or("no reason recorded")
+            );
+        }
         let _ = write!(
             text,
             "\n- from {} queued {}: {}",
@@ -1194,12 +1284,20 @@ pub(crate) fn in_doubt_notice(
             preview(&row.text)
         );
     }
+    if let Some(more) = usize::try_from(count)
+        .ok()
+        .and_then(|n| n.checked_sub(entries.len()))
+        .filter(|more| *more > 0)
+    {
+        let _ = write!(text, "\n- and {more} more");
+    }
     text.push_str(
-        "\nLater messages can continue; check the conversation before requesting this work again.",
+        "\nLater messages can continue; check the conversation before requesting this work again. \
+         The cataly tool's op inbox (a tool call, not a shell command) lists every entry in doubt.",
     );
     // A relay no longer holds the room for one of its messages in doubt, and no reply to it is
     // posted by itself.
-    if rows.iter().any(relayed) {
+    if entries.iter().any(|(row, _)| relayed(row)) {
         text.push('\n');
         text.push_str(no_reply(tool_answers).trim_start());
     }
@@ -1246,6 +1344,14 @@ pub(crate) fn relayed(row: &InboxRow) -> bool {
         && ["[discord ", "[telegram ", "[slack "]
             .iter()
             .any(|tag| row.text.starts_with(tag))
+}
+
+/// Whether a row is one of the hub's notices about deliveries in doubt: in doubt itself, it raises
+/// no notice (COORD req. 20). `Reads::doubted_entries` leaves the same rows out.
+fn is_notice(row: &InboxRow) -> bool {
+    row.identity
+        .as_deref()
+        .is_some_and(|i| i == IN_DOUBT_NOTICE || i.starts_with(IN_DOUBT_PREFIX))
 }
 
 /// The identity of the notice about one delivery.
@@ -2160,6 +2266,167 @@ mod tests {
             matches!(notes.as_slice(), [Note::Confirmed { .. }]),
             "{notes:?}"
         );
+    }
+
+    /// Writes what may go now, then lets that batch go in doubt (its turn over, its 30 s past):
+    /// what the flush that found it reported.
+    async fn written_then_in_doubt(
+        mailbox: &Mailbox,
+        fake: &Fake,
+        session: &Session,
+        quota_blocked: bool,
+    ) -> Vec<Note> {
+        mailbox.flush(Some(session), quota_blocked).await.unwrap();
+        fake.wait_for(session, |s| {
+            s.turn_started_ms.is_none() && s.status == Status::Idle
+        })
+        .await;
+        past_confirm(mailbox).await;
+        mailbox.flush(Some(session), quota_blocked).await.unwrap()
+    }
+
+    /// The lead's open notices of its entries in doubt.
+    async fn doubt_notices(mailbox: &Mailbox) -> Vec<InboxRow> {
+        let open = mailbox.list().await.unwrap();
+        open.into_iter()
+            .map(|(_, row)| row)
+            .filter(|row| row.identity.as_deref() == Some(IN_DOUBT_NOTICE))
+            .collect()
+    }
+
+    /// COORD req. 20 under load: the lead hears of every entry in doubt through one notice, which
+    /// names its tool, never a shell command. A second batch in doubt while it waits brings it up
+    /// to date instead of adding one, and a second report of the same state changes nothing. Once
+    /// the notice goes in doubt with other input, no notice about it follows.
+    #[tokio::test]
+    async fn batches_in_doubt_share_one_notice_that_never_recurses() {
+        let (mailbox, fake, session, _dir) = box_and_session("inbox-doubt-notice").await;
+        fake.set(|s| s.write_entries = false);
+        transcript(&fake, "");
+        mailbox.admit(&owner("first lost", None)).await.unwrap();
+        let notes = written_then_in_doubt(&mailbox, &fake, &session, false).await;
+        assert!(
+            matches!(notes.as_slice(), [Note::InDoubt { notify: true, .. }]),
+            "{notes:?}"
+        );
+        assert_eq!(mailbox.notify_in_doubt(false).await.unwrap(), Told::Alarmed);
+        // Quota-blocked, the owner's next message goes while the notice waits, and goes in doubt.
+        mailbox.admit(&owner("second lost", None)).await.unwrap();
+        let notes = written_then_in_doubt(&mailbox, &fake, &session, true).await;
+        assert!(
+            matches!(notes.as_slice(), [Note::InDoubt { notify: true, .. }]),
+            "{notes:?}"
+        );
+        assert_eq!(mailbox.notify_in_doubt(false).await.unwrap(), Told::Noted);
+        assert_eq!(mailbox.notify_in_doubt(false).await.unwrap(), Told::Covered);
+        let [notice]: [InboxRow; 1] = doubt_notices(&mailbox).await.try_into().unwrap();
+        assert!(notice.urgent && notice.state == "pending", "{notice:?}");
+        for part in [
+            "2 message(s)",
+            "first lost",
+            "second lost",
+            "tool's op inbox",
+        ] {
+            assert!(notice.text.contains(part), "{part}: {}", notice.text);
+        }
+        assert!(!notice.text.contains("cataly lead "), "{}", notice.text);
+        // The notice goes with the next message, and both go in doubt: nothing follows.
+        mailbox.admit(&owner("third lost", None)).await.unwrap();
+        let notes = written_then_in_doubt(&mailbox, &fake, &session, false).await;
+        assert!(
+            matches!(
+                notes.as_slice(),
+                [Note::InDoubt { notify: true, rows, .. }] if rows.len() == 2
+            ),
+            "{notes:?}"
+        );
+        assert_eq!(mailbox.notify_in_doubt(false).await.unwrap(), Told::Covered);
+        let [notice]: [InboxRow; 1] = doubt_notices(&mailbox).await.try_into().unwrap();
+        assert_eq!(notice.state, "in_doubt");
+        let open = mailbox.list().await.unwrap();
+        assert_eq!(open.len(), 4, "every entry kept: {open:?}");
+        assert!(open.iter().all(|(listed, _)| listed.state == "in_doubt"));
+        mailbox.flush(Some(&*session), false).await.unwrap();
+        assert_eq!(fake.seen("prompt").len(), 3, "nothing resent");
+    }
+
+    /// A notice that is itself in doubt holds the next one back, never for good. Alone in doubt it
+    /// raises none, nor does an entry in doubt before any batch reaches the lead again. One that
+    /// goes in doubt after a confirmed batch is told by a quiet note for the lead's next wake; once
+    /// the alarm period has passed, the next entry in doubt wakes the lead again.
+    #[tokio::test]
+    async fn a_new_incident_after_a_notice_in_doubt_is_told() {
+        let (mailbox, fake, session, _dir) = box_and_session("inbox-doubt-again").await;
+        fake.set(|s| s.write_entries = false);
+        transcript(&fake, "");
+        mailbox.admit(&owner("lost", None)).await.unwrap();
+        written_then_in_doubt(&mailbox, &fake, &session, false).await;
+        assert_eq!(mailbox.notify_in_doubt(false).await.unwrap(), Told::Alarmed);
+        let notes = written_then_in_doubt(&mailbox, &fake, &session, false).await;
+        assert!(
+            matches!(notes.as_slice(), [Note::InDoubt { notify: false, .. }]),
+            "the notice alone: {notes:?}"
+        );
+        mailbox.admit(&owner("lost too", None)).await.unwrap();
+        written_then_in_doubt(&mailbox, &fake, &session, false).await;
+        assert_eq!(mailbox.notify_in_doubt(false).await.unwrap(), Told::Covered);
+        assert_eq!(fake.seen("prompt").len(), 3);
+        // A batch reaches the lead, then the next one goes in doubt.
+        fake.set(|s| s.write_entries = true);
+        mailbox.admit(&owner("arrived", None)).await.unwrap();
+        mailbox.flush(Some(&*session), false).await.unwrap();
+        fake.wait_for(&session, |s| {
+            s.turn_started_ms.is_none() && s.status == Status::Idle
+        })
+        .await;
+        let notes = mailbox.flush(Some(&*session), false).await.unwrap();
+        assert!(
+            matches!(notes.as_slice(), [Note::Confirmed { .. }]),
+            "{notes:?}"
+        );
+        fake.set(|s| s.write_entries = false);
+        mailbox.admit(&owner("lost again", None)).await.unwrap();
+        written_then_in_doubt(&mailbox, &fake, &session, false).await;
+        assert_eq!(mailbox.notify_in_doubt(false).await.unwrap(), Told::Noted);
+        let quiet = doubt_notices(&mailbox).await;
+        let quiet = quiet.iter().find(|n| n.state == "pending").unwrap();
+        assert!(!quiet.urgent, "within the alarm period: {quiet:?}");
+        assert!(
+            quiet.text.contains("3 message(s)") && quiet.text.contains("lost again"),
+            "{}",
+            quiet.text
+        );
+        // The quiet note goes with the next message and both go in doubt, after the period.
+        age(&mailbox, ALARM_EVERY_MS).await;
+        mailbox.admit(&owner("lost later", None)).await.unwrap();
+        written_then_in_doubt(&mailbox, &fake, &session, false).await;
+        assert_eq!(mailbox.notify_in_doubt(false).await.unwrap(), Told::Alarmed);
+    }
+
+    /// The notice stays bounded however much is in doubt: it names the first 20 entries, each
+    /// preview cut at 60 characters, and counts the rest.
+    #[tokio::test]
+    async fn a_notice_names_twenty_entries_and_counts_the_rest() {
+        let (mailbox, fake, session, _dir) = box_and_session("inbox-doubt-many").await;
+        fake.set(|s| s.write_entries = false);
+        transcript(&fake, "");
+        for n in 0..25 {
+            let text = format!("{n:02}{}", "x".repeat(300));
+            mailbox.admit(&owner(&text, None)).await.unwrap();
+        }
+        written_then_in_doubt(&mailbox, &fake, &session, false).await;
+        assert_eq!(mailbox.notify_in_doubt(false).await.unwrap(), Told::Alarmed);
+        let [notice]: [InboxRow; 1] = doubt_notices(&mailbox).await.try_into().unwrap();
+        let text = &notice.text;
+        assert!(text.contains("25 message(s)"), "{text}");
+        assert_eq!(text.matches("\n- from owner").count(), 20, "{text}");
+        assert_eq!(text.matches("\nbatch ").count(), 1, "{text}");
+        assert!(text.contains(&format!("19{}…", "x".repeat(58))), "{text}");
+        assert!(
+            !text.contains(": 20x"),
+            "the 21st is counted, not named: {text}"
+        );
+        assert!(text.contains("\n- and 5 more"), "{text}");
     }
 
     /// Pending, quiet, sent and in-doubt deliveries across a failed start and then a successful

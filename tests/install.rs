@@ -116,12 +116,24 @@ fn assert_layout(hub: &TestHub) -> (PathBuf, PathBuf) {
     assert_eq!(mode(&vdir.join("cataly.ts")), 0o444);
     let current = std::fs::read_link(program.join("current")).unwrap();
     assert_eq!(current, Path::new("versions").join(V1));
+    assert_runtime(hub, V1);
     let command = std::fs::read_link(command_link(hub)).unwrap();
     assert_eq!(command, program.join("current/cataly"));
     let ext = hub.root.join("home/.omp/agent/extensions/cataly.ts");
     let target = std::fs::read_link(&ext).unwrap();
     assert_eq!(target, program.join("current/cataly.ts"));
     (program, ext)
+}
+
+/// The hub's runtime is a read-only file, not a link, with `version`'s exact bytes.
+fn assert_runtime(hub: &TestHub, version: &str) {
+    let runtime = root(hub).join("runtime/cataly");
+    assert!(std::fs::symlink_metadata(&runtime).unwrap().is_file());
+    assert_eq!(mode(&runtime), 0o555);
+    assert_eq!(
+        std::fs::read(&runtime).unwrap(),
+        std::fs::read(root(hub).join("versions").join(version).join("cataly")).unwrap()
+    );
 }
 
 /// Check 1 and the refusals of check 3: install through install.sh, layout and modes, both links,
@@ -316,9 +328,11 @@ fn update_rollback_and_repair() {
     let (out, s) = status_install(&hub);
     assert!(out.status.success(), "{}", text(&out));
     assert_eq!(s["current"]["version"], v2.as_str());
+    assert_runtime(&hub, &v2);
     assert_eq!(s["previous"]["version"], V1);
     let version = run(&hub, &command_link(&hub), &["version", "--json"]);
     assert!(String::from_utf8_lossy(&version.stdout).contains(&v2));
+    a_runtime_left_behind_starts_the_current_hub(&hub, &v2);
 
     rollback_refuses_another_previous(&hub);
     let out = run(&hub, &command_link(&hub), &["rollback", "--expect", V1]);
@@ -326,6 +340,7 @@ fn update_rollback_and_repair() {
     let (out, s) = status_install(&hub);
     assert!(out.status.success(), "{}", text(&out));
     assert_eq!(s["current"]["version"], V1);
+    assert_runtime(&hub, V1);
     assert_eq!(s["previous"]["version"], v2.as_str());
     assert_eq!(
         std::fs::read_to_string(root(&hub).join("silenced")).unwrap(),
@@ -368,6 +383,50 @@ fn update_rollback_and_repair() {
     status_repairs_an_interrupted_switch(&hub, &v2);
 }
 
+/// Killed between the two renames of the switch: `current` names v2 but the runtime still holds
+/// V1. The hub the service would start from it brings the runtime to v2 and runs v2, at the
+/// runtime's path, in the same process.
+fn a_runtime_left_behind_starts_the_current_hub(hub: &TestHub, v2: &str) {
+    let runtime = root(hub).join("runtime/cataly");
+    let stale = runtime.with_file_name("stale");
+    std::fs::copy(root(hub).join("versions").join(V1).join("cataly"), &stale).unwrap();
+    std::fs::rename(&stale, &runtime).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut started = loop {
+        match with_env(hub, &runtime)
+            .arg("hub")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            Err(e)
+                if e.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            child => break child.unwrap(),
+        }
+    };
+    hub.until(Duration::from_secs(20), || {
+        (hub_version(hub).as_deref() == Some(v2)).then_some(())
+    });
+    assert_runtime(hub, v2);
+    assert_hub_runs_from_runtime(hub);
+    let pid = started.id();
+    let reply = hub
+        .try_request(r#"{"v":1,"id":1,"method":"status","params":{}}"#)
+        .unwrap();
+    let v: Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!(
+        v["ok"]["pid"].as_u64(),
+        Some(u64::from(pid)),
+        "the same process"
+    );
+    stop_hub(hub);
+    let _ = started.wait();
+}
+
 const ROLLBACK_CANONICAL: &str = "[cataly] # keep this comment\n\
     model = 'fake/chat'\nautostart = false\nwork_threads = 'cataly' # keep quotes\n\
     [work]\nmodel = 'fake/work'\n";
@@ -389,7 +448,18 @@ fn rollback_config_layout(hub: &TestHub, current: &str, previous: &str, accepted
         fs::create_dir_all(versions.join(version)).unwrap();
         fs::write(versions.join(version).join("cataly.ts"), b"bridge").unwrap();
     }
-    symlink(BIN, versions.join(current).join("cataly")).unwrap();
+    // A wrapper rather than a link to the test binary: a start copies the current binary into the
+    // runtime, and a debug build is larger than a release binary may be.
+    let wrapper = format!("#!/bin/sh\nexec '{BIN}' \"$@\"\n");
+    let current_binary = versions.join(current).join("cataly");
+    fs::write(&current_binary, &wrapper).unwrap();
+    fs::set_permissions(&current_binary, fs::Permissions::from_mode(0o700)).unwrap();
+    // Installed since the stable runtime path: the runtime already holds the current binary.
+    let runtime = program.join("runtime");
+    fs::create_dir_all(&runtime).unwrap();
+    fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(runtime.join("cataly"), &wrapper).unwrap();
+    fs::set_permissions(runtime.join("cataly"), fs::Permissions::from_mode(0o555)).unwrap();
     symlink(Path::new("versions").join(current), program.join("current")).unwrap();
     let accepted_file = hub.root.join("accepted.toml");
     fs::write(&accepted_file, format!("{accepted}{ADMISSION}")).unwrap();
@@ -417,10 +487,14 @@ esac
     );
     fs::write(&candidate, &script).unwrap();
     fs::set_permissions(&candidate, fs::Permissions::from_mode(0o700)).unwrap();
-    for (version, role) in [(current, "current"), (previous, "previous")] {
+    // Each record names its own binary: a start of the current version copies it into the runtime.
+    for (version, role, binary) in [
+        (current, "current", wrapper.as_bytes()),
+        (previous, "previous", script.as_bytes()),
+    ] {
         let record = serde_json::json!({
             "version": version, "target": target(), "commit": "test", "source": "test",
-            "binary_sha256": sha256(script.as_bytes()), "extension_sha256": sha256(b"bridge"),
+            "binary_sha256": sha256(binary), "extension_sha256": sha256(b"bridge"),
             "installed_ms": 0, "role": role,
         });
         let record_path = records.join(format!("{version}.json"));
@@ -704,8 +778,8 @@ fn rollback_refuses_another_previous(hub: &TestHub) {
     hub.write_config("");
 }
 
-/// Killed between rename and record: the link names the other version, records do not. Status
-/// repairs the records once.
+/// Killed between rename and record: the link names the other version, records and runtime do
+/// not. Status repairs both records and the runtime once.
 fn status_repairs_an_interrupted_switch(hub: &TestHub, v2: &str) {
     let current = root(hub).join("current");
     let tmp = root(hub).join("current.tmp");
@@ -713,9 +787,10 @@ fn status_repairs_an_interrupted_switch(hub: &TestHub, v2: &str) {
     std::fs::rename(&tmp, &current).unwrap();
     let (out, s) = status_install(hub);
     assert!(out.status.success(), "{}", text(&out));
-    assert_eq!(s["repaired"].as_array().unwrap().len(), 2, "{s}");
+    assert_eq!(s["repaired"].as_array().unwrap().len(), 3, "{s}");
     assert_eq!(s["current"]["version"], V1);
     assert_eq!(s["previous"]["version"], v2);
+    assert_runtime(hub, V1);
     let (out, s) = status_install(hub);
     assert!(
         out.status.success() && s["repaired"].as_array().unwrap().is_empty(),
@@ -773,6 +848,8 @@ fn restart_switches_back_and_holds_while_busy() {
         "the new hub updated its workers: {said}"
     );
     assert_eq!(hub_version(&hub).as_deref(), Some(v2.as_str()));
+    assert_runtime(&hub, &v2);
+    assert_hub_runs_from_runtime(&hub);
     let _ = old.wait();
 
     // The broken build's hub never answers: after 30 s the switch goes back to v2.
@@ -793,7 +870,33 @@ fn restart_switches_back_and_holds_while_busy() {
     assert_eq!(hub_version(&hub).as_deref(), Some(v2.as_str()));
     let (_, s) = status_install(&hub);
     assert_eq!(s["current"]["version"], v2.as_str());
+    assert_runtime(&hub, &v2);
+    assert_hub_runs_from_runtime(&hub);
     stop_hub(&hub);
+}
+
+/// The answering hub's image, as the OS reports it, is the runtime: one path for every version,
+/// which macOS privacy grants are checked against.
+fn assert_hub_runs_from_runtime(hub: &TestHub) {
+    let reply = hub
+        .try_request(r#"{"v":1,"id":1,"method":"status","params":{}}"#)
+        .unwrap();
+    let v: Value = serde_json::from_str(&reply).unwrap();
+    let pid = v["ok"]["pid"].as_u64().unwrap();
+    let image = if cfg!(target_os = "linux") {
+        std::fs::read_link(format!("/proc/{pid}/exe")).unwrap()
+    } else {
+        let out = std::process::Command::new("lsof")
+            .args(["-a", "-p", &pid.to_string(), "-d", "txt", "-Fn"])
+            .output()
+            .unwrap();
+        let text = String::from_utf8(out.stdout).unwrap();
+        PathBuf::from(text.lines().find_map(|l| l.strip_prefix('n')).unwrap())
+    };
+    assert_eq!(
+        image,
+        std::fs::canonicalize(root(hub).join("runtime/cataly")).unwrap()
+    );
 }
 
 /// The owner's plain `cataly update` while the hub runs: the new hub thanks the owner once in his

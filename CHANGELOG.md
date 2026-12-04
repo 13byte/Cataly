@@ -4,6 +4,10 @@
 
 ### Upgrade notes
 
+- Managed hubs from `install.sh` now run from a fixed executable, `~/.local/share/cataly/runtime/cataly`
+  by default. The next service refresh moves an earlier install to that path. macOS may ask for
+  privacy permissions once after the move, and on every upgrade if the release does not carry the
+  same Apple Developer ID signing identity.
 - Your main conversation is Cataly; separate repository conversations are work sessions.
   Use `cataly chat ...`, `cataly work ...`, and `cataly status chat|work`, with `[cataly]` and
   `[work]` settings. Setup uses `--model` and `--cwd`; worker capacity uses `work`.
@@ -187,6 +191,16 @@
 
 ### Fixes
 
+- An unpinned Cataly chat changes conversations at 56 MiB, once its current turn finishes. It
+  saves a handoff naming the messages still awaiting a reply, keeps the original transcript, and
+  takes new messages in the new conversation without replaying old input. This also brings back a
+  chat whose transcript was already over 64 MiB. A finished automatic reply can still be read from
+  the old transcript.
+- Starting and stopping stream watches now reserve and return slots in the same order as their
+  saved records. Exhausted watches stay listed without occupying one of the 16 active slots.
+- Repeated uncertain deliveries to your chat share one notice. A failed notice cannot raise
+  another one, and Cataly can review and verify deliveries through its own tool (`inbox`,
+  `inbox.confirm`, `relay.recover`) instead of using commands its shell cannot run.
 - `cataly setup --lead-model`, the owner's `model.set` and the ops panel's Models now change
   `[lead] model` through one writer. Setup and `model.set` keep the file's comments and spelling
   and an existing `[lead] thinking`, and they work on a lead written as an inline table or with

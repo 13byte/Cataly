@@ -69,9 +69,9 @@ pub(crate) async fn install(hub: &Arc<Hub>, input: &Value) -> Result<String, Str
 
 /// Runs the update to its end and says how it ended; reached only while this hub still runs.
 async fn run(word: &Word, log: &Path, service: bool) -> String {
-    let exe = match std::env::current_exe() {
+    let exe = match crate::sys::install::running_exe() {
         Ok(exe) => exe,
-        Err(e) => return format!("not started: this binary's path: {e}"),
+        Err(e) => return format!("not started: {e}"),
     };
     let head = format!(
         "update started on the owner's message {}: {}\n",

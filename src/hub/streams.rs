@@ -26,7 +26,11 @@ use crate::sys::command::{self, Exit, KILL_GRACE};
 
 /// A line longer than this is not filtered; it goes to a private file (WS req. 72).
 const LINE_MAX: usize = 64 * 1024;
+/// Jobs with a child or a restart to come; an exhausted job no longer counts.
 const JOBS_MAX: usize = 16;
+/// All listed jobs, exhausted ones included: they stay until `job.stop`, so this bounds their rows.
+const KEPT_MAX: usize = 64;
+const EXHAUSTED: &str = "exhausted";
 const ARGV_MAX: usize = 64;
 const STDERR_CAP: u64 = 256 * 1024;
 /// How much output one read takes; a line in memory never exceeds `LINE_MAX` plus this.
@@ -75,6 +79,10 @@ pub(crate) struct Streams {
     cwd: PathBuf,
     files: PathBuf,
     running: Mutex<HashMap<String, State>>,
+    /// Held by every start, stop and resume across its check, its store write and its change of
+    /// `running`: a name and a slot are taken or given back together with the job's row, so
+    /// concurrent starts never pass `JOBS_MAX` and a stop's removal never lands after a new start.
+    registry: tokio::sync::Mutex<()>,
     shutdown: watch::Receiver<bool>,
 }
 
@@ -135,6 +143,7 @@ impl Streams {
             cwd,
             files,
             running: Mutex::new(HashMap::new()),
+            registry: tokio::sync::Mutex::new(()),
             shutdown,
         })
     }
@@ -146,6 +155,7 @@ impl Streams {
     /// Starts the stream jobs kept in the store (WS-04: the hub restores its own jobs). An ended job
     /// is listed again but not started; a running one continues its restart count.
     pub(crate) async fn resume(self: &Arc<Self>) {
+        let _registry = self.registry.lock().await;
         let kept = self
             .store
             .read(crate::store::Reads::stream_jobs)
@@ -157,7 +167,7 @@ impl Streams {
                     self.lock().insert(
                         spec.name,
                         State {
-                            phase: "exhausted",
+                            phase: EXHAUSTED,
                             restarts: spec.used,
                             last_exit: spec.last_exit,
                             next_restart: None,
@@ -174,6 +184,7 @@ impl Streams {
 
     pub(crate) async fn start(self: &Arc<Self>, input: &Value) -> Result<String, String> {
         let spec = spec_of(input)?;
+        let _registry = self.registry.lock().await;
         {
             let running = self.lock();
             if running.contains_key(&spec.name) {
@@ -182,8 +193,17 @@ impl Streams {
                     spec.name
                 ));
             }
-            if running.len() >= JOBS_MAX {
-                return Err(format!("at most {JOBS_MAX} stream jobs"));
+            let active = running.values().filter(|s| s.phase != EXHAUSTED).count();
+            if active >= JOBS_MAX {
+                return Err(format!(
+                    "at most {JOBS_MAX} running stream jobs; stop one with job.stop"
+                ));
+            }
+            if running.len() >= KEPT_MAX {
+                return Err(format!(
+                    "at most {KEPT_MAX} stream jobs kept, ended ones included; \
+                     remove exhausted ones with job.stop (see jobs)"
+                ));
             }
         }
         let saved = serde_json::to_string(&spec).map_err(|e| e.to_string())?;
@@ -201,16 +221,20 @@ impl Streams {
         ))
     }
 
+    /// Removes the job's row, then frees its name and slot and ends its child. If the row cannot be
+    /// removed the job keeps running and keeps its slot, so the hub never starts it again unasked.
     pub(crate) async fn stop(&self, name: &str) -> Result<String, String> {
-        let state = self
-            .lock()
-            .remove(name)
-            .ok_or(format!("no stream job named {name}"))?;
-        let _ = state.stop.send(true);
+        let _registry = self.registry.lock().await;
+        if !self.lock().contains_key(name) {
+            return Err(format!("no stream job named {name}"));
+        }
         self.store
             .lead(LeadWrite::StreamRemove { name: name.into() })
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| format!("stream job {name} not stopped: {e}"))?;
+        if let Some(state) = self.lock().remove(name) {
+            let _ = state.stop.send(true);
+        }
         Ok(format!("stream job {name} stopped"))
     }
 
@@ -357,7 +381,7 @@ impl Streams {
             }
             spec.last_exit = Some(exit.clone());
             if attempt >= spec.restarts {
-                if !self.update(&spec, |s| s.phase = "exhausted") {
+                if !self.update(&spec, |s| s.phase = EXHAUSTED) {
                     return;
                 }
                 spec.ended = true;
@@ -1016,5 +1040,200 @@ mod tests {
         let events = ctx.store.read(|r| r.events_after(0, 10)).await.unwrap();
         assert!(events.is_empty(), "{events:?}");
         streams.stop("same").await.unwrap();
+    }
+
+    fn sleeper(name: &str) -> Value {
+        json!({"name": name, "argv": ["sleep", "1000"]})
+    }
+
+    fn listed(streams: &Streams) -> Vec<String> {
+        streams
+            .list()
+            .lines()
+            .filter_map(|l| l.strip_prefix("- ")?.split(':').next().map(str::to_string))
+            .collect()
+    }
+
+    /// The listed jobs are exactly the kept rows, and the slots are released again.
+    async fn agree_and_stop_all(ctx: &Arc<crate::jobs::Ctx>, streams: &Streams) {
+        let mut kept: Vec<String> = kept_specs(ctx).await.into_iter().map(|s| s.name).collect();
+        kept.sort();
+        let names = listed(streams);
+        assert_eq!(names, kept);
+        for name in names {
+            streams.stop(&name).await.unwrap();
+        }
+        assert!(kept_specs(ctx).await.is_empty());
+        assert_eq!(streams.list(), "no stream jobs");
+    }
+
+    /// A stopped job gives its slot back at once; the stopped start's end leaves the job started
+    /// again under its name, with its row.
+    #[tokio::test]
+    async fn a_stopped_job_frees_its_slot() {
+        let (ctx, _stop, dir) = crate::jobs::tests::ctx_with("", "streams-slots");
+        let streams = Streams::new(
+            crate::jobs::tests::jobs_of(&ctx),
+            ctx.store.clone(),
+            dir.to_path_buf(),
+            dir.join("files"),
+            watch::channel(false).1,
+        );
+        for i in 0..JOBS_MAX {
+            streams.start(&sleeper(&format!("w{i}"))).await.unwrap();
+        }
+        let full = format!("at most {JOBS_MAX} running stream jobs; stop one with job.stop");
+        assert_eq!(streams.start(&sleeper("extra")).await.unwrap_err(), full);
+
+        streams.stop("w3").await.unwrap();
+        streams.start(&sleeper("extra")).await.unwrap();
+        assert_eq!(streams.start(&sleeper("w3")).await.unwrap_err(), full);
+
+        let run_of = |kept: Vec<Spec>| kept.into_iter().find(|s| s.name == "w5").map(|s| s.run);
+        let old = run_of(kept_specs(&ctx).await).unwrap();
+        streams.stop("w5").await.unwrap();
+        streams.start(&sleeper("w5")).await.unwrap();
+        let new = run_of(kept_specs(&ctx).await).expect("the new w5 keeps its row");
+        assert_ne!(new, old);
+        let list = streams.list();
+        assert!(
+            list.contains("- w5: running, 0 restart(s), last exit none"),
+            "{list}"
+        );
+        assert_eq!(listed(&streams).len(), JOBS_MAX);
+        agree_and_stop_all(&ctx, &streams).await;
+    }
+
+    /// Starts racing each other never pass the limit or share a name, and a stop racing the start of
+    /// its replacement removes only the stopped job's row.
+    #[tokio::test]
+    async fn racing_starts_and_stops_keep_the_limit_and_the_rows() {
+        let (ctx, _stop, dir) = crate::jobs::tests::ctx_with("", "streams-race");
+        let streams = Streams::new(
+            crate::jobs::tests::jobs_of(&ctx),
+            ctx.store.clone(),
+            dir.to_path_buf(),
+            dir.join("files"),
+            watch::channel(false).1,
+        );
+        for i in 0..JOBS_MAX - 1 {
+            streams.start(&sleeper(&format!("w{i}"))).await.unwrap();
+        }
+        let (a, b) = (sleeper("a"), sleeper("b"));
+        let (a, b) = tokio::join!(streams.start(&a), streams.start(&b));
+        assert_eq!(
+            usize::from(a.is_ok()) + usize::from(b.is_ok()),
+            1,
+            "{a:?} {b:?}"
+        );
+        assert_eq!(listed(&streams).len(), JOBS_MAX);
+
+        let old = kept_specs(&ctx)
+            .await
+            .into_iter()
+            .find(|s| s.name == "w0")
+            .unwrap()
+            .run;
+        let replacement = sleeper("w0");
+        let (stopped, started) =
+            tokio::join!(biased; streams.stop("w0"), streams.start(&replacement));
+        stopped.unwrap();
+        started.unwrap();
+        let kept = kept_specs(&ctx).await;
+        let w0 = kept
+            .iter()
+            .find(|s| s.name == "w0")
+            .expect("the replacement keeps its row");
+        assert_ne!(w0.run, old);
+
+        streams.stop("w1").await.unwrap();
+        let dup = sleeper("dup");
+        let (a, b) = tokio::join!(streams.start(&dup), streams.start(&dup));
+        assert_eq!(
+            usize::from(a.is_ok()) + usize::from(b.is_ok()),
+            1,
+            "{a:?} {b:?}"
+        );
+        assert_eq!(listed(&streams).len(), JOBS_MAX);
+        agree_and_stop_all(&ctx, &streams).await;
+    }
+
+    /// Jobs whose restarts ran out stay listed under their names but free their running slots.
+    #[tokio::test]
+    async fn exhausted_jobs_do_not_count_as_running() {
+        let (ctx, _stop, dir) = crate::jobs::tests::ctx_with("", "streams-ended-slots");
+        let streams = Streams::new(
+            crate::jobs::tests::jobs_of(&ctx),
+            ctx.store.clone(),
+            dir.to_path_buf(),
+            dir.join("files"),
+            watch::channel(false).1,
+        );
+        for i in 0..JOBS_MAX {
+            let failing = json!({
+                "name": format!("e{i}"),
+                "argv": ["sh", "-c", "exit 1"],
+                "restarts": 0,
+            });
+            streams.start(&failing).await.unwrap();
+        }
+        let mut polls = 0;
+        while streams.list().matches(": exhausted,").count() < JOBS_MAX {
+            polls += 1;
+            assert!(polls < 500, "the jobs did not end: {}", streams.list());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            streams
+                .start(&sleeper("e0"))
+                .await
+                .unwrap_err()
+                .contains("exists; stop it first")
+        );
+        for i in 0..JOBS_MAX {
+            streams.start(&sleeper(&format!("w{i}"))).await.unwrap();
+        }
+        assert_eq!(
+            streams.start(&sleeper("extra")).await.unwrap_err(),
+            format!("at most {JOBS_MAX} running stream jobs; stop one with job.stop")
+        );
+        assert_eq!(listed(&streams).len(), 2 * JOBS_MAX);
+        agree_and_stop_all(&ctx, &streams).await;
+    }
+
+    /// Kept exhausted jobs are bounded: once `KEPT_MAX` are listed a start is refused until one is
+    /// stopped, and none is dropped on its own.
+    #[tokio::test]
+    async fn kept_jobs_are_bounded_until_stopped() {
+        let (ctx, _stop, dir) = crate::jobs::tests::ctx_with("", "streams-kept-cap");
+        let streams = Streams::new(
+            crate::jobs::tests::jobs_of(&ctx),
+            ctx.store.clone(),
+            dir.to_path_buf(),
+            dir.join("files"),
+            watch::channel(false).1,
+        );
+        for i in 0..KEPT_MAX {
+            let mut spec = spec_of(&json!({"name": format!("k{i}"), "argv": ["true"]})).unwrap();
+            spec.ended = true;
+            spec.last_exit = Some("status 1".into());
+            save(&ctx, &spec).await;
+        }
+        streams.resume().await;
+        assert_eq!(streams.list().matches(": exhausted,").count(), KEPT_MAX);
+        assert_eq!(
+            streams.start(&sleeper("fresh")).await.unwrap_err(),
+            format!(
+                "at most {KEPT_MAX} stream jobs kept, ended ones included; \
+                 remove exhausted ones with job.stop (see jobs)"
+            )
+        );
+        assert_eq!(kept_specs(&ctx).await.len(), KEPT_MAX);
+        streams.stop("k7").await.unwrap();
+        streams.start(&sleeper("fresh")).await.unwrap();
+        let list = streams.list();
+        assert!(list.contains("- fresh: running"), "{list}");
+        assert_eq!(listed(&streams).len(), KEPT_MAX);
+        agree_and_stop_all(&ctx, &streams).await;
     }
 }
