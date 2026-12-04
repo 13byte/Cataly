@@ -670,14 +670,7 @@ impl Flow<'_> {
         let work = ids.get(2).copied().flatten();
         let text_missing = lead.is_none() || (ops.is_none() && ops_set);
         let forum_beside_home = lead.is_some() && !text_missing && work.is_none();
-        let category = match beside(&all, &kept).filter(|_| text_missing) {
-            Some((id, name)) => {
-                self.found.category =
-                    Some(json!({ "name": name, "id": id.to_string(), "state": "existing" }));
-                Some(id)
-            }
-            None => self.category_for(&all, lead, text_missing, forum_beside_home)?,
-        };
+        let category = self.category_for(&all, lead, &kept, text_missing, forum_beside_home)?;
         Ok(Channels {
             lead,
             ops,
@@ -688,16 +681,23 @@ impl Flow<'_> {
         })
     }
 
-    /// The category new channels go in: the home channel's when only the forum is missing (or none,
-    /// at the top like it), so two categories named like Cataly's stop nothing that ran before the
-    /// forum existed; otherwise the `Cataly` category.
+    /// The category new channels go in: when a text channel is to be made, the one a kept channel
+    /// sits in (see [`beside`]); the home channel's when only the forum is missing (or none, at the
+    /// top like it), so two categories named like Cataly's stop nothing that ran before the forum
+    /// existed; otherwise the `Cataly` category.
     fn category_for(
         &mut self,
         all: &[Value],
         lead: Option<Snowflake>,
+        kept: &[Snowflake],
         text_missing: bool,
         forum_beside_home: bool,
     ) -> Result<Option<Snowflake>, String> {
+        if let Some((id, name)) = beside(all, kept).filter(|_| text_missing) {
+            self.found.category =
+                Some(json!({ "name": name, "id": id.to_string(), "state": "existing" }));
+            return Ok(Some(id));
+        }
         let Some(home) = lead.filter(|_| forum_beside_home) else {
             return self.category_of(all, text_missing);
         };
