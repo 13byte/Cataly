@@ -208,6 +208,15 @@ async fn answer(
     (seen, bodies, arrivals): Records,
 ) -> Result<Response<ChannelBody>, Infallible> {
     let arrived = Instant::now();
+    // OMP's model discovery (`GET`, sent during these sessions by OMP 19.4.2) is no model request:
+    // it gets the 404 of a provider without that endpoint and is not recorded.
+    if req.method() == hyper::Method::GET {
+        let (_, rx) = mpsc::channel(1);
+        return Ok(Response::builder()
+            .status(404)
+            .body(ChannelBody(rx))
+            .unwrap());
+    }
     let messages_api = req.uri().path().ends_with("/messages");
     let bytes = req.into_body().collect().await.unwrap().to_bytes();
     let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);

@@ -136,14 +136,18 @@ fn execute(tx: &Transaction<'_>, req: Request) -> Finisher {
             reply,
         } => step(tx, reply, |t| {
             t.execute(
-                "UPDATE event_deliveries SET state = ?3, detail = ?4, updated_ms = ?5 \
+                "UPDATE event_deliveries SET \
+                 retry_done = retry_done OR (state = 'uncertain' AND ?3 = 'attempting') OR ?6, \
+                 attempted_ms = CASE WHEN ?3 = 'attempting' THEN COALESCE(attempted_ms, ?5) ELSE attempted_ms END, \
+                 state = ?3, detail = ?4, updated_ms = ?5 \
                  WHERE event_id = ?1 AND destination = ?2",
                 params![
                     event_id,
                     destination,
                     state.as_str(),
                     detail,
-                    crate::sys::now_ms()
+                    crate::sys::now_ms(),
+                    state == Delivery::UncertainFinal,
                 ],
             )
             .map(drop)

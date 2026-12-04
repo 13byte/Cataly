@@ -37,6 +37,7 @@ use crate::config::relays::TelegramSettings;
 use crate::host::Runtime;
 use crate::log;
 use crate::store::relay::{Arrived, QueueRow, RelayWrite};
+use crate::sys::backoff::Backoff;
 use crate::sys::now_ms;
 
 /// The relay's store key.
@@ -425,11 +426,11 @@ impl Relay for TelegramRelay {
     }
 
     async fn seen(&self, room: &str, message: &str) -> Result<(), String> {
-        self.react(room, message, "\u{1F440}").await
+        self.react(room, message, "\u{270D}").await
     }
 
-    /// ✅ is not among the reactions bots may set, so the done mark is 👌 (U+1F44C), which
-    /// replaces 👀: a bot sets one reaction per message (MSG-04).
+    /// ⏳ and ✅ are not among the reactions bots may set, so receipt is ✍ (U+270D) and the done
+    /// mark is 👌 (U+1F44C), which replaces it: a bot sets one reaction per message (MSG-04).
     async fn done(&self, room: &str, message: &str) -> Result<(), String> {
         self.react(room, message, "\u{1F44C}").await
     }
@@ -874,7 +875,7 @@ struct Poller<T: Runtime> {
 
 impl<T: Runtime> Poller<T> {
     async fn run(mut self, mut shutdown: watch::Receiver<bool>) -> Stop {
-        let mut backoff = BACKOFF_FIRST;
+        let mut backoff = Backoff::new(BACKOFF_FIRST, BACKOFF_MAX);
         let mut conflict_logged = false;
         loop {
             let mut body = json!({"timeout": POLL_WAIT.as_secs(), "limit": BATCH_MAX,
@@ -891,16 +892,12 @@ impl<T: Runtime> Poller<T> {
                 Ok(v) => match self.batch(&v, read_at, &shutdown).await {
                     Ok(()) if *shutdown.borrow() => return Stop::Shutdown,
                     Ok(()) => {
-                        backoff = BACKOFF_FIRST;
+                        backoff.reset();
                         conflict_logged = false;
                         None
                     }
                     Err(Some(wait)) => Some(wait),
-                    Err(None) => {
-                        let wait = backoff;
-                        backoff = (backoff * 2).min(BACKOFF_MAX);
-                        Some(wait)
-                    }
+                    Err(None) => Some(backoff.next_delay()),
                 },
                 Err(e) if e.status == Some(401) => {
                     return Stop::Fatal("the bot token was refused (401)".into());
@@ -917,15 +914,13 @@ impl<T: Runtime> Poller<T> {
                     Some(CONFLICT_RETRY)
                 }
                 Err(e) if e.status == Some(429) => {
-                    let wait = e.retry_after.unwrap_or(backoff);
+                    let wait = e.retry_after.unwrap_or(backoff.delay());
                     self.unhealthy(&format!("rate limited for {} s", wait.as_secs()));
                     Some(wait)
                 }
                 Err(e) => {
                     self.shared.set(|h| h.last_error = Some(e.to_string()));
-                    let wait = backoff;
-                    backoff = (backoff * 2).min(BACKOFF_MAX);
-                    Some(wait)
+                    Some(backoff.next_delay())
                 }
             };
             if let Some(wait) = wait {

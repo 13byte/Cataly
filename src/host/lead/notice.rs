@@ -35,8 +35,9 @@ pub(super) enum Notice {
     /// The lead bound a session: a later hold is a new one.
     Bound,
     /// The lead bound with a model its bridge could not check: told once per reason, not again
-    /// on a later start or after a hub restart (HOST req. 27).
-    Unverified(String),
+    /// on a later start or after a hub restart (HOST req. 27). `held` when the session holds for
+    /// it (a terminal one); a headless one keeps working (O11).
+    Unverified { reason: String, held: bool },
 }
 
 /// The sending side, kept by the lead; the task takes the receiver once.
@@ -174,8 +175,7 @@ impl Cause {
             Self::NoAnchor
         } else if has("runtime '") {
             Self::Runtime
-        } else if has("admission")
-            || has("session cap")
+        } else if has("session cap")
             || has("OMP has not been probed")
             || has("OMP probe failed")
             || has("no session can start")
@@ -205,64 +205,64 @@ impl Cause {
     const fn korean(self) -> (&'static str, &'static str) {
         match self {
             Self::Exhausted => (
-                "lead를 다시 시작하려 했지만 정해진 시간(5분) 안에 되지 않았어요.",
-                "`cataly lead start`로 다시 시도하세요.",
+                "Cataly를 다시 시작하려 했지만 정해진 시간(5분) 안에 되지 않았어요.",
+                "`cataly chat start`로 다시 시도하세요.",
             ),
             Self::Rejected => (
-                "lead를 시작했지만 준비되기 전에 멈췄어요.",
-                "`cataly lead status`에서 마지막 시도를 확인하고 원인을 고친 뒤 `cataly lead start`를 실행하세요.",
+                "Cataly를 시작했지만 준비되기 전에 멈췄어요.",
+                "`cataly chat status`에서 마지막 시도를 확인하고 원인을 고친 뒤 `cataly chat start`를 실행하세요.",
             ),
             Self::Stopped => (
-                "요청에 따라 lead 재시작을 멈췄어요.",
-                "다시 시작하려면 `cataly lead start`를 실행하세요.",
+                "요청에 따라 Cataly 재시작을 멈췄어요.",
+                "다시 시작하려면 `cataly chat start`를 실행하세요.",
             ),
             Self::Ownership => (
-                "이전 lead 프로세스가 끝났는지 확인할 수 없어서 새로 시작하지 않았어요.",
-                "남아 있는 OMP가 없는지 확인한 뒤 `cataly lead start`를 실행하세요.",
+                "이전 Cataly 프로세스가 끝났는지 확인할 수 없어서 새로 시작하지 않았어요.",
+                "남아 있는 OMP가 없는지 확인한 뒤 `cataly chat start`를 실행하세요.",
             ),
             Self::Restarts => (
-                "lead가 10분 안에 너무 여러 번 종료되었어요.",
-                "`cataly lead status`로 원인을 확인한 뒤 `cataly lead start`를 실행하세요.",
+                "Cataly가 10분 안에 너무 여러 번 종료되었어요.",
+                "`cataly chat status`로 원인을 확인한 뒤 `cataly chat start`를 실행하세요.",
             ),
             Self::Ambiguous => (
-                "lead 대화 기록이 둘 이상이라 어느 쪽으로 이어갈지 정하지 않았어요.",
-                "`cataly lead start`를 실행하면 마지막으로 확인된 대화로 이어서 시작해요.",
+                "Cataly 대화 기록이 둘 이상이라 어느 쪽으로 이어갈지 정하지 않았어요.",
+                "`cataly chat start`를 실행하면 마지막으로 확인된 대화로 이어서 시작해요.",
             ),
             Self::Binding => (
-                "lead는 시작됐지만 그 대화를 기록하지 못해서 멈췄어요.",
-                "`cataly lead start`로 다시 시도하세요.",
+                "Cataly는 시작됐지만 그 대화를 기록하지 못해서 멈췄어요.",
+                "`cataly chat start`로 다시 시도하세요.",
             ),
             Self::Transcript => (
-                "lead의 대화 파일이 없거나 확인되지 않았어요.",
-                "대화 파일을 되돌린 뒤 `cataly lead start`를 실행하세요.",
+                "Cataly의 대화 파일이 없거나 확인되지 않았어요.",
+                "대화 파일을 되돌린 뒤 `cataly chat start`를 실행하세요.",
             ),
             Self::Fresh => (
-                "요청한 새 lead 대화가 시작되지 않았어요.",
-                "새 대화를 다시 시도하려면 `cataly lead start --fresh`, 이전 대화로 돌아가려면 `cataly lead start`를 실행하세요.",
+                "요청한 새 Cataly 대화가 시작되지 않았어요.",
+                "새 대화를 다시 시도하려면 `cataly chat start --fresh`, 이전 대화로 돌아가려면 `cataly chat start`를 실행하세요.",
             ),
             Self::InUse => (
-                "lead 대화를 다른 OMP가 쓰고 있거나, 쓰고 있는지 확인할 수 없어요.",
-                "그 OMP를 닫은 뒤 `cataly lead start`를 실행하세요.",
+                "Cataly 대화를 다른 OMP가 쓰고 있거나, 쓰고 있는지 확인할 수 없어요.",
+                "그 OMP를 닫은 뒤 `cataly chat start`를 실행하세요.",
             ),
             Self::Target => (
-                "lead가 이어갈 대화 설정이 바뀌었거나 서로 맞지 않아요.",
-                "설정의 `[lead] session_id`를 확인한 뒤 `cataly lead start`를 실행하세요.",
+                "Cataly가 이어갈 대화 설정이 바뀌었거나 서로 맞지 않아요.",
+                "설정의 `[cataly] session_id`를 확인한 뒤 `cataly chat start`를 실행하세요.",
             ),
             Self::NoAnchor => (
-                "이어서 시작할 lead 대화가 확인되지 않았어요.",
-                "`cataly lead start`를 실행하세요.",
+                "이어서 시작할 Cataly 대화가 확인되지 않았어요.",
+                "`cataly chat start`를 실행하세요.",
             ),
             Self::Runtime => (
-                "lead 대화가 이 Cataly에서 실행할 수 없는 방식으로 시작되었어요.",
-                "이 대화를 이어가려면 그 방식을 지원하는 Cataly로 `cataly lead start`를 실행하세요.",
+                "Cataly 대화가 이 Cataly에서 실행할 수 없는 방식으로 시작되었어요.",
+                "이 대화를 이어가려면 그 방식을 지원하는 Cataly로 `cataly chat start`를 실행하세요.",
             ),
             Self::Admission => (
-                "지금은 lead를 시작할 수 없는 상태예요(메모리, 세션 수, OMP 준비 또는 설정).",
-                "`cataly health`로 확인한 뒤 `cataly lead start`를 실행하세요.",
+                "지금은 Cataly를 시작할 수 없는 상태예요(메모리, 세션 수, OMP 준비 또는 설정).",
+                "`cataly health`로 확인한 뒤 `cataly chat start`를 실행하세요.",
             ),
             Self::Other => (
-                "lead를 시작하지 못했어요.",
-                "자세한 내용은 `cataly lead status --json`에 있어요. 원인을 고친 뒤 `cataly lead start`를 실행하세요.",
+                "Cataly를 시작하지 못했어요.",
+                "자세한 내용은 `cataly chat status --json`에 있어요. 원인을 고친 뒤 `cataly chat start`를 실행하세요.",
             ),
         }
     }
@@ -270,64 +270,64 @@ impl Cause {
     const fn english(self) -> (&'static str, &'static str) {
         match self {
             Self::Exhausted => (
-                "Cataly tried to restart the lead, but it did not come up within the set time (5 minutes).",
-                "Run `cataly lead start` to try again.",
+                "Cataly tried to restart, but did not come up within the set time (5 minutes).",
+                "Run `cataly chat start` to try again.",
             ),
             Self::Rejected => (
-                "The lead was started but stopped before it was ready.",
-                "Check the last attempt with `cataly lead status`, fix the cause, then run `cataly lead start`.",
+                "Cataly was started but stopped before it was ready.",
+                "Check the last attempt with `cataly chat status`, fix the cause, then run `cataly chat start`.",
             ),
             Self::Stopped => (
-                "Restarting the lead was stopped, as asked.",
-                "Run `cataly lead start` when you want it back.",
+                "Restarting Cataly was stopped, as asked.",
+                "Run `cataly chat start` when you want it back.",
             ),
             Self::Ownership => (
-                "Cataly could not confirm that the earlier lead process ended, so it started nothing.",
-                "Make sure no earlier OMP is still running, then run `cataly lead start`.",
+                "The earlier Cataly process could not be confirmed stopped, so nothing was started.",
+                "Make sure no earlier OMP is still running, then run `cataly chat start`.",
             ),
             Self::Restarts => (
-                "The lead exited too many times within 10 minutes.",
-                "Check the cause with `cataly lead status`, then run `cataly lead start`.",
+                "Cataly exited too many times within 10 minutes.",
+                "Check the cause with `cataly chat status`, then run `cataly chat start`.",
             ),
             Self::Ambiguous => (
-                "The lead's conversation is recorded in more than one transcript, so Cataly did not pick one.",
-                "Run `cataly lead start` to continue the last confirmed conversation.",
+                "Cataly's conversation is recorded in more than one transcript, so no transcript was selected.",
+                "Run `cataly chat start` to continue the last confirmed conversation.",
             ),
             Self::Binding => (
-                "The lead started, but Cataly could not record its conversation, so it stopped it.",
-                "Run `cataly lead start` to try again.",
+                "Cataly started but stopped because its conversation could not be recorded.",
+                "Run `cataly chat start` to try again.",
             ),
             Self::Transcript => (
-                "The lead's conversation file is missing or could not be verified.",
-                "Restore the file, then run `cataly lead start`.",
+                "Cataly's conversation file is missing or could not be verified.",
+                "Restore the file, then run `cataly chat start`.",
             ),
             Self::Fresh => (
-                "The new lead conversation you asked for did not start.",
-                "Run `cataly lead start --fresh` to try it again, or `cataly lead start` to go back to the earlier one.",
+                "The new Cataly conversation you asked for did not start.",
+                "Run `cataly chat start --fresh` to try it again, or `cataly chat start` to go back to the earlier one.",
             ),
             Self::InUse => (
-                "Another OMP is using the lead's conversation, or Cataly could not tell whether one is.",
-                "Close that OMP, then run `cataly lead start`.",
+                "Another OMP is using Cataly's conversation, or its use could not be verified.",
+                "Close that OMP, then run `cataly chat start`.",
             ),
             Self::Target => (
-                "The conversation the lead should continue changed or conflicts with the settings.",
-                "Check `[lead] session_id` in the settings, then run `cataly lead start`.",
+                "The conversation Cataly should continue changed or conflicts with the settings.",
+                "Check `[cataly] session_id` in the settings, then run `cataly chat start`.",
             ),
             Self::NoAnchor => (
-                "No confirmed lead conversation was found to continue.",
-                "Run `cataly lead start`.",
+                "No confirmed Cataly conversation was found to continue.",
+                "Run `cataly chat start`.",
             ),
             Self::Runtime => (
-                "The lead's conversation was started on a runtime this Cataly cannot run.",
-                "Run `cataly lead start` with a Cataly that runs it to continue this conversation.",
+                "Cataly's conversation was started on a runtime this Cataly cannot run.",
+                "Run `cataly chat start` with a Cataly that runs it to continue this conversation.",
             ),
             Self::Admission => (
-                "The lead cannot be started right now (memory, session limit, OMP readiness or settings).",
-                "Check `cataly health`, then run `cataly lead start`.",
+                "Cataly cannot be started right now (memory, session limit, OMP readiness or settings).",
+                "Check `cataly health`, then run `cataly chat start`.",
             ),
             Self::Other => (
-                "The lead could not be started.",
-                "Details are in `cataly lead status --json`; after fixing the cause, run `cataly lead start`.",
+                "Cataly could not be started.",
+                "Details are in `cataly chat status --json`; after fixing the cause, run `cataly chat start`.",
             ),
         }
     }
@@ -340,17 +340,17 @@ pub(crate) fn held_text(language: Language, reason: &str, anchor: Option<&Anchor
     if anchor.is_none() {
         return match language {
             Language::Korean => format!(
-                "Cataly: lead가 보류되어 스스로 시작하지 않습니다.\n원인: {what}\n\
+                "Cataly가 보류되어 스스로 시작하지 않습니다.\n원인: {what}\n\
                  보존: 기존 대화 파일과 작업, 대기 중인 메시지. 아무것도 교체하거나 삭제하지 않았습니다.\n\
                  {todo} 이전에 확인된 대화가 없을 때만 최초 시작을 다시 시도합니다. \
-                 새 대화를 명시적으로 선택하려면 `cataly lead start --fresh`를 쓰세요.\n\
+                 새 대화를 명시적으로 선택하려면 `cataly chat start --fresh`를 쓰세요.\n\
                  업데이트나 허브 재시작만으로는 이 보류가 풀리지 않습니다."
             ),
             Language::English => format!(
-                "Cataly: the lead is held and will not start by itself.\nReason: {what}\n\
+                "Cataly is held and will not start by itself.\nReason: {what}\n\
                  Kept: existing transcript files, work and queued messages; nothing was replaced or deleted.\n\
                  {todo} It retries the initial start only if no conversation was ever bound. \
-                 Choose `cataly lead start --fresh` explicitly for a new conversation.\n\
+                 Choose `cataly chat start --fresh` explicitly for a new conversation.\n\
                  An update or a hub restart does not lift this hold by itself."
             ),
         };
@@ -366,18 +366,18 @@ pub(crate) fn held_text(language: Language, reason: &str, anchor: Option<&Anchor
     };
     match language {
         Language::Korean => format!(
-            "Cataly: lead가 보류되어 스스로 시작하지 않습니다.\n\
+            "Cataly가 보류되어 스스로 시작하지 않습니다.\n\
              원인: {what}\n\
              보존: 대화{}와 작업, 대기 중인 메시지. 아무것도 교체하거나 삭제하지 않았습니다.\n\
-             {todo} 새 대화를 원할 때만 `cataly lead start --fresh`를 쓰세요.\n\
+             {todo} 새 대화를 원할 때만 `cataly chat start --fresh`를 쓰세요.\n\
              업데이트나 허브 재시작만으로는 이 보류가 풀리지 않습니다.",
             which(true)
         ),
         Language::English => format!(
-            "Cataly: the lead is held and will not start by itself.\n\
+            "Cataly is held and will not start by itself.\n\
              Reason: {what}\n\
              Kept: the conversation{}, its work and your queued messages; nothing was replaced or deleted.\n\
-             {todo} Use `cataly lead start --fresh` only if you want a new conversation instead.\n\
+             {todo} Use `cataly chat start --fresh` only if you want a new conversation instead.\n\
              An update or a hub restart does not lift this hold by itself.",
             which(false)
         ),
@@ -388,18 +388,18 @@ pub(crate) fn held_text(language: Language, reason: &str, anchor: Option<&Anchor
 pub(crate) fn slow_text(language: Language, session: Option<&str>, attempt: u32) -> String {
     match (language, session) {
         (Language::Korean, Some(id)) => format!(
-            "Cataly: lead가 기존 대화를 15초째 여는 중입니다(세션 {id}, {attempt}번째 시도). 아직 실패가 아닙니다. 대화와 작업, 대기 중인 메시지는 보존되며 준비되면 그 대화로 전달됩니다.\n\
-             한 번의 시도는 최대 60초, 재시도는 최대 5분까지 이어집니다. 진행 상황은 `cataly lead status`로 볼 수 있고, 결국 보류되면 한 번 더 알려드립니다."
+            "Cataly가 기존 대화를 15초째 여는 중입니다(세션 {id}, {attempt}번째 시도). 아직 실패가 아닙니다. 대화와 작업, 대기 중인 메시지는 보존되며 준비되면 그 대화로 전달됩니다.\n\
+             한 번의 시도는 최대 60초, 재시도는 최대 5분까지 이어집니다. 진행 상황은 `cataly chat status`로 볼 수 있고, 결국 보류되면 한 번 더 알려드립니다."
         ),
-        (Language::Korean, None) => "Cataly: 요청하신 새 lead 대화를 15초째 시작하는 중입니다. 아직 실패가 아닙니다. 대기 중인 메시지는 보존되며 준비되면 전달되고, 이전 대화 기록도 그대로 남아 있습니다.\n\
-             한 번의 시도는 최대 60초입니다. 진행 상황은 `cataly lead status`로 볼 수 있고, 결국 보류되면 한 번 더 알려드립니다."
+        (Language::Korean, None) => "Cataly: 요청하신 새 대화를 15초째 시작하는 중입니다. 아직 실패가 아닙니다. 대기 중인 메시지는 보존되며 준비되면 전달되고, 이전 대화 기록도 그대로 남아 있습니다.\n\
+             한 번의 시도는 최대 60초입니다. 진행 상황은 `cataly chat status`로 볼 수 있고, 결국 보류되면 한 번 더 알려드립니다."
             .into(),
         (Language::English, Some(id)) => format!(
-            "Cataly: the lead has been starting its existing conversation for 15 s (session {id}, attempt {attempt}). This is not a failure yet: the conversation, its work and your queued messages are kept, and the messages go to it once it is ready.\n\
-             Each attempt may take up to 60 s; retries continue for up to 5 minutes. `cataly lead status` shows progress; you hear once more only if it ends held."
+            "Cataly has been starting its existing conversation for 15 s (session {id}, attempt {attempt}). This is not a failure yet: the conversation, its work and your queued messages are kept, and the messages go to it once it is ready.\n\
+             Each attempt may take up to 60 s; retries continue for up to 5 minutes. `cataly chat status` shows progress; you hear once more only if it ends held."
         ),
-        (Language::English, None) => "Cataly: the lead has been starting the new conversation you asked for for 15 s. This is not a failure yet: your queued messages are kept and go to it once it is ready, and the earlier conversation stays recorded.\n\
-             An attempt may take up to 60 s. `cataly lead status` shows progress; you hear once more only if it ends held."
+        (Language::English, None) => "Cataly has been starting the new conversation you asked for for 15 s. This is not a failure yet: your queued messages are kept and go to it once it is ready, and the earlier conversation stays recorded.\n\
+             An attempt may take up to 60 s. `cataly chat status` shows progress; you hear once more only if it ends held."
             .into(),
     }
 }
@@ -483,17 +483,22 @@ async fn one(env: &Env, notice: Notice) -> Result<(), String> {
                     .for_owner(),
             );
         }
-        Notice::Unverified(reason) => {
+        Notice::Unverified { reason, held } => {
             if told(UNVERIFIED).as_deref() == Some(reason.as_str()) {
                 return Ok(());
             }
             remember(env, UNVERIFIED, Some(reason.clone())).await?;
             let anchor = super::anchor_view(selected);
+            let kind = if held {
+                EventKind::LeadHeld
+            } else {
+                EventKind::ModelUnverified
+            };
             (env.events)(
-                Emit::new(EventKind::LeadHeld, Severity::Warning, true, LEAD)
+                Emit::new(kind, Severity::Warning, true, LEAD)
                     .with(
                         "notice",
-                        crate::host::model::unverified_text(language, &reason),
+                        crate::host::model::unverified_text(language, &reason, held),
                     )
                     .with("reason", reason)
                     .with("session", anchor.map_or_default(|a| a.session_id))
@@ -571,8 +576,8 @@ mod tests {
                 assert!(!text.contains("Rejected: bad"), "no raw reason: {text}");
                 assert_eq!(text.contains("s1"), bound.is_some(), "{text}");
                 assert_eq!(text.contains("/x/s1.jsonl"), bound.is_some(), "{text}");
-                assert!(text.contains("`cataly lead start`"), "{text}");
-                assert!(text.contains("`cataly lead start --fresh`"), "{text}");
+                assert!(text.contains("`cataly chat start`"), "{text}");
+                assert!(text.contains("`cataly chat start --fresh`"), "{text}");
                 assert!(text.lines().count() == 5, "{text}");
             }
         }
@@ -640,7 +645,6 @@ NoAnchor|the earlier lead has no proven identity; conversation retained, held fo
 NoAnchor|no proven lead anchor; held, never automatically replaced
 NoAnchor|no proven lead binding in migrated history
 Runtime|lead session {id} was started on the runtime '{}', which this Cataly does not run;
-Admission|memory admission holds the start: {}
 Admission|the session cap of {} is reached
 Admission|OMP has not been probed yet
 Admission|OMP probe failed: {e}

@@ -1,5 +1,5 @@
 //! `[telegram]`, `[slack]` and `[context]` (milestone 4): the Telegram bot's owner, group and topic
-//! (TELE-01, TELE-04, TELE req. 31), the Slack account role and sender allowlist (SLACK-01, SLACK-08,
+//! (TELE-01, TELE-04, TELE req. 31), the Slack app's owner and sender allowlist (SLACK-01, SLACK-08,
 //! owner decision 10), and the optional channel facts and earlier-conversation lines for every relay
 //! (DISC-IN req. 53-58). Tokens never appear here: each relay reads its own owner-only file.
 
@@ -48,23 +48,12 @@ impl TelegramSettings {
     }
 }
 
-/// How the Slack account takes part (SLACK-01).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) enum SlackRole {
-    /// The app's bot user: sees only conversations it is in.
-    #[default]
-    App,
-    /// A member through the app's user token: sees what that member sees.
-    Member,
-}
-
-/// `[slack]`.
+/// `[slack]`: the app's bot user, which sees only conversations it is in (SLACK-01).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct SlackSettings {
-    /// Default `<config dir>/secrets/slack-tokens`: `app=xapp-…` and `api=xoxb-…` or `api=xoxp-…`.
+    /// Default `<config dir>/secrets/slack-tokens`: `app=xapp-…` and `api=xoxb-…`.
     pub(crate) token_file: Option<PathBuf>,
     pub(crate) api_base: Option<Base>,
-    pub(crate) role: SlackRole,
     /// The owner's member ID; intake runs only with it.
     pub(crate) owner: Option<String>,
     /// Further members whose messages are admitted (owner decision 10: none by default).
@@ -180,6 +169,7 @@ pub(super) fn parse(
     telegram: &mut TelegramSettings,
     slack: &mut SlackSettings,
     context: &mut ContextSettings,
+    retired: &mut Vec<String>,
 ) {
     if let Some(mut t) = root.table(errors, "telegram") {
         telegram.token_file = token_file(errors, &mut t);
@@ -215,11 +205,8 @@ pub(super) fn parse(
     if let Some(mut s) = root.table(errors, "slack") {
         slack.token_file = token_file(errors, &mut s);
         slack.api_base = api_base(errors, &mut s);
-        match s.string(errors, "role") {
-            Some("app") | None => slack.role = SlackRole::App,
-            Some("member") => slack.role = SlackRole::Member,
-            Some(_) => errors.push(s.error("role", "expected \"app\" or \"member\"")),
-        }
+        // The member role is gone: every Slack account is the app's bot user.
+        s.retired("role", retired);
         if let Some(owner) = s.string(errors, "owner") {
             if owner.starts_with(['U', 'W']) && slack_id(owner) {
                 slack.owner = Some(owner.to_string());
@@ -288,7 +275,7 @@ mod tests {
         assert_eq!(ok.telegram.owner, Some(42));
         assert_eq!(ok.telegram.group, Some(-1001));
         assert_eq!(ok.slack.senders(), vec!["U0OWNER".to_string()]);
-        assert_eq!(ok.slack.role, SlackRole::Member);
+        assert_eq!(ok.retired, ["slack.role"]);
         assert!(ok.context.facts && ok.context.lookup && ok.context.lookup_days == 5);
         let bad = crate::config::parse(
             "[telegram]\nowner = -5\ntopic = 3\n[slack]\nowner = \"nobody\"\n[context]\nlookup_days = 0\n",

@@ -1,6 +1,6 @@
 //! Host readers: memory, load, disk and the hub's own resident memory, for Linux and macOS
-//! (HOST req. 101). macOS memory and load are read in process through `sysctl`, so admission never
-//! waits on a spawned helper; only the status page's own-RSS figure runs one bounded `ps` call.
+//! (HOST req. 101). macOS memory and load are read in process through `sysctl`; only the status
+//! page's own-RSS figure runs one bounded `ps` call.
 //! Container headroom reads cgroups, so it and its parsers exist on Linux only.
 
 use std::fmt;

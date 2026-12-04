@@ -17,13 +17,10 @@
 //! process still running, the batch waits for as long as OMP's input queue holds it or the session
 //! is busy (in a turn or a dialog), since OMP writes a queued entry only when it takes the message
 //! in; once the session is idle, 30 s without the entry (counted from the end of the turn a steer
-//! or follow-up went into) make the batch in doubt: never resent, the lead told once, the owner
-//! alerted. When the process that held it is gone and the file lacks the entry, it is resent once
-//! with the same ID into the same session, except on a worker: there the process ends with the
-//! connection, out of the hub's sight, so the batch is in doubt (docs/design/workers.md 2.4). A
-//! batch that carries an owner message a relay handed on is resent once in doubt as well, into the
-//! same session (DESIGN 9.3): a copy may arrive twice, none may be lost. A resend is recorded
-//! before it is written, so no stop leads to a third write.
+//! or follow-up went into) make the batch uncertain. It remains visible but does not block later
+//! input. A replay needs proof that the old process is gone and its complete transcript lacks
+//! the entry, with the exact same conversation bound again. The retry is recorded before writing.
+//! Otherwise the outcome stays uncertain: a marker in prompt text is not receiver deduplication.
 
 use std::fmt::Write as _;
 use std::time::{Duration, Instant};
@@ -88,7 +85,7 @@ pub(crate) enum ReceiptState {
     Sent,
     /// Found in the target session file.
     Delivered,
-    /// It may have arrived: never resent; confirm or release it.
+    /// It may have arrived: retained for visibility, never automatically resent.
     InDoubt,
     Failed,
     /// An identical once-only message is pending or was delivered recently.
@@ -221,16 +218,11 @@ fn write_batch(
         many => {
             write!(
                 out,
-                "{head} {} messages arrived while you were busy:",
+                "{head} {} messages queued during your turn, oldest first:",
                 many.len()
             )?;
             for (n, (sender, at_ms, body)) in many.iter().enumerate() {
-                write!(
-                    out,
-                    "\n\n{}. from {sender} at {}:\n{body}",
-                    n + 1,
-                    Clock(*at_ms),
-                )?;
+                write!(out, "\n\n({}) {sender}, {}:\n{body}", n + 1, Clock(*at_ms))?;
             }
             Ok(())
         }
@@ -722,30 +714,6 @@ impl Mailbox {
             .collect())
     }
 
-    /// Confirms (it arrived) or releases (deliver it again) an in-doubt entry (COORD req. 22).
-    pub(crate) async fn settle(&self, index: usize, confirm: bool) -> Result<(), String> {
-        let list = self.list().await.map_err(|e| e.to_string())?;
-        let count = list.len();
-        let Some((_, row)) = list.into_iter().nth(index.wrapping_sub(1)) else {
-            return Err(format!("no entry {index}; the inbox has {count}"));
-        };
-        if row.state != "in_doubt" {
-            return Err(format!(
-                "entry {index} is {}, only in-doubt entries can be confirmed or released",
-                row.state
-            ));
-        }
-        self.store
-            .host(HostWrite::Settle {
-                target: self.target.clone(),
-                inbox_id: row.id,
-                confirm,
-            })
-            .await
-            .map_err(|e| e.to_string())?;
-        Ok(())
-    }
-
     /// Ends every row not yet written; they belonged to a run that is over. Returns their count.
     pub(crate) async fn retire(&self) -> Result<usize, String> {
         let done = self
@@ -926,7 +894,6 @@ impl Mailbox {
                     Check::InDoubt(why) if d.resent => {
                         Check::InDoubt(format!("{why}, after its one resend; not resent again"))
                     }
-                    Check::InDoubt(why) => self.resend_or_doubt(d, why).await,
                     other => other,
                 }
             };
@@ -958,36 +925,17 @@ impl Mailbox {
         let remote = crate::worker::split_remote(std::path::Path::new(&d.session_file)).is_some();
         let dropped = "its worker connection dropped before the session file showed it; not resent";
         match (remote, same, absent) {
-            (true, true, _) => self.resend_or_doubt(d, dropped.into()).await,
-            (true, false, _) => Check::InDoubt(dropped.into()),
-            (false, true, Ok(())) => Check::Resend,
+            (true, _, _) => Check::InDoubt(dropped.into()),
+            (false, true, Ok(())) if crate::sys::retry_once(d.resent, true) => Check::Resend,
             (false, true, Err(why)) => {
                 let why = format!("the session file does not prove it absent ({why}); not resent");
-                self.resend_or_doubt(d, why).await
+                Check::InDoubt(why)
             }
             (false, false, _) => Check::InDoubt(
                 "its session is gone and the new one is another session; not resent there".into(),
             ),
+            (false, true, Ok(())) => Check::InDoubt("its one retry is already recorded".into()),
         }
-    }
-
-    /// A batch found in doubt in its own session, not resent yet: one that carries an owner message
-    /// a relay handed on is resent once (DESIGN 9.3), anything else stays in doubt for `why`.
-    async fn resend_or_doubt(&self, d: &DeliveryRow, why: String) -> Check {
-        if self.relayed(&d.id).await {
-            Check::Resend
-        } else {
-            Check::InDoubt(why)
-        }
-    }
-
-    /// Whether the batch `id` carries an owner message a relay handed on.
-    async fn relayed(&self, id: &str) -> bool {
-        let id = id.to_string();
-        self.store
-            .read(move |r| r.inbox_rows_of(&id))
-            .await
-            .is_ok_and(|rows| rows.iter().any(relayed))
     }
 
     /// Resends a batch once with the same ID into the same session (DISC-IN req. 50, DESIGN 9.3).
@@ -1199,16 +1147,15 @@ impl Mailbox {
                 self.resolve(id, "superseded", Some(reason)).await?;
                 Ok(None)
             }
-            // Written, its answer lost: a batch with a relayed owner message stays unconfirmed, so
-            // the check of its entry confirms it or resends it once (DESIGN 9.3).
-            DeliverOutcome::InDoubt(reason) if self.relayed(id).await => {
+            DeliverOutcome::InDoubt(reason) => {
+                // A lost RPC answer does not establish whether the transcript has the entry.
+                // Reconciliation decides; only proven absence can permit a replay.
                 crate::log::warn(
                     "delivery unconfirmed; its entry decides",
                     &[("target", &self.target), ("reason", &reason)],
                 );
                 Ok(None)
             }
-            DeliverOutcome::InDoubt(reason) => self.in_doubt(id, reason).await.map(Some),
         }
     }
 }
@@ -1248,8 +1195,7 @@ pub(crate) fn in_doubt_notice(
         );
     }
     text.push_str(
-        "\nCheck the conversation, then `cataly lead inbox` and `cataly lead confirm <n>` if it \
-         arrived or `cataly lead release <n>` to deliver it again.",
+        "\nLater messages can continue; check the conversation before requesting this work again.",
     );
     // A relay no longer holds the room for one of its messages in doubt, and no reply to it is
     // posted by itself.
@@ -1267,7 +1213,7 @@ pub(crate) const NO_REPLY: &str = " No reply to a relayed owner message in doubt
 /// The same with `[lead] answers = "tool"` (DISC-OUT req. 21): the lead's `answer` call may still
 /// reply to it.
 const TOOL_REPLY: &str = " A relayed owner message in doubt can be answered only with \
-    cataly_lead op answer, message \"<relay>:<room>/<message>\" as in its tag.";
+    cataly op answer, message \"<relay>:<room>/<message>\" as in its tag.";
 
 /// What an in-doubt notice says about a reply, by how the lead answers.
 pub(crate) fn no_reply(tool_answers: bool) -> &'static str {
@@ -1278,8 +1224,8 @@ pub(crate) fn no_reply(tool_answers: bool) -> &'static str {
 /// alert covers any other batch).
 pub(crate) fn lane_in_doubt_notice(lane: &str, rows: &[InboxRow], reason: &str) -> String {
     let mut text = format!(
-        "[in-doubt delivery] {} owner message(s) for lane {lane} may or may not have reached it \
-         ({reason}). They are not resent, and later messages from their rooms still go to the lane:",
+        "[in-doubt delivery] {} owner message(s) for work session {lane} may or may not have reached it \
+         ({reason}). They are not resent, and later messages from their rooms still go to the work session:",
         rows.len()
     );
     for row in rows {
@@ -1290,7 +1236,7 @@ pub(crate) fn lane_in_doubt_notice(lane: &str, rows: &[InboxRow], reason: &str) 
             preview(&row.text)
         );
     }
-    text.push_str("\nRead the lane, then lane.release it; lane.send waits until then.");
+    text.push_str("\nLater messages can continue without clearing this record.");
     text
 }
 
@@ -1336,9 +1282,9 @@ mod tests {
             "[cataly:ab] from owner\nhi"
         );
         let two = batch_text("ab", &[("owner", 0, "one"), ("lane x", 60_000, "two")]);
-        assert!(two.starts_with("[cataly:ab] 2 messages arrived while you were busy:"));
-        assert!(two.contains("\n\n1. from owner at 00:00 UTC:\none"));
-        assert!(two.contains("\n\n2. from lane x at 00:01 UTC:\ntwo"));
+        assert!(two.starts_with("[cataly:ab] 2 messages queued during your turn, oldest first:"));
+        assert!(two.contains("\n\n(1) owner, 00:00 UTC:\none"));
+        assert!(two.contains("\n\n(2) lane x, 00:01 UTC:\ntwo"));
         assert!(valid_request_id("discord:123.4_x-y") && !valid_request_id("-x"));
         assert_eq!(preview("a\nb"), "a\\nb");
     }
@@ -1490,7 +1436,7 @@ mod tests {
         let prompt = fake.wait_seen("prompt", 1).await;
         let text = prompt["message"].as_str().unwrap();
         assert!(
-            text.contains("2 messages arrived") && text.contains("fyi") && text.contains("hello")
+            text.contains("2 messages queued") && text.contains("fyi") && text.contains("hello")
         );
         let receipt = mailbox.receipt(Some("r1".into()), id.unwrap()).await;
         assert_eq!(receipt.state, ReceiptState::Sent);
@@ -1535,7 +1481,7 @@ mod tests {
             .as_str()
             .unwrap()
             .to_string();
-        assert!(text.contains("2 messages arrived"), "{text}");
+        assert!(text.contains("2 messages queued"), "{text}");
         // Quota-blocked: only owner messages go.
         mailbox.flush(Some(&*session), false).await.unwrap();
         mailbox
@@ -1584,8 +1530,9 @@ mod tests {
                 assert!(notes.is_empty(), "{notes:?}");
             }
         };
-        // Held: a bridge older than the hub leaves the model unverified.
-        let (store, _writer, _dir) = open_temp("inbox-held");
+        // A bridge older than the hub leaves the model unverified: the check is reported, and a
+        // headless lead takes the message all the same (O11).
+        let (store, _writer, _dir) = open_temp("inbox-unverified");
         let mailbox = Mailbox {
             target: LEAD.into(),
             store,
@@ -1593,13 +1540,12 @@ mod tests {
         let fake = Fake::start();
         fake.set(|s| s.resolution_version = None);
         let (session, bound) = fake.bind(spec("h1", None)).await.unwrap();
-        assert!(bound.held.is_some() && session.snapshot().status == Status::Idle);
-        tries(mailbox.clone(), Arc::clone(&session)).await;
-        assert_eq!(deliveries(&mailbox).await.unwrap(), 0);
-        assert_eq!(fake.seen("prompt").len(), 0);
-        session.accept_model().unwrap();
-        let notes = mailbox.flush(Some(&*session), false).await.unwrap();
-        assert!(matches!(notes.as_slice(), [Note::Sent { .. }]), "{notes:?}");
+        assert!(bound.held.is_none() && session.model_check().is_some());
+        assert_eq!(session.snapshot().status, Status::Idle);
+        mailbox
+            .deliver(&owner("waits", None), Some(&*session), false)
+            .await
+            .unwrap();
         assert_eq!(deliveries(&mailbox).await.unwrap(), 1);
 
         // A paused goal reads idle, and a delivery to it is refused all the same.
@@ -1705,15 +1651,25 @@ mod tests {
         assert_eq!(fake.seen("prompt").len(), 1);
         let list = mailbox.list().await.unwrap();
         assert_eq!(list[0].0.state, "in_doubt");
-        assert!(mailbox.settle(2, true).await.is_err());
-        mailbox.settle(1, false).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(1)).await;
+        mailbox
+            .admit(&owner("a later request", None))
+            .await
+            .unwrap();
         mailbox.flush(Some(&*session), false).await.unwrap();
+        let prompts = fake.seen("prompt");
         assert_eq!(
-            fake.seen("prompt").len(),
+            prompts.len(),
             2,
-            "released entries go out again"
+            "uncertainty does not block later requests"
         );
+        assert!(
+            prompts[1]["message"]
+                .as_str()
+                .unwrap()
+                .contains("a later request")
+        );
+        assert_ne!(prompts[1]["message"], prompts[0]["message"]);
+        assert_eq!(mailbox.list().await.unwrap()[0].0.state, "in_doubt");
     }
 
     /// PATCH-01 rules 4 and 10 with a busy session: no doubt while it works, however long (OMP holds
@@ -1944,11 +1900,11 @@ mod tests {
         assert!(steers[0].ends_with("from owner\none"), "{steers:?}");
         let second = &steers[1];
         assert!(
-            second.contains("2 messages arrived while you were busy:"),
+            second.contains("2 messages queued during your turn, oldest first:"),
             "{second}"
         );
         let at = |part: &str| second.find(part).unwrap_or_else(|| panic!("{part}"));
-        assert!(at("1. from owner at ") < at("\ntwo") && at("\ntwo") < at("2. from lane ci at "));
+        assert!(at("(1) owner, ") < at("\ntwo") && at("\ntwo") < at("(2) lane ci, "));
         assert!(second.ends_with("\nthree"), "{second}");
         assert_ne!(delivery_id(&steers[0]), delivery_id(second));
         assert_eq!(confirmed, 2);
@@ -1968,11 +1924,10 @@ mod tests {
         assert_eq!(fake.seen("steer").len(), 2);
     }
 
-    /// The real doubt: OMP dies after the steer line is written and before its answer. Nothing says
-    /// whether it took the message in, so the batch is in doubt and never written again, also not
-    /// into the session's next process.
+    /// A lost steer acknowledgement plus an incomplete transcript proves neither delivery nor
+    /// absence. Reconciliation preserves uncertainty and never replays it.
     #[tokio::test]
-    async fn a_steer_whose_process_dies_before_its_answer_is_in_doubt_and_not_resent() {
+    async fn a_steer_without_a_complete_transcript_is_not_replayed() {
         let (mailbox, fake, session, _dir) = box_and_session("inbox-steer-killed").await;
         streaming(&fake, &session).await;
         fake.set(|s| s.answer_queued = false);
@@ -1988,19 +1943,15 @@ mod tests {
         fake.wait_seen("steer", 1).await;
         fake.exit();
         let (_, id, notes) = deliver.await.unwrap();
-        assert!(
-            matches!(notes.as_slice(), [Note::InDoubt { notify: true, .. }]),
-            "{notes:?}"
-        );
+        assert!(notes.is_empty(), "the transcript must decide: {notes:?}");
         let id = id.unwrap();
-        assert_eq!(mailbox.receipt(None, id).await.state, ReceiptState::InDoubt);
+        assert_eq!(mailbox.receipt(None, id).await.state, ReceiptState::Sent);
+        transcript(&fake, "{\"type\":\"message\",\"message\":");
         let (next, resumed) = resumed(&fake, "h2", false).await;
+        let notes = mailbox.flush(Some(&*resumed), false).await.unwrap();
         assert!(
-            mailbox
-                .flush(Some(&*resumed), false)
-                .await
-                .unwrap()
-                .is_empty()
+            matches!(notes.as_slice(), [Note::InDoubt { .. }]),
+            "{notes:?}"
         );
         let written = ["steer", "follow_up", "prompt"].map(|k| next.seen(k).len());
         assert_eq!(written, [0, 0, 0]);
@@ -2108,60 +2059,32 @@ mod tests {
             .unwrap();
     }
 
-    /// DESIGN 9.3: a batch carrying an owner message a relay handed on is written once more, with
-    /// the same ID into the same session, when it is in doubt; its 30 s run afresh from the resend.
-    /// In doubt again, it is given up and the lead told once, never written a third time. A resend
-    /// that lands confirms it.
+    /// Relay origin grants no permission to duplicate a write to a live headless process.
     #[tokio::test]
-    async fn a_relayed_batch_in_doubt_is_resent_once() {
-        for lands in [false, true] {
-            let (mailbox, fake, session, _dir) = box_and_session("inbox-relayed-doubt").await;
-            fake.set(|s| s.write_entries = false);
-            transcript(&fake, "");
-            let (_, id) = mailbox.admit(&handed_on("lost?")).await.unwrap();
-            let id = id.unwrap();
-            mailbox.flush(Some(&*session), false).await.unwrap();
-            let idle =
-                |s: &crate::host::Snapshot| s.turn_started_ms.is_none() && s.status == Status::Idle;
-            fake.wait_for(&session, idle).await;
-            past_confirm(&mailbox).await;
-            fake.set(|s| s.write_entries = lands);
-            let notes = mailbox.flush(Some(&*session), false).await.unwrap();
-            assert!(
-                matches!(notes.as_slice(), [Note::Sent { .. }]),
-                "{lands}: {notes:?}"
-            );
-            let prompts = fake.seen("prompt");
-            assert_eq!(prompts.len(), 2, "{lands}");
-            assert_eq!(prompts[0]["message"], prompts[1]["message"], "the same ID");
-            fake.wait_for(&session, idle).await;
-            let notes = mailbox.flush(Some(&*session), false).await.unwrap();
-            if lands {
-                assert!(
-                    matches!(notes.as_slice(), [Note::Confirmed { .. }]),
-                    "{notes:?}"
-                );
-                let receipt = mailbox.receipt(None, id).await;
-                assert_eq!(receipt.state, ReceiptState::Delivered);
-                continue;
-            }
-            assert!(notes.is_empty(), "its 30 s run from the resend: {notes:?}");
-            past_confirm(&mailbox).await;
-            let notes = mailbox.flush(Some(&*session), false).await.unwrap();
-            let [
-                Note::InDoubt {
-                    reason,
-                    notify: true,
-                    ..
-                },
-            ] = notes.as_slice()
-            else {
-                panic!("{notes:?}");
-            };
-            assert!(reason.contains("after its one resend"), "{reason}");
-            mailbox.flush(Some(&*session), false).await.unwrap();
-            assert_eq!(fake.seen("prompt").len(), 2, "never a third write");
-        }
+    async fn a_relayed_batch_in_doubt_is_not_replayed() {
+        let (mailbox, fake, session, _dir) = box_and_session("inbox-relayed-doubt").await;
+        fake.set(|s| s.write_entries = false);
+        transcript(&fake, "");
+        let (_, id) = mailbox.admit(&handed_on("lost?")).await.unwrap();
+        let id = id.unwrap();
+        mailbox.flush(Some(&*session), false).await.unwrap();
+        fake.wait_for(&session, |s| {
+            s.turn_started_ms.is_none() && s.status == Status::Idle
+        })
+        .await;
+        past_confirm(&mailbox).await;
+        let notes = mailbox.flush(Some(&*session), false).await.unwrap();
+        assert!(
+            matches!(notes.as_slice(), [Note::InDoubt { notify: true, .. }]),
+            "{notes:?}"
+        );
+        assert_eq!(mailbox.receipt(None, id).await.state, ReceiptState::InDoubt);
+        mailbox.flush(Some(&*session), false).await.unwrap();
+        assert_eq!(
+            fake.seen("prompt").len(),
+            1,
+            "the original write is never repeated"
+        );
     }
 
     /// The resend is recorded before it is written: when the hub stops after the write, before any
@@ -2177,13 +2100,14 @@ mod tests {
             s.turn_started_ms.is_none() && s.status == Status::Idle
         })
         .await;
-        past_confirm(&mailbox).await;
-        fake.set(|s| s.answer_prompts = false);
+        session.close(false).await.unwrap();
+        let (retry, retry_session) = resumed(&fake, "h2", false).await;
+        retry.set(|s| s.answer_prompts = false);
         let flushing = {
-            let (mailbox, session) = (mailbox.clone(), Arc::clone(&session));
+            let (mailbox, session) = (mailbox.clone(), Arc::clone(&retry_session));
             tokio::spawn(async move { mailbox.flush(Some(&*session), false).await })
         };
-        fake.wait_seen("prompt", 2).await;
+        retry.wait_seen("prompt", 1).await;
         flushing.abort();
         assert!(
             flushing.await.is_err(),
@@ -2193,14 +2117,16 @@ mod tests {
             &fake,
             "{\"type\":\"message\",\"message\":{\"role\":\"user\",\"cont",
         );
-        let (next, after) = resumed(&fake, "h2", true).await;
+        retry.exit();
+        let (next, after) = resumed(&fake, "h3", true).await;
         let notes = mailbox.flush(Some(&*after), false).await.unwrap();
         assert!(
             matches!(notes.as_slice(), [Note::InDoubt { .. }]),
             "{notes:?}"
         );
         assert_eq!(next.seen("prompt").len(), 0, "never a third write");
-        assert_eq!(fake.seen("prompt").len(), 2);
+        assert_eq!(fake.seen("prompt").len(), 1);
+        assert_eq!(retry.seen("prompt").len(), 1);
     }
 
     /// A write of a relayed owner message whose answer never came (OMP's output ended) is not given

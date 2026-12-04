@@ -1,5 +1,5 @@
-//! The voice step of `cataly setup`: `--voice on` turns the Discord voice assistant on and fills in
-//! every `[voice]` key the file does not set yet; `--voice off` turns it off and keeps the rest.
+//! A first Discord setup offers voice when its key is ready. `--voice on` also enables it on an
+//! existing installation; `--voice off` saves that choice without changing other voice settings.
 //!
 //! The defaults: the voice channel named by `--voice-channel`, else the server's only voice
 //! channel, else the one named "General" or "일반", else a `Cataly` voice channel found or created;
@@ -8,7 +8,7 @@
 //! `--voice-daily-minutes` or `--voice-cap-usd` says otherwise. The provider key is the file named
 //! by `--voice-key-file`, else `secrets/voice-key`. Cataly does not look for a key stored by OMP:
 //! OMP keeps provider keys in its own credential store, and no public OMP command names a key file
-//! without reading the key itself. With no key file the run stops before it enables anything.
+//! without reading the key itself. An explicit request to enable voice requires a key.
 //!
 //! With voice on, a later run changes only what a voice flag names.
 
@@ -61,6 +61,43 @@ pub(super) fn decide(
         .filter(|f| p.value(f).is_some())
         .collect();
     let on = enabled(&text);
+    let first_discord = cfg!(feature = "voice")
+        && discord.is_some()
+        && planned.discord.owner.is_none()
+        && planned.discord.guild.is_none()
+        && planned.discord.channels.is_empty()
+        && !in_file(&text, SECTION, "enabled");
+    if flag.is_none() && first_discord {
+        if tuned.is_empty()
+            && !in_file(&text, SECTION, "key_file")
+            && matches!(default_key(paths).try_exists(), Ok(false))
+        {
+            items.push(Item::new(
+                "voice",
+                "not enabled: save your OpenAI key in secrets/voice-key (chmod 600), then run `cataly setup --voice on`; text chat is ready without it",
+                false,
+            ));
+            return Ok((text, None));
+        }
+        if !tuned.is_empty() {
+            return turn_on(p, paths, planned, text, discord, items, true);
+        }
+        // Voice turns on by itself here, so what stops it (a loose key file, a bot that cannot
+        // join the voice channel) is shown and the text setup goes on; `--voice on` still fails.
+        let (kept, told) = (text.clone(), items.len());
+        return match turn_on(p, paths, planned, text, discord, items, true) {
+            Err(Failure::Refused(why)) => {
+                items.truncate(told);
+                items.push(Item::new(
+                    "voice",
+                    format!("not enabled: {why}; text chat is ready without it"),
+                    false,
+                ));
+                Ok((kept, None))
+            }
+            other => other,
+        };
+    }
     if let Some(first) = tuned.first()
         && (flag == Some(false) || (flag.is_none() && !on))
     {
@@ -70,13 +107,14 @@ pub(super) fn decide(
     }
     match flag {
         Some(false) => {
-            if on {
+            let change = on || !in_file(&text, SECTION, "enabled");
+            if change {
                 text = set_rendered(&text, SECTION, "enabled", "false");
             }
             items.push(Item::new(
                 "voice",
                 "off (the other [voice] keys are kept)",
-                on,
+                change,
             ));
             Ok((text, None))
         }
@@ -273,7 +311,7 @@ pub(super) fn apply(pending: &Pending, d: &Discord, mut text: String) -> Result<
         let home = config
             .discord
             .home()
-            .ok_or("the lead has no home channel for the call's text; run setup again")?;
+            .ok_or("Cataly has no home channel for the call's text; run setup again")?;
         text = set_rendered(
             &text,
             SECTION,
@@ -372,13 +410,17 @@ fn key_file(p: &Parsed, paths: &Paths, text: &str, fill: bool) -> Result<Option<
         check_key(Path::new(set))?;
         return Ok(None);
     }
-    let default = paths
+    let default = default_key(paths);
+    check_key(&default)?;
+    Ok(Some(default))
+}
+
+fn default_key(paths: &Paths) -> PathBuf {
+    paths
         .config_file
         .parent()
         .unwrap_or(Path::new("/"))
-        .join("secrets/voice-key");
-    check_key(&default)?;
-    Ok(Some(default))
+        .join("secrets/voice-key")
 }
 
 fn check_key(path: &Path) -> Result<(), Failure> {

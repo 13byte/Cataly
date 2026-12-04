@@ -725,14 +725,20 @@ pub(crate) enum Reply {
 /// What follows the request tag on the first line of a relay's hand-off envelope.
 pub(crate) const REQUEST_FROM_OWNER: &str = " request from the owner";
 
-/// The line a request handed for an answer with the lead's tool carries (`[lead] answers =
-/// "tool"`, DISC-OUT req. 21a), naming it as `<relay>:<room>/<message>` (`id`: `<room>/<message>`).
+/// The line a request handed for an answer with the chat tool carries (`[cataly] answers = "tool"`,
+/// DISC-OUT req. 21a), naming it as `<relay>:<room>/<message>` (`id`: `<room>/<message>`). Session
+/// files keep it across an update and a rollback, and every version matches it whole, so its
+/// wording stays as 0.2.10 wrote it.
 pub(crate) fn tool_request(relay: &str, id: &str) -> String {
     format!(
         "[answer] Your final message is not posted: answer with cataly_lead op answer, message \
          \"{relay}:{id}\"."
     )
 }
+
+/// Follows [`tool_request`] for a session whose extension offers the tool as `cataly`.
+pub(crate) const TOOL_REQUEST_NAME: &str =
+    "[answer] If this session offers the cataly tool instead of cataly_lead, use it the same way.";
 
 /// One message entry: role, visible text, whether it calls a tool, and the stop reason.
 struct Said {
@@ -1577,7 +1583,7 @@ mod tests {
             said("thinking", "toolUse", true),
             r#"{"type":"custom_message","customType":"other","content":"[d y] request from the owner","display":true}"#.to_string(),
             user(&format!(
-                "[cataly:5] 2 messages arrived while you were busy:\n\n1. from owner at 10:01 UTC:\n{}\n\n2. from owner at 10:02 UTC:\n{}",
+                "[cataly:5] 2 messages queued during your turn, oldest first:\n\n(1) owner, 10:01 UTC:\n{}\n\n(2) owner, 10:02 UTC:\n{}",
                 request("e", "five"),
                 request("f", "six")
             )),
@@ -1634,8 +1640,10 @@ mod tests {
             )),
             said("working", "toolUse"),
             user(&format!(
-                "[cataly:2] from owner\n[d j]{REQUEST_FROM_OWNER}, room r\n> ten\n{}",
-                tool_request("d", "j")
+                "[cataly:2] from owner\n[d j]{REQUEST_FROM_OWNER}, room r\n> ten\n{}\n{TOOL_REQUEST_NAME}",
+                // The marker as 0.2.10 wrote it: a session file from before an update.
+                "[answer] Your final message is not posted: answer with cataly_lead op answer, \
+                 message \"d:j\"."
             )),
             said("final", "stop"),
         ];

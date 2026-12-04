@@ -1,18 +1,16 @@
 use super::recovery::db;
 use super::*;
 
-fn reopen_in_background(hub: &TestHub, key: &str, note: &str) -> std::process::Child {
-    hub.command(&[
-        "lane",
-        "reopen",
-        "--json",
-        "--params",
-        &json!({"key":key,"note":note}).to_string(),
-    ])
-    .stdout(std::process::Stdio::null())
-    .stderr(std::process::Stdio::null())
-    .spawn()
-    .unwrap()
+fn reopen_in_background(hub: &TestHub, key: &str, note: &str) -> UnixStream {
+    let mut stream = UnixStream::connect(hub.socket()).unwrap();
+    stream.set_write_timeout(Some(WAIT)).unwrap();
+    writeln!(
+        stream,
+        "{}",
+        json!({"v":1,"id":1,"method":"lane","params":{"op":"reopen","key":key,"note":note}})
+    )
+    .unwrap();
+    stream
 }
 
 fn reopen_count(hub: &TestHub, key: &str) -> i64 {
@@ -38,10 +36,10 @@ fn interrupted_reopen_finishes_one_run_goal_and_note_on_the_same_episode() {
     let (mut hub, _) = lane_hub("");
     start(&mut hub);
     open(&hub, "reopen-stop", &json!({}));
-    lane(&hub, "park", &json!({"key":"reopen-stop","reason":"later"})).unwrap();
+    lane(&hub, "stop", &json!({"key":"reopen-stop","reason":"later"})).unwrap();
     let before = record(&hub, "reopen-stop");
     stall_resumes(&hub);
-    let mut request = reopen_in_background(&hub, "reopen-stop", "DURABLE-REOPEN-NOTE");
+    let request = reopen_in_background(&hub, "reopen-stop", "DURABLE-REOPEN-NOTE");
     hub.until(WAIT, || {
         data(&hub).join("resume-started").exists().then_some(())
     });
@@ -53,7 +51,7 @@ fn interrupted_reopen_finishes_one_run_goal_and_note_on_the_same_episode() {
         )
         .unwrap();
     hub.stop();
-    request.wait().unwrap();
+    drop(request);
     std::fs::rename(hub.root.join("bin/omp-real"), hub.root.join("bin/omp")).unwrap();
     start(&mut hub);
     let after = hub.until(WAIT, || {
@@ -96,7 +94,7 @@ fn an_in_doubt_reopen_note_is_never_resent_after_hub_stop() {
     open(&hub, "uncertain-note", &json!({}));
     lane(
         &hub,
-        "park",
+        "stop",
         &json!({"key":"uncertain-note","reason":"later"}),
     )
     .unwrap();
@@ -104,7 +102,7 @@ fn an_in_doubt_reopen_note_is_never_resent_after_hub_stop() {
     let file = before["session_file"].as_str().unwrap();
     let contents = std::fs::read(file).unwrap();
     hub.fixture("omp", "noentry", Some(""));
-    let mut request = reopen_in_background(&hub, "uncertain-note", "UNCERTAIN-REOPEN-NOTE");
+    let request = reopen_in_background(&hub, "uncertain-note", "UNCERTAIN-REOPEN-NOTE");
     hub.until(WAIT, || {
         (prompt_count(&hub, "UNCERTAIN-REOPEN-NOTE") == 1).then_some(())
     });
@@ -112,7 +110,7 @@ fn an_in_doubt_reopen_note_is_never_resent_after_hub_stop() {
     writeln!(transcript, "{{broken").unwrap();
     drop(transcript);
     hub.stop();
-    request.wait().unwrap();
+    drop(request);
     hub.fixture("omp", "noentry", None);
     start(&mut hub);
     hub.until(WAIT, || {
@@ -128,8 +126,14 @@ fn an_in_doubt_reopen_note_is_never_resent_after_hub_stop() {
     );
     assert_eq!(reopen_count(&hub, "uncertain-note"), 1);
     assert_eq!(prompt_count(&hub, "UNCERTAIN-REOPEN-NOTE"), 1);
-    let status = hub.json(&["lane", "status", "uncertain-note", "--json"]);
-    assert!(status.as_str().unwrap().contains("in doubt"), "{status}");
+    let status = hub.json(&["status", "lanes", "uncertain-note", "--json"]);
+    assert!(
+        status[0]["delivery_doubt"]
+            .as_str()
+            .unwrap()
+            .contains("in doubt"),
+        "{status}"
+    );
     hub.stop();
     std::fs::write(file, contents).unwrap();
     start(&mut hub);
@@ -142,27 +146,27 @@ fn an_in_doubt_reopen_note_is_never_resent_after_hub_stop() {
 }
 
 #[test]
-fn an_owner_paused_lane_stays_down_after_restart() {
+fn a_legacy_owner_paused_lane_stays_down_after_restart() {
     let (mut hub, _) = lane_hub("");
     start(&mut hub);
     open(&hub, "paused", &json!({}));
-    lane(
-        &hub,
-        "pause",
-        &json!({"key":"paused","reason":"owner said wait"}),
-    )
-    .unwrap();
     let before = record(&hub, "paused");
     hub.stop();
+    db(&hub).execute(
+        "UPDATE lanes SET state='held', record=json_set(record, '$.state', 'held', '$.held_by', 'owner', '$.hold_reason', 'legacy owner pause') WHERE key='paused'",
+        [],
+    ).unwrap();
     let launches = std::fs::read(data(&hub).join("launch")).unwrap();
     start(&mut hub);
     hub.until(WAIT, || {
-        (!events_of(&hub, "lane.recap").is_empty()).then_some(())
+        hub.json(&["status", "--json"])["resumed"]
+            .is_object()
+            .then_some(())
     });
     let after = record(&hub, "paused");
     assert_eq!(after["live"], false);
     assert_eq!(after["state"], "held");
-    assert_eq!(after["reason"], before["reason"]);
+    assert_eq!(after["reason"], "legacy owner pause");
     assert_eq!(after["run_id"], before["run_id"]);
     assert_eq!(std::fs::read(data(&hub).join("launch")).unwrap(), launches);
     hub.stop();

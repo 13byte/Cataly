@@ -350,12 +350,14 @@ fn a_return_to_the_tern_lead_reattaches_its_port() {
         work.display(),
     ));
     assert!(hub.cli(&["config", "reload"]).status.success());
-    let params = json!({"key":"switch-lane","title":"Switch lane","brief":"Inspect only.",
-        "look_only":true,"checks":[{"kind":"command","argv":["true"]}]})
-    .to_string();
-    hub.json(&["lane", "open", "--params", &params, "--json"]);
+    hub.call(
+        "lane",
+        json!({"op":"open","key":"switch-lane","title":"Switch lane","brief":"Inspect only.",
+            "look_only":true,"checks":[{"kind":"command","argv":["true"]}]}),
+    )
+    .unwrap();
     let lane = hub.until(Duration::from_secs(20), || {
-        let lanes = hub.json(&["lane", "list", "--json"]);
+        let lanes = hub.json(&["status", "lanes", "--json"]);
         lanes
             .as_array()
             .unwrap()
@@ -555,14 +557,9 @@ fn a_tern_lane_is_refused_while_its_provider_reports_extra_usage() {
         .to_string()
     };
     hub.start();
-    let params = json!({ "key": "t-1", "title": "T", "brief": "Do it.",
-                         "checks": [{ "kind": "command", "argv": ["true"] }] })
-    .to_string();
-    let open = || {
-        let out = hub.cli(&["lane", "open", "--json", "--params", &params]);
-        assert!(!out.status.success(), "{out:?}");
-        String::from_utf8_lossy(&out.stderr).into_owned()
-    };
+    let params = json!({ "op": "open", "key": "t-1", "title": "T", "brief": "Do it.",
+                         "checks": [{ "kind": "command", "argv": ["true"] }] });
+    let open = || hub.call("lane", params.clone()).unwrap_err();
     // No account limits to read: refused (fail closed); a failed read caches nothing.
     let unread = hub.until(Duration::from_secs(20), || {
         let text = open();
@@ -579,7 +576,7 @@ fn a_tern_lane_is_refused_while_its_provider_reports_extra_usage() {
     );
     let refused = open();
     assert!(refused.contains("paid extra usage"), "{refused}");
-    let lanes = hub.json(&["lane", "list", "--json", "--params", r#"{"all":true}"#]);
+    let lanes = hub.json(&["status", "lanes", "--all", "--json"]);
     assert_eq!(lanes, json!([]), "no lane recorded");
     assert!(
         !hub.state().join("sessions/lanes/t-1").exists(),
