@@ -96,10 +96,12 @@ time, tool steps, tokens, quota left and the run folder.
   keeps commands offline unless you pass `--network`.
 - **Review in a copy.** `review` makes a self-contained clone in the run folder with the same
   branches and tags: at the commit given (without submodule contents), or at HEAD plus your
-  staged, unstaged and untracked changes and the files of checked-out submodules. It denies agy's
-  file-write tools and deletes the clone afterwards. Builds and tests run in the clone; tools that
-  write caches elsewhere in your home (cargo's registry, for one) fail there, while npm, bun and
-  XDG caches go to `/tmp`.
+  staged, unstaged and untracked changes and the files of checked-out submodules (a working tree
+  with unresolved merge conflicts is refused). It denies agy's file-write tools and deletes the
+  clone afterwards. Files outside the repository that the brief needs are passed with
+  `--add-dir`; agy cannot read anything else, and a refused read ends its run. Builds and tests
+  run in the clone; tools that write caches elsewhere in your home (cargo's registry, for one)
+  fail there, while npm, bun and XDG caches go to `/tmp`.
 - **Quota first.** It reads `agy usage` and does not start when the model group's 5-hour or
   weekly quota is below 5% (`--min-quota`); it then prints its first and last lines and exits 3.
 - **Run folder.** The prompt, the settings, every step agy took (`stream.ndjson`), agy's log, its

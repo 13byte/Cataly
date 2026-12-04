@@ -22,6 +22,9 @@ yourself or add your own judgement.
      brief saying "review `git diff <base SHA>..<head SHA>`";
    - uncommitted work: leave out `--rev`; the copy then holds HEAD plus staged, unstaged and
      untracked changes;
+   - files outside the repository that the brief points to (an earlier report, a spec): pass
+     each folder with `--add-dir`. agy cannot read anything else, and a refused read ends its
+     run without an answer;
    - `--model`, `--timeout` or `--network` only when the task asks for them. Without `--model`,
      agy-run uses `gemini-4-carbon-high` and moves to `gemini-4-neon-xhigh` by itself when Carbon
      cannot be used.
