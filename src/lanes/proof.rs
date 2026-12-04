@@ -183,6 +183,13 @@ impl<R: Runtime> Lanes<R> {
     }
 
     async fn unsent_items(&self, rec: &Record) -> Vec<Outcome> {
+        // An empty workspace keeps its files on the worker; only its identity must still hold.
+        if rec.empty_workspace.is_some() {
+            return match self.verify_empty_workspace(rec).await {
+                Ok(()) => Vec::new(),
+                Err(why) => vec![failure("empty workspace", &why)],
+            };
+        }
         let place = rec.place();
         let mut issues = Vec::new();
         for dir in if rec.worktrees.is_empty() {
