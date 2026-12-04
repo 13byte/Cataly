@@ -393,9 +393,13 @@ impl Headless {
                 let remote = root
                     .join("sessions")
                     .join(dir.file_name().unwrap_or_default());
+                // The transcript check refuses a folder open to the group, so the folder (and a
+                // missing `sessions` above it) is made owner-only whatever the worker's umask is.
                 let mkdir = [
-                    "mkdir".to_string(),
-                    "-p".into(),
+                    "sh".to_string(),
+                    "-c".into(),
+                    "umask 077 && exec mkdir -p -- \"$1\"".into(),
+                    "sh".into(),
                     remote.display().to_string(),
                 ];
                 link.exec(&mkdir, None, &[], Duration::from_secs(10))
