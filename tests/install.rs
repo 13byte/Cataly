@@ -448,7 +448,18 @@ fn rollback_config_layout(hub: &TestHub, current: &str, previous: &str, accepted
         fs::create_dir_all(versions.join(version)).unwrap();
         fs::write(versions.join(version).join("cataly.ts"), b"bridge").unwrap();
     }
-    symlink(BIN, versions.join(current).join("cataly")).unwrap();
+    // A wrapper rather than a link to the test binary: a start copies the current binary into the
+    // runtime, and a debug build is larger than a release binary may be.
+    let wrapper = format!("#!/bin/sh\nexec '{BIN}' \"$@\"\n");
+    let current_binary = versions.join(current).join("cataly");
+    fs::write(&current_binary, &wrapper).unwrap();
+    fs::set_permissions(&current_binary, fs::Permissions::from_mode(0o700)).unwrap();
+    // Installed since the stable runtime path: the runtime already holds the current binary.
+    let runtime = program.join("runtime");
+    fs::create_dir_all(&runtime).unwrap();
+    fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(runtime.join("cataly"), &wrapper).unwrap();
+    fs::set_permissions(runtime.join("cataly"), fs::Permissions::from_mode(0o555)).unwrap();
     symlink(Path::new("versions").join(current), program.join("current")).unwrap();
     let accepted_file = hub.root.join("accepted.toml");
     fs::write(&accepted_file, format!("{accepted}{ADMISSION}")).unwrap();
@@ -476,10 +487,14 @@ esac
     );
     fs::write(&candidate, &script).unwrap();
     fs::set_permissions(&candidate, fs::Permissions::from_mode(0o700)).unwrap();
-    for (version, role) in [(current, "current"), (previous, "previous")] {
+    // Each record names its own binary: a start of the current version copies it into the runtime.
+    for (version, role, binary) in [
+        (current, "current", wrapper.as_bytes()),
+        (previous, "previous", script.as_bytes()),
+    ] {
         let record = serde_json::json!({
             "version": version, "target": target(), "commit": "test", "source": "test",
-            "binary_sha256": sha256(script.as_bytes()), "extension_sha256": sha256(b"bridge"),
+            "binary_sha256": sha256(binary), "extension_sha256": sha256(b"bridge"),
             "installed_ms": 0, "role": role,
         });
         let record_path = records.join(format!("{version}.json"));
