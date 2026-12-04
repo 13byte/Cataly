@@ -781,7 +781,7 @@ impl<H: VoiceHost> Session<H> {
         ) {
             Err("the session is ending; nothing was run".to_string())
         } else {
-            tools::parse(name, args)
+            tools::parse(name, args, |warning| self.host.log(warning))
         };
         let status = matches!(parsed, Ok(Call::Status { .. }));
         if let Some(d) = self.delegations.iter_mut().find(|d| d.id == delegation) {
@@ -930,7 +930,7 @@ async fn execute<H: VoiceHost>(
             let mut partial = String::new();
             for r in &reads {
                 let (name, max) = match r.part {
-                    StatusPart::Lanes => ("lanes", tools::LANES_MAX),
+                    StatusPart::Lanes => ("work", tools::LANES_MAX),
                     StatusPart::Reports => ("reports", tools::LANES_MAX),
                 };
                 let value = match &r.text {

@@ -154,7 +154,7 @@ impl WorkerBox {
         let text = String::from_utf8_lossy(&out.stdout).into_owned();
         assert!(out.status.success(), "{out:?}");
         assert!(
-            text.contains("Lanes from that hub run tools with"),
+            text.contains("Work sessions from that hub run tools with"),
             "{text}"
         );
         after(&text, "--host-key ")
@@ -211,7 +211,7 @@ fn first_add(hub: &TestHub, dest: &str, extra: &[&str]) -> String {
 }
 
 fn list(hub: &TestHub) -> Vec<Value> {
-    hub.json(&["worker", "list", "--json"])["workers"]
+    hub.json(&["status", "workers", "--json"])["workers"]
         .as_array()
         .unwrap()
         .clone()
@@ -276,17 +276,18 @@ fn enrol_check_refuse_and_remove() {
         "{text}"
     );
     assert!(
-        text.contains("omp/19.1.1") && text.contains("up to 2 lanes"),
+        text.contains("omp/19.1.1") && text.contains("up to 2 work sessions"),
         "{text}"
     );
     let config = std::fs::read_to_string(hub.config_path()).unwrap();
-    assert!(
-        config.contains("[workers.box]\ndestination = \"dev@box\"\nport = 22\n"),
-        "{config}"
-    );
-    assert!(
-        config.contains("repos = [\"github.com/vntrevx/cataly-core\"]"),
-        "{config}"
+    let parsed: toml::Value = toml::from_str(&config).unwrap();
+    let worker = &parsed["workers"]["box"];
+    assert_eq!(worker["destination"].as_str(), Some("dev@box"));
+    assert_eq!(worker["port"].as_integer(), Some(22));
+    assert_eq!(worker["work"].as_integer(), Some(2));
+    assert_eq!(
+        worker["repos"].as_array().unwrap(),
+        &[toml::Value::String("github.com/vntrevx/cataly-core".into())]
     );
     let pins = std::fs::read_to_string(hub.root.join("config/cataly/known_hosts")).unwrap();
     assert!(pins.starts_with("box ssh-ed25519 "), "{pins}");
@@ -420,10 +421,12 @@ fn tailscale_addresses_and_refusals() {
     ]);
     assert!(added.status.success(), "{added:?}");
     let config = std::fs::read_to_string(hub.config_path()).unwrap();
-    assert!(
-        config.contains("[workers.linux-box]\ndestination = \"dev@100.101.102.103\"\nport = 2222\nname = \"linux-box\"\ntailscale = true"),
-        "{config}"
-    );
+    let parsed: toml::Value = toml::from_str(&config).unwrap();
+    let worker = &parsed["workers"]["linux-box"];
+    assert_eq!(worker["destination"].as_str(), Some("dev@100.101.102.103"));
+    assert_eq!(worker["port"].as_integer(), Some(2222));
+    assert_eq!(worker["name"].as_str(), Some("linux-box"));
+    assert_eq!(worker["tailscale"].as_bool(), Some(true));
     let pins = std::fs::read_to_string(hub.root.join("config/cataly/known_hosts")).unwrap();
     assert!(
         pins.starts_with("[100.101.102.103]:2222 ssh-ed25519 "),
@@ -619,16 +622,13 @@ fn start(hub: &mut TestHub) {
 
 /// One lane operation as the owner; `Err` is the refusal.
 fn lane(hub: &TestHub, op: &str, params: &Value) -> Result<Value, String> {
-    let out = hub.cli(&["lane", op, "--json", "--params", &params.to_string()]);
-    if out.status.success() {
-        Ok(serde_json::from_slice(&out.stdout).unwrap())
-    } else {
-        Err(stderr(&out))
-    }
+    let mut params = params.clone();
+    params["op"] = op.into();
+    hub.call("lane", params)
 }
 
 fn record(hub: &TestHub, key: &str) -> Value {
-    lane(hub, "list", &json!({ "all": true }))
+    lane(hub, "status", &json!({ "all": true }))
         .unwrap()
         .as_array()
         .unwrap()
@@ -718,7 +718,8 @@ fn lead_bridge(hub: &TestHub) -> (Bridge, Value) {
         (v["phase"] == "live").then(|| v["session"]["session_id"].clone())
     });
     let key = bridge_key(&hub.root, &session);
-    let hello = json!({ "ext": 1, "key": key, "session": session, "agent": "main" });
+    let hello =
+        json!({ "ext": 1, "key": key, "session": session, "agent": "main", "renamed_tools": true });
     let (bridge, answer) = Bridge::connect(&hub.socket(), hello);
     assert_eq!(answer["role"], "lead", "{answer}");
     (
@@ -788,7 +789,7 @@ fn check_type(schema: &Value, name: &str, value: &Value) {
 }
 
 fn lead_tool(b: &mut Bridge, session: &Value, call: &str, input: Value) -> (String, bool) {
-    let v = b.tool(call, "cataly_lead", session, input);
+    let v = b.tool(call, "cataly", session, input);
     (
         v["text"].as_str().unwrap_or_default().to_string(),
         v["error"] == true,
@@ -798,7 +799,7 @@ fn lead_tool(b: &mut Bridge, session: &Value, call: &str, input: Value) -> (Stri
 /// A worker lane opened by the lead from the owner's message: its thread with the kickoff saying
 /// where it runs, its session in the worker's own worktree at the pushed commit, a report through
 /// the worker's bridge socket reaching the thread, an owner reply in the thread reaching the lane,
-/// its `command` check run on the worker, and the close removing the worker's worktree.
+/// its submitted proof run on the worker, and automatic completion removing the worker's worktree.
 #[test]
 #[allow(clippy::too_many_lines)]
 fn a_worker_lane_runs_from_a_thread_and_checks_there() {
@@ -818,11 +819,11 @@ fn a_worker_lane_runs_from_a_thread_and_checks_there() {
     std::fs::write(repo.join("a.txt"), "edited here").unwrap();
     start(&mut hub);
     hub.until(WAIT, || {
-        (hub.json(&["discord", "status", "--json"])["healthy"] == true).then_some(())
+        (hub.json(&["status", "discord", "--json"])["healthy"] == true).then_some(())
     });
     let (mut b, meta) = lead_bridge(&hub);
     let s = meta["session"].clone();
-    let (listed, _) = lead_tool(&mut b, &s, "w0", json!({ "op": "lane.workers" }));
+    let (listed, _) = lead_tool(&mut b, &s, "w0", json!({ "op": "work.workers" }));
     assert!(listed.starts_with("- box: "), "{listed}");
     let asked = 800_000_000_000_000_101u64;
     fake.say(FakeDiscord::message(
@@ -834,15 +835,21 @@ fn a_worker_lane_runs_from_a_thread_and_checks_there() {
     // Exactly what a model that read the registered schema sends: typed objects and arrays.
     let open = from_schema(
         &meta,
-        "cataly_lead",
+        "cataly",
         &[
-            ("op", json!("lane.open")),
+            ("op", json!("work.open")),
             ("key", json!("box-test")),
             ("title", json!("Test on box")),
-            ("brief", json!("Run the tests.")),
+            ("request", json!("Run the tests.")),
             (
                 "checks",
-                json!([{ "kind": "command", "argv": ["sh", "-c", "pwd -P | grep -q /cataly/worker/"] }]),
+                json!([{
+                    "kind": "command",
+                    "argv": ["sh", "-c", "test \"$(cat a.txt)\" = 1 && pwd -P | grep -q /cataly/worker/ && printf worker-ready && exit 7"],
+                    "expected_exit": 7,
+                    "pattern": "^worker-ready$",
+                    "timeout": 10
+                }]),
             ),
             ("thread_from", json!(format!("discord:{CH}/{asked}"))),
             (
@@ -886,11 +893,15 @@ fn a_worker_lane_runs_from_a_thread_and_checks_there() {
         "1",
         "the worktree holds the pushed commit, not the edit"
     );
-    // The thread under the owner's message, its kickoff naming the machine and the commit.
+    // The thread under the owner's message, its kickoff naming the machine and the commit. The
+    // lane's last words of its first turn may reach the thread too.
     let thread = asked.to_string();
-    let kickoff = fake.wait(WAIT, |f| f.bot_messages(&thread).first().cloned());
+    let kickoff = fake.wait(WAIT, |f| {
+        f.bot_messages(&thread)
+            .into_iter()
+            .find(|m| m["content"].as_str().unwrap().starts_with("Testing on box"))
+    });
     let first = kickoff["content"].as_str().unwrap();
-    assert!(first.starts_with("Testing on box"), "{first}");
     let os = if cfg!(target_os = "macos") {
         "macOS"
     } else {
@@ -900,19 +911,19 @@ fn a_worker_lane_runs_from_a_thread_and_checks_there() {
 
     // A report through the worker's bridge socket reaches the thread.
     let key = w.bridge_key(&rec["session_id"]);
-    let hello = json!({ "ext": 1, "key": key, "session": rec["session_id"], "agent": "main" });
+    let hello = json!({ "ext": 1, "key": key, "session": rec["session_id"], "agent": "main", "renamed_tools": true });
     let (mut lb, welcome) = Bridge::connect(&w.socket(&hub_id), hello);
     assert_eq!(welcome["role"], "lane", "{welcome}");
     lb.tool(
         "r1",
-        "cataly_lane",
+        "cataly_work",
         &rec["session_id"],
-        json!({ "op": "report", "kind": "stuck", "text": "the box needs a fixture" }),
+        json!({ "op": "report", "text": "the box needs a fixture" }),
     );
     fake.wait(WAIT, |f| {
         f.bot_messages(&thread)
             .iter()
-            .any(|m| m["content"] == "Lane update: the box needs a fixture")
+            .any(|m| m["content"] == "Work session update: the box needs a fixture")
             .then_some(())
     });
     // An owner message in the thread reaches the lane on the worker.
@@ -927,19 +938,20 @@ fn a_worker_lane_runs_from_a_thread_and_checks_there() {
             .contains("also check logout")
             .then_some(())
     });
-    // The close runs the command check on the worker and removes its worktree there.
-    let mut n = 0;
-    let closed = hub.until(WAIT, || {
-        n += 1;
-        let close = json!({ "op": "lane.close", "key": "box-test", "note": "tested" });
-        let (text, err) = lead_tool(&mut b, &s, &format!("c{n}"), close);
-        (!err).then_some(text)
+    let submitted = lb.tool(
+        "proof",
+        "cataly_work",
+        &rec["session_id"],
+        json!({ "op": "submit", "evidence": "tests ran on box" }),
+    );
+    assert_ne!(submitted["error"], true, "{submitted}");
+    let rec = hub.until(WAIT, || {
+        let rec = record(&hub, "box-test");
+        (rec["state"] == "closed").then_some(rec)
     });
-    assert!(closed.contains("closed"), "{closed}");
-    let rec = record(&hub, "box-test");
     let receipt = rec["receipt"].to_string();
     assert!(
-        receipt.contains("pass command sh (box): exit 0"),
+        receipt.contains("pass command sh (box): exit 7: worker-ready"),
         "{receipt}"
     );
     assert!(!Path::new(cwd).exists(), "{receipt}");
@@ -984,10 +996,11 @@ fn a_dropped_worker_lane_resumes_on_its_session() {
     assert_eq!(back["session_id"], rec["session_id"]);
     assert_eq!(back["session_file"], rec["session_file"]);
     assert_ne!(w.serve_pid(&hub_id), Some(pid), "a new serve took over");
-    let lost = hub
-        .events()
-        .into_iter()
-        .any(|e| e["kind"] == "lane.lost" && e.to_string().contains("box"));
+    let lost = hub.events().into_iter().any(|e| {
+        e["kind"] == "work.ended"
+            && e.to_string().contains("drop")
+            && e.to_string().contains("process gone")
+    });
     assert!(lost, "{:?}", hub.event_kinds());
     let count = |kind: &str| hub.event_kinds().iter().filter(|k| *k == kind).count();
     assert_eq!(count("worker.offline"), 1);
@@ -1019,9 +1032,8 @@ fn a_dropped_worker_lane_resumes_on_its_session() {
     hub.stop();
 }
 
-/// A message the worker's OMP took but whose entry was not in the session file when the worker
-/// dropped ends in doubt once the lane is back on that file: never written again, the lead and the
-/// owner told, and the lane's messages fenced until the lead releases it (DESIGN 9.3).
+/// An unconfirmed remote write stays uncertain and is never repeated. Later messages still
+/// reach the same conversation without a manual release.
 #[test]
 fn a_delivery_in_flight_at_a_drop_ends_in_doubt() {
     let (mut hub, repo) = lane_hub("");
@@ -1037,7 +1049,7 @@ fn a_delivery_in_flight_at_a_drop_ends_in_doubt() {
     let rec = record(&hub, "flight");
     hub.until(WAIT, || {
         remote_text(&rec)
-            .contains("Lane instructions")
+            .contains("Work session instructions")
             .then_some(())
     });
     // The worker's OMP takes the message, and the drop comes before its entry is written.
@@ -1074,28 +1086,26 @@ fn a_delivery_in_flight_at_a_drop_ends_in_doubt() {
         hub.events()
             .into_iter()
             .filter(|e| {
-                e["kind"] == "lane.alert" && e.to_string().contains("닿았는지 확실하지 않아")
+                e["kind"] == "work.alert"
+                    && e["subject"] == "flight"
+                    && e["text"]
+                        .as_str()
+                        .is_some_and(|text| text.contains("닿았는지 확실하지 않아"))
             })
             .count()
     };
     hub.until(WAIT, || (told() > 0).then_some(()));
-    let fenced = lane(&hub, "send", &json!({ "key": "flight", "text": "next" })).unwrap_err();
-    assert!(fenced.contains("in doubt"), "{fenced}");
-    // The lead releases the fence; the next message goes, and the one in doubt never again.
-    lane(
-        &hub,
-        "release",
-        &json!({ "key": "flight", "note": "not in the session; told the lane myself" }),
-    )
-    .unwrap();
+    // The next message goes without a release; the uncertain one is never sent again.
     lane(
         &hub,
         "send",
-        &json!({ "key": "flight", "text": "after release" }),
+        &json!({ "key": "flight", "text": "after uncertainty" }),
     )
     .unwrap();
     hub.until(WAIT, || {
-        remote_text(&back).contains("after release").then_some(())
+        remote_text(&back)
+            .contains("after uncertainty")
+            .then_some(())
     });
     assert_eq!(written(), 1, "the message in doubt was written again");
     assert!(!remote_text(&back).contains("in flight"));
@@ -1140,7 +1150,10 @@ fn a_lane_for_an_offline_worker_waits_and_starts() {
         (r["live"] == true && r["state"] == "running").then_some(r)
     });
     assert_eq!(rec["worker"], "box");
-    assert!(remote_text(&rec).contains("Lane instructions"), "{rec}");
+    assert!(
+        remote_text(&rec).contains("Work session instructions"),
+        "{rec}"
+    );
     hub.stop();
 }
 
@@ -1180,7 +1193,7 @@ fn a_worker_bridge_reaches_only_its_own_lanes() {
         through_other["reason"]
             .as_str()
             .unwrap()
-            .contains("not a lane that runs on other"),
+            .contains("not a work session that runs on other"),
         "{through_other}"
     );
     let (_y, through_hub) = Bridge::connect(&hub.socket(), again);
@@ -1243,7 +1256,7 @@ fn model_picker_uses_omp_settings_from_the_chosen_host() {
     assert_eq!(lane(&hub, "open", &open).unwrap()["outcome"], "started");
     hub.until(WAIT, || {
         (hub.json(&["lead", "status", "--json"])["phase"] == "live"
-            && hub.json(&["discord", "status", "--json"])["healthy"] == true)
+            && hub.json(&["status", "discord", "--json"])["healthy"] == true)
             .then_some(())
     });
     let panel_id = fake.wait(WAIT, |f| {
@@ -1254,13 +1267,13 @@ fn model_picker_uses_omp_settings_from_the_chosen_host() {
     let panel = ModelPanel::new(&fake, CH, OWNER);
     let targets = panel.targets(&panel_id);
     for (label, configured, discovered) in [
-        ("Lead", "fake/primary:high", Some("fake/hub-only")),
+        ("Cataly", "fake/primary:high", Some("fake/hub-only")),
         (
-            "Lane box-model",
+            "Work session box-model",
             "fake/primary:low:high",
             Some("fake/worker-only"),
         ),
-        ("Lane box-model", "fake/primary:low:high", None),
+        ("Work session box-model", "fake/primary:low:high", None),
     ] {
         if discovered.is_none() {
             std::fs::remove_file(&worker_roles).unwrap();
@@ -1274,7 +1287,7 @@ fn model_picker_uses_omp_settings_from_the_chosen_host() {
             .iter()
             .map(|option| option["value"].as_str().unwrap())
             .collect();
-        let mut expected = vec![configured, "fake/primary", "fake/backup:low"];
+        let mut expected = vec![configured, "fake/primary"];
         expected.extend(discovered);
         assert_eq!(options, expected, "{label}: {menu}");
     }
@@ -1369,13 +1382,14 @@ fn worker_resume_preserves_work(kind: &str) {
         "#!/bin/sh\nfor arg do\n case \"$arg\" in --resume=*) cat >/dev/null; exit 1;; esac\ndone\nexec \"$(dirname \"$0\")/omp-real\" \"$@\"\n").unwrap();
     std::fs::set_permissions(bin.join("omp"), std::fs::Permissions::from_mode(0o700)).unwrap();
     rustix_kill(w.serve_pid(&hub_id).unwrap());
-    hub.until(Duration::from_secs(400), || {
-        hub.events()
-            .iter()
-            .any(|e| e["kind"] == "lane.recap" && e.to_string().contains("not restarted"))
-            .then_some(())
+    // The failed resume holds the work session with the timeout as its reason.
+    let after = hub.until(Duration::from_secs(400), || {
+        let r = record(&hub, "preserve");
+        r["lost"]
+            .as_str()
+            .is_some_and(|lost| lost.contains("Timeout"))
+            .then_some(r)
     });
-    let after = record(&hub, "preserve");
     assert_eq!(after["state"], "held", "{after}");
     assert!(
         after["lost"].as_str().unwrap().contains("Timeout"),

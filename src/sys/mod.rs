@@ -3,6 +3,7 @@
 //! latency rings.
 
 pub(crate) mod ancestry;
+pub(crate) mod backoff;
 pub(crate) mod base64;
 pub(crate) mod command;
 pub(crate) mod fs;
@@ -78,6 +79,11 @@ pub(crate) fn own_uid() -> u32 {
 /// Milliseconds since the Unix epoch, from the wall clock.
 pub(crate) fn now_ms() -> i64 {
     jiff::Timestamp::now().as_millisecond()
+}
+
+/// A second attempt is allowed only when the receiver can rule out a duplicate effect.
+pub(crate) fn retry_once(retry_done: bool, duplicate_safe: bool) -> bool {
+    !retry_done && duplicate_safe
 }
 
 /// A random fraction in [0, 1) from the system generator, for jitter.

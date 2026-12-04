@@ -1,25 +1,22 @@
-//! The event stream: durable append to the store, then live fan-out to followers and a wake-up for the
-//! router. An event is "in the stream" once its append committed.
+//! Appends events durably, then wakes followers and the router. Followers read committed rows by
+//! cursor, so wake-ups can coalesce without retaining a second copy of event bodies.
 
 use std::sync::Arc;
 
-use tokio::sync::{Notify, broadcast};
+use tokio::sync::{Notify, watch};
 
 use crate::store::{Apply, EventRecord, NewEvent, Store, StoreError};
-
-/// Live followers each get this many events of slack before they fall back to reading the store.
-const LIVE_SLACK: usize = 256;
 
 #[derive(Clone)]
 pub(crate) struct Stream {
     store: Store,
-    live: broadcast::Sender<Arc<EventRecord>>,
+    live: watch::Sender<()>,
     route_wake: Arc<Notify>,
 }
 
 impl Stream {
     pub(crate) fn new(store: Store, route_wake: Arc<Notify>) -> Self {
-        let (live, _) = broadcast::channel(LIVE_SLACK);
+        let (live, _) = watch::channel(());
         Self {
             store,
             live,
@@ -48,16 +45,14 @@ impl Stream {
     }
 
     fn publish(&self, records: &[EventRecord]) {
-        for record in records {
-            let _ = self.live.send(Arc::new(record.clone()));
-        }
         if !records.is_empty() {
+            self.live.send_replace(());
             self.route_wake.notify_one();
         }
     }
 
-    /// Subscribes to events appended from now on.
-    pub(crate) fn subscribe(&self) -> broadcast::Receiver<Arc<EventRecord>> {
+    /// Subscribes to wake-ups when new events have committed.
+    pub(crate) fn subscribe(&self) -> watch::Receiver<()> {
         self.live.subscribe()
     }
 }
@@ -68,11 +63,11 @@ mod tests {
     use crate::store::tests::{event, open_temp};
 
     #[tokio::test]
-    async fn followers_share_committed_events_in_order() {
+    async fn followers_read_committed_events_after_a_wake() {
         let (store, _writer, _dir) = open_temp("stream-shared");
         let stream = Stream::new(store.clone(), Arc::new(Notify::new()));
-        let mut first = stream.subscribe();
-        let mut second = stream.subscribe();
+        let first = stream.subscribe();
+        let second = stream.subscribe();
         let mut rich = event("j", "run.done", &[]);
         rich.body = Some("body".repeat(16 * 1024));
         rich.body_path = Some("/private/body.txt".into());
@@ -83,53 +78,48 @@ mod tests {
             .await
             .unwrap();
         assert!(records[0].id < records[1].id);
-        for record in &records {
-            let one = first.try_recv().unwrap();
-            let two = second.try_recv().unwrap();
-            assert!(Arc::ptr_eq(&one, &two));
-            assert_eq!(one.as_ref(), record);
-            assert_eq!(
-                serde_json::to_value(one.as_ref()).unwrap(),
-                serde_json::to_value(record).unwrap()
-            );
-        }
-        let stored = store.read(|r| r.events_after(0, 10)).await.unwrap();
-        assert_eq!(stored, records);
-        assert!(matches!(
-            first.try_recv(),
-            Err(broadcast::error::TryRecvError::Empty)
-        ));
+        let read = async |mut follower: watch::Receiver<()>| {
+            tokio::time::timeout(std::time::Duration::from_secs(1), follower.changed())
+                .await
+                .unwrap()
+                .unwrap();
+            store.read(|r| r.events_after(0, 10)).await.unwrap()
+        };
+        assert_eq!(read(first).await, records);
+        assert_eq!(read(second).await, records);
     }
 
     #[tokio::test]
-    async fn lagged_follower_recovers_from_store_after_cursor() {
-        let (store, _writer, _dir) = open_temp("stream-lag");
+    async fn coalesced_wakes_preserve_all_events_after_cursor() {
+        let (store, _writer, _dir) = open_temp("stream-coalesced");
         let stream = Stream::new(store.clone(), Arc::new(Notify::new()));
         let mut live = stream.subscribe();
         stream
             .append(vec![event("j", "run.done", &[])])
             .await
             .unwrap();
-        let cursor = live.try_recv().unwrap().id;
-        let records = stream
-            .append(
-                (0..=LIVE_SLACK)
-                    .map(|_| event("j", "run.done", &[]))
-                    .collect(),
-            )
+        drop(live.borrow_and_update());
+        let cursor = store
+            .read(crate::store::Reads::last_event_id)
             .await
             .unwrap();
-        assert!(matches!(
-            live.try_recv(),
-            Err(broadcast::error::TryRecvError::Lagged(1))
-        ));
+        let mut records = stream
+            .append(vec![event("j", "run.done", &[])])
+            .await
+            .unwrap();
+        records.extend(
+            stream
+                .append(vec![event("j", "run.failed", &[])])
+                .await
+                .unwrap(),
+        );
+        assert!(live.has_changed().unwrap());
+        live.changed().await.unwrap();
+        assert!(!live.has_changed().unwrap(), "both appends share one wake");
         let recovered = store
-            .read(move |r| r.events_after(cursor, u32::try_from(LIVE_SLACK).unwrap() + 1))
+            .read(move |r| r.events_after(cursor, 10))
             .await
             .unwrap();
         assert_eq!(recovered, records);
-        for record in &recovered[1..] {
-            assert_eq!(live.try_recv().unwrap().as_ref(), record);
-        }
     }
 }

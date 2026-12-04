@@ -52,7 +52,7 @@ fn relay_hub(tg: Option<&FakeTelegram>, slack: Option<&FakeSlack>, extra: &str) 
 }
 
 fn status(hub: &TestHub, relay: &str) -> Value {
-    hub.json(&[relay, "status", "--json"])
+    hub.json(&["status", relay, "--json"])
 }
 
 /// Waits until the named relays are healthy and the lead is live.
@@ -94,6 +94,21 @@ fn requests(hub: &TestHub, tag: &str) -> Vec<String> {
         })
         .filter(|t| t.contains(tag))
         .collect()
+}
+
+/// Each Slack DM request reaches the lead exactly once, in the given order. Requests that arrive
+/// while a turn runs (the restart turn among them) can share one batched prompt.
+fn delivered_once_in_order(hub: &TestHub, ts: &[&String]) {
+    let delivered = requests(hub, &format!("[slack {DM}/")).join("\n");
+    let at: Vec<_> = ts
+        .iter()
+        .map(|ts| {
+            let tag = format!("[slack {DM}/{ts}]");
+            assert_eq!(delivered.matches(&tag).count(), 1, "{delivered}");
+            delivered.find(&tag).unwrap()
+        })
+        .collect();
+    assert!(at.is_sorted(), "{delivered}");
 }
 
 fn tg_replies_to(tg: &FakeTelegram, message: i64) -> Vec<fake_tg::Seen> {
@@ -144,14 +159,14 @@ fn telegram_and_slack_requests_are_answered_in_place_with_seen_marks() {
         answer.body["reply_parameters"]["allow_sending_without_reply"],
         false
     );
-    // The done mark replaces the seen mark: ✅ is not a reaction bots may set, 👌 is.
+    // ✍ on receipt, then the done mark replaces it: neither ⏳ nor ✅ is a reaction bots may set.
     let marks = tg.wait(WAIT, |f| {
         let m = f.calls("setMessageReaction");
         (m.len() >= 2).then_some(m)
     });
     assert_eq!(marks.len(), 2, "one seen mark, one done mark");
     assert_eq!(marks[0].body["message_id"], 11);
-    assert_eq!(marks[0].body["reaction"][0]["emoji"], "\u{1F440}");
+    assert_eq!(marks[0].body["reaction"][0]["emoji"], "\u{270D}");
     assert_eq!(marks[1].body["message_id"], 11);
     assert_eq!(
         marks[1].body["reaction"],
@@ -161,12 +176,11 @@ fn telegram_and_slack_requests_are_answered_in_place_with_seen_marks() {
     let ts = slack.say(DM, fake_slack::OWNER, "hello from slack", None);
     let posted = slack.wait(WAIT, |f| slack_posts_in(f, DM, &ts).pop());
     assert_eq!(posted.body["text"], "the answer");
-    // The seen mark, replaced by the done mark once the answer is posted: added first, then the
-    // eyes go.
+    // Once the answer is posted, add the check mark before removing the hourglass.
     let replaced = [
-        "reactions.add eyes",
+        "reactions.add hourglass_flowing_sand",
         "reactions.add white_check_mark",
-        "reactions.remove eyes",
+        "reactions.remove hourglass_flowing_sand",
     ];
     let marks = |f: &FakeSlack| -> Vec<String> {
         f.seen()
@@ -218,7 +232,7 @@ fn telegram_and_slack_requests_are_answered_in_place_with_seen_marks() {
     );
     // Its answer replies to the edited message.
     tg.wait(WAIT, |f| (tg_replies_to(f, 11).len() == 2).then_some(()));
-    let stats = hub.json(&["stats", "--json"]);
+    let stats = hub.json(&["status", "stats", "--json"]);
     for key in [
         "telegram_wake_latency",
         "slack_wake_latency",
@@ -634,10 +648,8 @@ fn slack_redelivery_after_release(state: &str) {
     ready(&hub, &["slack"]);
     assert!(hub.stop().success());
 
-    // Keep a real hand-off's identity and digest, but seed the terminal state and held queue
-    // left by an unsuccessful hand-off. The owner gives it up through the real release command.
-    let seq: i64 = ts.replace('.', "").parse().unwrap();
-    let raw = event.to_string();
+    // Reproduce the terminal hand-off retained after an older version released this room.
+    // New versions no longer expose a manual release command.
     let db = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
     db.execute(
         "UPDATE handoffs SET state = ?1 WHERE relay = 'slack' AND room = ?2 AND message = ?3",
@@ -645,30 +657,11 @@ fn slack_redelivery_after_release(state: &str) {
     )
     .unwrap();
     db.execute(
-        "UPDATE positions SET held = 'test hand-off' WHERE relay = 'slack' AND room = ?1",
+        "UPDATE positions SET held = NULL WHERE relay = 'slack' AND room = ?1",
         [GEN],
     )
     .unwrap();
-    db.execute(
-        "INSERT INTO arrival_queue \
-         (relay, room, message, seq, position_at, raw, bytes, created_ms) \
-         VALUES ('slack', ?1, ?2, ?3, ?3 - 1, ?4, ?5, 0)",
-        rusqlite::params![GEN, ts, seq, raw, i64::try_from(raw.len()).unwrap()],
-    )
-    .unwrap();
     drop(db);
-    hub.start();
-    hub.until(WAIT, || {
-        let s = status(&hub, "slack");
-        (s["health"]["state"] == "connected" && s["counts"]["held"] == 1).then_some(())
-    });
-    assert_eq!(status(&hub, "slack")["counts"]["queued"], 1);
-    assert!(hub.cli(&["slack", "release", GEN]).status.success());
-    // In-doubt hand-offs stay queued until the relay records their notice and finishes them.
-    hub.until(WAIT, || {
-        (status(&hub, "slack")["counts"]["queued"] == 0).then_some(())
-    });
-    assert!(hub.stop().success());
     hub.start();
     ready(&hub, &["slack"]);
 
@@ -761,16 +754,7 @@ fn slack_acks_during_catch_up_without_overtaking_history() {
     hub.until(WAIT, || {
         (requests(&hub, &format!("[slack {DM}/{live}]")).len() == 1).then_some(())
     });
-    let delivered = requests(&hub, &format!("[slack {DM}/"));
-    let ids: Vec<_> = delivered
-        .iter()
-        .filter_map(|text| {
-            [&seed, &missed, &live]
-                .into_iter()
-                .find(|ts| text.contains(&format!("[slack {DM}/{ts}]")))
-        })
-        .collect();
-    assert_eq!(ids, [&seed, &missed, &live], "{delivered:?}");
+    delivered_once_in_order(&hub, &[&seed, &missed, &live]);
     assert!(hub.stop().success());
 }
 
@@ -908,16 +892,7 @@ fn slack_catch_up_reconnects_after_a_transient_failure() {
     hub.until(WAIT, || {
         (requests(&hub, &format!("[slack {DM}/{live}]")).len() == 1).then_some(())
     });
-    let delivered = requests(&hub, &format!("[slack {DM}/"));
-    assert_eq!(delivered.len(), 3, "{delivered:?}");
-    assert!(
-        delivered[1].contains(&format!("[slack {DM}/{missed}]")),
-        "{delivered:?}"
-    );
-    assert!(
-        delivered[2].contains(&format!("[slack {DM}/{live}]")),
-        "{delivered:?}"
-    );
+    delivered_once_in_order(&hub, &[&seed, &missed, &live]);
     assert_eq!(status(&hub, "slack")["counts"]["held"], 0);
     assert!(hub.stop().success());
 }

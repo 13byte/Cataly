@@ -49,9 +49,9 @@ impl Target {
 
 fn name(target: &Target, lang: Language) -> String {
     if target.key == LEAD {
-        return t(lang, "리드", "Lead").into();
+        return "Cataly".into();
     }
-    let label = t(lang, "레인", "Lane");
+    let label = t(lang, "작업 세션", "Work session");
     let name = format!("{label} {}", target.key);
     if utf16_len(&name) <= OPTION_MAX {
         return name;

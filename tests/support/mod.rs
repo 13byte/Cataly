@@ -62,9 +62,9 @@ pub fn output_of(cmd: &mut Command) -> Output {
     }
 }
 
-/// The test admission floors `TestHub::write_config` adds.
+/// The disabled pressure fixture in the default hub test configuration.
 pub const ADMISSION: &str = "\n[jobs.test-admission]\nkind = \"pressure\"\nenabled = false\n\
-    min_free_memory = 0\nmin_free_disk_gb = 0\nmax_sessions = 0\n";
+    min_free_memory = 0\nmin_free_disk_gb = 0\n";
 
 /// A fresh path `/tmp/<prefix>-<pid>-<n>`, short because socket paths have a 103-byte limit on
 /// macOS. Whatever an earlier process of the same PID left there is removed.
@@ -149,11 +149,8 @@ impl TestHub {
         self.root.join("state/cataly")
     }
 
-    /// Writes the config file with mode 0600, replacing it. Unless the text names its own pressure
-    /// job, a disabled one is added whose floors (memory, disk, sessions) are 0: session-start
-    /// admission reads its floors from the pressure job, and without one the product defaults
-    /// (50 GB free disk among them) would make tests depend on the host. The default refusal is
-    /// `pressure::tests::the_default_rule_refuses_a_small_disk`.
+    /// Writes the config file with mode 0600, replacing it. Unless the test names its own
+    /// pressure job, keep the default disabled pressure fixture.
     pub fn write_config(&self, text: &str) {
         let path = self.config_path();
         let _ = std::fs::remove_file(&path);
@@ -289,6 +286,37 @@ impl TestHub {
         serde_json::from_str(&self.try_request(line).expect("no reply")).unwrap()
     }
 
+    /// Calls the owner protocol, including operations that wait for a session to start. A hub that
+    /// closes the connection without a reply (a crash point fired) is an error, as the CLI reports it.
+    pub fn call(&self, method: &str, params: Value) -> Result<Value, String> {
+        let mut stream = UnixStream::connect(self.socket()).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(240)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut request = json!({"v": 1, "id": 1, "method": method});
+        request["params"] = params;
+        writeln!(stream, "{request}").unwrap();
+        let mut line = String::new();
+        match BufReader::new(stream).read_line(&mut line) {
+            Ok(0) => return Err("the hub closed the connection without a reply".into()),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {
+                return Err(format!(
+                    "the hub closed the connection without a reply: {e}"
+                ));
+            }
+            Err(e) => panic!("no reply from the hub: {e}"),
+        }
+        let response: Value = serde_json::from_str(&line).unwrap();
+        match response.get("ok") {
+            Some(value) => Ok(value.clone()),
+            None => Err(response["err"]["message"].as_str().unwrap().to_owned()),
+        }
+    }
+
     pub fn signal(&self, sig: &str) {
         let status = Command::new("kill")
             .args([sig, &self.pid().to_string()])
@@ -362,7 +390,7 @@ impl TestHub {
     }
 
     pub fn job(&self, name: &str) -> serde_json::Value {
-        let list = self.json(&["job", "list", "--json"]);
+        let list = self.json(&["status", "jobs", "--json"]);
         list["jobs"]
             .as_array()
             .unwrap()
@@ -773,7 +801,7 @@ impl LeadBridge {
         };
         let hello = bridge.call(
             "bridge.hello",
-            &json!({ "ext": 1, "key": key, "session": session, "agent": "main" }),
+            &json!({ "ext": 1, "key": key, "session": session, "agent": "main", "renamed_tools": true }),
         );
         (bridge, hello)
     }

@@ -14,7 +14,6 @@ for (const { label, tools, expected } of [
 			{ name: "owner_tool", source: "extension", active: true },
 			{ name: "sdk_tool", source: "sdk", active: true },
 			{ name: "future_builtin", source: "builtin", active: true },
-			{ name: "cataly_lead", source: "extension", active: true },
 			{ name: "mcp__disabled_search", source: "mcp", active: false },
 			{ name: "disabled_extension", source: "extension", active: false },
 		],
@@ -26,9 +25,12 @@ for (const { label, tools, expected } of [
 		const sent: Frame[] = [];
 		for (const tool of tools) pi.inventory.push({ name: tool.name, sourceInfo: { source: tool.source } });
 		pi.setActiveTools([...pi.active(), ...tools.filter(tool => tool.active).map(tool => tool.name)]);
-		bridge(pi, { env: { CATALY_LAUNCH: "tok" }, connect: laneHub(sent, {}), uid: () => 1 });
+		const b = bridge(pi, { env: { CATALY_LAUNCH: "tok" }, connect: laneHub(sent, {}), uid: () => 1 });
 
-		await pi.emit("session_start", {}, ctxOf(pi));
+		const ctx = ctxOf(pi);
+		await pi.emit("session_start", {}, ctx);
+		await b.toolsActive;
+		await pi.emit("turn_start", {}, ctx);
 
 		expect(sent.slice(0, 2).map(frame => frame.method)).toEqual(["bridge.hello", "bridge.capabilities"]);
 		expect(sent.filter(frame => frame.method === "bridge.capabilities").map(frame => frame.params))

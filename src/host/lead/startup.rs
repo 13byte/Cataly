@@ -5,19 +5,23 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 pub(crate) use crate::store::host::episode::Begin;
+use crate::sys::backoff::Backoff;
 
 pub(crate) const STARTUP_BUDGET: Duration = Duration::from_secs(60);
 pub(crate) const STARTUP_NOTICE: Duration = Duration::from_secs(15);
 // Includes bounded stdin shutdown, input grace, TERM, KILL/reap, and stderr drainage.
 pub(crate) const STARTUP_CLEANUP_BUDGET: Duration = Duration::from_secs(30);
 pub(crate) const EPISODE_BUDGET: Duration = Duration::from_secs(300);
-pub(crate) const RETRY_DELAYS: [Duration; 5] = [
-    Duration::from_secs(1),
-    Duration::from_secs(2),
-    Duration::from_secs(4),
-    Duration::from_secs(8),
-    Duration::from_secs(16),
-];
+pub(crate) const RETRY_DELAYS: [Duration; 5] = {
+    let mut backoff = Backoff::new(Duration::from_secs(1), Duration::from_secs(16));
+    [
+        backoff.next_delay(),
+        backoff.next_delay(),
+        backoff.next_delay(),
+        backoff.next_delay(),
+        backoff.next_delay(),
+    ]
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]

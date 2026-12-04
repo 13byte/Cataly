@@ -14,7 +14,7 @@ struct Migration {
     additive: bool,
 }
 
-const MIGRATIONS: [Migration; 15] = [
+const MIGRATIONS: [Migration; 16] = [
     Migration {
         sql: include_str!("migrations/0001_init.sql"),
         additive: false,
@@ -79,6 +79,10 @@ const MIGRATIONS: [Migration; 15] = [
     Migration {
         sql: include_str!("migrations/0015_lane_run_index.sql"),
         // Indexes only; SQLite keeps them current for old writers too.
+        additive: true,
+    },
+    Migration {
+        sql: include_str!("migrations/0016_delivery_retry.sql"),
         additive: true,
     },
 ];
@@ -182,7 +186,7 @@ mod tests {
                 r.get(0)
             })
             .unwrap();
-        assert_eq!((latest(), floor.as_str()), (15, "11"));
+        assert_eq!((latest(), floor.as_str()), (16, "11"));
     }
 
     #[test]

@@ -1,9 +1,8 @@
-//! Git for lanes (LANE req. 15b, 60-61; WS req. 21): worktree creation and non-forced removal, the
-//! unsent-work check and the bounded work fingerprint. Every call runs without a shell, with the
-//! repository-redirecting variables absent (the runner passes only its allow-list) and the C locale,
-//! here or on the lane's worker ([`Place`]).
+//! Git for lanes (LANE req. 15b, 60-61): worktree creation and non-forced removal and the
+//! unsent-work check. Every call runs without a shell, with the repository-redirecting variables
+//! absent (the runner passes only its allow-list) and the C locale, here or on the lane's worker
+//! ([`Place`]).
 
-use std::fmt::Write as _;
 use std::path::Path;
 use std::time::Duration;
 
@@ -12,10 +11,7 @@ use crate::sys::command::{self, Output, Spec};
 use crate::worker::Place;
 
 const LOCAL: Duration = Duration::from_secs(60);
-const SAMPLE: Duration = Duration::from_secs(10);
 const CAP: u64 = 1024 * 1024;
-/// Paths in one work fingerprint at most (WS req. 21).
-const SAMPLE_PATHS: usize = 256;
 
 pub(super) async fn git(
     place: &Place,
@@ -119,70 +115,4 @@ pub(crate) async fn unsent(place: &Place, dir: &Path) -> Option<String> {
         },
         Err(e) => Some(format!("{}: commits unreadable ({e})", dir.display())),
     }
-}
-
-/// The work fingerprint (WS req. 21): changed paths with size and modification time. `None` is an
-/// incomplete sample (over 256 paths or a git failure); "not a git work tree" is an empty sample.
-/// On a worker the paths are read without their stamps: one `stat` per path would not be light.
-/// The status takes no optional lock, so it never makes the lane's own git commands fail on
-/// `index.lock`.
-pub(crate) async fn sample(place: &Place, dir: &Path) -> Option<String> {
-    match git(place, dir, &["rev-parse", "--is-inside-work-tree"], SAMPLE).await {
-        Ok((true, out)) if out.trim() == "true" => {}
-        Ok(_) => return Some(String::new()),
-        Err(_) => return None,
-    }
-    let (ok, out) = git(
-        place,
-        dir,
-        &[
-            "--no-optional-locks",
-            "status",
-            "--porcelain",
-            "--untracked-files=all",
-        ],
-        SAMPLE,
-    )
-    .await
-    .ok()?;
-    if !ok {
-        return None;
-    }
-    let paths: Vec<&str> = out
-        .lines()
-        .filter_map(|l| l.get(3..))
-        .filter(|p| !p.split('/').any(|part| part == "node_modules"))
-        .collect();
-    if paths.len() > SAMPLE_PATHS {
-        return None;
-    }
-    let mut fingerprint = String::new();
-    for p in paths {
-        let stamp = match place {
-            Place::Local => std::fs::metadata(dir.join(p))
-                .ok()
-                .map(|m| (m.len(), m.modified().ok())),
-            Place::Worker(_) => None,
-        };
-        let _ = writeln!(fingerprint, "{p}:{stamp:?}");
-    }
-    Some(fingerprint)
-}
-
-/// The lane's work as oversight compares it (WS req. 20): per checkout its commit and its work
-/// fingerprint ([`sample`]), so a new commit or a changed working tree shows. An incomplete
-/// fingerprint (over 256 paths) still shows a new commit.
-pub(crate) async fn work(place: &Place, dirs: &[&Path]) -> String {
-    let mut print = String::new();
-    for dir in dirs {
-        let head = match git(place, dir, &["rev-parse", "HEAD"], SAMPLE).await {
-            Ok((true, out)) => out.trim().to_string(),
-            _ => String::new(),
-        };
-        let tree = sample(place, dir)
-            .await
-            .unwrap_or_else(|| "incomplete".into());
-        let _ = write!(print, "{}\n{head}\n{tree}\n", dir.display());
-    }
-    print
 }
