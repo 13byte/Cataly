@@ -1,6 +1,6 @@
 # Discord intake: behaviour spec
 
-Behaviour spec used to write Cataly 0.2; see docs/provenance.md.
+Behaviour spec written for Cataly 0.2.0 and edited up to 0.2.10; for what changed in 0.2.11, see `CHANGELOG.md`. Origin: `docs/provenance.md`.
 
 ## Purpose
 
@@ -224,9 +224,9 @@ operator who configures the daemon (in practice the same person).
     stopped and waking stopped sessions is enabled, the daemon starts it and then delivers.
 43. A held message keeps the read position where it is; the next handling round retries it. Holds
     are per conversation; other conversations continue.
-44. After a successful hand-off to step (a) or (b), the daemon adds a 👀 reaction to the owner's
+44. After a successful hand-off to step (a) or (b), the daemon adds a ⏳ reaction to the owner's
     message. A failed reaction is logged and never causes a second hand-off. The lead's own read
-    mark, and the ✅ that replaces the 👀 once the answer is posted, are part of the outbound spec
+    mark, and the ✅ that replaces the ⏳ once the answer is posted, are part of the outbound spec
     (DISC-OUT req. 30).
 45. Delivered text over 64 KiB is written to a private file and the session receives a short line
     giving its size and path instead.
@@ -381,3 +381,9 @@ operator who configures the daemon (in practice the same person).
 4. ~~When the lead is busy, should owner messages queue as follow-ups (req. 46) or steer the turn?~~
    Decided: steer (req. 46); the turn's final answer covers every request in it (DISC-OUT req. 22).
 5. If the Gateway rejects the intents, should intake fall back to slow REST reads or stay down?
+
+## Naming correspondence in 0.2.11
+
+The lead is now **Cataly**; a lane is a **work session**. Configure thread routing with `[cataly] work_threads = "work"` (the work session) or `"cataly"` (Cataly). Cataly sends to a work session with `work.send`.
+
+See the [0.2.11 naming guide](../docs/config.md#names-in-0211) for current names and compatibility.

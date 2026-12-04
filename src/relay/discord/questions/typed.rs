@@ -28,6 +28,15 @@ pub(super) struct Words {
     not_taken: [&'static str; 2],
     /// Submit refused, around the problems.
     not_submitted: [&'static str; 2],
+    /// The head of a card with one question, several, a choice and a confirmation.
+    pub(super) ask_head: &'static str,
+    pub(super) asks_head: &'static str,
+    pub(super) select_head: &'static str,
+    pub(super) confirm_head: &'static str,
+    /// The placeholder a question card starts as.
+    pub(super) follows: &'static str,
+    /// The second and later messages of a large card, around the part number.
+    part: [&'static str; 2],
     language: Language,
 }
 
@@ -48,6 +57,12 @@ pub(super) const fn words(language: Language) -> Words {
             required: ["", ": 꼭 답해 주세요"],
             not_taken: ["받지 못했어요: ", ". Fill in을 다시 눌러 주세요."],
             not_submitted: ["제출하지 못했어요: ", "."],
+            ask_head: "Cataly의 질문",
+            asks_head: "Cataly의 질문들",
+            select_head: "Cataly가 고르기를 부탁해요",
+            confirm_head: "Cataly가 확인을 부탁해요",
+            follows: "Cataly의 질문이 이어집니다.",
+            part: ["위 질문의 ", "번째 부분입니다."],
             language,
         },
         Language::English => Words {
@@ -62,6 +77,12 @@ pub(super) const fn words(language: Language) -> Words {
             required: ["", " is required"],
             not_taken: ["Not taken: ", ". Use Fill in again."],
             not_submitted: ["Not submitted: ", "."],
+            ask_head: "Question from the lead",
+            asks_head: "Questions from the lead",
+            select_head: "Choice asked by the lead",
+            confirm_head: "Confirmation asked by the lead",
+            follows: "A question from the lead follows.",
+            part: ["Part ", " of the question above."],
             language,
         },
     }
@@ -92,6 +113,46 @@ impl Words {
     pub(super) fn not_submitted(&self, problems: &[String]) -> String {
         let [before, after] = self.not_submitted;
         format!("{before}{}{after}", problems.join("; "))
+    }
+
+    pub(super) fn part(&self, n: usize) -> String {
+        format!("{}{n}{}", self.part[0], self.part[1])
+    }
+
+    /// How long a question waits, as its default line and closing status say it.
+    fn wait(&self, d: std::time::Duration) -> String {
+        let s = d.as_secs();
+        match (self.language, s >= 60 && s.is_multiple_of(60)) {
+            (Language::Korean, true) => format!("{}분", s / 60),
+            (Language::Korean, false) => format!("{s}초"),
+            (Language::English, true) => format!("{} minute(s)", s / 60),
+            (Language::English, false) => format!("{s} s"),
+        }
+    }
+
+    /// Under a card whose recommended choice is used after `after` (only when the owner set
+    /// `form_default_after`).
+    pub(super) fn default_line(&self, after: std::time::Duration, choice: usize) -> String {
+        let wait = self.wait(after);
+        match self.language {
+            Language::Korean => format!("{wait} 동안 답이 없으면 {choice}번(추천)으로 진행해요."),
+            Language::English => {
+                format!("Without an answer in {wait}, choice {choice} (recommended) is used.")
+            }
+        }
+    }
+
+    /// The status of a card closed by its recommended choice.
+    pub(super) fn default_used(&self, after: std::time::Duration, label: &str) -> String {
+        let wait = self.wait(after);
+        match self.language {
+            Language::Korean => {
+                format!("{wait} 동안 답이 없어 추천 답 \"{label}\"으로 진행했어요.")
+            }
+            Language::English => {
+                format!("No answer within {wait}: the recommended choice \"{label}\" was used.")
+            }
+        }
     }
 
     /// Checks `value` against a field's limits; a misfit names the field `name`.

@@ -1,7 +1,4 @@
-//! Store rows of lanes (DESIGN 7.3 "Lanes" and "Evidence"): the lane record with its history and
-//! revision (LANE req. 28-30), open dedupe (LANE req. 10), reports with evidence novelty (EVR req.
-//! 1-16), step records (EVR req. 30-32) and the lane thread journal (DISC-OUT req. 54-57). Each
-//! write is one step of the writer's transaction, so a reader never sees half a lane.
+//! Lane records, revisions, reports and the thread journal. Each write is one transaction.
 
 use rusqlite::{OptionalExtension, Row, Transaction, params};
 use serde::Serialize;
@@ -42,16 +39,6 @@ pub(crate) struct ReportRow {
     /// The stored evidence JSON: files, calls and the attachments the thread post carries.
     #[serde(skip)]
     pub(crate) evidence: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct StepRow {
-    pub(crate) name: String,
-    pub(crate) run_id: Option<String>,
-    pub(crate) at_ms: i64,
-    pub(crate) result: String,
-    pub(crate) evidence: String,
-    pub(crate) receipts: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,15 +102,6 @@ pub(crate) enum LaneWrite {
         number: i64,
         relay: String,
     },
-    Step {
-        key: String,
-        name: String,
-        run_id: Option<String>,
-        result: String,
-        evidence: String,
-        receipts: Vec<String>,
-        items: Vec<(String, String)>,
-    },
     Journal {
         source: String,
         lane: String,
@@ -147,17 +125,11 @@ pub(crate) enum LaneDone {
         number: i64,
         new_items: i64,
     },
-    /// A step: `stored` when it was stored now (false when the same step was recorded before), and
-    /// how many attached items were new.
-    Step {
-        stored: bool,
-        new_items: i64,
-    },
     Refused(String),
 }
 
 /// The refusal of a write that met another revision (LANE req. 30).
-pub(crate) const MOVED_ON: &str = "the lane moved on";
+pub(crate) const MOVED_ON: &str = "the work session moved on";
 
 fn revision(tx: &Transaction<'_>, key: &str) -> rusqlite::Result<Option<Revision>> {
     tx.query_row(
@@ -297,58 +269,6 @@ pub(crate) fn write(tx: &Transaction<'_>, w: &LaneWrite, now: i64) -> rusqlite::
             )?;
             LaneDone::Done
         }
-        LaneWrite::Step {
-            key,
-            name,
-            run_id,
-            result,
-            evidence,
-            receipts,
-            items,
-        } => {
-            let receipts_json = serde_json::to_string(receipts).unwrap_or_default();
-            let earlier: Option<(String, String, String)> = tx
-                .query_row(
-                    "SELECT result, evidence, receipts FROM steps WHERE key = ?1 AND name = ?2",
-                    params![key, name],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                )
-                .optional()?;
-            if let Some((r, e, rc)) = earlier {
-                return Ok(if (&r, &e, &rc) == (result, evidence, &receipts_json) {
-                    LaneDone::Step {
-                        stored: false,
-                        new_items: 0,
-                    }
-                } else {
-                    LaneDone::Refused(format!("step '{name}' is recorded with other content"))
-                });
-            }
-            let mut stmt = tx.prepare("SELECT name, receipts FROM steps WHERE key = ?1")?;
-            let rows = stmt.query_map([key], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })?;
-            for row in rows {
-                let (other, list) = row?;
-                let list: Vec<String> = serde_json::from_str(&list).unwrap_or_default();
-                if let Some(taken) = receipts.iter().find(|x| list.contains(x)) {
-                    return Ok(LaneDone::Refused(format!(
-                        "receipt {taken} is already recorded under step '{other}'"
-                    )));
-                }
-            }
-            let run = run_id.as_deref().unwrap_or("unverified");
-            let new_items = novelty(tx, key, run, items)?;
-            tx.execute(
-                "INSERT INTO steps (key, name, run_id, at_ms, result, evidence, receipts, new_items) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                params![key, name, run_id, now, result, evidence, receipts_json, new_items],
-            )?;
-            LaneDone::Step {
-                stored: true,
-                new_items,
-            }
-        }
         LaneWrite::Journal {
             source,
             lane,
@@ -411,18 +331,6 @@ fn report_row(r: &Row<'_>) -> rusqlite::Result<ReportRow> {
         new_items: r.get(7)?,
         relay: r.get(8)?,
         evidence: r.get(9)?,
-    })
-}
-
-fn step_row(r: &Row<'_>) -> rusqlite::Result<StepRow> {
-    let receipts: String = r.get(5)?;
-    Ok(StepRow {
-        name: r.get(0)?,
-        run_id: r.get(1)?,
-        at_ms: r.get(2)?,
-        result: r.get(3)?,
-        evidence: r.get(4)?,
-        receipts: serde_json::from_str(&receipts).unwrap_or_default(),
     })
 }
 
@@ -507,36 +415,21 @@ impl Reads {
             .collect()
     }
 
-    /// The last-progress mark of a run: the newest acceptance with new evidence (EVR req. 16).
-    pub(crate) fn progress_mark(&self, key: &str, run: &str) -> rusqlite::Result<Option<i64>> {
+    /// Whether the lane recorded a report in `run` after `after` and no later than `until`.
+    pub(crate) fn reported_between(
+        &self,
+        key: &str,
+        run: &str,
+        after: i64,
+        until: i64,
+    ) -> rusqlite::Result<bool> {
         self.0.query_row(
-            "SELECT MAX(at) FROM (SELECT MAX(at_ms) AS at FROM reports WHERE key = ?1 AND run_id = ?2 \
-             AND new_items > 0 UNION ALL SELECT MAX(at_ms) FROM steps WHERE key = ?1 AND run_id = ?2 \
-             AND new_items > 0)",
-            params![key, run],
+            "SELECT EXISTS (SELECT 1 FROM reports WHERE key = ?1 AND run_id = ?2 \
+             AND at_ms > ?3 AND at_ms <= ?4)",
+            params![key, run, after, until],
             |r| r.get(0),
         )
     }
-
-    pub(crate) fn step(&self, key: &str, name: &str) -> rusqlite::Result<Option<StepRow>> {
-        self.0
-            .query_row(
-                "SELECT name, run_id, at_ms, result, evidence, receipts FROM steps \
-                 WHERE key = ?1 AND name = ?2",
-                params![key, name],
-                step_row,
-            )
-            .optional()
-    }
-
-    pub(crate) fn steps(&self, key: &str) -> rusqlite::Result<Vec<StepRow>> {
-        let mut stmt = self.0.prepare(
-            "SELECT name, run_id, at_ms, result, evidence, receipts FROM steps WHERE key = ?1 \
-             ORDER BY at_ms, name",
-        )?;
-        stmt.query_map([key], step_row)?.collect()
-    }
-
     pub(crate) fn journal(&self, source: &str) -> rusqlite::Result<Option<JournalRow>> {
         self.0
             .query_row(
@@ -588,7 +481,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn revisions_novelty_and_steps() {
+    async fn revisions_and_report_novelty() {
         let (store, _w, _dir) = crate::store::tests::open_temp("lanes");
         let lanes = |w| {
             let store = store.clone();
@@ -645,40 +538,6 @@ mod tests {
                 new_items: 2
             }
         );
-        let step = |name: &str, receipt: &str| LaneWrite::Step {
-            key: "a".into(),
-            name: name.into(),
-            run_id: Some("r1".into()),
-            result: "pushed".into(),
-            evidence: "link".into(),
-            receipts: vec![receipt.into()],
-            items: vec![("file:/y".into(), "h1".into())],
-        };
-        // The step's new items are reported, so oversight can start a new round (COORD req. 7).
-        assert_eq!(
-            lanes(step("push", "c1")).await,
-            LaneDone::Step {
-                stored: true,
-                new_items: 1
-            }
-        );
-        assert_eq!(
-            lanes(step("push", "c1")).await,
-            LaneDone::Step {
-                stored: false,
-                new_items: 0
-            }
-        );
-        assert!(matches!(
-            lanes(step("push", "c2")).await,
-            LaneDone::Refused(_)
-        ));
-        assert!(matches!(
-            lanes(step("other", "c1")).await,
-            LaneDone::Refused(_)
-        ));
-        let mark = store.read(|r| r.progress_mark("a", "r1")).await.unwrap();
-        assert!(mark.is_some());
     }
 
     /// The run lookups return the lanes naming the handle or session in listing order, skip a

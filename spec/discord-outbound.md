@@ -1,6 +1,6 @@
 # Discord outbound: behaviour spec
 
-Behaviour spec used to write Cataly 0.2; see docs/provenance.md.
+Behaviour spec written for Cataly 0.2.0 and edited up to 0.2.10; for what changed in 0.2.11, see `CHANGELOG.md`. Origin: `docs/provenance.md`.
 
 ## Purpose
 
@@ -29,8 +29,8 @@ decision to write to Discord has been made.
 | DISC-OUT-08 | Read receipt reaction on admitted owner messages; general reactions | daemon, sessions | KEEP | Owner relies on it to know a message was taken. |
 | DISC-OUT-09 | Track what the owner is owed and remind the lead before it stops | lead | SIMPLIFY | Mostly structural once the daemon posts the answer itself; keep a small fallback. |
 | DISC-OUT-10 | Durable record of confirmed replies, linkable to reports | lead, reports | MERGE into DISC-OUT-07 | The reply outbox already holds the confirmed IDs; no second log. |
-| DISC-OUT-11 | Create threads (text, from a message, forum posts with tags); change title, tags, archive | lead | KEEP | Work is organised in threads. |
-| DISC-OUT-12 | Mark a thread done or working through a title prefix | lead | KEEP | Cheap, visible progress signal. |
+| DISC-OUT-11 | Create threads (text, from a message, forum posts with tags); change title, tags, archive | lead | KEEP | Work is organised in threads. Changed in 0.2.11: a lane's thread is a post in the work-session forum (a watched forum with every status tag) when that forum shows it to exactly who sees the source; nothing is archived. |
+| DISC-OUT-12 | Mark a thread done or working through a title prefix | lead | KEEP | Cheap, visible progress signal. Changed in 0.2.11: the status is the forum post's tag and the ops panel's lanes line, never a title prefix. |
 | DISC-OUT-13 | Crash-safe, once-only thread creation for a lane, bound to the owner's original message | lanes | SIMPLIFY | Keep write-ahead idempotency; drop separate lock files and CLI layering. |
 | DISC-OUT-14 | Ledger of threads the bot started so replies in them are watched (Slack) | Slack | MERGE into the Slack spec | Discord threads are discovered natively; this is Slack-only. |
 | DISC-OUT-15 | Turn an OMP form into a Discord-safe question, or refuse | questions | KEEP | Without it the owner cannot answer away from the terminal. |
@@ -234,18 +234,18 @@ Totals: KEEP 12, SIMPLIFY 8, MERGE 4, DROP 4.
 
 ### Read receipts and reactions (DISC-OUT-08)
 
-30. When the daemon admits an owner message as a request, it adds the eyes reaction (U+1F440) to that
+30. When the daemon admits an owner message as a request, it adds the hourglass reaction (⏳, U+23F3) to that
     exact message and records the mark. Failure to react is logged and never causes the message to
-    be admitted again. The eyes show while the request is worked on. Once its answer is posted
+    be admitted again. The hourglass stays while the request is worked on. Once its answer is posted
     (every part of it confirmed, wherever it went, a thread included; the parts of a later turn,
     rule 21, are not the answer and never hold the check mark up), the check mark (U+2705)
-    replaces them on that same message: the daemon adds the check mark, then removes its eyes
+    replaces it on that same message: the daemon adds the check mark, then removes its hourglass
     reaction, so the message never shows neither; a 404 on the removal counts as removed. This
     comes after the answer and never holds it or the next answer up. An answer in doubt, abandoned
-    or dropped, a refused or failed post and a hold notice keep the eyes and add no check mark; an
-    answer posted later replaces them then. The replacement is recorded once done or tried, so it
+    or dropped, a refused or failed post and a hold notice keep the hourglass and add no check mark; an
+    answer posted later replaces it then. The replacement is recorded once done or tried, so it
     happens once: a failed step is logged once per run and never retried (a failed check mark
-    leaves the eyes), and after a restart a replacement not recorded for an answer posted within
+    leaves the hourglass), and after a restart a replacement not recorded for an answer posted within
     the last 30 minutes is made then, both steps (adding the check mark again changes nothing).
 31. Sessions may add or remove the bot's own reaction with any emoji on a message in an allowed
     channel; emoji are URL-encoded in the reaction route. Adding a reaction to an owner request
@@ -306,21 +306,31 @@ Totals: KEEP 12, SIMPLIFY 8, MERGE 4, DROP 4.
     (the title if no text) and the applied tags in one request; remaining parts follow in the new
     thread. If the forum has the "require tag" flag and no tag is given, refuse before any request;
     the product never picks a tag itself. Tags are given by exact name or ID and each must match
-    exactly one available tag; the error lists the forum's tag names.
+    exactly one available tag; the error lists the forum's tag names. Changed in 0.2.11: in the
+    work-session forum (a watched forum with every status tag) the daemon applies the status tag of
+    rule 51 itself.
 50. Changing a thread may set title, replace the full tag set, archive or unarchive; at least one
     change is required.
 51. Thread status "done" puts a check mark and a space in front of the current title; "working"
     removes any such prefixes. The title is fetched from Discord each time; no saved copy is ever
     written back. If the change would exceed 100 characters or empty the title, refuse instead of
-    truncating. An unchanged title causes no write.
+    truncating. An unchanged title causes no write. Changed in 0.2.11: no title carries a status;
+    one status is made from the stored lane state (in progress, needs you, done) and shown as the
+    tag of the lane's post in the work-session forum, read fresh each time, replacing the other
+    status tags and keeping the owner's own; outside that forum the ops panel's lanes line shows
+    it. A status word an earlier version put in front of a title comes off at the next change.
+    Nothing is archived.
 52. Only the lead may set thread status, and "done" is refused while any open lane is bound to that
-    thread.
+    thread. Changed in 0.2.11: the daemon sets it from lane state, with the same refusal.
 53. A lane may create or change a thread only through a request bound to the owner's original
     message (the source): it must be an owner message in the current intake scope, and the target
     must be that message's channel (its parent for creation; the source's own thread for changes).
     A source inside a followed thread under a listed channel gets a thread without a starter
     message in that listed channel, since Discord nests no threads; a forum or media parent gets a
-    post whose starter message is the title (req. 49). A creating open may carry one
+    post whose starter message is the title (req. 49). Changed in 0.2.11: with the work-session
+    forum watched, the lane's thread is a post there when the forum has the source channel's
+    server and permission overwrites (else, or when the forum is gone, as before), starting with
+    a link to the source message and tagged in progress. A creating open may carry one
     kickoff line from the lead, posted once as the new thread's first message after the lane starts.
 54. Lane thread operations are journaled before the request is sent: source, lane, parent, a
     fingerprint of the requested operation, time, state (pending, created, confirmed), and any
@@ -512,3 +522,9 @@ All of this belongs in one private store owned by the daemon (one writer), writt
    doubt), or drop button approvals entirely?
 4. Owner language for fixed bot strings: one configured language, or follow the question's language?
 5. Should table rendering be always on for posted answers, or stay opt-in?
+
+## Naming correspondence in 0.2.11
+
+The lead is now **Cataly**; a lane is a **work session**. Configure Cataly's answer mode with `[cataly] answers`; for an explicit answer use the `cataly` tool's `answer` op.
+
+See the [0.2.11 naming guide](../docs/config.md#names-in-0211) for current names and compatibility.

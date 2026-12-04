@@ -104,7 +104,6 @@ impl Tern {
             overlay: &overlay,
             instructions: spec.instructions.as_deref(),
             extra: &self.extra_flags,
-            max_cost: spec.max_cost,
             role: spec.tool_role(),
         }
         .tui_argv();
@@ -338,8 +337,6 @@ struct State {
     turn_started_ms: Option<i64>,
     /// When the bridge last reported a turn over.
     turn_ended_ms: Option<i64>,
-    /// When the bridge last reported a tool call or a model turn finished.
-    worked_ms: Option<i64>,
     /// `agent_start` events seen, so a wake's reply can tell whether its turn already began.
     turns: u64,
     wake_written: Option<std::time::Instant>,
@@ -488,7 +485,6 @@ impl Port {
                 requested_model: spec.model.clone(),
                 turn_started_ms: None,
                 turn_ended_ms: None,
-                worked_ms: None,
                 streaming: false,
                 reason: None,
                 quota_blocked: None,
@@ -568,7 +564,6 @@ impl Port {
             requested_model: self.requested_model.clone(),
             turn_started_ms: st.turn_started_ms,
             turn_ended_ms: st.turn_ended_ms,
-            worked_ms: st.worked_ms,
             // The bridge steers only a turn OMP streams: between its start and its end.
             streaming: !st.idle && st.turn_started_ms.is_some(),
             reason: st.fault.clone().or_else(|| st.held.clone()).or_else(|| {
@@ -865,6 +860,7 @@ impl Port {
                     SessionEvent::TurnEnded {
                         will_continue,
                         awaiting,
+                        at_ms: now_ms(),
                     },
                 );
                 if !will_continue {
@@ -872,8 +868,6 @@ impl Port {
                 }
             }
             "message_end" => self.message(&mut st, params),
-            // A finished step of work, for oversight (`Snapshot::worked_ms`).
-            "tool_execution_end" | "turn_end" => st.worked_ms = Some(now_ms()),
             "tool_approval_requested" | "plan_review_requested" => {
                 // Belongs to the person at the terminal: blocks, never answerable here (HOST req. 96).
                 let id = text_of(params, "call").unwrap_or(kind).to_string();
@@ -947,7 +941,8 @@ impl Port {
     fn message(&self, st: &mut State, params: &Value) {
         let role = text_of(params, "role").unwrap_or_default().to_string();
         let raw = text_of(params, "text").unwrap_or_default();
-        let clean = dialogs::clean(raw);
+        // Masked whole first, so a clip never splits a secret from the marker that identifies it.
+        let clean = crate::sys::secrets::mask(&dialogs::clean(raw)).into_owned();
         let kept = dialogs::last_units(&clean, MESSAGE_CUT).to_string();
         let truncated = kept.len() < clean.len()
             || params.get("truncated").and_then(Value::as_bool) == Some(true);

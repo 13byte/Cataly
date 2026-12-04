@@ -35,6 +35,8 @@ pub(crate) const API: &str = "https://discord.com/api/v10";
 const INPUT_MAX: usize = 256 * 1024;
 /// Discord's nonce length limit.
 const NONCE_LEN: usize = 25;
+/// Retry well inside Discord's short nonce deduplication window, never after an old restart.
+pub(crate) const NONCE_RETRY_MS: i64 = 60_000;
 /// Channel types that take no plain post: forum, media.
 const FORUM_TYPES: [u64; 2] = [15, 16];
 /// Channel types cached at most; the cache starts over when full (each lane thread adds one).
@@ -48,8 +50,10 @@ const UNKNOWN_CHANNEL: u64 = 10_003;
 const ARCHIVED_THREAD: u64 = 50_083;
 /// Discord's epoch, in Unix milliseconds.
 const EPOCH_MS: u64 = 1_420_070_400_000;
-/// The seen mark, eyes (U+1F440), URL-encoded for the reaction route (DISC-OUT req. 30).
-pub(crate) const SEEN: &str = "%F0%9F%91%80";
+/// The receipt mark, hourglass not done (U+23F3), URL-encoded for the reaction route.
+pub(crate) const SEEN: &str = "%E2%8F%B3";
+/// 0.2.10's receipt mark, eyes (U+1F440): taken off a request it marked once that is answered.
+pub(crate) const SEEN_BEFORE: &str = "%F0%9F%91%80";
 /// The done mark once the answer is posted, a white heavy check mark (U+2705) (DISC-OUT req. 30).
 pub(crate) const DONE: &str = "%E2%9C%85";
 
@@ -686,6 +690,35 @@ impl Rest {
         .await
     }
 
+    /// Creates one forum (channel type 15) inside the category `parent`, with a tag of each name
+    /// in `tags`, under the same never-repeated rule as a text channel.
+    pub(crate) async fn create_forum(
+        &self,
+        guild: Snowflake,
+        name: &str,
+        topic: &str,
+        parent: Option<Snowflake>,
+        tags: &[&str],
+    ) -> Result<Value, RestError> {
+        let tags: Vec<Value> = tags.iter().map(|t| json!({ "name": t })).collect();
+        let mut body = serde_json::Map::new();
+        body.insert("name".into(), json!(name));
+        body.insert("type".into(), json!(15));
+        body.insert("topic".into(), json!(topic));
+        body.insert("available_tags".into(), json!(tags));
+        if let Some(parent) = parent {
+            body.insert("parent_id".into(), json!(parent.to_string()));
+        }
+        self.call(
+            "POST guilds/channels",
+            Method::POST,
+            &format!("/guilds/{guild}/channels"),
+            Some(Value::Object(body)),
+            Kind::Once,
+        )
+        .await
+    }
+
     /// Creates one category (channel type 4), under the same never-repeated rule as a channel: a
     /// second run finds the category by name.
     pub(crate) async fn create_category(
@@ -791,6 +824,31 @@ impl Rest {
             )
             .await?;
         list(v, "Discord sent no message list")
+    }
+
+    /// An empty history page alone does not prove absence when history permission is missing.
+    pub(crate) async fn history_readable(&self, channel: Snowflake) -> Result<(), String> {
+        let room = self
+            .channel(channel)
+            .await
+            .map_err(|error| error.to_string())?;
+        let parent = match room.get("type").and_then(Value::as_u64) {
+            Some(1 | 3) => None,
+            Some(10..=12) => Some(
+                room.get("parent_id")
+                    .and_then(Value::as_str)
+                    .and_then(Snowflake::parse)
+                    .ok_or("thread history has no parent")?,
+            ),
+            Some(_) => Some(channel),
+            None => return Err("unrecognized history channel".into()),
+        };
+        if let Some(parent) = parent {
+            self.readable(parent)
+                .await
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(())
     }
 
     /// Whether the bot may view the channel and read its history: one listing of its public
@@ -949,11 +1007,7 @@ impl Rest {
             json!({ "parse": [], "replied_user": false }),
         );
         put(&mut body, "enforce_nonce", json!(true));
-        let body = if files.is_empty() {
-            Body::Json(body)
-        } else {
-            form(&body, files)
-        };
+        let body = Body::message(body, files);
         let v = self
             .call_with(
                 "POST channels/messages",
@@ -990,7 +1044,18 @@ impl Rest {
         &self,
         channel: Snowflake,
         message: Snowflake,
+        body: Value,
+    ) -> Result<(), RestError> {
+        self.edit_with(channel, message, body, &[]).await
+    }
+
+    /// Edits the same message when its replacement content needs an attachment.
+    pub(crate) async fn edit_with(
+        &self,
+        channel: Snowflake,
+        message: Snowflake,
         mut body: Value,
+        files: &[Upload<'_>],
     ) -> Result<(), RestError> {
         if body
             .get("content")
@@ -1006,11 +1071,11 @@ impl Rest {
         }
         put(&mut body, "allowed_mentions", json!({ "parse": [] }));
         let v = self
-            .call(
+            .call_with(
                 "PATCH channels/messages",
                 Method::PATCH,
                 &format!("/channels/{channel}/messages/{message}"),
-                Some(body),
+                Some(Body::message(body, files)),
                 Kind::Idempotent,
             )
             .await?;
@@ -1242,6 +1307,16 @@ enum Body {
     Json(Value),
     /// A `multipart/form-data` body and its content type with the boundary.
     Form(Vec<u8>, HeaderValue),
+}
+
+impl Body {
+    fn message(body: Value, files: &[Upload<'_>]) -> Self {
+        if files.is_empty() {
+            Self::Json(body)
+        } else {
+            form(&body, files)
+        }
+    }
 }
 
 /// A file uploaded with a message.

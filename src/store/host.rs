@@ -248,12 +248,6 @@ pub(crate) enum HostWrite {
         state: String,
         detail: Option<String>,
     },
-    /// The owner or lead confirms (it arrived) or releases (it did not) an in-doubt inbox row.
-    Settle {
-        target: String,
-        inbox_id: i64,
-        confirm: bool,
-    },
     /// Ends a target's unsent rows: they belonged to a run that is over (a closed lane's notes).
     Retire {
         target: String,
@@ -392,28 +386,6 @@ pub(super) fn write(
             Ok(HostDone::Admitted(admitted))
         }
         HostWrite::Resolve { id, state, detail } => resolve(tx, id, state, detail.as_deref(), now),
-        HostWrite::Settle {
-            target,
-            inbox_id,
-            confirm,
-        } => {
-            let (to, delivery) = if *confirm {
-                ("delivered", "delivery_id")
-            } else {
-                ("pending", "NULL")
-            };
-            let rows = tx.execute(
-                &format!(
-                    "UPDATE inbox SET state = '{to}', delivery_id = {delivery}, updated_ms = ?3 \
-                     WHERE id = ?1 AND target = ?2 AND state = 'in_doubt'"
-                ),
-                params![inbox_id, target, now],
-            )?;
-            if *confirm {
-                remember_identities(tx, &format!("id = {inbox_id}"), now)?;
-            }
-            Ok(HostDone::Rows(rows))
-        }
         HostWrite::Retire { target } => tx
             .execute(
                 "UPDATE inbox SET state = 'failed', updated_ms = ?2 \
@@ -624,17 +596,6 @@ fn admit(tx: &Transaction<'_>, a: &Admit, now: i64) -> rusqlite::Result<Admitted
     Ok(Admitted::Stored(id))
 }
 
-fn remember_identities(tx: &Transaction<'_>, filter: &str, now: i64) -> rusqlite::Result<()> {
-    tx.execute(
-        &format!(
-            "INSERT OR REPLACE INTO once_ids (target, identity, at_ms) \
-             SELECT target, identity, ?1 FROM inbox WHERE identity IS NOT NULL AND {filter}"
-        ),
-        [now],
-    )
-    .map(drop)
-}
-
 fn resolve(
     tx: &Transaction<'_>,
     id: &str,
@@ -808,6 +769,22 @@ impl Reads {
             .optional()
     }
 
+    /// The text a request ID put in `target`'s inbox, as handed over; `None` once it is gone.
+    pub(crate) fn received_text(
+        &self,
+        target: &str,
+        request_id: &str,
+    ) -> rusqlite::Result<Option<String>> {
+        self.0
+            .query_row(
+                "SELECT i.text FROM receipts r JOIN inbox i ON i.id = r.inbox_id \
+                 WHERE r.target = ?1 AND r.request_id = ?2",
+                params![target, request_id],
+                |r| r.get(0),
+            )
+            .optional()
+    }
+
     /// Whether an owner message with this request ID would be stored now and its batch recorded
     /// under `delivery`: the ID left no receipt and no delivery has that ID (decision 15: the wake
     /// writes before its commit lands, so it decides first).
@@ -947,26 +924,18 @@ mod tests {
             .unwrap();
         let rows = store.read(|r| r.inbox_open("lead")).await.unwrap();
         assert!(rows.iter().all(|r| r.state == "in_doubt"), "{rows:?}");
-        let settled = store
-            .host(HostWrite::Settle {
-                target: "lead".into(),
-                inbox_id: id,
-                confirm: false,
-            })
-            .await
-            .unwrap();
-        assert_eq!(settled, HostDone::Rows(1));
-        let row = store.read(move |r| r.inbox_row(id)).await.unwrap().unwrap();
-        assert_eq!((row.state.as_str(), row.delivery_id), ("pending", None));
         store
-            .host(HostWrite::Settle {
-                target: "lead".into(),
-                inbox_id: once_id(&rows, "x:1"),
-                confirm: true,
+            .host(HostWrite::Resolve {
+                id: "d1".into(),
+                state: "delivered".into(),
+                detail: Some("found in the session transcript".into()),
             })
             .await
             .unwrap();
-        // Confirmed identities stay remembered after the row is gone.
+        let row = store.read(move |r| r.inbox_row(id)).await.unwrap().unwrap();
+        assert_eq!(row.state, "delivered");
+        assert_eq!(row.delivery_id.as_deref(), Some("d1"));
+        // Confirmed identities stay remembered.
         assert_eq!(
             store
                 .host(admit("lead", None, "n", Some("x:1")))
@@ -974,13 +943,6 @@ mod tests {
                 .unwrap(),
             HostDone::Admitted(Admitted::Seen)
         );
-    }
-
-    fn once_id(rows: &[InboxRow], identity: &str) -> i64 {
-        rows.iter()
-            .find(|r| r.identity.as_deref() == Some(identity))
-            .unwrap()
-            .id
     }
 }
 
@@ -1047,6 +1009,25 @@ mod receipt_cap {
         done
     }
 
+    /// Queues `writes` in order before awaiting any answer: the writer applies them in that order,
+    /// still committing them as batches. Spawned tasks would race each other to the queue.
+    async fn host_in_order(store: &crate::store::Store, writes: Vec<HostWrite>) -> Vec<HostDone> {
+        let mut answers = Vec::new();
+        for w in writes {
+            answers.push(
+                store
+                    .queue(|r| crate::store::writer::Request::Host(Box::new(w), r))
+                    .await
+                    .unwrap(),
+            );
+        }
+        let mut done = Vec::new();
+        for a in answers {
+            done.push(a.await.unwrap().unwrap());
+        }
+        done
+    }
+
     async fn relay_all(store: &crate::store::Store, writes: Vec<RelayWrite>) {
         let tasks: Vec<_> = writes
             .into_iter()
@@ -1093,10 +1074,10 @@ mod receipt_cap {
             fence: format!("steering {session}-{n}"),
             refused: false,
         };
-        // Filling to the cap evicts nothing. Each reservation and its settlement are queued in order
-        // at once, so the writer commits them as batches instead of one durable write each.
+        // Filling to the cap evicts nothing. Each reservation and then its settlement are queued at
+        // once, in order, so the writer commits them as batches instead of one durable write each.
         let fill = (0..RECEIPT_CAP).flat_map(|n| [reserve("h1", n), settle("h1", n)]);
-        host_all(&store, fill.collect()).await;
+        host_in_order(&store, fill.collect()).await;
         assert_eq!(store.read(|r| count(r, "h1")).await.unwrap(), RECEIPT_CAP);
         for (session, from, to) in [("h1", RECEIPT_CAP, RECEIPT_CAP + 2), ("h2", 0, 1)] {
             for n in from..to {

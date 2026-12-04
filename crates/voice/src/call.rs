@@ -404,7 +404,7 @@ impl<H: VoiceHost> Core<H> {
             .host
             .post(
                 self.settings.text_channel,
-                &format!("Voice is held: {reason}. It stays off until `cataly voice restart`."),
+                &format!("Voice is held: {reason}. Ask Cataly to restart voice when you want to try again."),
             )
             .await;
     }

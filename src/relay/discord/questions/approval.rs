@@ -36,7 +36,7 @@ pub(super) struct Words {
 const KOREAN: Words = Words {
     head: "권한 요청",
     tool: "도구",
-    lane: "레인",
+    lane: "작업 세션",
     reason: "사유",
     command: "명령",
     cut: "(명령이 길어 앞부분 {}자만 보여 줍니다)",
@@ -48,7 +48,7 @@ const KOREAN: Words = Words {
 const ENGLISH: Words = Words {
     head: "Permission asked",
     tool: "Tool",
-    lane: "Lane",
+    lane: "Work session",
     reason: "Reason",
     command: "Command",
     cut: "(long command: the first {} characters are shown)",
@@ -227,7 +227,7 @@ mod tests {
         assert!(dialog.asks_eval());
         let (lane, buttons) = lane_card(&dialog, Language::Korean, "web-1");
         assert!(
-            lane.starts_with("**권한 요청**\n**레인:** `web-1`\n**도구:** `eval`"),
+            lane.starts_with("**권한 요청**\n**작업 세션:** `web-1`\n**도구:** `eval`"),
             "{lane}"
         );
         assert_eq!(buttons, ["이번만 허용", "거부"]);

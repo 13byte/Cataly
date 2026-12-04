@@ -6,12 +6,13 @@
 //! and at most once a quarter hour when only its moving numbers did, never recreated after an
 //! uncertain create). A panel an older Cataly posted as an embed is deleted once this one is up.
 //! Alerts are separate small embeds for what is worth a ping:
-//! the host over the alert level for five minutes, a usage level reached, a job failing twice in a
-//! row, a refused backup, GitHub news and new mail. An alert whose condition clears is edited to
+//! the host low on memory or disk, a usage level reached, a job failing twice in a row, a refused
+//! backup, GitHub news and new mail. An alert whose condition clears is edited to
 //! show it resolved. Each alert kind posts at most once an hour; the owner's mute silences new
 //! alerts while the panel keeps updating. Owner-only buttons refresh the panel, show the usage
 //! table and mute.
 
+mod recovery;
 pub(crate) mod render;
 pub(crate) mod voice;
 
@@ -24,19 +25,19 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 
-use self::render::{Host, HostState, Issue, Level, Limit, Panel, People, Recent};
+use self::render::{Host, Issue, Level, Limit, Panel, People, Recent};
 use super::{Ctx, Jobs, JobsError};
 use crate::config::ops::{AlertKind, OpsSettings};
 use crate::config::{Config, Destination, DiscordSettings, Language, Owner, Work, file};
 use crate::host::{Runtime, lead::Lead};
-use crate::jobs::owner::pressure::{self, ALERT_AFTER_MS};
+use crate::jobs::owner::pressure;
 use crate::lanes::BoxFut;
 use crate::lanes::board::{self, Board, EVERY_MS, Post};
 use crate::lanes::docs::{self, BOARD};
 use crate::log;
 use crate::proto::JobView;
 use crate::relay::discord::{Rest, Snowflake, Upload, nonce};
-use crate::store::{EventRecord, Store};
+use crate::store::{EventRecord, Reads, Store};
 use crate::sys::now_ms;
 
 /// Coordination record kind of the ops room's state and the owner's mute.
@@ -163,8 +164,9 @@ enum Act {
 fn act(e: &EventRecord) -> Act {
     let key = |what: &str| format!("{what}:{}", e.job);
     match e.kind.as_str() {
-        "pressure.alert" => Act::Open("pressure".into(), AlertKind::Pressure),
-        "pressure.clear" => Act::Close("pressure".into()),
+        // The key 0.2.10 gave its pressure alert, so a card opened before the update closes too.
+        "host.low" => Act::Open("pressure".into(), AlertKind::Pressure),
+        "host.cleared" => Act::Close("pressure".into()),
         "quota.level" => Act::Once(AlertKind::Quota),
         "backup.refused" => Act::Open(key("backup"), AlertKind::Backup),
         "backup.clean" => Act::Close(key("backup")),
@@ -178,10 +180,8 @@ fn act(e: &EventRecord) -> Act {
 
 /// Events the recent list leaves out: the panel shows them already, or they are routine.
 fn routine(e: &EventRecord) -> bool {
-    matches!(
-        e.kind.as_str(),
-        "pressure.ready" | "pressure.busy" | "pr.baseline" | "pr.pushed" | "run.skipped"
-    ) || (e.kind == "run.done" && e.severity == "info")
+    matches!(e.kind.as_str(), "pr.baseline" | "pr.pushed" | "run.skipped")
+        || (e.kind == "run.done" && e.severity == "info")
 }
 
 fn recent_of(e: &EventRecord) -> Recent {
@@ -192,13 +192,6 @@ fn recent_of(e: &EventRecord) -> Recent {
         fields: e.fields.clone(),
         text: e.text.clone(),
     }
-}
-
-/// Facts an alert's words need besides its event.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct Extra {
-    /// The host line for a pressure alert.
-    pub(crate) host: String,
 }
 
 /// One pass of the ops room for one destination, with time and messenger supplied.
@@ -224,7 +217,6 @@ impl<B: Board + ?Sized> Turn<'_, B> {
         mut panel: Panel,
         events: Vec<EventRecord>,
         jobs: &[JobView],
-        extra: &Extra,
         force: bool,
     ) -> Option<i64> {
         let mut state = match docs::get::<State>(self.store, STATE, self.dest).await {
@@ -243,13 +235,13 @@ impl<B: Board + ?Sized> Turn<'_, B> {
             }
             match act(e) {
                 Act::Open(key, kind) => {
-                    let (title, detail) = self.words(&recent, extra);
+                    let (title, detail) = self.words(&recent);
                     self.open(&mut state, &key, kind, &title, &detail, muted)
                         .await;
                 }
                 Act::Close(key) => self.close(&mut state, &key).await,
                 Act::Once(kind) => {
-                    let (title, detail) = self.words(&recent, extra);
+                    let (title, detail) = self.words(&recent);
                     self.post(
                         &mut state,
                         kind,
@@ -417,6 +409,13 @@ impl PinTrack {
 struct NoPin<'a, B: Board + ?Sized>(&'a B);
 
 impl<B: Board + ?Sized> Board for NoPin<'_, B> {
+    fn board_find<'a>(
+        &'a self,
+        channel: &'a str,
+        before: Option<&'a str>,
+    ) -> BoxFut<'a, Result<crate::lanes::board::Found, String>> {
+        self.0.board_find(channel, before)
+    }
     fn board_create<'a>(
         &'a self,
         channel: &'a str,
@@ -448,13 +447,8 @@ fn panel_key(channel: impl std::fmt::Display) -> String {
 }
 
 impl<B: Board + ?Sized> Turn<'_, B> {
-    fn words(&self, r: &Recent, extra: &Extra) -> (String, String) {
-        let title = render::line(r, self.lang);
-        let detail = match r.kind.as_str() {
-            "pressure.alert" => extra.host.clone(),
-            _ => render::detail(r, self.lang),
-        };
-        (title, detail)
+    fn words(&self, r: &Recent) -> (String, String) {
+        (render::line(r, self.lang), render::detail(r, self.lang))
     }
 
     /// Opens an alert unless one is open under `key`; it is posted when allowed.
@@ -474,21 +468,15 @@ impl<B: Board + ?Sized> Turn<'_, B> {
         {
             return;
         }
-        let opened = if kind == AlertKind::Pressure {
-            // The host has been over the line for the five minutes before the alert.
-            self.now - ALERT_AFTER_MS
-        } else {
-            self.now
-        };
         let message = self
-            .post(state, kind, title, detail, opened, Level::Act, muted)
+            .post(state, kind, title, detail, self.now, Level::Act, muted)
             .await;
         state.alerts.insert(
             key.to_string(),
             Alert {
                 title: title.to_string(),
                 detail: detail.to_string(),
-                opened_ms: opened,
+                opened_ms: self.now,
                 message,
                 resolved_ms: None,
             },
@@ -627,6 +615,13 @@ fn channel_id(text: &str) -> Result<Snowflake, String> {
 }
 
 impl Board for Messages {
+    fn board_find<'a>(
+        &'a self,
+        channel: &'a str,
+        before: Option<&'a str>,
+    ) -> BoxFut<'a, Result<crate::lanes::board::Found, String>> {
+        Box::pin(self.find_panel(channel, before))
+    }
     fn board_create<'a>(
         &'a self,
         channel: &'a str,
@@ -786,7 +781,7 @@ async fn pass(ctx: &Arc<Ctx>, people: &PeopleFn) {
             Vec::new()
         }
     };
-    let (panel, extra) = gather(ctx, &config, &jobs, people).await;
+    let panel = gather(ctx, &config, &jobs, people).await;
     let board = Messages { rest, now };
     let channel = channel.to_string();
     let turn = Turn {
@@ -801,67 +796,44 @@ async fn pass(ctx: &Arc<Ctx>, people: &PeopleFn) {
         pin: &ctx.ops.pin,
     };
     let force = ctx.ops.refresh.swap(false, Ordering::SeqCst);
-    turn.run(panel, events, &jobs, &extra, force).await;
+    turn.run(panel, events, &jobs, force).await;
 }
 
-/// The panel's facts: the host, usage, people, and jobs.
-async fn gather(ctx: &Ctx, config: &Config, jobs: &[JobView], people: &PeopleFn) -> (Panel, Extra) {
-    let job = config.jobs.values().find_map(|j| match &j.work {
-        Work::Owner(Owner::Pressure(p)) => Some((j.name.clone(), p.clone())),
-        _ => None,
-    });
-    let limits = job.as_ref().map_or_default(|(_, p)| p.clone());
+/// The panel's facts: the host, usage, people, unanswered messages, and jobs. The host is
+/// numbers only: the health job tells when it is low.
+async fn gather(ctx: &Ctx, config: &Config, jobs: &[JobView], people: &PeopleFn) -> Panel {
+    let limits = config
+        .jobs
+        .values()
+        .find_map(|j| match &j.work {
+            Work::Owner(Owner::Pressure(p)) => Some(p.clone()),
+            _ => None,
+        })
+        .unwrap_or_default();
     let sample = pressure::sample(&pressure::disk_path(&limits)).await;
     let people = people().await;
     let voice = match ctx.ops.voice.get() {
         Some(f) => f().await,
         None => None,
     };
-    let state = match &job {
-        Some((name, _)) => {
-            let name = name.clone();
-            let memory = ctx
-                .store
-                .read(move |r| r.memory(&name, false))
-                .await
-                .unwrap_or_default();
-            let get = |c: &str| {
-                memory
-                    .iter()
-                    .find(|(s, k, _)| s == "host" && k == c)
-                    .map(|(_, _, v)| v.as_str())
-            };
-            host_state(
-                get("alert") == Some("1"),
-                get("ready") == Some("1"),
-                get("cause"),
-                &sample,
-                &limits,
-            )
-        }
-        None => match sample.load_percent {
-            Some(l) if l > f64::from(limits.alert_load) => HostState::Alert(pressure::Causes {
-                load: true,
-                ..Default::default()
-            }),
-            Some(l) if l < f64::from(limits.ready_load) => HostState::Ready,
-            _ => HostState::Busy,
-        },
-    };
     let host = Host {
         load: sample.load_percent,
         memory_free: sample.memory_free_percent,
         disk_free_gb: sample.disk_free_gb,
         sessions: people.models.len(),
-        max_sessions: limits.max_sessions,
-        state,
     };
-    let read = ctx
-        .omp
-        .usage
-        .read(ctx.omp.path().as_deref(), config.limits.cache, false)
-        .await;
+    let read = ctx.omp.usage.read(ctx.omp.path().as_deref(), false).await;
     let limits = read.snapshot.map(|s| worst_per_provider(&s.usage.limits));
+    let unanswered = match ctx.store.read(Reads::owed_reply_count).await {
+        Ok(count) => Some(count),
+        Err(e) => {
+            log::warn(
+                "ops panel: unanswered messages unreadable",
+                &[("error", &e)],
+            );
+            None
+        }
+    };
     let issues = jobs
         .iter()
         .filter(|j| j.error_streak > 0 || j.needs_ack)
@@ -871,13 +843,11 @@ async fn gather(ctx: &Ctx, config: &Config, jobs: &[JobView], people: &PeopleFn)
             needs_ack: j.needs_ack,
         })
         .collect();
-    let extra = Extra {
-        host: render::host_line(&host, config.hub.language),
-    };
-    let panel = Panel {
+    Panel {
         host,
         limits,
         people,
+        unanswered,
         voice,
         jobs: jobs.len(),
         issues,
@@ -885,40 +855,6 @@ async fn gather(ctx: &Ctx, config: &Config, jobs: &[JobView], people: &PeopleFn)
         muted_until_ms: None,
         mute_minutes: config.ops.mute.as_secs() / 60,
         pin_refused: false,
-    };
-    (panel, extra)
-}
-
-/// The host as the pressure job last left it (`alert`, `ready` and `cause` in its memory), checked
-/// against the panel's own `sample`: an alert names only the causes the sample still shows, and one
-/// whose causes have all passed is recovering until the job's next tick clears it.
-pub(crate) fn host_state(
-    alert: bool,
-    ready: bool,
-    cause: Option<&str>,
-    sample: &pressure::Sample,
-    limits: &crate::config::owner::Pressure,
-) -> HostState {
-    if !alert {
-        return if ready {
-            HostState::Ready
-        } else {
-            HostState::Busy
-        };
-    }
-    // The job's load margin applies: the load counts as over until it falls below the line less it.
-    let line = f64::from(limits.alert_load) - pressure::HYSTERESIS;
-    let load = sample.load_percent.is_none_or(|l| l > line);
-    let now = pressure::Causes::of(sample, limits, load);
-    let still = match cause.map(pressure::Causes::parse) {
-        Some(c) if c.any() => c.and(now),
-        // An alert recorded before its cause was kept.
-        _ => now,
-    };
-    if still.any() {
-        HostState::Alert(still)
-    } else {
-        HostState::Recovering
     }
 }
 
@@ -965,7 +901,7 @@ impl Jobs {
         let observed = config
             .lead
             .as_ref()
-            .ok_or("the hub has no [lead] settings")?;
+            .ok_or("the hub has no [cataly] settings")?;
         if !authorized() {
             return Err(refusal(config.hub.language).into());
         }
@@ -986,9 +922,9 @@ impl Jobs {
             let on_disk = current
                 .lead
                 .as_ref()
-                .ok_or("[lead] was removed from the config")?;
+                .ok_or("Cataly's settings were removed from the config")?;
             if on_disk != observed || self.ctx.config().lead.as_ref() != Some(observed) {
-                return Err("[lead] settings changed during the model switch".into());
+                return Err("Cataly's settings changed during the model switch".into());
             }
             let thinking = expected
                 .thinking
@@ -997,17 +933,17 @@ impl Jobs {
             file::set_lead_model(text, &expected.model, thinking)
         })
         .map_err(|e| {
-            format!("Live lead model changed to {selected}. Saving [lead] failed ({e}).")
+            format!("Cataly's live model changed to {selected}. Saving its settings failed ({e}).")
         })?;
 
         self.reload().await.map_err(|e| {
             format!(
-                "Live lead model changed to {selected}. [lead] was saved and reload failed ({e})."
+                "Cataly's live model changed to {selected}. Its settings were saved, but reload failed ({e})."
             )
         })?;
         if self.ctx.config().lead.as_ref() != Some(&expected) {
             return Err(format!(
-                "Live lead model changed to {selected}. [lead] settings changed before the update applied."
+                "Cataly's live model changed to {selected}. Its settings changed before the update applied."
             ));
         }
         Ok(selected)
@@ -1091,7 +1027,7 @@ impl Jobs {
             render::WATCH => render::watch_picker(&config.discord.channels, lang),
             render::WORKERS => {
                 let workers = self.workers().await;
-                render::worker_picker(workers.get(render::WORKERS_SHOWN..).unwrap_or(&[]), lang)
+                render::worker_picker(&workers, lang)
             }
             render::WORKER_PICK => match values.first() {
                 Some(name) => self.worker_details(name).await,
@@ -1137,8 +1073,8 @@ impl Jobs {
 
     /// The owner submitted the watched-channel picker (the caller checked the owner and the
     /// server). Each newly picked channel must first be readable by the bot; then the config file
-    /// as it is now gets the chosen channels, then those the picker could not show, a home that
-    /// is still watched and `others` without the dropped channels; the result is checked as
+    /// as it is now gets the chosen channels, then those the picker could not show, and a home
+    /// that is still watched; the result is checked as
     /// `cataly config check` does and applied as `cataly config reload` does. A refused check or
     /// an invalid result writes nothing.
     pub(crate) async fn watch_channels(&self, values: &[String]) -> Value {
@@ -1189,9 +1125,6 @@ impl Jobs {
             );
             if let Some(home) = pick.home {
                 text = file::set_key(&text, "discord", "home", &home.to_string());
-            }
-            if let Some(others) = &pick.others {
-                text = file::set_rendered(&text, "discord", "others", &file::string_list(others));
             }
             applied = pick;
             Ok(text)
@@ -1274,8 +1207,6 @@ struct Picked {
     channels: Vec<Snowflake>,
     /// The home to write; `None` leaves it.
     home: Option<Snowflake>,
-    /// `others` without the channels no longer watched; `None` when it is unchanged.
-    others: Option<Vec<Snowflake>>,
     /// How many channels the picker could not show were kept.
     kept: usize,
 }
@@ -1283,7 +1214,6 @@ struct Picked {
 /// The watched list after the picker. Channels the picker could not show come after the chosen
 /// ones. The home stays while it is watched; else, or when it was unset and several channels are
 /// now watched, it becomes the current home if still watched, else the first chosen channel.
-/// `others` keeps only watched channels.
 fn picked(now: &DiscordSettings, chosen: &[Snowflake]) -> Picked {
     let mut channels: Vec<Snowflake> = Vec::with_capacity(chosen.len() + now.channels.len());
     for c in chosen {
@@ -1305,17 +1235,9 @@ fn picked(now: &DiscordSettings, chosen: &[Snowflake]) -> Picked {
         None if channels.len() > 1 => now.home().filter(|h| channels.contains(h)).or(first),
         None => None,
     };
-    let others = now.others.iter().any(|o| !channels.contains(o)).then(|| {
-        now.others
-            .iter()
-            .filter(|o| channels.contains(o))
-            .copied()
-            .collect()
-    });
     Picked {
         channels,
         home,
-        others,
         kept,
     }
 }

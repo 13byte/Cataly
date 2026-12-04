@@ -30,6 +30,7 @@ use tokio_rustls::rustls::pki_types::ServerName;
 use tokio_rustls::rustls::{self, ClientConfig, RootCertStore};
 
 use crate::sys::ErrorClass;
+use crate::sys::backoff::Backoff;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Largest response body read.
@@ -314,7 +315,7 @@ pub(crate) async fn call(
     mut observe: impl FnMut(&Response),
 ) -> Outcome {
     let started = Instant::now();
-    let mut backoff = Duration::from_secs(1);
+    let mut backoff = Backoff::new(Duration::from_secs(1), Duration::MAX);
     let mut attempt = 0;
     // Once an attempt may have reached the server, no later answer can prove nothing happened.
     let mut maybe_sent: Option<String> = None;
@@ -327,6 +328,7 @@ pub(crate) async fn call(
         let retry_allowed = |wait: Duration| {
             attempt < policy.attempts && elapsed.saturating_add(wait) <= policy.budget
         };
+        let default_delay = backoff.next_delay();
         let (wait, last) = match result {
             Ok(resp) if (200..300).contains(&resp.status) => {
                 observe(&resp);
@@ -334,7 +336,7 @@ pub(crate) async fn call(
             }
             Ok(resp) if resp.status == 429 => {
                 observe(&resp);
-                let delay = resp.retry_after().unwrap_or(backoff);
+                let delay = resp.retry_after().unwrap_or(default_delay);
                 if delay > MAX_RETRY_AFTER || !retry_allowed(delay) {
                     return after_doubt(maybe_sent, Outcome::RateLimited(delay));
                 }
@@ -347,26 +349,25 @@ pub(crate) async fn call(
                     return Outcome::Uncertain(what);
                 }
                 maybe_sent = Some(what.clone());
-                (backoff, Outcome::Uncertain(what))
+                (default_delay, Outcome::Uncertain(what))
             }
             Ok(resp) => {
                 observe(&resp);
                 return after_doubt(maybe_sent, Outcome::Rejected(resp));
             }
-            Err(Attempt::NotSent(why)) => (backoff, Outcome::Failed(why)),
+            Err(Attempt::NotSent(why)) => (default_delay, Outcome::Failed(why)),
             Err(Attempt::Unknown(why)) => {
                 if req.kind == Kind::Once {
                     return Outcome::Uncertain(why);
                 }
                 maybe_sent = Some(why.clone());
-                (backoff, Outcome::Uncertain(why))
+                (default_delay, Outcome::Uncertain(why))
             }
         };
         if !retry_allowed(wait) {
             return after_doubt(maybe_sent, last);
         }
         sleep(wait).await;
-        backoff = backoff.saturating_mul(2);
     }
 }
 

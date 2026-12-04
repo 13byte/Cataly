@@ -1,41 +1,40 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 330" width="1000" height="330" role="img" aria-labelledby="t d" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', 'Apple SD Gothic Neo', 'Noto Sans KR', Helvetica, Arial, sans-serif">
-  <title id="t">Cataly 요청 흐름</title>
-  <desc id="d">채팅 방의 요청이 내 컴퓨터의 Cataly 허브로 갑니다. 리드 세션이 병렬로 일하는 레인에 작업을 맡깁니다. 결과는 완료 검사를 거쳐 방으로 돌아옵니다.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 400" width="1000" height="400" role="img" aria-labelledby="t d" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', 'Apple SD Gothic Neo', 'Noto Sans KR', Helvetica, Arial, sans-serif">
+  <title id="t">Cataly의 구성</title>
+  <desc id="d">Discord와 내 컴퓨터의 한 프로세스인 Cataly 허브가 이어집니다. 허브는 내 OMP 세션을 돌리고 승인 카드, #cataly-ops 상황판, 음성 통화, SSH로 연결한 다른 PC를 더합니다.</desc>
   <defs>
-    <marker id="tip" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="#9aa0a6"/></marker>
-    <marker id="tip-hot" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="#ff4d5e"/></marker>
+    <marker id="tip" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L8,4 L0,8 z" fill="#9aa0a6"/></marker>
+    <marker id="tip-hot" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L8,4 L0,8 z" fill="#ff4d5e"/></marker>
   </defs>
-  <rect x="8" y="98" width="184" height="84" rx="10" fill="#23252b" stroke="#ff4d5e" stroke-width="2"/>
-  <text x="100" y="137" text-anchor="middle" font-size="17" font-weight="700" fill="#f1f3f4">채팅 방</text>
-  <text x="100" y="158" text-anchor="middle" font-size="13" fill="#bdc1c6">Discord · Telegram · Slack</text>
-  <rect x="238" y="14" width="752" height="250" rx="16" fill="none" stroke="#6b7079" stroke-width="1.5" stroke-dasharray="6 5"/>
-  <text x="258" y="40" font-size="14" font-weight="600" fill="#bdc1c6">내 컴퓨터</text>
-  <rect x="260" y="98" width="120" height="84" rx="10" fill="#23252b" stroke="#4a4f58" stroke-width="1.5"/>
-  <text x="320" y="137" text-anchor="middle" font-size="17" font-weight="700" fill="#f1f3f4">허브</text>
-  <text x="320" y="158" text-anchor="middle" font-size="13" fill="#bdc1c6">메시지 전달</text>
-  <rect x="414" y="98" width="136" height="84" rx="10" fill="#23252b" stroke="#4a4f58" stroke-width="1.5"/>
-  <text x="482" y="137" text-anchor="middle" font-size="17" font-weight="700" fill="#f1f3f4">리드</text>
-  <text x="482" y="158" text-anchor="middle" font-size="13" fill="#bdc1c6">OMP 세션 하나</text>
-  <rect x="594" y="52" width="136" height="52" rx="10" fill="#23252b" stroke="#4a4f58" stroke-width="1.5"/>
-  <text x="662" y="84" text-anchor="middle" font-size="17" font-weight="700" fill="#f1f3f4">레인</text>
-  <rect x="594" y="116" width="136" height="52" rx="10" fill="#23252b" stroke="#4a4f58" stroke-width="1.5"/>
-  <text x="662" y="148" text-anchor="middle" font-size="17" font-weight="700" fill="#f1f3f4">레인</text>
-  <rect x="594" y="180" width="136" height="52" rx="10" fill="#23252b" stroke="#4a4f58" stroke-width="1.5"/>
-  <text x="662" y="212" text-anchor="middle" font-size="17" font-weight="700" fill="#f1f3f4">레인</text>
-  <text x="662" y="252" text-anchor="middle" font-size="13" fill="#bdc1c6">자체 worktree</text>
-  <rect x="784" y="98" width="184" height="84" rx="10" fill="#23252b" stroke="#4a4f58" stroke-width="1.5"/>
-  <text x="876" y="137" text-anchor="middle" font-size="17" font-weight="700" fill="#f1f3f4">완료 검사</text>
-  <text x="876" y="158" text-anchor="middle" font-size="13" fill="#bdc1c6">말이 아닌 실행</text>
-  <path d="M192 140 H254" fill="none" stroke="#9aa0a6" stroke-width="2" marker-end="url(#tip)"/>
-  <text x="215" y="131" text-anchor="middle" font-size="11" fill="#bdc1c6">요청</text>
-  <path d="M380 140 H408" fill="none" stroke="#9aa0a6" stroke-width="2" marker-end="url(#tip)"/>
-  <path d="M550 140 C568 140 570 78 588 78" fill="none" stroke="#9aa0a6" stroke-width="2" marker-end="url(#tip)"/>
-  <path d="M730 78 C752 78 756 140 778 140" fill="none" stroke="#9aa0a6" stroke-width="2" marker-end="url(#tip)"/>
-  <path d="M550 140 C568 140 570 142 588 142" fill="none" stroke="#9aa0a6" stroke-width="2" marker-end="url(#tip)"/>
-  <path d="M730 142 C752 142 756 140 778 140" fill="none" stroke="#9aa0a6" stroke-width="2" marker-end="url(#tip)"/>
-  <path d="M550 140 C568 140 570 206 588 206" fill="none" stroke="#9aa0a6" stroke-width="2" marker-end="url(#tip)"/>
-  <path d="M730 206 C752 206 756 140 778 140" fill="none" stroke="#9aa0a6" stroke-width="2" marker-end="url(#tip)"/>
-  <path d="M876 182 V300 H100 V188" fill="none" stroke="#ff4d5e" stroke-width="2" marker-end="url(#tip-hot)"/>
-  <rect x="330" y="288" width="430" height="24" rx="12" fill="#2b2d33"/>
-  <text x="545" y="305" text-anchor="middle" font-size="14" font-weight="600" fill="#ff4d5e">PR · 테스트 결과 · 아직 확인 못 한 것</text>
+  <rect x="16" y="140" width="196" height="120" rx="12" fill="#23252b" stroke="#4a4f58" stroke-width="1.5"/>
+  <text x="114" y="184" text-anchor="middle" font-size="19" font-weight="700" fill="#f1f3f4">Discord</text>
+  <text x="114" y="208" text-anchor="middle" font-size="13" fill="#bdc1c6">#cataly · #cataly-ops</text>
+  <text x="114" y="236" text-anchor="middle" font-size="12" fill="#bdc1c6">Telegram · Slack도 가능</text>
+  <path d="M218 186 H286" fill="none" stroke="#ff4d5e" stroke-width="2" marker-end="url(#tip-hot)"/>
+  <path d="M286 214 H218" fill="none" stroke="#ff4d5e" stroke-width="2" marker-end="url(#tip-hot)"/>
+  <text x="252" y="176" text-anchor="middle" font-size="12" font-weight="600" fill="#ff4d5e">내 말</text>
+  <text x="252" y="234" text-anchor="middle" font-size="12" font-weight="600" fill="#ff4d5e">결과</text>
+  <rect x="292" y="130" width="210" height="140" rx="14" fill="#2b2d33" stroke="#ff4d5e" stroke-width="2.5"/>
+  <text x="397" y="186" text-anchor="middle" font-size="21" font-weight="700" fill="#f1f3f4">Cataly 허브</text>
+  <text x="397" y="212" text-anchor="middle" font-size="14" fill="#bdc1c6">한 프로세스</text>
+  <text x="397" y="234" text-anchor="middle" font-size="14" fill="#bdc1c6">내 컴퓨터에서</text>
+  <path d="M510 160 C566 160 562 46 618 46" fill="none" stroke="#9aa0a6" stroke-width="2" marker-start="url(#tip)" marker-end="url(#tip)"/>
+  <rect x="626" y="16" width="356" height="60" rx="10" fill="#23252b" stroke="#4a4f58" stroke-width="1.5"/>
+  <text x="648" y="42" font-size="16" font-weight="700" fill="#f1f3f4">내 OMP 세션</text>
+  <text x="648" y="62" font-size="13" fill="#bdc1c6">고치지 않은 OMP · 서브에이전트</text>
+  <path d="M510 180 C566 180 562 122 618 122" fill="none" stroke="#9aa0a6" stroke-width="2" marker-start="url(#tip)" marker-end="url(#tip)"/>
+  <rect x="626" y="92" width="356" height="60" rx="10" fill="#23252b" stroke="#4a4f58" stroke-width="1.5"/>
+  <text x="648" y="118" font-size="16" font-weight="700" fill="#f1f3f4">승인 카드</text>
+  <text x="648" y="138" font-size="13" fill="#bdc1c6">나만 누를 수 있는 버튼</text>
+  <path d="M510 200 C566 200 562 198 618 198" fill="none" stroke="#9aa0a6" stroke-width="2" marker-start="url(#tip)" marker-end="url(#tip)"/>
+  <rect x="626" y="168" width="356" height="60" rx="10" fill="#23252b" stroke="#4a4f58" stroke-width="1.5"/>
+  <text x="648" y="194" font-size="16" font-weight="700" fill="#f1f3f4">#cataly-ops 상황판</text>
+  <text x="648" y="214" font-size="13" fill="#bdc1c6">부하 · 세션 · 사용량 · 작업</text>
+  <path d="M510 220 C566 220 562 274 618 274" fill="none" stroke="#9aa0a6" stroke-width="2" marker-start="url(#tip)" marker-end="url(#tip)"/>
+  <rect x="626" y="244" width="356" height="60" rx="10" fill="#23252b" stroke="#4a4f58" stroke-width="1.5"/>
+  <text x="648" y="270" font-size="16" font-weight="700" fill="#f1f3f4">음성 통화</text>
+  <text x="648" y="290" font-size="13" fill="#bdc1c6">Discord 음성 채널</text>
+  <path d="M510 240 C566 240 562 350 618 350" fill="none" stroke="#9aa0a6" stroke-width="2" marker-start="url(#tip)" marker-end="url(#tip)"/>
+  <rect x="626" y="320" width="356" height="60" rx="10" fill="#23252b" stroke="#4a4f58" stroke-width="1.5"/>
+  <text x="648" y="346" font-size="16" font-weight="700" fill="#f1f3f4">다른 PC</text>
+  <text x="648" y="366" font-size="13" fill="#bdc1c6">SSH로 연결</text>
 </svg>
