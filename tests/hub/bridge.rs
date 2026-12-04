@@ -25,6 +25,7 @@ impl Bridge {
             writer,
             next: 0,
         };
+        // No renamed_tools capability: a worker still running the previous extension.
         let answer = bridge.call(
             "bridge.hello",
             &json!({
@@ -90,12 +91,14 @@ fn lead_hub() -> (TestHub, Value) {
 }
 
 fn open_lane(hub: &TestHub) -> Value {
-    let params = json!({"key":"switch-lane","title":"Switch lane","brief":"Inspect only.",
-        "look_only":true,"checks":[{"kind":"command","argv":["true"]}]})
-    .to_string();
-    hub.json(&["lane", "open", "--params", &params, "--json"]);
+    hub.call(
+        "lane",
+        json!({"op":"open","key":"switch-lane","title":"Switch lane","brief":"Inspect only.",
+            "look_only":true,"checks":[{"kind":"command","argv":["true"]}]}),
+    )
+    .unwrap();
     hub.until(Duration::from_secs(20), || {
-        let lanes = hub.json(&["lane", "list", "--json"]);
+        let lanes = hub.json(&["status", "lanes", "--json"]);
         lanes
             .as_array()
             .unwrap()
@@ -123,7 +126,14 @@ fn bridge_switch_keeps_branch_and_fork_roles() {
             });
             let answer = bridge.switch(&fresh, reason);
             assert_eq!(answer["role"], role, "{role} {branch}: {answer}");
-            assert_eq!(answer["tools"][0]["name"], format!("cataly_{role}"));
+            assert_eq!(
+                answer["tools"][0]["name"],
+                if role == "lead" {
+                    "cataly_lead"
+                } else {
+                    "cataly_lane"
+                }
+            );
         }
     }
     drop(bridge);
@@ -179,11 +189,11 @@ fn bridge_lane_returns_by_marker_after_an_unrelated_session() {
     let copied = json!({"session_id":lane["session_id"],"session_file":"/copy.jsonl"});
     drop(Bridge::connect(&hub, &copied, "none"));
     let mut returned = Bridge::connect(&hub, &lane, "lane");
-    let steps = returned.call(
+    let report = returned.call(
         "bridge.tool",
-        &json!({"call":"returned-lane", "input":{"op":"steps"}}),
+        &json!({"call":"returned-lane", "input":{"op":"report","text":"Returned to this work session."}}),
     );
-    assert_eq!(steps["ok"]["error"], false, "{steps}");
+    assert_eq!(report["ok"]["error"], false, "{report}");
     drop(returned);
     hub.stop();
 }
@@ -231,11 +241,18 @@ fn bridge_transcript_moves_keep_roles_and_persist_the_new_path() {
         let moved = json!({"session_id":original["session_id"], "session_file":file});
         let answer = bridge.switch(&moved, "session_current");
         assert_eq!(answer["role"], role, "{answer}");
-        assert_eq!(answer["tools"][0]["name"], format!("cataly_{role}"));
+        assert_eq!(
+            answer["tools"][0]["name"],
+            if role == "lead" {
+                "cataly_lead"
+            } else {
+                "cataly_lane"
+            }
+        );
         let recorded = if role == "lead" {
             hub.json(&["lead", "status", "--json"])["anchor"].clone()
         } else {
-            hub.json(&["lane", "list", "--json"])[0].clone()
+            hub.json(&["status", "lanes", "--json"])[0].clone()
         };
         assert_eq!(recorded["session_id"], original["session_id"]);
         assert_eq!(
@@ -273,7 +290,7 @@ fn bridge_continuations_store_canonical_transcript_paths() {
         let recorded = if role == "lead" {
             hub.json(&["lead", "status", "--json"])["anchor"].clone()
         } else {
-            hub.json(&["lane", "list", "--json"])[0].clone()
+            hub.json(&["status", "lanes", "--json"])[0].clone()
         };
         assert_eq!(recorded["session_id"], name);
         assert_eq!(
@@ -326,11 +343,11 @@ fn bridge_switch_rechecks_lead_and_lane_identity_except_for_new() {
         &json!({"call":"lane-not-lead","input":{"op":"requests"}}),
     );
     assert_eq!(refused["ok"]["error"], true, "{refused}");
-    let steps = bridge.call(
+    let report = bridge.call(
         "bridge.tool",
-        &json!({"call":"lane-steps","input":{"op":"steps"}}),
+        &json!({"call":"lane-report","input":{"op":"report","text":"Reporting from this work session."}}),
     );
-    assert_eq!(steps["ok"]["error"], false, "{steps}");
+    assert_eq!(report["ok"]["error"], false, "{report}");
 
     assert_eq!(bridge.switch(&lead, "resume")["role"], "lead");
     let copied = json!({"session_id":lead["session_id"],"session_file":"/a-copy.jsonl"});

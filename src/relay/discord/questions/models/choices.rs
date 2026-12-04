@@ -93,14 +93,6 @@ impl<T: Runtime> Intake<T> {
             }
         }
         suggestions.extend(config.lanes.model.iter().cloned());
-        let chains = &config.fallback.chains;
-        suggestions.extend(chains.get("default").into_iter().flatten().cloned());
-        suggestions.extend(
-            chains
-                .iter()
-                .filter(|(role, _)| role.as_str() != "default")
-                .flat_map(|(_, chain)| chain.iter().cloned()),
-        );
         suggestions.extend(omp_models);
 
         // Tern may change model locally without publishing a new snapshot. Read back after all

@@ -7,12 +7,17 @@ use std::fmt::Write as _;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
-use super::{FILE_MAX, describe, parse, sha256_hex};
+use super::{FILE_MAX, WORK_CAPACITY, describe, parse, sha256_hex};
 use crate::sys::fs::{create_atomic, read_private, write_atomic};
 
 mod lead_model;
+mod rollback;
+mod source;
 
-pub(crate) use lead_model::{Thinking, set_lead_model};
+pub(crate) use lead_model::{
+    Thinking, add_lead_instructions, cataly_section, set_cataly_cwd, set_lead_model,
+};
+pub(crate) use rollback::legacy_rollback_text;
 
 /// Device, inode, mode, owner, group, size and the modification and change times.
 type Identity = (u64, u64, u32, u32, u32, u64, i64, i64, i64, i64);
@@ -101,7 +106,7 @@ pub(crate) fn set_key(text: &str, section: &str, key: &str, value: &str) -> Stri
 }
 
 /// [`set_key`] with a value already written as TOML. A table header's trailing comment is kept,
-/// not treated as part of its name (as in [`remove_section`]).
+/// not treated as part of its name.
 pub(crate) fn set_rendered(text: &str, section: &str, key: &str, rendered: &str) -> String {
     let line = format!("{key} = {rendered}");
     let header = format!("[{section}]");
@@ -110,12 +115,7 @@ pub(crate) fn set_rendered(text: &str, section: &str, key: &str, rendered: &str)
         .iter()
         .position(|l| l.split('#').next().unwrap_or_default().trim() == header);
     let Some(start) = start else {
-        let mut out = text.trim_end().to_string();
-        if !out.is_empty() {
-            out.push_str("\n\n");
-        }
-        let _ = write!(out, "{header}\n{line}\n");
-        return out;
+        return append_setting(text, section, key, rendered);
     };
     let end = lines
         .iter()
@@ -143,6 +143,68 @@ pub(crate) fn set_rendered(text: &str, section: &str, key: &str, rendered: &str)
     let mut out = lines.join("\n");
     out.push('\n');
     out
+}
+
+/// Adds a table already known to be missing from the parsed document.
+fn append_setting(text: &str, section: &str, key: &str, rendered: &str) -> String {
+    let mut out = text.trim_end().to_string();
+    if !out.is_empty() {
+        out.push_str("\n\n");
+    }
+    let _ = writeln!(out, "[{section}]\n{key} = {rendered}");
+    out
+}
+
+/// Writes a setting to the existing `[workers.NAME]`, including a legacy capacity key.
+pub(crate) fn set_worker_setting(
+    text: &str,
+    name: &str,
+    key: &str,
+    rendered: &str,
+) -> Result<String, String> {
+    let document = source::document(text)?;
+    if let Some(workers) = document.get_ref().get("workers") {
+        let workers_table = workers
+            .get_ref()
+            .as_table()
+            .ok_or("[workers] must be a table")?;
+        if let Some(worker) = workers_table.get(name) {
+            let settings = worker
+                .get_ref()
+                .as_table()
+                .ok_or_else(|| format!("[workers.{name}] must be a table"))?;
+            let key = if key == WORK_CAPACITY.canonical {
+                WORK_CAPACITY
+                    .select(|key| settings.contains_key(key))
+                    .ok_or_else(|| {
+                        format!(
+                            "workers.{name}.work cannot be declared together with workers.{name}.lanes"
+                        )
+                    })?
+            } else {
+                key
+            };
+            let span = worker.span();
+            let form = text.get(span.clone()).ok_or("invalid worker table span")?;
+            let layout = if form.starts_with(['[', '{']) {
+                span
+            } else {
+                workers.span()
+            };
+            return source::set_table_setting(text, settings, layout, key, rendered, "destination");
+        }
+    }
+    let segment = if name.contains('.') {
+        toml_string(name)
+    } else {
+        name.to_string()
+    };
+    Ok(append_setting(
+        text,
+        &format!("workers.{segment}"),
+        key,
+        rendered,
+    ))
 }
 
 /// Edits the file as it is now: `change` gets its text (`missing` when there is no file) and
@@ -177,19 +239,14 @@ pub(crate) fn publish(path: &Path, before: &Snapshot, bytes: &[u8]) -> Result<()
     publish_in_place(path, before, bytes)
 }
 
-/// [`publish`] leaving the folder as it is, for the hub's start-up clean-up.
-fn publish_in_place(path: &Path, before: &Snapshot, bytes: &[u8]) -> Result<(), String> {
-    let now = snapshot(path)?;
-    if now != *before {
-        return Err(format!(
-            "{} changed meanwhile; your edit is kept, try again",
-            path.display()
-        ));
-    }
-    let written = if before.bytes.is_none() {
-        create_atomic(path, bytes)
-    } else {
+/// [`publish`] without requiring or creating an owner-only parent directory.
+pub(crate) fn publish_in_place(path: &Path, before: &Snapshot, bytes: &[u8]) -> Result<(), String> {
+    check_size(path, bytes)?;
+    check_unchanged(path, before)?;
+    let written = if before.bytes.is_some() {
         write_atomic(path, bytes)
+    } else {
+        create_atomic(path, bytes)
     };
     written.map_err(|e| e.to_string())?;
     match read_private(path, FILE_MAX) {
@@ -198,26 +255,51 @@ fn publish_in_place(path: &Path, before: &Snapshot, bytes: &[u8]) -> Result<(), 
     }
 }
 
-/// Removes `[section]` with its lines, up to the next header; every other byte is kept. Comment
-/// lines just above the next header stay with that header.
-pub(crate) fn remove_section(text: &str, section: &str) -> String {
-    let header = format!("[{section}]");
-    let mut inside = false;
-    let mut out = String::with_capacity(text.len());
-    for line in text.split_inclusive('\n') {
-        let bare = line.split('#').next().unwrap_or_default().trim();
-        if bare.starts_with('[') {
-            inside = bare == header;
-        }
-        if !inside {
-            out.push_str(line);
-        }
+/// Verifies that the exact config checked earlier is still the one on disk.
+pub(crate) fn check_unchanged(path: &Path, before: &Snapshot) -> Result<(), String> {
+    if snapshot(path)? != *before {
+        return Err(format!(
+            "{} changed meanwhile; your edit is kept, try again",
+            path.display()
+        ));
     }
-    let trimmed = out.trim_end();
-    if trimmed.is_empty() {
-        String::new()
-    } else {
-        format!("{trimmed}\n")
+    Ok(())
+}
+
+/// Removes the actual worker table, whether it is header-based, inline or defined by dotted keys.
+pub(crate) fn remove_worker_section(text: &str, name: &str) -> Result<String, String> {
+    let mut output = text.to_owned();
+    loop {
+        let document = source::document(&output)?;
+        let Some(workers) = document.get_ref().get("workers") else {
+            return Ok(output);
+        };
+        let workers_table = workers
+            .get_ref()
+            .as_table()
+            .ok_or("[workers] must be a table")?;
+        let Some((worker_key, worker)) = workers_table.get_key_value(name) else {
+            return Ok(output);
+        };
+        let span = worker.span();
+        let form = output
+            .get(span.clone())
+            .ok_or("invalid worker table span")?;
+        if form.starts_with('[') {
+            return source::remove_header_table(&output, worker);
+        }
+        let (key_start, value_end) = if form.starts_with('{') {
+            (worker_key.span().start, span.end)
+        } else {
+            let (key, value) = worker
+                .get_ref()
+                .as_table()
+                .and_then(|settings| settings.iter().next())
+                .ok_or_else(|| format!("cannot remove [workers.{name}]: not a worker table"))?;
+            (key.span().start, value.span().end)
+        };
+        // Reparse after each assignment, so separators use the current source positions.
+        output = source::remove_assignment(&output, workers.span(), key_start, value_end)?;
     }
 }
 
@@ -309,18 +391,25 @@ mod tests {
     }
 
     #[test]
-    fn remove_section_takes_out_one_table() {
-        let text = "[hub]\nlog_level = \"info\"\n\n[workers.a]\ndestination = \"d@a\"\n\n[workers.b]\ndestination = \"d@b\"\n";
-        assert_eq!(
-            remove_section(text, "workers.a"),
-            "[hub]\nlog_level = \"info\"\n\n[workers.b]\ndestination = \"d@b\"\n"
-        );
-        assert_eq!(
-            remove_section(text, "workers.b"),
-            "[hub]\nlog_level = \"info\"\n\n[workers.a]\ndestination = \"d@a\"\n"
-        );
-        assert_eq!(remove_section(text, "workers.c"), text);
-        assert_eq!(remove_section("[workers.a]\nx = 1\n", "workers.a"), "");
+    fn removing_a_worker_leaves_the_other_worker_and_settings_intact() {
+        for text in [
+            "[hub]\nlog_level = 'warn'\n[workers.\"box.dev\"]\ndestination = 'd@a'\nlanes = 2\n\
+             [workers.other]\ndestination = 'd@b'\n",
+            "workers = { 'box.dev' = { destination = 'd@a', lanes = 2 }, other = { destination = 'd@b' } }\n\
+             [hub]\nlog_level = 'warn'\n",
+            "workers = { 'box.dev'.destination = 'd@a', 'box.dev'.lanes = 2, other.destination = 'd@b' }\n\
+             [hub]\nlog_level = 'warn'\n",
+            "workers.'box.dev'.destination = 'd@a'\nworkers.'box.dev'.lanes = 2\n\
+             workers.other.destination = 'd@b'\n[hub]\nlog_level = 'warn'\n",
+        ] {
+            let configured = config::parse(text).unwrap();
+            let removed = remove_worker_section(text, "box.dev").unwrap();
+            let remaining = config::parse(&removed).unwrap();
+            assert_eq!(remaining.workers.len(), 1, "{removed}");
+            assert_eq!(remaining.workers["other"], configured.workers["other"]);
+            assert_eq!(remaining.hub.log_level, configured.hub.log_level);
+            assert_eq!(remove_worker_section(&removed, "box.dev").unwrap(), removed);
+        }
     }
 
     #[test]
@@ -362,6 +451,36 @@ mod tests {
                     format!("# mine\n{header}\nmodel = \"b\"\n\n[omp] # next\npath = \"omp\"\n")
                 );
             }
+        }
+    }
+
+    #[test]
+    fn worker_enrollment_writes_capacity_without_creating_an_alternate_key() {
+        for (text, key) in [
+            (
+                "[workers.\"box.dev\"]\ndestination = 'dev@box'\n\"la\\u006ees\" = 2\n",
+                "lanes",
+            ),
+            (
+                "workers.'box.dev' = { destination = 'dev@box', work = 2 }\n",
+                "work",
+            ),
+            (
+                "workers = { 'box.dev'.destination = 'dev@box', 'box.dev'.lanes = 2 }\n",
+                "lanes",
+            ),
+            ("", "work"),
+        ] {
+            let text = set_worker_setting(text, "box.dev", "destination", "'dev@other'").unwrap();
+            let text = set_worker_setting(&text, "box.dev", "port", "2222").unwrap();
+            let text = set_worker_setting(&text, "box.dev", "work", "3").unwrap();
+            let parsed = config::parse(&text).unwrap();
+            let worker = &parsed.workers["box.dev"];
+            assert_eq!(worker.destination, "dev@other");
+            assert_eq!(worker.lanes, 3);
+            assert_eq!(worker.port, 2222);
+            let raw: toml::Table = toml::from_str(&text).unwrap();
+            assert_eq!(raw["workers"]["box.dev"][key].as_integer(), Some(3));
         }
     }
 

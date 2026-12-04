@@ -10,14 +10,12 @@
 mod support;
 
 use std::path::PathBuf;
-use std::process::{Child, Stdio};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use support::TestHub;
 
 const WAIT: Duration = Duration::from_secs(40);
-const HEAD: &str = "1111111111111111111111111111111111111111";
 
 /// A hub with the fake OMP, the fake `gh` on PATH and lane settings; `extra` adds config lines.
 fn coord_hub(extra: &str) -> (TestHub, PathBuf) {
@@ -53,15 +51,6 @@ fn start(hub: &mut TestHub) -> Instant {
     at
 }
 
-fn lane(hub: &TestHub, op: &str, params: &Value) -> Result<Value, String> {
-    let out = hub.cli(&["lane", op, "--json", "--params", &params.to_string()]);
-    if out.status.success() {
-        Ok(serde_json::from_slice(&out.stdout).unwrap())
-    } else {
-        Err(String::from_utf8_lossy(&out.stderr).into_owned())
-    }
-}
-
 fn open_params(key: &str) -> Value {
     json!({
         "key": key,
@@ -72,7 +61,7 @@ fn open_params(key: &str) -> Value {
 }
 
 fn record(hub: &TestHub, key: &str) -> Value {
-    lane(hub, "list", &json!({ "all": true }))
+    hub.call("lane", json!({ "op": "status", "key": key }))
         .unwrap()
         .as_array()
         .unwrap()
@@ -82,105 +71,16 @@ fn record(hub: &TestHub, key: &str) -> Value {
         .unwrap_or(Value::Null)
 }
 
-fn slot(hub: &TestHub, args: &[&str]) -> Child {
-    let mut all = vec!["slot"];
-    all.extend_from_slice(args);
-    hub.command(&all)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap()
-}
-
-fn order(file: &std::path::Path) -> Vec<String> {
-    std::fs::read_to_string(file)
-        .unwrap_or_default()
-        .lines()
-        .map(str::to_string)
-        .collect()
-}
-
-/// Check 1: priority then arrival, the exit status passes through, the slot stays held until both
-/// client and command exited, and nothing is granted for 5 s after the hub starts.
-#[test]
-fn slots_order_hold_and_restart_grace() {
-    let (mut hub, work) = coord_hub("[coord.slots]\nload = 10000\n");
-    let file = work.join("order");
-    let started = start(&mut hub);
-    let log = |tag: &str, tail: &str| format!("echo {tag} >> {}; {tail}", file.display());
-    let first = format!("echo A >> {f}; sleep 2; echo A2 >> {f}", f = file.display());
-    let mut a = slot(&hub, &["build", "--", "sh", "-c", &first]);
-    hub.until(WAIT, || order(&file).first().cloned().filter(|l| l == "A"));
-    assert!(
-        started.elapsed() >= Duration::from_millis(4500),
-        "granted inside the grace"
-    );
-    let mut b = slot(
-        &hub,
-        &[
-            "build",
-            "--priority",
-            "5",
-            "--",
-            "sh",
-            "-c",
-            &log("B", "true"),
-        ],
-    );
-    std::thread::sleep(Duration::from_millis(300));
-    let mut c = slot(
-        &hub,
-        &[
-            "build",
-            "--priority",
-            "2",
-            "--",
-            "sh",
-            "-c",
-            &log("C", "true"),
-        ],
-    );
-    std::thread::sleep(Duration::from_millis(300));
-    let mut d = slot(
-        &hub,
-        &[
-            "build",
-            "--priority",
-            "2",
-            "--",
-            "sh",
-            "-c",
-            &log("D", "exit 7"),
-        ],
-    );
-    std::thread::sleep(Duration::from_millis(300));
-    let view = lane(&hub, "slots", &json!({})).unwrap();
-    assert_eq!(
-        view["slots"][0]["queue"].as_array().unwrap().len(),
-        3,
-        "{view}"
-    );
-    // Killing the client does not free the slot while its command runs.
-    a.kill().unwrap();
-    let _ = a.wait();
-    assert!(b.wait().unwrap().success());
-    assert!(c.wait().unwrap().success());
-    assert_eq!(d.wait().unwrap().code(), Some(7));
-    assert_eq!(order(&file), ["A", "A2", "C", "D", "B"]);
-    let unknown = hub.cli(&["slot", "bad name", "--", "true"]);
-    assert_eq!(unknown.status.code(), Some(1));
-    assert!(hub.stop().success());
-}
-
 /// Upgrading never drops dependencies from an already queued launch and runs it early.
 #[test]
 fn legacy_predecessor_launch_stays_held_and_can_be_cancelled() {
     let (mut hub, _) = coord_hub("");
     start(&mut hub);
-    let mut input = open_params("old-queue");
-    input["after"] = json!(["not-finished"]);
-    assert!(lane(&hub, "open", &input).unwrap_err().contains("after"));
-    input.as_object_mut().unwrap().remove("after");
+    let input = open_params("old-queue");
+    let mut rejected = input.clone();
+    rejected["op"] = json!("open");
+    rejected["after"] = json!(["not-finished"]);
+    assert!(hub.call("lane", rejected).unwrap_err().contains("after"));
     assert!(hub.stop().success());
     let db = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
     let doc = json!({
@@ -195,7 +95,9 @@ fn legacy_predecessor_launch_stays_held_and_can_be_cancelled() {
     .unwrap();
     drop(db);
     start(&mut hub);
-    let queued = lane(&hub, "queued", &json!({"key": "old-queue"})).unwrap();
+    let queued = hub
+        .call("lane", json!({"op": "queued", "key": "old-queue"}))
+        .unwrap();
     assert_eq!(queued["queued"][0]["ready"], false);
     assert!(
         queued["queued"][0]["held"]
@@ -204,26 +106,139 @@ fn legacy_predecessor_launch_stays_held_and_can_be_cancelled() {
             .contains("predecessor launches were removed")
     );
     assert!(
-        lane(&hub, "start", &json!({"key": "old-queue"}))
+        hub.call("lane", json!({"op": "start", "key": "old-queue"}))
             .unwrap_err()
             .contains("predecessor launches were removed")
     );
     assert_eq!(record(&hub, "old-queue"), Value::Null);
-    lane(&hub, "cancel", &json!({"key": "old-queue"})).unwrap();
+    hub.call("lane", json!({"op": "cancel", "key": "old-queue"}))
+        .unwrap();
     assert!(hub.stop().success());
 }
 
-/// Review, merge, event commands, the planner, work items, published files and learned rules are
-/// gone: their ops are unknown, and their settings still pass `config check` with one warning each.
+/// A launch 0.2.10 queued with a `pr_policy` check is never started without it: it shows as
+/// refused with the reason, the lead is told once to queue it again with a command check, and
+/// starting it is refused.
+#[test]
+fn a_queued_launch_with_a_retired_check_is_refused_and_told_once() {
+    let (mut hub, _) = coord_hub("");
+    start(&mut hub);
+    assert!(hub.stop().success());
+    let mut input = open_params("old-policy");
+    input["checks"] = json!([{ "kind": "pr_policy", "repo": "o/r", "number": 7 }]);
+    let doc = json!({
+        "key": "old-policy", "input": input, "after": [], "priority": 5,
+        "created_ms": 0, "expires_ms": i64::MAX, "state": "pending",
+        "told": null, "note": null
+    });
+    rusqlite::Connection::open(hub.state().join("cataly.db"))
+        .unwrap()
+        .execute(
+            "INSERT INTO coord (kind,id,version,at_ms,doc) VALUES ('queued','old-policy',1,0,?1)",
+            [doc.to_string()],
+        )
+        .unwrap();
+    start(&mut hub);
+    let queued = hub
+        .call("lane", json!({"op": "queued", "key": "old-policy"}))
+        .unwrap();
+    assert_eq!(queued["queued"][0]["ready"], false);
+    let held = queued["queued"][0]["held"].as_str().unwrap().to_string();
+    assert!(
+        held.starts_with("refused: ") && held.contains("pr_policy is no longer supported"),
+        "{held}"
+    );
+    let told = |hub: &TestHub| {
+        hub.events()
+            .into_iter()
+            .filter(|e| e["kind"] == "work.queued" && e.to_string().contains("refused"))
+            .count()
+    };
+    hub.until(WAIT, || (told(&hub) == 1).then_some(()));
+    assert!(
+        hub.call("lane", json!({"op": "start", "key": "old-policy"}))
+            .unwrap_err()
+            .contains("pr_policy is no longer supported")
+    );
+    assert_eq!(record(&hub, "old-policy"), Value::Null);
+    // The entry remembers it was told, so a later sweep (after a restart too) tells nothing new.
+    assert!(hub.stop().success());
+    let told_doc: String = rusqlite::Connection::open(hub.state().join("cataly.db"))
+        .unwrap()
+        .query_row(
+            "SELECT json_extract(doc, '$.told') FROM coord WHERE kind = 'queued' AND id = 'old-policy'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(told_doc, held);
+    start(&mut hub);
+    assert_eq!(told(&hub), 1);
+    hub.call("lane", json!({"op": "cancel", "key": "old-policy"}))
+        .unwrap();
+    assert!(hub.stop().success());
+}
+
+#[test]
+fn config_check_warns_once_for_each_supported_alias() {
+    let hub = TestHub::new(
+        "[lead]\nmodel = 'fake/chat'\nlane_threads = 'lead'\n\
+         [lanes]\nmodel = 'fake/work'\n\
+         [workers.box]\ndestination = 'dev@box'\nlanes = 2\n",
+    );
+    let checked = hub.json(&["config", "check", "--json"]);
+    let warnings = checked["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 5, "{warnings:?}");
+    for (alias, replacement) in [
+        ("lead ", "cataly"),
+        ("lanes ", "work"),
+        ("lead.lane_threads ", "lead.work_threads"),
+        ("lead.lane_threads value \"lead\" ", "\"cataly\""),
+        ("workers.box.lanes ", "workers.box.work"),
+    ] {
+        let matches = warnings.iter().filter(|warning| {
+            warning
+                .as_str()
+                .and_then(|text| text.strip_prefix(alias))
+                .is_some_and(|notice| notice.contains("deprecated") && notice.contains(replacement))
+        });
+        assert_eq!(matches.count(), 1, "{alias}: {warnings:?}");
+    }
+
+    hub.write_config(
+        "[cataly]\nmodel = 'fake/chat'\nwork_threads = 'cataly'\n\
+         [work]\nmodel = 'fake/work'\n\
+         [workers.box]\ndestination = 'dev@box'\nwork = 2\n",
+    );
+    let checked = hub.json(&["config", "check", "--json"]);
+    assert_eq!(checked["warnings"], json!([]));
+}
+
+/// Review, merge, event commands, the planner, work items, published files, learned rules, slots,
+/// transcription, the Slack member role, the load notices, lane oversight and retired lane limits
+/// are gone: their ops are unknown, and their settings still pass `config check` with one warning each.
 #[test]
 fn removed_features_settings_are_accepted_and_ignored() {
     let (mut hub, _) = coord_hub(
-        "[coord]\nboard = [\"discord:600000000000000101\"]\n\
+        "max = 1\nstart_budget = \"180s\"\nceiling_minutes = 20\n\
+         ceiling_tokens = 3000\nceiling_cost = 2.0\n\
+         [coord]\nboard = [\"discord:600000000000000101\"]\n\
          [coord.review]\ncommand = [\"/bin/echo\", \"VERDICT: approve\"]\n\
          [coord.events]\nfinished = [\"/bin/echo\", \"{key}\"]\n\
-         [coord.planner]\nenabled = true\nmax_open = 2\nnotes_hour = 8\n\
+         [coord.planner]\nenabled = true\nmax_open = 2\nnotes_hour = 8\ndecision_label = \"x\"\n\
+         interval = \"10m\"\nmax_starts = 3\nimport_label = \"cataly\"\n\
+         [coord.slots]\ncount = 2\nload = 80\nsizes = { build = 1 }\n\
          [[coord.publish]]\ndir = \"/srv/pub\"\nurl = \"https://x.test/p\"\n\
-         [lanes.shell]\ndeny = [\"(\"]\nallow = 3\n",
+         [lanes.identities]\n\"o/r\" = \"owner@example.com\"\n\
+         [lanes.shell]\ndeny = [\"(\"]\nallow = 3\n\
+         [transcribe]\ncommand = [\"/bin/echo\"]\nmax_mib = 25\n\
+         [slack]\nrole = \"member\"\n\
+         [jobs.host]\nkind = \"pressure\"\nenabled = false\nalert_load = 150\nready_load = 80\n\
+         max_sessions = 20\nmin_free_memory = 0\nmin_free_disk_gb = 0\n\
+         [lanes.oversight]\nenabled = false\nfirst_reminder = \"10m\"\nsecond_reminder = \"20m\"\n\
+         stall = \"40m\"\nbusy = \"20m\"\nquiet = 20\nsweep = \"5m\"\nthread_quiet = \"20m\"\n\
+         [jobs.host.templates]\n\"pressure.alert\" = \"host {cause}\"\n\
+         \"pressure.clear\" = \"host fine\"\n\"pressure.ready\" = \"ready\"\n\"pressure.busy\" = \"busy\"\n",
     );
     let check = hub.cli(&["config", "check"]);
     assert!(check.status.success(), "{check:?}");
@@ -233,9 +248,38 @@ fn removed_features_settings_are_accepted_and_ignored() {
         "coord.events",
         "coord.planner.enabled",
         "coord.planner.max_open",
+        "coord.planner.decision_label",
+        "coord.planner.interval",
+        "coord.planner.max_starts",
+        "coord.planner.import_label",
+        "coord.planner.notes_hour",
+        "coord.slots",
         "coord.publish",
         "coord.board",
         "lanes.shell",
+        "lanes.max",
+        "lanes.start_budget",
+        "lanes.ceiling_minutes",
+        "lanes.ceiling_tokens",
+        "lanes.ceiling_cost",
+        "lanes.identities",
+        "transcribe",
+        "slack.role",
+        "jobs.host.alert_load",
+        "jobs.host.ready_load",
+        "jobs.host.max_sessions",
+        "lanes.oversight.enabled",
+        "lanes.oversight.first_reminder",
+        "lanes.oversight.second_reminder",
+        "lanes.oversight.stall",
+        "lanes.oversight.busy",
+        "lanes.oversight.quiet",
+        "lanes.oversight.sweep",
+        "lanes.oversight.thread_quiet",
+        "jobs.host.templates.pressure.alert",
+        "jobs.host.templates.pressure.clear",
+        "jobs.host.templates.pressure.ready",
+        "jobs.host.templates.pressure.busy",
     ] {
         assert_eq!(
             said.matches(&format!("warning: {key} belongs to a removed feature"))
@@ -244,7 +288,7 @@ fn removed_features_settings_are_accepted_and_ignored() {
             "{said}"
         );
     }
-    assert!(!said.contains("notes_hour"), "{said}");
+    assert!(!said.contains("min_free"), "{said}");
     start(&mut hub);
     for op in [
         "review",
@@ -258,95 +302,24 @@ fn removed_features_settings_are_accepted_and_ignored() {
         "rule-add",
         "rule-retire",
         "rules",
+        "slots",
+        "ceiling",
+        "priority",
     ] {
-        let refused = lane(&hub, op, &json!({ "pr": "o/r#7" })).unwrap_err();
-        assert!(refused.contains("unknown lane op"), "{refused}");
+        let refused = hub
+            .call("lane", json!({ "op": op, "pr": "o/r#7" }))
+            .unwrap_err();
+        assert!(
+            refused.contains(&format!("unknown work-session op '{op}'")),
+            "{refused}"
+        );
     }
     assert!(hub.stop().success());
 }
 
-/// Check 5: the profile check fails on a lost decision, a future date or a token-shaped string;
-/// revert saves a backup.
+/// A retired manual repair cannot replace a panel's persisted identity.
 #[test]
-fn profile_check_and_revert() {
-    let (mut hub, _) = coord_hub("");
-    start(&mut hub);
-    assert!(
-        lane(&hub, "profile-check", &json!({})).is_err(),
-        "off until created"
-    );
-    lane(&hub, "profile-create", &json!({})).unwrap();
-    assert!(lane(&hub, "profile-create", &json!({})).is_err());
-    let today = jiff_today(&hub);
-    let notes = |decision: &str, topic_date: &str| {
-        format!(
-            "# Owner notes\n\n## Likes and working style\n\n## Current topics\n- ({topic_date}) the release\n\n\
-             ## Standing decisions\n{decision}\n## Dislikes\n\n## Change log\n"
-        )
-    };
-    let file = hub.state().join("profile.md");
-    let dir = hub.state().join("files/profile");
-    let write = |path: &std::path::Path, text: &str| {
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, text).unwrap();
-        std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
-            .unwrap();
-    };
-    for d in [dir.parent().unwrap(), dir.as_path()] {
-        std::fs::create_dir_all(d).unwrap();
-        std::fs::set_permissions(d, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
-    }
-    write(
-        &dir.join(format!("{today}.md")),
-        &notes(&format!("- ({today}) ship on Fridays\n"), &today),
-    );
-    write(
-        &file,
-        &notes(&format!("- ({today}) ship on Fridays\n"), &today),
-    );
-    assert_eq!(
-        lane(&hub, "profile-check", &json!({})).unwrap(),
-        "the check passes"
-    );
-    write(&file, &notes("", &today));
-    assert!(
-        lane(&hub, "profile-check", &json!({}))
-            .unwrap_err()
-            .contains("decision lost")
-    );
-    write(
-        &file,
-        &notes(&format!("- ({today}) ship on Fridays\n"), "2999-01-01"),
-    );
-    assert!(
-        lane(&hub, "profile-check", &json!({}))
-            .unwrap_err()
-            .contains("future date")
-    );
-    let token = format!(
-        "- ({today}) ship on Fridays\n- ({today}) key ghp_{}\n",
-        "a1".repeat(18)
-    );
-    write(&file, &notes(&token, &today));
-    assert!(
-        lane(&hub, "profile-check", &json!({}))
-            .unwrap_err()
-            .contains("GitHub token")
-    );
-    let reverted = lane(&hub, "profile-revert", &json!({ "name": today })).unwrap();
-    assert!(reverted.as_str().unwrap().contains("backup-"), "{reverted}");
-    assert_eq!(
-        lane(&hub, "profile-check", &json!({})).unwrap(),
-        "the check passes"
-    );
-    let list = lane(&hub, "profile-list", &json!({})).unwrap();
-    assert!(list.to_string().contains("backup-"), "{list}");
-    assert!(hub.stop().success());
-}
-
-/// The ops panel can still recover an uncertain create after the lane board was removed.
-#[test]
-fn board_found_recovers_the_ops_panel_without_recreating_it() {
+fn board_found_is_retired_and_preserves_the_uncertain_panel() {
     let (mut hub, _) = coord_hub("");
     start(&mut hub);
     assert!(hub.stop().success());
@@ -362,12 +335,13 @@ fn board_found_recovers_the_ops_panel_without_recreating_it() {
     )
     .unwrap();
     start(&mut hub);
-    let params = json!({"destination": destination, "message": "700000000000000001"});
-    lane(&hub, "board-found", &params).unwrap();
+    let params = json!({
+        "op": "board-found", "destination": destination, "message": "700000000000000001",
+    });
     assert!(
-        lane(&hub, "board-found", &params)
+        hub.call("lane", params)
             .unwrap_err()
-            .contains("not in doubt")
+            .contains("unknown work-session op")
     );
     let saved: String = db
         .query_row(
@@ -377,183 +351,8 @@ fn board_found_recovers_the_ops_panel_without_recreating_it() {
         )
         .unwrap();
     let saved: Value = serde_json::from_str(&saved).unwrap();
-    assert_eq!(saved["message"], params["message"]);
-    assert_eq!(saved["state"], Value::Null);
+    assert_eq!(saved["message"], Value::Null);
+    assert_eq!(saved["state"], "doubt");
     assert_eq!(saved["attempts"], 1);
     assert!(hub.stop().success());
-}
-
-fn pr_policy_fixture(hub: &TestHub, suffix: &str, value: &Value) {
-    hub.fixture(
-        "gh",
-        &format!("repos_o_r_pulls_7{suffix}.json"),
-        Some(&value.to_string()),
-    );
-}
-
-fn pr_policy_counts(hub: &TestHub, commits: usize, files: usize) {
-    pr_policy_fixture(
-        hub,
-        "",
-        &json!({ "head": { "sha": HEAD }, "body": "", "commits": commits, "changed_files": files }),
-    );
-}
-
-fn pr_policy_hub(commits: usize, files: usize) -> (TestHub, Value) {
-    let (mut hub, _) = coord_hub("[lanes.identities]\n\"o/r\" = \"owner@example.com\"\n");
-    // The lane's empty working directory is not a checkout, even on hosts without git.
-    let git = hub.root.join("bin/git");
-    std::fs::write(&git, "#!/bin/sh\nexit 128\n").unwrap();
-    std::fs::set_permissions(&git, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
-    let commit = json!({ "commit": {
-        "author": { "email": "owner@example.com" },
-        "committer": { "email": "owner@example.com" },
-        "message": "fix: handle the edge case"
-    }, "parents": [{ "sha": HEAD }] });
-    pr_policy_counts(&hub, commits, files);
-    pr_policy_fixture(&hub, "_commits", &json!([commit]));
-    pr_policy_fixture(&hub, "_files", &json!([{ "filename": "README.md" }]));
-    start(&mut hub);
-    let mut params = open_params("policy");
-    params["checks"] = json!([{ "kind": "pr_policy", "repo": "o/r", "number": 7 }]);
-    lane(&hub, "open", &params).unwrap();
-    hub.until(WAIT, || {
-        (record(&hub, "policy")["state"] == "running").then_some(())
-    });
-    (hub, commit)
-}
-
-/// EVR req. 58: a bad author or committer on page two cannot hide behind the first 100 commits.
-#[test]
-fn pr_policy_checks_later_commits() {
-    let (mut hub, commit) = pr_policy_hub(101, 1);
-    pr_policy_fixture(&hub, "_commits", &json!(vec![commit.clone(); 100]));
-    for who in ["author", "committer"] {
-        let mut bad = commit.clone();
-        bad["commit"][who]["email"] = json!("other@example.com");
-        pr_policy_fixture(&hub, "_commits.page-2", &json!([bad]));
-        let refused = lane(&hub, "close", &json!({ "key": "policy" })).unwrap_err();
-        assert!(
-            refused.contains("identity is not the configured one"),
-            "{refused}"
-        );
-    }
-    pr_policy_fixture(&hub, "_commits.page-2", &json!([commit]));
-    lane(&hub, "close", &json!({ "key": "policy" })).unwrap();
-    assert_eq!(record(&hub, "policy")["state"], "closed");
-    assert!(hub.stop().success());
-}
-
-/// EVR req. 58: source and test files on later pages both participate in the policy decision.
-#[test]
-fn pr_policy_checks_later_files() {
-    let (mut hub, _) = pr_policy_hub(1, 101);
-    let docs: Vec<Value> = (0..100)
-        .map(|n| json!({ "filename": format!("docs/{n}.md") }))
-        .collect();
-    pr_policy_fixture(&hub, "_files", &json!(docs));
-    pr_policy_fixture(
-        &hub,
-        "_files.page-2",
-        &json!([{ "filename": "src/fix.rs" }]),
-    );
-    let refused = lane(&hub, "close", &json!({ "key": "policy" })).unwrap_err();
-    assert!(
-        refused.contains("without a test or a no-test reason"),
-        "{refused}"
-    );
-    pr_policy_counts(&hub, 1, 102);
-    pr_policy_fixture(
-        &hub,
-        "_files.page-2",
-        &json!([
-            { "filename": "src/fix.rs" }, { "filename": "tests/fix.rs" }
-        ]),
-    );
-    lane(&hub, "close", &json!({ "key": "policy" })).unwrap();
-    assert_eq!(record(&hub, "policy")["state"], "closed");
-    assert!(hub.stop().success());
-}
-
-/// Truncated/malformed lists fail closed; exactly 3000 files are allowed, but 3001 are not.
-#[test]
-fn pr_policy_requires_complete_lists_and_enforces_file_limit() {
-    let (mut hub, commit) = pr_policy_hub(1, 101);
-    let docs: Vec<Value> = (0..100)
-        .map(|n| json!({ "filename": format!("docs/{n}.md") }))
-        .collect();
-    pr_policy_fixture(&hub, "_files", &json!(docs));
-    let close = || lane(&hub, "close", &json!({ "key": "policy" }));
-    let refused = close().unwrap_err();
-    assert!(
-        refused.contains("incomplete files: read 100, expected 101"),
-        "{refused}"
-    );
-    pr_policy_fixture(&hub, "_files.page-2", &json!({}));
-    let refused = close().unwrap_err();
-    assert!(refused.contains("not a list"), "{refused}");
-
-    pr_policy_counts(&hub, 101, 100);
-    pr_policy_fixture(&hub, "_commits", &json!(vec![commit; 100]));
-    let refused = close().unwrap_err();
-    assert!(
-        refused.contains("incomplete commits: read 100, expected 101"),
-        "{refused}"
-    );
-    pr_policy_fixture(&hub, "_commits.page-2", &json!({}));
-    let refused = close().unwrap_err();
-    assert!(refused.contains("not a list"), "{refused}");
-
-    for missing in ["commits", "changed_files"] {
-        let mut pull =
-            json!({ "head": { "sha": HEAD }, "body": "", "commits": 100, "changed_files": 100 });
-        pull.as_object_mut().unwrap().remove(missing);
-        pr_policy_fixture(&hub, "", &pull);
-        let refused = close().unwrap_err();
-        assert!(
-            refused.contains(&format!("missing or invalid PR {missing} count")),
-            "{refused}"
-        );
-    }
-    pr_policy_counts(&hub, 100, 3001);
-    let refused = close().unwrap_err();
-    assert!(refused.contains("more than 3000 files"), "{refused}");
-
-    pr_policy_counts(&hub, 100, 3000);
-    for page in 1..=30 {
-        let mut files: Vec<Value> = (0..100)
-            .map(|n| json!({ "filename": format!("docs/{page}-{n}.md") }))
-            .collect();
-        if page == 2 {
-            files[0] = json!({ "filename": "src/fix.rs" });
-        }
-        if page == 30 {
-            files[99] = json!({ "filename": "tests/fix.rs" });
-        }
-        let suffix = if page == 1 {
-            "_files".into()
-        } else {
-            format!("_files.page-{page}")
-        };
-        pr_policy_fixture(&hub, &suffix, &json!(files));
-    }
-    hub.fixture("gh", "calls.log", Some(""));
-    close().unwrap();
-    let calls = std::fs::read_to_string(hub.root.join("bin/gh-data/calls.log")).unwrap();
-    assert!(calls.contains("files?per_page=100&page=30"), "{calls}");
-    assert!(!calls.contains("files?per_page=100&page=31"), "{calls}");
-    assert!(!calls.contains("commits?per_page=100&page=2"), "{calls}");
-    assert_eq!(record(&hub, "policy")["state"], "closed");
-    assert!(hub.stop().success());
-}
-
-/// Today's local date as the hub sees it (the snapshot name).
-fn jiff_today(hub: &TestHub) -> String {
-    let out = hub.command(&["status", "--json"]).output().unwrap();
-    assert!(out.status.success());
-    let date = std::process::Command::new("date")
-        .arg("+%Y-%m-%d")
-        .output()
-        .unwrap();
-    String::from_utf8_lossy(&date.stdout).trim().to_string()
 }

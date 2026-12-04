@@ -67,7 +67,7 @@ export function laneHub(sent: any[], wires: { close?: () => void }): Deps["conne
 						role: "lane",
 						key: "k2",
 						guidance: "LANE",
-						tools: [{ name: "cataly_lane", parameters: { type: "object" }, timeout_ms: 10_000 }],
+						tools: [{ name: "cataly_work", legacy_name: "cataly_lane", parameters: { type: "object" }, timeout_ms: 10_000 }],
 						pin: "fake/primary",
 						shell: true,
 					});

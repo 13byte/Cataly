@@ -28,6 +28,18 @@ impl Fake {
 }
 
 impl Board for Fake {
+    fn board_find<'a>(
+        &'a self,
+        _c: &'a str,
+        _before: Option<&'a str>,
+    ) -> BoxFut<'a, Result<crate::lanes::board::Found, String>> {
+        let found = self.calls().into_iter().rev().find_map(|(call, body)| {
+            call.strip_prefix("create ")
+                .filter(|_| body.contains("ops:refresh"))
+                .map(|id| crate::lanes::board::Found::Message(id.to_owned()))
+        });
+        Box::pin(async move { Ok(found.unwrap_or(crate::lanes::board::Found::Absent)) })
+    }
     fn board_create<'a>(
         &'a self,
         _c: &'a str,
@@ -184,10 +196,7 @@ impl Room {
             version: "0.1.1",
             pin: &self.pin,
         };
-        let extra = Extra {
-            host: "부하 172%".into(),
-        };
-        turn.run(panel, events, jobs, &extra, force).await
+        turn.run(panel, events, jobs, force).await
     }
 
     /// The panel's board record version: one per stored change.
@@ -239,7 +248,7 @@ async fn moving_numbers_edit_the_panel_once_a_quarter_hour() {
     // Created (pending, then posted) and four edits.
     assert_eq!(versions, 6);
     let last = room.fake.calls().last().unwrap().1.clone();
-    assert!(last.contains("실행 3"), "{last}");
+    assert!(last.contains("진행 3"), "{last}");
     assert!(last.contains("160 GB"), "the numbers of minute 50: {last}");
 }
 
@@ -266,11 +275,10 @@ async fn refresh_shows_moving_numbers_within_the_minute() {
     assert_eq!(room.fake.count("edit"), 1);
 }
 
-fn panel_with(load: f64, state: HostState) -> Panel {
+fn panel_with(load: f64) -> Panel {
     let mut p = render::tests::sample();
     p.limits = Some(Vec::new());
     p.host.load = Some(load);
-    p.host.state = state;
     p
 }
 
@@ -280,7 +288,7 @@ fn panel_with(load: f64, state: HostState) -> Panel {
 async fn panel_created_once_then_edited_at_most_once_a_minute() {
     let room = Room::new("ops-panel");
     let ko = Language::Korean;
-    let ready = || panel_with(40.0, HostState::Ready);
+    let ready = || panel_with(40.0);
     room.at(START, ready(), Vec::new(), &[], ko).await;
     let calls = room.fake.calls();
     assert_eq!(calls.len(), 2, "{calls:?}");
@@ -292,7 +300,11 @@ async fn panel_created_once_then_edited_at_most_once_a_minute() {
     let id = calls[0].0.trim_start_matches("create ").to_string();
     // Unchanged: nothing; changed within the minute: due later, nothing sent.
     room.at(START + 20_000, ready(), Vec::new(), &[], ko).await;
-    let busy = || panel_with(80.0, HostState::Busy);
+    let busy = || {
+        let mut p = panel_with(40.0);
+        p.host.sessions = 5;
+        p
+    };
     let due = room.at(START + 30_000, busy(), Vec::new(), &[], ko).await;
     assert_eq!(due, Some(START + MIN));
     assert_eq!(room.fake.calls().len(), 2);
@@ -300,7 +312,7 @@ async fn panel_created_once_then_edited_at_most_once_a_minute() {
     let calls = room.fake.calls();
     assert_eq!(calls.len(), 3);
     assert_eq!(calls[2].0, format!("edit {id}"), "edited, not recreated");
-    assert!(calls[2].1.contains("바쁨"));
+    assert!(calls[2].1.contains("세션 5"));
     assert_eq!(room.fake.count("create"), 1);
 }
 
@@ -310,7 +322,7 @@ async fn panel_created_once_then_edited_at_most_once_a_minute() {
 async fn refused_pin_is_retried_hourly_until_it_works() {
     let room = Room::new("ops-pin-refused");
     let ko = Language::Korean;
-    let ready = || panel_with(40.0, HostState::Ready);
+    let ready = || panel_with(40.0);
     *room.fake.refuse.lock().unwrap() = u32::MAX;
     room.at(START, ready(), Vec::new(), &[], ko).await;
     assert_eq!(room.fake.count("pin"), 1, "tried right after the create");
@@ -361,7 +373,7 @@ async fn refused_pin_is_retried_hourly_until_it_works() {
 async fn hand_unpin_stops_the_tries() {
     let room = Room::new("ops-pin-unpinned");
     let ko = Language::Korean;
-    let ready = || panel_with(40.0, HostState::Ready);
+    let ready = || panel_with(40.0);
     *room.fake.shown.lock().unwrap() = Some(true);
     room.at(START, ready(), Vec::new(), &[], ko).await;
     assert_eq!(room.fake.count("pin"), 1);
@@ -381,54 +393,20 @@ async fn hand_unpin_stops_the_tries() {
     assert!(calls.iter().all(|(_, body)| !body.contains("고정 안 됨")));
 }
 
-/// Busy and ready flapping for an hour changes only the panel: no alert is ever posted.
+/// A low host makes one alert, edited to resolved when it clears; a second one within the hour is
+/// not posted; muted alerts are not posted either.
 #[tokio::test]
-async fn flapping_load_posts_nothing() {
-    let room = Room::new("ops-flap");
-    for minute in 0..60 {
-        let (kind, load, state) = if minute % 2 == 0 {
-            ("pressure.busy", 91.0, HostState::Busy)
-        } else {
-            ("pressure.ready", 61.0, HostState::Ready)
-        };
-        let now = START + minute * MIN;
-        let e = event(kind, "host", now, Some(&format!(r#"{{"load":"{load}"}}"#)));
-        room.at(now, panel_with(load, state), vec![e], &[], Language::Korean)
-            .await;
-    }
-    assert_eq!(room.fake.count("create"), 1, "only the panel itself");
-    assert!(room.fake.count("edit") <= 60);
-    assert!(
-        room.fake
-            .calls()
-            .iter()
-            .all(|(_, t)| !t.contains("host busy") && !t.contains("pressure.")),
-        "no raw event lines"
-    );
-}
-
-/// Five minutes over the alert level make one alert, edited to resolved when it clears; a second
-/// one within the hour is not posted; muted alerts are not posted either.
-#[tokio::test]
-async fn pressure_alert_resolves_in_place() {
+async fn host_low_alert_resolves_in_place() {
     let room = Room::new("ops-alert");
     let ko = Language::Korean;
-    let hot = || {
-        panel_with(
-            172.0,
-            HostState::Alert(pressure::Causes {
-                load: true,
-                ..Default::default()
-            }),
-        )
-    };
     let alert = event(
-        "pressure.alert",
-        "host",
+        "host.low",
+        "health",
         START,
-        Some(r#"{"reasons":"load 172% above 150%","cause":"load"}"#),
+        Some(r#"{"cause":"memory","detail":"free memory below 10%"}"#),
     );
-    room.at(START, hot(), vec![alert.clone()], &[], ko).await;
+    room.at(START, panel_with(40.0), vec![alert.clone()], &[], ko)
+        .await;
     let calls = room.fake.calls();
     let posts: Vec<&(String, String)> = calls
         .iter()
@@ -437,11 +415,11 @@ async fn pressure_alert_resolves_in_place() {
     assert_eq!(posts.len(), 1, "{calls:?}");
     let body: Value = serde_json::from_str(&posts[0].1).unwrap();
     let embed = &body["embeds"][0];
-    assert_eq!(embed["title"], "🔥 서버 부하가 5분 넘게 높아요");
-    assert_eq!(embed["description"], "부하 172%");
+    assert_eq!(embed["title"], "🧠 메모리 여유가 부족해요");
+    assert_eq!(embed["description"], "free memory below 10%");
     assert_eq!(embed["thumbnail"]["url"], "attachment://panel-thumb.jpg");
     assert!(embed.get("image").is_none(), "alerts are small");
-    let since = format!("<t:{}:t>", (START - ALERT_AFTER_MS) / 1000);
+    let since = format!("<t:{}:t>", START / 1000);
     assert!(
         embed["fields"][0]["value"]
             .as_str()
@@ -450,9 +428,10 @@ async fn pressure_alert_resolves_in_place() {
     );
     let alert_id = posts[0].0.trim_start_matches("create ").to_string();
     // The same alert again changes nothing.
-    room.at(START + MIN, hot(), vec![alert], &[], ko).await;
-    let calm = || panel_with(40.0, HostState::Ready);
-    let clear = event("pressure.clear", "host", START + 9 * MIN, None);
+    room.at(START + MIN, panel_with(40.0), vec![alert], &[], ko)
+        .await;
+    let calm = || panel_with(40.0);
+    let clear = event("host.cleared", "health", START + 9 * MIN, None);
     room.at(START + 9 * MIN, calm(), vec![clear], &[], ko).await;
     let edits: Vec<(String, String)> = room
         .fake
@@ -463,13 +442,14 @@ async fn pressure_alert_resolves_in_place() {
     assert_eq!(edits.len(), 1);
     let body: Value = serde_json::from_str(&edits[0].1).unwrap();
     let title = body["embeds"][0]["title"].as_str().unwrap();
-    assert!(title.starts_with("✅ 해결됨 · 🔥"), "{title}");
+    assert!(title.starts_with("✅ 해결됨 · 🧠"), "{title}");
     let resolved_at = format!("<t:{}:t>", (START + 9 * MIN) / 1000);
     assert!(body.to_string().contains(&resolved_at));
     let creates = room.fake.count("create");
-    // Within the hour a new pressure alert is not posted.
-    let again = event("pressure.alert", "host", START + 20 * MIN, None);
-    room.at(START + 20 * MIN, hot(), vec![again], &[], ko).await;
+    // Within the hour a new host alert is not posted.
+    let again = event("host.low", "health", START + 20 * MIN, None);
+    room.at(START + 20 * MIN, calm(), vec![again], &[], ko)
+        .await;
     assert_eq!(room.fake.count("create"), creates);
     // Muted: a usage alert opens no post, but the panel still says so.
     let mute = Mute {
@@ -505,93 +485,29 @@ fn part(panel: &str, head: &str) -> String {
         .to_string()
 }
 
-/// The report: 20 % load and 3 GB of disk free. The alert, the recent line, the host label and the
-/// summary all say disk, never overload; between the job's ticks a disk that has recovered shows as
-/// recovering, and the panel is green once the job has cleared the alert.
+/// A host short of disk under a high load: the alert and the recent line say disk; the panel shows
+/// the numbers and stays green, since the alert already tells it; the clear resolves the alert.
 #[tokio::test]
-async fn a_disk_alert_says_disk_and_clears() {
+async fn a_disk_alert_says_disk_and_the_panel_shows_numbers() {
     let room = Room::new("ops-disk");
     let ko = Language::Korean;
-    let limits = crate::config::owner::Pressure::default();
-    let sample = |disk: f64| pressure::Sample {
-        load_percent: Some(20.0),
-        memory_free_percent: Some(75.0),
-        headroom: pressure::Headroom::NoLimit,
-        disk_free_gb: Some(disk),
-        sessions: Some(0),
-    };
-    let at = |s: &pressure::Sample, alert: bool, cause: Option<&str>| {
-        let mut p = panel_with(20.0, host_state(alert, true, cause, s, &limits));
-        p.host.memory_free = s.memory_free_percent;
-        p.host.disk_free_gb = s.disk_free_gb;
-        p
-    };
-    let low = sample(3.0);
+    let mut low = panel_with(172.0);
+    low.host.memory_free = Some(75.0);
+    low.host.disk_free_gb = Some(3.0);
     let alert = event(
-        "pressure.alert",
-        "host",
+        "host.low",
+        "health",
         START,
-        Some(r#"{"reasons":"free disk 3 GB below 50 GB","cause":"disk"}"#),
+        Some(r#"{"cause":"disk","detail":"free disk below 16 GB"}"#),
     );
-    room.at(START, at(&low, true, Some("disk")), vec![alert], &[], ko)
-        .await;
+    room.at(START, low, vec![alert], &[], ko).await;
     let calls = room.fake.calls();
     let post = calls
         .iter()
         .find(|(c, t)| c.starts_with("create") && !t.contains("Cataly 상황판"))
         .unwrap();
     let body: Value = serde_json::from_str(&post.1).unwrap();
-    assert_eq!(
-        body["embeds"][0]["title"],
-        "💾 디스크 여유가 5분 넘게 부족해요"
-    );
-    let panel = calls
-        .iter()
-        .rfind(|(_, t)| t.contains("Cataly 상황판"))
-        .unwrap();
-    let header = part(&panel.1, "-# Cataly 상황판");
-    assert!(
-        header.contains("\n## 🔴 확인이 필요해요\n디스크 여유 3 GB"),
-        "{header}"
-    );
-    let host = part(&panel.1, "### 🖥️");
-    assert!(
-        host.contains("20% · 디스크 부족") && !host.contains("과부하"),
-        "{host}"
-    );
-    let recent = part(&panel.1, "### 📮");
-    assert!(
-        recent.contains("💾 디스크 여유가 5분 넘게 부족해요") && !recent.contains("서버 부하"),
-        "{recent}"
-    );
-    // Disk freed, the job not yet ticked: recovering, not a stale "disk".
-    let freed = sample(120.0);
-    let between = at(&freed, true, Some("disk"));
-    assert_eq!(between.host.state, HostState::Recovering);
-    assert_eq!(between.level(), Level::Watch);
-    // A cause that is still there stays named; one that has passed is dropped.
-    let mixed = pressure::Sample {
-        memory_free_percent: Some(5.0),
-        ..freed.clone()
-    };
-    assert_eq!(
-        host_state(true, true, Some("disk,memory"), &mixed, &limits),
-        HostState::Alert(pressure::Causes {
-            memory: true,
-            ..Default::default()
-        })
-    );
-    // The job's next tick clears the alert: green.
-    let clear = event("pressure.clear", "host", START + 2 * MIN, None);
-    room.at(
-        START + 2 * MIN,
-        at(&freed, false, None),
-        vec![clear],
-        &[],
-        ko,
-    )
-    .await;
-    let calls = room.fake.calls();
+    assert_eq!(body["embeds"][0]["title"], "💾 디스크 여유가 부족해요");
     let panel = calls
         .iter()
         .rfind(|(_, t)| t.contains("Cataly 상황판"))
@@ -599,8 +515,19 @@ async fn a_disk_alert_says_disk_and_clears() {
     let body: Value = serde_json::from_str(&panel.1).unwrap();
     assert_eq!(body["components"][0]["accent_color"], 0x002E_CC71, "green");
     assert!(part(&panel.1, "-# Cataly 상황판").ends_with("\n## 🟢 모두 정상"));
+    let host = part(&panel.1, "### 🖥️");
     assert!(
-        calls
+        host.contains("170%") && host.contains("디스크 여유 3 GB") && !host.contains("과부하"),
+        "{host}"
+    );
+    let recent = part(&panel.1, "### 📮");
+    assert!(recent.contains("💾 디스크 여유가 부족해요"), "{recent}");
+    let clear = event("host.cleared", "health", START + 2 * MIN, None);
+    room.at(START + 2 * MIN, panel_with(20.0), vec![clear], &[], ko)
+        .await;
+    assert!(
+        room.fake
+            .calls()
             .iter()
             .any(|(c, t)| c.starts_with("edit") && t.contains("✅ 해결됨 · 💾"))
     );
@@ -612,7 +539,7 @@ async fn a_disk_alert_says_disk_and_clears() {
 async fn job_failing_twice_alerts_once_and_resolves() {
     let room = Room::new("ops-jobs");
     let en = Language::English;
-    let quiet = || panel_with(40.0, HostState::Ready);
+    let quiet = || panel_with(40.0);
     room.at(START, quiet(), Vec::new(), &[job("home", 1)], en)
         .await;
     assert_eq!(room.fake.count("create"), 1, "one failure is no alert");
@@ -663,7 +590,7 @@ async fn the_embed_panel_is_deleted_once_the_v2_panel_is_up() {
         .await
         .unwrap();
     *room.fake.delete_fails.lock().unwrap() = true;
-    let ready = || panel_with(40.0, HostState::Ready);
+    let ready = || panel_with(40.0);
     room.at(START, ready(), Vec::new(), &[], ko).await;
     let calls: Vec<String> = room.fake.calls().into_iter().map(|(c, _)| c).collect();
     assert_eq!(
@@ -741,6 +668,8 @@ fn the_live_omp_usage_renders_named_providers_and_green() {
         waiting: 0,
         models: vec!["anthropic/claude-opus-5-5".into()],
         workers: Vec::new(),
+        work: Vec::new(),
+        work_error: None,
     };
     p.host.sessions = p.people.models.len();
     for (lang, words) in [
@@ -748,7 +677,7 @@ fn the_live_omp_usage_renders_named_providers_and_green() {
             Language::Korean,
             [
                 "🟢 모두 정상",
-                "세션 1/20",
+                "세션 1",
                 "**devin** `▰▰▰▰▰▰▰▰` 100% · 리셋 <t:1795939200:R>",
             ],
         ),
@@ -756,7 +685,7 @@ fn the_live_omp_usage_renders_named_providers_and_green() {
             Language::English,
             [
                 "🟢 All fine",
-                "Sessions 1/20",
+                "Sessions 1",
                 "**devin** `▰▰▰▰▰▰▰▰` 100% · resets <t:1795939200:R>",
             ],
         ),
@@ -772,7 +701,7 @@ fn the_live_omp_usage_renders_named_providers_and_green() {
 }
 
 #[test]
-fn picked_keeps_hidden_channels_a_watched_home_and_watched_others() {
+fn picked_keeps_hidden_channels_and_a_watched_home() {
     let id = |n: u64| Snowflake::parse(&(600 + n).to_string()).unwrap();
     let settings = |channels: &[u64], home: Option<u64>| DiscordSettings {
         channels: channels.iter().map(|n| id(*n)).collect(),
@@ -782,7 +711,6 @@ fn picked_keeps_hidden_channels_a_watched_home_and_watched_others() {
     let pick = |channels: &[u64], home: Option<u64>, kept: usize| Picked {
         channels: channels.iter().map(|n| id(*n)).collect(),
         home: home.map(id),
-        others: None,
         kept,
     };
     // One channel, home unset: two chosen make the current home explicit.
@@ -807,9 +735,4 @@ fn picked_keeps_hidden_channels_a_watched_home_and_watched_others() {
         picked(&settings(&many, Some(0)), &[id(5)]),
         pick(&[5, 25, 26], Some(5), 2)
     );
-    // A dropped channel leaves `others`; a watched one stays; untouched `others` is not written.
-    let mut now = settings(&[1, 2, 3], Some(1));
-    now.others = vec![id(2), id(3)];
-    assert_eq!(picked(&now, &[id(1), id(3)]).others, Some(vec![id(3)]));
-    assert_eq!(picked(&now, &[id(1), id(2), id(3)]).others, None);
 }

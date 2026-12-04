@@ -1,8 +1,8 @@
 //! The supervised voice task (`DESIGN.md` 5.2): it runs a call while the config holds valid voice
 //! settings and the provider key reads, and stays off naming the field otherwise. It feeds voice
 //! the configured guild's Gateway facts (VOICE-03), keeping the last READY and guild snapshot with
-//! channel changes so a later call sees current channel types, and answers `cataly voice status`,
-//! `restart` and `reply`.
+//! channel changes so a later call sees current channel types, and handles status, restart and reply
+//! requests from the hub.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;

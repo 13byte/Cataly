@@ -127,11 +127,6 @@ impl Paths {
     pub(crate) fn hub_log(&self) -> PathBuf {
         self.logs_dir.join("hub.log")
     }
-
-    /// `<logs>/events.jsonl`, the owner-readable event log.
-    pub(crate) fn event_log(&self) -> PathBuf {
-        self.logs_dir.join("events.jsonl")
-    }
 }
 
 fn socket_fits(dir: &Path) -> bool {

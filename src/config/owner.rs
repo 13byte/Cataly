@@ -103,36 +103,35 @@ pub(crate) struct Items {
     pub(crate) cwd: PathBuf,
 }
 
-/// `kind = "pressure"`: host sampler and notices (LANE-08, LANE-09, WS-36).
+/// `kind = "pressure"`: measures the host's free memory and disk (LANE-08, LANE-09, WS-36).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Pressure {
-    /// Load per core in per cent above which the host is in alert.
-    pub(crate) alert_load: u32,
-    /// Load per core in per cent below which heavy compute is welcome.
-    pub(crate) ready_load: u32,
-    /// Free memory and container headroom below this share hold starts.
+    /// Free memory or container headroom below this share, in percent, is low.
     pub(crate) min_free_memory: u32,
+    /// Free disk below this, in GB, is low.
     pub(crate) min_free_disk_gb: u64,
     /// The file system checked for disk space; default the home directory.
     pub(crate) disk_path: Option<PathBuf>,
-    /// Live sessions (the lead and the lanes) at or above this hold lane starts; 0 disables the check.
-    pub(crate) max_sessions: u32,
 }
 
 impl Default for Pressure {
-    /// The one rule for admission: a pressure job's defaults, and what session starts use when no
-    /// pressure job is configured (HOST req. 90).
     fn default() -> Self {
         Self {
-            alert_load: 150,
-            ready_load: 80,
-            min_free_memory: 20,
-            min_free_disk_gb: 50,
+            min_free_memory: 10,
+            min_free_disk_gb: 16,
             disk_path: None,
-            max_sessions: 20,
         }
     }
 }
+
+/// Percentage points free memory must rise above `min_free_memory` before low memory clears.
+pub(crate) const MEMORY_CLEAR_MARGIN: f64 = 5.0;
+/// GB free disk must rise above `min_free_disk_gb` before low disk clears.
+pub(crate) const DISK_CLEAR_MARGIN_GB: f64 = 8.0;
+
+/// The pressure job's settings of the removed load notices and session maximum: accepted and
+/// ignored.
+const PRESSURE_RETIRED: [&str; 3] = ["alert_load", "ready_load", "max_sessions"];
 
 /// Kind names, default cadence, minimum cadence, default per-tick deadline.
 const KINDS: [(&str, Duration, Duration, Duration); 7] = [
@@ -257,15 +256,16 @@ impl Owner {
                 COMMON[1],
                 EventKind::HealthProblem,
                 EventKind::HealthCleared,
+                EventKind::HostLow,
+                EventKind::HostCleared,
             ],
             Self::Items(_) => &[COMMON[0], COMMON[1], EventKind::ItemNew],
+            // Its own host alerts, sent when no health job is enabled.
             Self::Pressure(_) => &[
                 COMMON[0],
                 COMMON[1],
-                EventKind::PressureAlert,
-                EventKind::PressureClear,
-                EventKind::PressureReady,
-                EventKind::PressureBusy,
+                EventKind::HostLow,
+                EventKind::HostCleared,
             ],
         }
     }
@@ -276,6 +276,7 @@ pub(super) fn parse(
     kind: &str,
     errors: &mut Vec<ConfigError>,
     s: &mut Section<'_>,
+    retired: &mut Vec<String>,
 ) -> Option<Parsed> {
     let (_, every_default, every_min, timeout) = KINDS.iter().find(|k| k.0 == kind).copied()?;
     let before = errors.len();
@@ -292,7 +293,7 @@ pub(super) fn parse(
         "backup" => Owner::Backup(backup(errors, s)?),
         "health" => Owner::Health(health(errors, s)),
         "items" => Owner::Items(items(errors, s)?),
-        _ => Owner::Pressure(pressure(errors, s)),
+        _ => Owner::Pressure(pressure(errors, s, retired)),
     };
     (errors.len() == before).then_some(Parsed {
         every,
@@ -447,35 +448,30 @@ fn items(errors: &mut Vec<ConfigError>, s: &mut Section<'_>) -> Option<Items> {
     Some(Items { argv: argv?, cwd })
 }
 
-fn pressure(errors: &mut Vec<ConfigError>, s: &mut Section<'_>) -> Pressure {
+fn pressure(
+    errors: &mut Vec<ConfigError>,
+    s: &mut Section<'_>,
+    retired: &mut Vec<String>,
+) -> Pressure {
     let d = Pressure::default();
-    let int = |s: &mut Section<'_>, errors: &mut Vec<ConfigError>, key, min, max, default: u32| {
-        s.integer(errors, key, min, max)
-            .and_then(|n| u32::try_from(n).ok())
-            .unwrap_or(default)
-    };
     let disk_path = s.string(errors, "disk_path").map(PathBuf::from);
     if disk_path.as_ref().is_some_and(|p| !p.is_absolute()) {
         errors.push(s.error("disk_path", "must be an absolute path"));
     }
-    let p = Pressure {
-        alert_load: int(s, errors, "alert_load", 1, 10_000, d.alert_load),
-        ready_load: int(s, errors, "ready_load", 1, 10_000, d.ready_load),
-        min_free_memory: int(s, errors, "min_free_memory", 0, 100, d.min_free_memory),
+    for key in PRESSURE_RETIRED {
+        s.retired(key, retired);
+    }
+    Pressure {
+        min_free_memory: s
+            .integer(errors, "min_free_memory", 0, 100)
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or(d.min_free_memory),
         min_free_disk_gb: s
             .integer(errors, "min_free_disk_gb", 0, 1_000_000)
             .and_then(|n| u64::try_from(n).ok())
             .unwrap_or(d.min_free_disk_gb),
         disk_path,
-        max_sessions: int(s, errors, "max_sessions", 0, 1000, d.max_sessions),
-    };
-    if p.alert_load <= p.ready_load {
-        errors.push(s.error(
-            "alert_load",
-            &format!("must be greater than ready_load ({})", p.ready_load),
-        ));
     }
-    p
 }
 
 #[cfg(test)]
@@ -604,20 +600,28 @@ patterns = ['\d{4}-\d{2}', '(?i)secret', '\bkey\s*=\s*\w+']
     }
 
     #[test]
-    fn pressure_defaults_are_the_admission_rule_and_loads_are_ordered() {
+    fn pressure_defaults_apply_and_old_keys_are_ignored() {
         let c = parse("[jobs.host]\nkind = \"pressure\"\n").unwrap();
         let Work::Owner(super::Owner::Pressure(p)) = &c.jobs["host"].work else {
             panic!("pressure kind");
         };
         assert_eq!(*p, super::Pressure::default());
-        let errs = parse("[jobs.host]\nkind = \"pressure\"\nalert_load = 80\n")
-            .unwrap_err()
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>();
+        let c = parse(
+            "[jobs.host]\nkind = \"pressure\"\nalert_load = 80\nready_load = 150\n\
+             max_sessions = 20\nmin_free_disk_gb = 7\n",
+        )
+        .unwrap();
+        let Work::Owner(super::Owner::Pressure(p)) = &c.jobs["host"].work else {
+            panic!("pressure kind");
+        };
+        assert_eq!(p.min_free_disk_gb, 7);
         assert_eq!(
-            errs,
-            ["jobs.host.alert_load: must be greater than ready_load (80)"]
+            c.retired,
+            [
+                "jobs.host.alert_load",
+                "jobs.host.ready_load",
+                "jobs.host.max_sessions"
+            ]
         );
     }
 }

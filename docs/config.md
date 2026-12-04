@@ -25,6 +25,67 @@ that breaks it and names the fix (for example `chmod go=`). The folders it owns 
 `secrets/` and the state folder) it creates with mode `700` and its files with mode `600`, whatever
 your umask; one of those folders that is yours but open to group or others is tightened to `700`.
 
+Event records live only in `cataly.db`. Read them with `cataly events --follow`, or read an exact
+event's stored text or submission proof with `cataly events --body <id>`. Run output and stream
+spills represented by `body_path` remain at their original artifact paths; the command does not
+copy or read those files. Older `logs/events.jsonl` files are left untouched.
+Home backups stop tracking `logs/`; local log files and older backup commits stay.
+
+### Status and recovery
+
+The ops panel and `cataly status [area]` show the same state. Areas are `hub` (the default),
+`chat`, `work`, `discord`, `telegram`, `slack`, `voice`, `jobs`, `workers`, and `stats`.
+Use `cataly status work [key] --all` to include closed sessions, and `--json` for structured data.
+`cataly health` diagnoses problems; `cataly status --install` checks the installation.
+`cataly status work <key>` shows original pending dialog IDs and short titles. Read one complete prompt
+with `cataly status work <key> --dialog <id>` (JSON, read in bounded pages), then answer with
+`cataly work answer <key> <dialog-id> '<JSON answer>'` when a question card is unavailable.
+If the prompt changes during a paged read, the read is refused rather than mixing versions.
+
+Separate relay status, job/worker list, and stats commands became `cataly status` areas. For this
+version their 0.2.10 spellings (`lane list`, `lane board`, `lane status`, `job list`, `stats`,
+`discord status`, `telegram status`, `slack status`, `voice status`, `worker list`) still run
+as that area with one warning on stderr; `pr follow`, `pr unfollow`, `job enable`, `job disable`,
+`voice restart` and `limits` (which runs `omp usage`) also still run with a warning. Ask Cataly
+to manage jobs, follow pull requests, restart voice, or manage a work session. The `cataly chat`
+commands are `start`, `stop`, `status`, `send`, `inbox`, `interrupt`, `model`, `accept-model`,
+`answer`, and `events`. Use `cataly work interrupt` or `cataly work answer` to recover a work
+session when chat cannot reach it or its question card is unavailable. Relay reset, worker diagnostics, update,
+and rollback commands remain. For tools, `work.status` shows work sessions, replacing the former
+separate list and board operations.
+
+### Names in 0.2.11
+
+Use the names on the right for new commands and configuration. Legacy inputs are accepted in
+0.2.11 with a deprecation warning (tool input warnings are recorded in the hub log).
+
+| Previous | Use now |
+|---|---|
+| `cataly lead …`, `cataly lane interrupt/answer` | `cataly chat …`, `cataly work interrupt/answer` |
+| `cataly status lead`, `cataly status lanes …` | `cataly status chat`, `cataly status work …` |
+| `[lead]`, `[lanes]` | `[cataly]`, `[work]` |
+| `lane_threads = "lane"` or `"lead"` | `work_threads = "work"` or `"cataly"` |
+| `cataly setup --lead-model … --lead-cwd …` | `cataly setup --model … --cwd …` |
+| `[workers.<name>] lanes`, `cataly worker add --lanes …`, `worker.add` argument `lanes` | `[workers.<name>] work`, `cataly worker add --work …`, `worker.add` argument `work` |
+| Authenticated bridge tool names `cataly_lead`, `cataly_lane` | `cataly`, `cataly_work` |
+| Tool ops `lead.restart`, `lane.*` | `chat.restart`, `work.*` (`work.stop` is unchanged) |
+| `brief`, `brief_file`, `needs: lead` | `request`, `request_file`, `needs: cataly` |
+| Voice tools: `pass_to_lead`, `lanes` in `read_status` | `pass_to_cataly`, `work` in `read_status` |
+
+Rename a setting in place; don't declare its old and new names together. An existing file using
+only old names still works. New extensions offer the canonical tool names; older extensions keep
+their executable names until upgraded. Saved OMP `deny` and `prompt` policies under the old tool
+names still apply unless a policy is explicitly set under the new name.
+
+New chat lifecycle and work-session event names use `chat.*` and `work.*`. Previously stored
+events remain readable. Version-1 control methods, status areas and response fields keep their wire
+names, so a CLI update without a hub restart still works. Sessions and on-disk state do not move.
+
+Rollback checks the target binary's own config parser before stopping the hub or switching files.
+If the target needs the old setting names, Cataly changes only those spellings and saves the exact
+original next to the config as `config.toml.before-rollback-<id>` (mode `600`). Comments, formatting
+and values are preserved. An unsupported config or a concurrent edit is refused, not overwritten.
+
 ### Tokens and keys
 
 Tokens never go into the config file. Each one sits in its own owner-only file (same rules as the
@@ -35,7 +96,7 @@ trimmed, must not be empty). Default locations, next to the config file:
 |---|---|---|
 | Discord bot token | `secrets/discord-token` | `[discord] token_file` |
 | Telegram bot token | `secrets/telegram-token` | `[telegram] token_file` |
-| Slack tokens, one per line: `app=xapp-…` and `api=xoxb-…` (app role) or `api=xoxp-…` (member role) | `secrets/slack-tokens` | `[slack] token_file` |
+| Slack tokens, one per line: `app=xapp-…` and `api=xoxb-…` | `secrets/slack-tokens` | `[slack] token_file` |
 | Voice provider key | `secrets/voice-key` | `[voice] key_file` |
 
 Every `token_file` / `key_file` value must be an absolute path. A token file that is missing, empty,
@@ -79,17 +140,18 @@ Then the defaults, each applied only where the config says nothing yet:
 | What | Default | Flag |
 |---|---|---|
 | Owner | the application's owner (the team's owner for a team application) | `--owner <id>` |
-| Channels | the text channels `#cataly` (your talks with the lead) and `#cataly-ops` (the [status panel and alerts](#ops)) are reused, missing ones created inside a category named `Cataly` (found by that name in any letter case, such as `CATALY`, else made once; an existing channel is never moved, and no category is made when no channel is to be created; a new channel takes the category's permissions); no other channel is touched. The lead's channel the file already names (`[discord] home`, or its one watched channel) and a `cataly-ops` destination already in the file are kept by their IDs, even renamed, and then no channel is created for them. Only when Discord says such a channel is gone (unknown channel) does setup say so, create it again and point the file at the new one; when Discord cannot be read, setup stops and changes nothing. A `cataly-ops` destination given by name, or not on Discord, is kept as it is | |
-| Lead | the model OMP starts with (`omp config get modelRoles`) | `--lead-model provider/id`, `--lead-cwd` |
+| Channels | the text channels `#cataly` (your talks with Cataly) and `#cataly-ops` (the [status panel and alerts](#ops)) are reused, missing ones created inside a category named `Cataly` (found by that name in any letter case, such as `CATALY`, else made once; an existing channel is never moved, and no category is made when no channel is to be created; a new channel takes the category's permissions); no other channel is touched. Cataly's channel the file already names (`[discord] home`, or its one watched channel) and a `cataly-ops` destination already in the file are kept by their IDs, even renamed, and then no channel is created for them. Only when Discord says such a channel is gone (unknown channel) does setup say so, create it again and point the file at the new one; when Discord cannot be read, setup stops and changes nothing. A `cataly-ops` destination given by name, or not on Discord, is kept as it is | |
+| Work-session forum | the forum `#cataly-work`, where each [work session](#work) opens as a post tagged with where it stands (진행 / 확인 필요 / 끝남, or In progress / Needs you / Done in English, after `[hub] language`): a watched forum that already carries these tags is kept whatever its name, else a forum of that name is reused, else one is created in the `Cataly` category like the channels above. Setup adds the forum to `channels` and makes `#cataly` the `home` when several channels are watched. When Discord refuses the forum (a server without forums, for one), setup says so and carries on without it; work sessions then open threads on your messages, and a later run tries again | |
+| Cataly | the model OMP starts with (`omp config get modelRoles`) | `--model provider/id`, `--cwd` |
 | Remote approvals | on: OMP's permission requests get buttons; only your presses count | `--approvals on\|off` |
 | Bot profile | Cataly's avatar and banner on the bot (`PATCH /users/@me`) and the avatar as the application's icon (`PATCH /applications/@me`), each only where there is none or still the one Cataly set; your own images are kept | `--profile` re-applies Cataly's |
 | Home backup | to `<gh login>/cataly-home`, private, created if absent, when `gh` is logged in (see [Home backup](#home-backup)) | `--backup on\|off`, `--backup-repo owner/name` |
 | Jobs | `[jobs.health]` and `[jobs.pressure]` with their defaults, notices to `#cataly-ops`, unless a job of that kind exists | |
 | Service | the user service, enabled and started (see [`cataly service enable`](#cataly-service-enable)); only for an installed release, and not once you turned it off (`[setup] service = false`) | `--service on\|off` |
-| Voice | off. `--voice on` turns on the [Discord voice assistant](#voice-and-transcribe) on OpenAI's GPT-Live, or Google's Gemini Live with `--voice-provider gemini`, and fills in every `[voice]` key the file does not set (see below); `--voice off` sets `enabled = false` and keeps the rest | `--voice on\|off`, `--voice-provider openai\|gemini`, `--voice-channel <id\|name>`, `--voice-daily-minutes <n>`, `--voice-cap-usd <usd>`, `--voice-key-file <path>` |
+| Voice | on for a first Discord setup with a private OpenAI key file; otherwise text chat works without voice. Voice runs on OpenAI's GPT-Live, or Google's Gemini Live with `--voice-provider gemini`. Existing installations keep their setting. `--voice off` saves the opt-out and keeps the other keys. See [Voice](#voice). | `--voice on\|off`, `--voice-provider openai\|gemini`, `--voice-channel <id\|name>`, `--voice-daily-minutes <n>`, `--voice-cap-usd <usd>`, `--voice-key-file <path>` |
 
 Setup then shows one short summary (a `+` marks what this run changes; it also shows whether
-browser and computer use are on, from `[lead] eval` and `[lanes] eval`) and asks once; nothing
+browser and computer use are on, from `[cataly] eval` and `[work] eval`) and asks once; nothing
 changes before you say yes. `--yes` says yes in a script; without it and without a terminal setup
 only reports. A run on a configured machine shows what is set and changes nothing. Setup records
 which avatar and banner it set in `discord-profile.json` in the state folder, so it can tell them
@@ -119,10 +181,8 @@ These flags write their keys as given:
 | `--omp` | `[omp] path` |
 | `--discord-token-file` | `[discord] token_file` |
 | `--telegram-token-file`, `--telegram-owner`, `--telegram-group`, `--telegram-topic` | `[telegram] token_file`, `owner`, `group`, `topic` |
-| `--slack-token-file`, `--slack-role`, `--slack-owner` | `[slack] token_file`, `role`, `owner` |
-| `--fallback-on` | `[fallback] on` |
-| `--fallback-chain` (comma-separated `provider/id`) | `[fallback.chains] default` |
-| `--lead-model` (`provider/id`), `--lead-cwd` (absolute folder) | `[lead] model`, `cwd` |
+| `--slack-token-file`, `--slack-owner` | `[slack] token_file`, `owner` |
+| `--model` (`provider/id`), `--cwd` (absolute folder) | `[cataly] model`, `cwd` |
 
 A new file also gets `[hub] log_level = "info"` and `[omp] path = "omp"`.
 
@@ -211,25 +271,24 @@ path = "/home/me/.bun/bin/omp"
 
 ## `[sessions]`
 
-Settings for every OMP session the hub starts (lead, lanes and helper roles).
+Settings for every OMP session the hub starts, including Cataly and work sessions.
 
 OMP's `eval` tool runs Python and JavaScript cells, and OMP's browser and computer-use helpers
-run inside it. In every OMP session the hub launches (lead, lanes and worker lanes, in both
-runtimes) it follows `[lead] eval` and `[lanes] eval`:
+run inside it. Both runtimes, including on remote workers, use `[cataly] eval` and `[work] eval`:
 
 - `ask` (the default): the overlay turns both kernels on (`eval.py: true`, `eval.js: true`) and
   sets `tools.approval.eval: prompt`, so every cell waits for your approval, whatever your OMP
   approval mode, and no approval covers the next cell. The approval shows the cell's code. The
-  lead's goes where its other approvals go (a Discord card with `[discord] remote_approvals`,
-  else `cataly lead answer`). A lane's is posted as a card in the lane's thread that only you can
-  press (with `remote_approvals`; otherwise `cataly lane answer <key> --params
-  '{"dialog":"<id>","answer":{"value":"Approve"}}'`). The lead may deny a lane's eval approval but
-  never approve it. A lane's subagents cannot be asked, so OMP refuses their eval calls.
+  approval for Cataly goes where its other approvals go (a Discord card with `[discord] remote_approvals`,
+  otherwise `cataly chat answer <dialog-id> <answer>`). In a work session, only you can approve
+  through its thread's card (with `remote_approvals`), or by running
+  `cataly work answer <key> <dialog-id> '{"value":"Approve"}'`. Cataly can deny the approval,
+  but cannot grant it. A work session's subagents cannot be asked, so OMP refuses their eval calls.
 - `deny`: the overlay sets `eval.py: false`, `eval.js: false` and `tools.approval.eval: deny`, so
-  neither eval nor its helper instructions are advertised. The lead and lanes are told to name
+  neither eval nor its helper instructions are advertised. Cataly and work sessions are told to name
   `eval = "ask"` to you when a task needs a browser or the desktop.
 
-Look-only lanes always deny. Either way `archive.enabled: false` keeps eval's archive prelude
+Look-only work sessions always deny. Either way `archive.enabled: false` keeps eval's archive prelude
 (past sessions) off. OMP lets `PI_PY` and `PI_JS` outrank the overlay and reads them from `.env`
 files (the working tree's included) when they are unset, so every launch sets both last to the
 overlay's own value (`1` with `ask`, `0` with `deny`); a Tern tab's inherited values, a `.env`
@@ -251,7 +310,7 @@ usable by hosted code. See [the safety limits](../DESIGN.md#92-accidental-spend-
 |---|---|---|---|---|
 | `cap` | integer | `8` | 1–32 | Live OMP sessions at most, all roles together. |
 | `credentials` | list of strings | `[]` | environment variable names: upper-case letters, digits, `_`, not starting with a digit, not starting with `CATALY_` | Variables passed from the hub's environment to OMP (provider keys). Nothing else is passed. A name the hosted policy pins (`PI_PY`, `PI_JS`) gets the overlay's value instead. |
-| `extra_flags` | list of strings | `[]` | `--name` or `--name=value` only | Extra OMP command-line flags. Refused: flags the hub sets itself (`--mode`, `--session-dir`, `--resume`/`-r`, `--continue`/`-c`, `--restore`, `--fork`, `--print`/`-p`, `--goal`, `--plan`, `--approval-mode`, `--auto-approve`, `--yolo`, `--cwd`, `--config`, `--model`, `--thinking`, `--append-system-prompt`, `--system-prompt`, `--tools`, `--max-cost`, `--no-session`), `--extension`, and anything starting with `approval` or containing `approve`. |
+| `extra_flags` | list of strings | `[]` | `--name` or `--name=value` only | Extra OMP command-line flags. Refused: flags the hub sets itself (`--mode`, `--session-dir`, `--resume`/`-r`, `--continue`/`-c`, `--restore`, `--fork`, `--print`/`-p`, `--goal`, `--plan`, `--approval-mode`, `--auto-approve`, `--yolo`, `--cwd`, `--config`, `--model`, `--thinking`, `--append-system-prompt`, `--system-prompt`, `--tools`, `--no-session`), `--extension`, and anything starting with `approval` or containing `approve`. |
 | `spend_phrases` | list of strings | `[]` | any; matched case-insensitively, blanks dropped | Extra phrases that mark an OMP dialog as an offer to spend money, beside the built-in ones. Such dialogs are never accepted for you. |
 | `runtime` | string | `"headless"` | `headless`, `tern` | Where new sessions run. A stored session keeps the runtime it started with. |
 | `tern` | string | `"tern"` | non-blank; absolute path or name on `PATH` | The Tern executable, used when `runtime = "tern"`. |
@@ -264,81 +323,82 @@ credentials = ["ANTHROPIC_API_KEY"]
 extra_flags = ["--no-skills"]
 ```
 
-## `[lead]`
+## `[cataly]`
 
-Present means the hub keeps one standing lead session. Absent means no lead.
+With this section, the hub keeps one standing chat session for Cataly. Without it, Cataly
+has no chat session to answer messages.
 
 | Key | Type | Default | Allowed | What it does |
 |---|---|---|---|---|
-| `model` | string | **required** | `provider/id` | The lead's model. |
+| `model` | string | **required** | `provider/id` | Cataly's model. |
 | `thinking` | string | OMP's default | `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `auto` | Thinking level. |
-| `cwd` | string | your home folder | absolute path | Working folder of a new lead session. A resumed lead keeps the folder its session recorded (a real folder you own), even when this setting or the default changed since. |
-| `session_id` | string | none | any non-blank | The lead resumes exactly this earlier conversation, even behind newer ones; if it cannot, the lead is held, never replaced. `cataly lead start --fresh` is refused while it is set. |
-| `instructions` | string | none | absolute path to an owner-only file | Role instructions appended to the lead's system prompt. |
-| `autostart` | boolean | `true` | | Start the lead when the hub starts. |
-| `lane_threads` | string | `"lane"` | `lane`, `lead` | Who takes your messages in a lane's Discord thread. `lane`: the lane that owns the thread; two lanes claiming it hold the message. `lead`: the lead, like any other message, with a line naming the lane; it answers you there (the reply is owed like any other) and passes the lane its part with `lane.send`, so a lane busy with long work never leaves you without an answer. Replies and presses answering the lead's questions go to the lead either way. |
-| `idle_sleep` | duration | `"2h"` | `"0s"` (off), or `"5m"` to `"720h"` | Put the lead to sleep after it has been fully idle this long: no turn running, no message waiting for it or in doubt, no open question or approval card, no open owner question, no open lane and no message of yours still unanswered with a reminder to come (reminders reach only an awake lead). Quiet notes that wait for its next turn do not keep it awake; they go with its first turn after it wakes. The hub then stops the lead's OMP the orderly way (never during a turn) and keeps its session. A message that would start a turn (yours, an urgent event, a lane report, `cataly lead send`) resumes the same session and is delivered once it is accepted. `cataly lead stop` and `cataly lead start` work as usual on a sleeping lead, and an update keeps it asleep. |
-| `answers` | string | `"final"` | `final`, `tool` | How the lead answers your messages. `final`: Cataly posts the lead's final message of the turn your message started, and the text of later turns after it. `tool`: Cataly posts no turn text by itself; each message handed to the lead says to answer it with its tool (`cataly_lead` op `answer`), which posts it the same way (split, into the thread started from your message), settles the owed reply and can add follow-ups. Unanswered messages still bring reminders. A change applies from your next message: a message already handed keeps the way it was handed with, so the turn text of one handed with `tool` is never posted, also after a change back to `final`. Either way, a turn only Cataly's own notices started (a lane report or alert, a watched job's line) answers none of your messages, and its text is not posted: the lead tells you with its tool, in the room the matter belongs to. |
-| `eval` | string | `"ask"` | `ask`, `deny` | The lead's OMP `eval` tool (browser and computer use). `ask`: offered, and every cell waits for your approval. `deny`: hidden and refused. Applies after a hub restart. See [`[sessions]`](#sessions) for what each sets and the risk. |
+| `cwd` | string | your home folder | absolute path | Working folder for a new chat session. On resume, Cataly keeps the folder recorded in its session (a real folder you own), even if this setting or the default has changed. |
+| `session_id` | string | none | any non-blank | Cataly resumes exactly this earlier conversation, even behind newer ones; if it cannot, Cataly is held, never replaced. `cataly chat start --fresh` is refused while it is set. |
+| `instructions` | string | none | absolute path to an owner-only file | Role instructions appended to Cataly's system prompt. |
+| `autostart` | boolean | `true` | | Start Cataly when the hub starts. |
+| `work_threads` | string | `"work"` | `work`, `cataly` | Who takes your messages in a work session's Discord thread. `work`: the session that owns the thread; two sessions claiming it hold the message. `cataly`: Cataly receives it with a line naming the work session, answers you in the thread, and passes the session its part with `work.send`, even when it is busy. Replies and presses answering Cataly's questions go to Cataly either way. |
+| `idle_sleep` | duration | `"2h"` | `"0s"` (off), or `"5m"` to `"720h"` | Put Cataly to sleep after it has been fully idle this long: no turn running, no message waiting for it or in doubt, no open question or approval card, no open work session and no message of yours still unanswered with a reminder to come (reminders reach Cataly only while it is awake). Quiet notes that wait for its next turn do not keep it awake; they go with its first turn after it wakes. The hub then stops Cataly's OMP the orderly way (never during a turn) and keeps its session. A message that would start a turn (yours, an urgent event, a work session report, `cataly chat send`) resumes the same session and is delivered once it is accepted. `cataly chat stop` and `cataly chat start` work as usual when Cataly is asleep, and an update keeps it asleep. |
+| `answers` | string | `"final"` | `final`, `tool` | How Cataly answers your messages. `final`: the hub posts the final message from the turn your message started and the text of later turns after it. `tool`: Cataly posts no turn text by itself; each message handed to Cataly says to answer it with its tool (`cataly` op `answer`), which posts it the same way (split, into the thread started from your message), settles the owed reply and can add follow-ups. Unanswered messages still bring reminders. A change applies from your next message: a message already handed keeps the way it was handed with, so the turn text of one handed with `tool` is never posted, also after a change back to `final`. Either way, a turn started only by notices (a work session report or alert, a watched job's line) answers none of your messages, and its text is not posted: Cataly tells you with its tool, in the room the matter belongs to. |
+| `eval` | string | `"ask"` | `ask`, `deny` | Cataly's OMP `eval` tool (browser and computer use). `ask`: offered, and every cell waits for your approval. `deny`: hidden and refused. Applies after a hub restart. See [`[sessions]`](#sessions) for what each sets and the risk. |
+
+Memory uses your OMP `memory.backend` setting; Cataly does not enable a backend for you. Fixed
+facts belong in `instructions`. At the first updated hub start, an existing `profile.md` is
+copied there once, preserving its original bytes and archives. If no file was configured,
+Cataly creates a private `lead-instructions.md` in its state directory and adds its absolute path
+to whichever section configures Cataly (`[cataly]` in a new file). Later edits to that file remain
+yours; the profile is not imported again.
 
 ```toml
-[lead]
+[cataly]
 model = "anthropic/claude-sonnet-4-5"
 thinking = "medium"
 cwd = "/home/me/work"
 idle_sleep = "2h"
 ```
 
-Starting and resuming the lead. These limits are fixed, not settings:
+Starting and resuming Cataly. These limits are fixed, not settings:
 
 - One start attempt has 60 seconds from launching OMP until its conversation is confirmed (ready,
   protocol and two matching identity readbacks), plus up to 30 seconds to close an attempt that
-  failed. At 15 seconds a still-starting lead is not a failure yet: you get one message saying so.
+  failed. At 15 seconds, Cataly is not held yet: you get one message saying it is still starting.
 - Only an attempt that ran out of time, whose OMP was proven gone, is tried again, on the same
   conversation, after 1, 2, 4, 8 and 16 seconds, within one 5-minute recovery that a hub restart
   continues rather than restarts.
-- Anything else holds the lead: an OMP that exits or answers wrongly before it is ready, a
+- Anything else holds Cataly: an OMP that exits or answers wrongly before it is ready, a
   conversation file that is missing or does not pass the resume check, an earlier OMP that may
   still run, or the 5 minutes spent. The conversation, its work and your waiting messages are
   kept; nothing is replaced or deleted, and a hold stays over hub restarts and updates. You get
   one message in your home room, in `[hub] language`, with the reason. After fixing the cause run
-  `cataly lead start` to resume the same conversation; `cataly lead start --fresh` starts a new
-  one only if that is what you want. `cataly lead status` and `cataly health` show the target,
+  `cataly chat start` to resume the same conversation; `cataly chat start --fresh` starts a new
+  one only if that is what you want. `cataly chat status` and `cataly health` show the target,
   the attempt, the last cleanup and lease answer, the inbox counts and, while held, the same text.
-- The lead starts a new conversation by itself only the very first time. After a fresh start you
+- Cataly starts a new conversation by itself only the very first time. After a fresh start you
   asked for fails, the old conversation stays recorded and held until you choose
-  `cataly lead start --fresh` (try fresh again) or `cataly lead start` (resume the old one).
+  `cataly chat start --fresh` (try fresh again) or `cataly chat start` (resume the old one).
 - Messages wait, untouched, until the conversation is confirmed, and then go once. A message
-  written to the lead just before its OMP stopped is looked up in the whole conversation file.
+  written to Cataly just before its OMP stopped is looked up in the whole conversation file.
   It is written again, once at most and under its original ID, only when the complete file proves
   it never arrived; a file that ends mid-entry or cannot be read proves nothing, so the message is
-  reported in doubt instead (`cataly lead inbox` lists it, and you decide). Your own messages from
+  reported in doubt instead (`cataly chat inbox` lists it, and you decide). Your own messages from
   Discord, Telegram or Slack are the exception: one in doubt is written once more under its
-  original ID, so it may reach the lead twice but is never lost, and its room never waits for it.
+  original ID, so it may reach Cataly twice but is never lost, and its room never waits for it.
 
-## `[fallback]`
+## `[fallback]` (moving to OMP)
 
-What OMP may do when a model fails. Written into OMP's settings for hosted sessions only when set;
-unset keeps OMP's own setting. Fallback moves to another configured model. Cataly's `NO_REDEEM`
-overlay stops only OMP's automatic reset redemption, not explicit CLI/API redemption. Metered
-fallback and already-enabled overage can still cost money; this is not a hard no-spend guarantee.
+A 0.2.10 `[fallback]` still works in this version: the hub writes it into its OMP overlay as
+`retry.modelFallback: true`, `retry.fallbackRevertPolicy: cooldown-expiry`, and your `on` and
+`chains` as `retry.fallbackOn` and `retry.fallbackChains`, as 0.2.10 did. `cataly config check`
+warns once and names those four OMP keys. Move the values into your OMP settings and delete
+`[fallback]`; the next version no longer reads it. Without `[fallback]`, hosted sessions follow
+your OMP `retry.*` settings unchanged. `cataly setup --fallback-on` and `--fallback-chain` are
+gone; `model.set` sets only the model.
 
-| Key | Type | Default | Allowed | What it does | Setup |
-|---|---|---|---|---|---|
-| `on` | string | unset | `any`, `usage-limit`, `except-usage-limit` | Which errors make OMP fall back (OMP `retry.fallbackOn`). | `--fallback-on` |
-| `chains.<role>` | list of strings | none | `provider/id` models | Ordered models OMP may move to for that role (OMP `retry.fallbackChains`). | `--fallback-chain` writes `chains.default` |
-
-```toml
-[fallback]
-on = "usage-limit"
-
-[fallback.chains]
-default = ["anthropic/claude-sonnet-4-5", "openai/gpt-5"]
-```
+Cataly's `NO_REDEEM` overlay still blocks automatic reset redemption. This is not a spending
+cap: an explicit reset, metered fallback, or already-enabled overage can cost money.
 
 ## `[discord]`
 
-The Discord bot: where its token is, and intake (which messages reach the lead). Intake runs only
+The Discord bot: where its token is, and intake (which messages reach Cataly). Intake runs only
 when both `owner` and `channels` are set; setting one without the other is an error.
 
 | Key | Type | Default | Allowed | What it does | Setup |
@@ -347,21 +407,35 @@ when both `owner` and `channels` are set; setting one without the other is an er
 | `guild` | string | none | Discord ID | Your server. Needed for destinations that name a channel by name, and for voice. | `--guild` |
 | `api_base` | string | Discord's API | `http(s)://` on localhost only | Test override of the API address. | |
 | `owner` | string | none | Discord user ID | Your account. | `--owner` (default: the application's owner) |
-| `channels` | list of strings | `[]` | Discord IDs, at most 256, duplicates dropped | Watched channels, threads, DMs and forums. Can also be set from the [ops panel](#ops)'s 📡 button; a change applies on the running connection. | `#cataly`, found or created |
-| `follow_threads` | boolean | `true` | | Also take threads under watched channels. Answers go into owner-started threads and lead work threads outside lanes. A lane-owned thread keeps its kickoff first and the lead's pointer in the channel. A definite refusal may move the remaining answer to the channel; an uncertain part stays at its saved destination, even after a restart or closure. Off: answers stay in the channel. | |
-| `home` | string | the one watched channel, if there is exactly one | one of `channels` | Where the lead's questions go when nothing else names a room: not a room or thread, a request-log item with a room, a lane (`source` `lane:<key>`: its thread, else the room it started from), nor lane events that woke the lead. OMP's questions in a run your message did not start go to the room of the lane events that woke it, else here. | `#cataly` when there are several |
-| `remote_approvals` | boolean | `false` | | Let you approve OMP permission requests by button, on a card in `[hub] language` with the command (or an eval cell's code) in a code block. A lane's eval approvals get such a card in the lane's thread. Cataly's own tools never ask; other approvals follow your OMP settings. Cataly adds no fixed read-only command list. The card replies to your message that started the lead's run; in a run that lane events woke, it goes to that lane's thread (else the room it started from); with neither, the request is denied. | `--approvals on\|off` (setup's default: on) |
-| `form_default_after` | duration | `"3m"` | 1s–1h | A question from OMP with one recommended choice takes it after this long. A question the lead records (`question.ask`) never takes its recommended option by itself. | |
+| `channels` | list of strings | `[]` | Discord IDs, at most 256, duplicates dropped | Watched channels, threads, DMs and forums. Can also be set from the [ops panel](#ops)'s 📡 button; a change applies on the running connection. | `#cataly` and the forum `#cataly-work`, found or created |
+| `follow_threads` | boolean | `true` | | Also take threads under watched channels. Answers go into owner-started threads and other threads Cataly opens outside work sessions. A thread owned by a work session keeps its kickoff first and Cataly's pointer in the channel. A definite refusal may move the remaining answer to the channel; an uncertain part stays at its saved destination, even after a restart or closure. Off: answers stay in the channel. | |
+| `home` | string | the one watched channel, if there is exactly one | one of `channels` | Where OMP questions go when no request of yours is waiting: a question in a run you started goes to the room your request came from (its thread, when there is one). Questions in a run started only by work session events go to that work session's room when known, otherwise here. Setup also posts its fixed completion greeting here. | `#cataly` when there are several |
+| `remote_approvals` | boolean | `false` | | Let you approve OMP permission requests by button, on a card in `[hub] language` with the command (or an eval cell's code) in a code block. A work session's eval approvals get such a card in the work session's thread. Cataly's own tools never ask; other approvals follow your OMP settings. Cataly adds no fixed read-only command list. The card replies to your message that started Cataly's run; in a run that work session events woke, it goes to that work session's thread (else the room it started from); with neither, the request is denied. | `--approvals on\|off` (setup's default: on) |
+| `form_default_after` | duration | unset | 1s–1h | Set, an OMP question with one recommended choice takes it after this long. Unset, every question waits for your answer. | |
 | `profile` | boolean | `true` | | `cataly setup` puts Cataly's avatar and banner on the bot where the bot has none (or still has Cataly's older ones); an image you set yourself is kept. Off: setup leaves the profile alone. | `--profile` re-applies them |
 | `away` | duration | `"3h"` | 1s–720h | You count as back when your message comes this long after your previous one. | |
-| `others` | list of strings | `[]` | subset of `channels` | Watched rooms where you talk with other people. | |
-| `others_alert` | duration | `"120m"` | 1s–168h | A message from someone else in those rooms unanswered this long is reported once. | |
-| `others_drop` | duration | `"24h"` | 1s–720h | Such entries older than this are dropped silently. | |
+
+**Work-session forum.** A forum in `channels` that is in `guild` and has a tag for every status
+(진행 / 확인 필요 / 끝남, or In progress / Needs you / Done; either language's names are recognised)
+is the work-session forum, the one named `#cataly-work` first; `cataly setup` makes `#cataly-work`
+so, and one you renamed still counts. A work session opened from your message is a post there only
+when the forum shows it to exactly who sees your message (the same server and the same permission
+overwrites as the message's channel, or its thread's parent); the post starts with a link to your
+message, and its status is the post's tag; your own tags stay, and a post is never archived. From a
+channel with other overwrites (a private one, say), a DM, or when there is no such forum or it is
+gone, a work session's thread opens on your message and its status shows only on the ops panel's
+work-session line. Work session thread titles carry no status word (one an earlier version put there
+comes off at the next status change).
+
+No longer used: `others`, `others_alert` and `others_drop` (reports of other people's unanswered
+messages). They are accepted and ignored; `cataly config check` warns once for each, and they can be
+deleted.
 
 ```toml
 [discord]
 owner = "100000000000000001"
-channels = ["100000000000000010"]
+channels = ["100000000000000010", "100000000000000011"]
+home = "100000000000000010"
 ```
 
 ## `[telegram]`
@@ -369,6 +443,9 @@ channels = ["100000000000000010"]
 Intake runs when `owner` is set. IDs may be written as numbers or as strings. Answers and posts go
 out with their markdown shown as Telegram formatting (bold, italic, struck, code, code blocks,
 links); one Telegram refuses to format is sent again as plain text.
+
+Use a new bot, or one without a webhook: Cataly reads updates by polling, and it stops Telegram
+intake when another program has set a webhook for the bot (Cataly never changes it).
 
 | Key | Type | Default | Allowed | What it does | Setup |
 |---|---|---|---|---|---|
@@ -389,25 +466,28 @@ topic = 1
 
 ## `[slack]`
 
-Intake runs when `owner` is set. Only your messages, and those of members in `allow`, are taken.
+Cataly takes part as the Slack app's bot user, which sees only conversations it is in. Intake runs
+when `owner` is set. Only your messages, and those of members in `allow`, are taken.
 
 | Key | Type | Default | Allowed | What it does | Setup |
 |---|---|---|---|---|---|
 | `token_file` | string | `secrets/slack-tokens` | absolute path | The tokens file (see [Tokens](#tokens-and-keys)). | `--slack-token-file` |
 | `api_base` | string | Slack's API | localhost only | Test override. | |
-| `role` | string | `"app"` | `app`, `member` | `app`: the bot user, sees only conversations it is in. `member`: the app's user token, with that member's own access (needs a paid seat). | `--slack-role` |
 | `owner` | string | none | member ID starting with `U` or `W`, such as `U0123ABCD` | Your account. | `--slack-owner` |
 | `allow` | list of strings | `[]` | Slack member IDs | Further members whose messages are taken. | |
 
+No longer used: `role` (the member role through a user token is removed; every Slack account is the
+app's bot user, and an `api=xoxp-…` token is refused). The key is accepted and ignored, `cataly
+config check` warns once, and it can be deleted.
+
 ```toml
 [slack]
-role = "app"
 owner = "U0000OWNER"
 ```
 
 ## `[context]`
 
-Extra lines added to requests sent to the lead. Both are off by default.
+Extra lines added to requests sent to Cataly. Both are off by default.
 
 | Key | Type | Default | Allowed | What it does |
 |---|---|---|---|---|
@@ -424,7 +504,7 @@ facts = true
 "discord:100000000000000010" = "the release room"
 ```
 
-## `[voice]` and `[transcribe]`
+## `[voice]`
 
 `[voice]` is the Discord voice assistant. It is off unless `enabled = true`; while off, its other
 keys are not read, but a key that is not in the table below is an error at load time either way.
@@ -433,7 +513,7 @@ field, but the rest of the configuration still applies. A build without the `voi
 `enabled = true` the same way. Voice also needs `[discord] guild` and `[discord] owner`.
 
 The bot joins `voice_channel` when you join it and leaves when you leave. At hub start, after
-an update, or after `cataly voice restart`, it joins only if the Gateway shows you there; otherwise
+an update, or after you ask Cataly to restart voice, it joins only if the Gateway shows you there; otherwise
 it waits for you. Silence closes only the paid provider session: while you remain in the channel,
 the bot stays connected so your next speech can wake it. Holds and minute and spending caps still
 govern whether a paid session can start.
@@ -455,8 +535,9 @@ Two providers can carry the call, chosen with `provider`:
 Keys only one provider takes are an error with the other: `backend_model`, `backend_prices`,
 `reasoning_effort` and `speech_price_per_minute` are OpenAI's, `live_prices` is Gemini's.
 
-`cataly setup --voice on` writes `enabled = true` and fills in what the file does not set; keys you
-set are kept, and a later run changes only what a voice flag names:
+When the key is ready, the first Discord setup previews the call costs and enables voice when
+you apply the changes. `cataly setup --voice on` does the same for an existing installation.
+Both fill only missing keys; a later run changes only what a voice flag names:
 
 - `provider`: `gemini` with `--voice-provider gemini`; OpenAI otherwise. Naming the other provider
   while voice is on (`--voice-provider openai|gemini`) replaces the models, voice and prices with
@@ -465,7 +546,7 @@ set are kept, and a later run changes only what a voice flag names:
 - `voice_channel`: the voice channel `--voice-channel <id|name>` names (a name that does not exist
   is created), else the server's only voice channel, else the one named `General` or `일반`, else a
   voice channel `Cataly`, found or created.
-- `text_channel`: the lead's home channel.
+- `text_channel`: Cataly's home channel.
 - With OpenAI: `speech_model = "gpt-live-1"`, `backend_model = "gpt-5.6-luna"`,
   `summary_model = "gpt-6-luna"`, `voice = "marin"`; `backend_prices` and `summary_prices`
   0.25 / 0.025 / 0.3 / 2.0 USD per million tokens (input, cached input, cache write, output),
@@ -484,9 +565,9 @@ set are kept, and a later run changes only what a voice flag names:
   `--voice-cap-usd` say.
 - `key_file`: the file `--voice-key-file` names, else `secrets/voice-key` when it exists. Cataly
   does not look for a key OMP stores: OMP keeps provider keys in its own credential store and has
-  no public command that names a key file without reading the key. Without a key file setup stops
-  before it enables anything and asks you to save your OpenAI or Gemini API key in
-  `secrets/voice-key` (`chmod 600`).
+  no public command that names a key file without reading the key. If the default key is missing,
+  first setup leaves voice off and finishes the rest. Save the key (`chmod 600`), then run
+  `cataly setup --voice on`. Explicitly enabling voice without a private key stops setup.
 
 The summary says plainly that calls cost money on your OpenAI or Gemini key and shows the caps. On
 yes setup creates the voice channel if one is to be made, checks that voice would start with what
@@ -540,114 +621,105 @@ summary_prices = { input = 0.3, cached_input = 0.3, cache_write = 0.3, output = 
 search_price = 0.014
 ```
 
-`[transcribe]` is the owner command behind `cataly transcribe <file|url>`; the audio file's path is
-appended to it. A URL is downloaded first.
+No longer used: `[transcribe]` and the `cataly transcribe` command are removed. The section is
+accepted and ignored, `cataly config check` warns once, and it can be deleted.
+
+## `[work]`
+
+Defaults for work sessions that Cataly opens and the rules they run under.
 
 | Key | Type | Default | Allowed | What it does |
 |---|---|---|---|---|
-| `command` | list of strings | none | program first, non-empty | The transcription command. |
-| `max_mib` | integer | `25` | 1–1024 | Largest download, in MiB. |
+| `model` | string | OMP's default | `provider/id` | Model of new work sessions. |
+| `cwd` | string | none | absolute path | Default working folder of new work sessions. |
+| `thread_member` | boolean | `true` | | Add you to work session threads the hub creates. |
+| `owner_alerts` | boolean | `true` | | Post work session alerts directly to you in the work session's thread, its original room, or your home room. With `false`, only urgent alerts reach you, and the others go to Cataly. Alerts are worded in your `[hub] language`. |
+| `eval` | string | `"ask"` | `ask`, `deny` | The work sessions' OMP `eval` tool (browser and computer use). `ask`: offered, and every cell waits for your approval on a card in the work session's thread; Cataly cannot approve it. `deny`: hidden and refused. Look-only work sessions always deny. Applies after a hub restart. See [`[sessions]`](#sessions). |
 
-```toml
-[transcribe]
-command = ["/usr/local/bin/whisper-cli", "--model", "base"]
-```
+Cataly opens a session with the `cataly` tool's `work.open` op. The session starts from your own
+message: `origin` (or `thread_from`) names it, and the hub hands on its text as Cataly received it,
+with at most one line of Cataly's (`note`). Cataly writes no request of its own; `request` and
+`request_file` are accepted with a warning for one version. On the command line you give your
+request yourself as `request` text or an absolute `request_file` path, not both. The work session
+reports through `cataly_work`.
 
-## `[lanes]`
+A work session starts under the same fixed rules as Cataly: 60 seconds per attempt, one notice
+if it is still starting at 15 seconds, and retries within 5 minutes when resuming a known session
+after a timeout with proven exit. After a hub restart, update or worker reconnection, a work session
+resumes its own conversation. If it cannot come back, it is held with the reason and keeps its
+record, conversation, messages and worktrees. Ask Cataly to reopen it: the `work.reopen` operation
+answers `resumed`, `recovering` (the final result follows in the work session's thread), or `held`.
 
-Defaults for lanes (worker sessions the lead opens) and the rules they run under.
-
-| Key | Type | Default | Allowed | What it does |
-|---|---|---|---|---|
-| `model` | string | OMP's default | `provider/id` | Model of new lanes. |
-| `cwd` | string | none | absolute path | Default working folder of new lanes. |
-| `max` | integer | `20` | 0–1000; `0` = no limit | Live lanes at most. |
-| `start_budget` | duration | `"180s"` | 10s–30m | How long a lane may take to start. |
-| `objection` | duration | `"5m"` | 1s–24h | Window in which you can object to a proposed lane. |
-| `ceiling_minutes` | number | no ceiling | finite, 0 or more | Default run-time ceiling per lane. |
-| `ceiling_tokens` | number | no ceiling | finite, 0 or more | Default token ceiling per lane. |
-| `ceiling_cost` | number | no ceiling | finite, 0 or more | Default cost ceiling per lane. |
-| `post_kinds` | list of strings | all five | `progress`, `stuck`, `waiting`, `stopped`, `finished` | Report kinds posted to the lane's thread automatically. |
-| `post_raw` | boolean | `true` | | Post the lane's own report text (else only summaries). |
-| `thread_member` | boolean | `true` | | Add you to lane threads the hub creates. |
-| `owner_alerts` | boolean | `true` | | Post every lane alert to you as well as to the lead: in the lane's own thread, or in the room the lane started from when it has no thread. Your home room gets one only when the lane has neither (or started from Telegram or Slack) or that post fails. Alerts are worded in your `[hub] language`. With `false` only urgent ones still reach you (a held start or turn, a reached ceiling, a dialog waiting, a delivery in doubt, a stall or stuck lane), so you learn of a held lane even while no lead runs; the rest (a goal OMP refused, a report or kickoff not posted, a lane restored and the like) reach only the lead, which decides what to pass on. A report, kickoff or recovery result that could not be posted in the lane's thread is told in your home room. To silence stall and stuck alerts too, use `[lanes.oversight] enabled = false`. Lane recaps still come to you. |
-| `identities.<owner/name>` | string | none | an email address | The commit identity the policy check expects in that repository. |
-| `eval` | string | `"ask"` | `ask`, `deny` | The lanes' OMP `eval` tool (browser and computer use). `ask`: offered, and every cell waits for your approval on a card in the lane's thread; the lead cannot approve it. `deny`: hidden and refused. Look-only lanes always deny. Applies after a hub restart. See [`[sessions]`](#sessions). |
-
-A lane that was running comes back on its own conversation after a hub restart, an update or
-its worker reconnecting, with the lead's fixed limits: 60 seconds per start attempt, a notice at
-15 seconds, and retries of a timed-out attempt within 5 minutes. A lane that cannot come back is
-held with the reason, and keeps its record, conversation, messages and worktrees; nothing is
-rolled back. `cataly lane reopen` answers `resumed`, `recovering` (the final result follows in the
-lane's thread) or `held`.
-
-On your own message, the lead can close despite unsent work or failed checks, open past the lane
-count or pressure hold, or restart a live lane now. `lane.ceiling` raises or removes a lane's cost
-cap (`ceilings: {cost: 2}` or `{cost: "off"}`), reopening its conversation with the new OMP cap.
+On your own message, Cataly can close despite unsent work or failed checks, open past the
+session or worker cap, or restart a live work session now.
 These overrides cite your admitted message, not forwarded text, and do not ask you again.
 
-Closing a lane removes a worktree only when nothing in it would be lost. A worktree with
+Closing a work session removes a worktree only when nothing in it would be lost. A worktree with
 uncommitted or untracked changes, commits on no remote, or ignored files (build caches and other
 ignored output included) is kept and named in the close receipt, as is one whose check fails.
 Cataly never deletes kept files or caches by itself: disposing of them is your explicit action,
 for example removing the worktree with git once you have looked at it.
 
-`[lanes.oversight]`: when the hub nudges a lane. The reminders and the stall alert must come in
-order: `first_reminder` < `second_reminder` < `stall`.
+A work session's report is text with optional attachments, posted immediately. It may name who needs to
+reply (`needs: owner` or `needs: cataly`). When a turn ends without a report, the hub posts what the work session last
+said in that turn to its thread, once; home folder paths show as `~` and secret-shaped text is
+masked, as in the hub's other posts. A turn that made a report posts only the report.
 
-| Key | Type | Default | Allowed | What it does |
-|---|---|---|---|---|
-| `enabled` | boolean | `true` | | Turns the reminders, the stall alert and the stuck alert on. Closing after the objection window, dialog notices, ceilings and held messages run either way. |
-| `first_reminder` | duration | `"10m"` | 1s–24h | First reminder to a silent lane. |
-| `second_reminder` | duration | `"20m"` | 1s–24h | Second reminder. |
-| `stall` | duration | `"40m"` | 1s–24h | The lane is reported stalled: this long without a report with new evidence, a commit or changed file in its worktrees, or a turn of its own (a running turn counts up to `busy`; turns that only answer reminders do not). |
-| `busy` | duration | `"20m"` | 1s–24h | A lane working without a break this long… |
-| `quiet` | duration | `"20m"` | 1s–24h | …and without progress this long (a report with new evidence, a commit or a changed file in its worktrees) and without work in its turn this long (a tool call or model turn OMP finished, a report of any kind) is judged stuck. |
-| `sweep` | duration | `"5m"` | 1s–24h | How often oversight looks. |
-| `thread_quiet` | duration | `"20m"` | 1s–24h | A progress report posts to the thread only after this quiet time. |
+On `submit`, Cataly runs the work session's proof in its working directory. For a command, set `argv` and
+optionally `expected_exit` (default 0), `pattern` (a regular expression on stdout), and `timeout`
+in seconds (default 30). An item such as `{"kind":"owner","text":"Check the exported image"}`
+waits for your decision. The thread card shows the results and masked excerpts. Successful proof
+closes the work session without an objection period. Failed proof returns to the same session; on an owner
+check, only you can finish or send the work back. Closing still protects unsent work and messages.
 
-`[lanes.shell]` (`deny` and `allow`) is retired. It is accepted and ignored, even with old invalid
+No longer used: `[work] objection`, `post_kinds` and `post_raw`. `cataly config check` warns
+once for each; the hub ignores their values. A 0.2.10 file with `post_kinds = []` or
+`post_raw = false` kept work session text out of its threads; its warning says that reports and
+last words now post there at once. Replace old pull request, issue, web, or policy checks with a
+command or owner confirmation when opening a work session. A work session open at the update with
+a stored `file` check still finishes: a bare path passes when it exists where the work session
+runs, and a check that also named a hash or a field waits for your confirmation.
+
+No longer used: `[work] max`, `start_budget`, `ceiling_minutes`, `ceiling_tokens`,
+`ceiling_cost` and the `[work.identities]` table. `cataly config check` warns once for each, and
+they can be deleted. Use `[sessions] cap` to limit sessions. To set a cost or time limit in OMP,
+use its `session.maxCost` setting or pass `--max-cost=…` or `--max-time=…` in
+`[sessions] extra_flags`. If you roll back to 0.2.10, remove `--max-cost` from `extra_flags`;
+that version only accepts the cap from its lane settings.
+
+No longer used: `[work.oversight]` (`enabled`, `first_reminder`, `second_reminder`, `stall`,
+`busy`, `quiet`, `sweep` and `thread_quiet`) belonged to the removed reminders and stall and stuck
+alerts. The keys are still accepted and ignored; `cataly config check` warns once for each, and
+they can be deleted.
+
+`[work.shell]` (`deny` and `allow`) is retired. It is accepted and ignored, even with old invalid
 patterns; `cataly config check` warns once. The built-in spending rule still applies to every
-session. Lane records keep the retired fields for one version so rollback can read them.
+session. Work session records keep the retired fields for one version so rollback can read them.
 
 ```toml
-[lanes]
+[work]
 model = "anthropic/claude-sonnet-4-5"
-max = 4
 ```
 
 ## Coordination: `[coord]`
 
-Named slots, the owner-notes hour and worker-offline queued launches.
+Worker-offline queued launches.
 
-`[coord.slots]`
-
-| Key | Type | Default | Allowed | What it does |
-|---|---|---|---|---|
-| `count` | integer | `1` | 1–64 | Slots per name unless `sizes` names it. |
-| `load` | integer | `80` | 1–10000 | Slot grants wait while the one-minute load per core is at or above this per cent. |
-| `sizes.<name>` | integer | `count` | 1–64; name: letter or digit, then letters, digits, `_`, `.`, `-`, at most 64 | Slots for that name. |
-
-`[coord.planner]`: the planner itself is removed; these two keys remain.
+`[coord.planner]`: the planner itself is removed; only `queue_expiry` remains.
 
 | Key | Type | Default | Allowed | What it does |
 |---|---|---|---|---|
-| `notes_hour` | integer | none | 0–23 | Local hour of the daily owner-notes refresh. |
 | `queue_expiry` | duration | `"24h"` | 1h–720h | A queued launch expires after this. |
 
-Removed features' settings are still accepted and ignored; `cataly config check` warns once for
-each, and they can be deleted: the planner's `enabled`, `interval`, `max_open`, `max_starts`,
-`import_label` and `decision_label`, `[coord.review]` and `[coord.events]` of the removed PR
-review, merge check and lane event commands, `[[coord.publish]]` of the removed published files,
-and `coord.board` of the removed lane board. The ops panel is unaffected.
+No longer used: `notes_hour` and every other key under `[coord.planner]`, and `[coord.slots]`, `[coord.review]`,
+`[coord.events]`, `[[coord.publish]]` and `coord.board`, belong to removed features (the planner,
+named slots and `cataly slot`, PR review, merge check and work session event commands, published files,
+the work session board). They are accepted and ignored; `cataly config check` warns once for each, and
+they can be deleted. The ops panel is unaffected.
 
 ```toml
-[coord.slots]
-count = 2
-sizes = { build = 1 }
-
 [coord.planner]
-notes_hour = 8
+queue_expiry = "24h"
 ```
 
 ## `[outgoing]`
@@ -666,27 +738,19 @@ placeholder_words = ["TODO", "lorem ipsum"]
 banned_characters = ["—"]
 ```
 
-## `[limits]`
+## `[limits]` (no longer used)
 
-The account-limits view (`cataly limits`), and the cache the quota job shares.
-
-| Key | Type | Default | Allowed | What it does |
-|---|---|---|---|---|
-| `enabled` | boolean | `false` | | Turns the view on; off, `cataly limits` is refused. |
-| `cache` | duration | `"5m"` | 1m–24h | How long fetched usage data counts as fresh. |
-| `warn_percent` | integer | none | 1–100 | Shows each window's headroom to this level. |
-
-```toml
-[limits]
-enabled = true
-warn_percent = 80
-```
+This section is accepted with one warning and ignored, including all nested keys.
+`cataly limits` is replaced by `omp usage` (for this version `cataly limits` runs it with a
+warning). Quota alert jobs and the ops
+panel's usage view remain. The panel reuses fetched usage for five minutes; quota jobs fetch
+fresh usage on each tick.
 
 ## `[health]`
 
 | Key | Type | Default | What it does |
 |---|---|---|---|
-| `ignore` | list of strings | `[]` | Check names left out of the health status and the `health` job, such as `bridge`, `omp`, `config`, `discord.token`, `job.<name>`, `file.<path>`. |
+| `ignore` | list of strings | `[]` | Check names left out of the health status and the `health` job, such as `bridge`, `omp`, `config`, `discord.token`, `host`, `job.<name>`, `file.<path>`. |
 
 Each check reports `ok`, `info` or `warn`, and a warning names its fix:
 
@@ -696,9 +760,10 @@ Each check reports `ok`, `info` or `warn`, and a warning names its fix:
 | `omp` | the OMP found cannot host sessions | install OMP 19.1.1 or newer, or set `[omp] path` |
 | `bridge` | OMP's extension folder does not link this version's bridge | `cataly status --install` |
 | `discord.token`, `telegram.token`, `slack.token` | a messenger is configured but its token file is missing, empty or not owner-only | put the token in that file, mode `600` |
-| `lead` | a messenger is configured but there is no `[lead]`: messages wait with nobody to answer | `cataly setup --lead-model provider/id`, then `cataly config reload` |
-| `job.<name>` | a scheduled job has had no good tick for twice its cadence | `cataly job list` and the hub log |
+| Cataly (`lead` is the unchanged check ID for `ignore` and machine-readable output) | a messenger is configured but there is no `[cataly]`: messages wait with nobody to answer | `cataly setup --model provider/id`, then `cataly config reload` |
+| `job.<name>` | a scheduled job has had no good tick for twice its cadence | `cataly status jobs` and the hub log |
 | `file.<path>` | a file watched by a `health` job is missing or older than its limit | check the path in the health job |
+| `host` | the enabled `pressure` job last found free memory or free disk low (or unreadable) | free some memory or disk; the ops panel shows the numbers |
 
 ```toml
 [health]
@@ -708,16 +773,16 @@ ignore = ["bridge"]
 ## `[update]`
 
 Each newer stable release is announced once, never one you rolled back from. The notice only
-tells you; say "update" to the lead, or run `cataly update`, and it installs (it restarts a running
+tells you; say "update" to Cataly, or run `cataly update`, and it installs (it restarts a running
 hub on the new version; see the README).
 After the hub first runs a different version than its previous run, it says once that it was
 updated (or rolled back) and which sessions it resumed; an ordinary restart says nothing. Both go
-out like any job post (no mentions) and are not sent to the lead as work. Without `destinations`
+out like any job post (no mentions) and are not sent to Cataly as work. Without `destinations`
 they go to your home room: the `[discord]` home channel, else the `[telegram]` group (and topic)
 or your DM. With neither, they stay in the event log; for Slack, name a destination.
 
 **Going back a version.** Some releases upgrade the store so a conversation cannot be lost (0.2.7
-keeps the lead's resume anchor there), and a binary older than that upgrade cannot open it.
+keeps Cataly's resume anchor there), and a binary older than that upgrade cannot open it.
 `cataly rollback`, an update or install that switches versions, and `install.sh` over an existing
 install check this first, before the hub is stopped or any file switched: a version that cannot
 read the store is refused (exit status 6). Releases without a reader report use their exact known
@@ -748,12 +813,12 @@ A new version is out, Master. Say "update" and I will install it.
 {current} -> {latest} {url}
 ```
 
-After an update and after a rollback (`{sessions}` says how the lead came back and which lanes run
-again, such as `lead를 이어서 열었습니다. lane 2개를 이어서 열었습니다: a, b.`; a lead held for
-you says why and how to resume it; or nothing). The message waits up to a minute for the
-sessions. A lead or lane still recovering then is said to be recovering, never as a final result,
-such as `lead는 이전 대화를 복구하는 중입니다(대화와 작업은 보존됨). 최종 결과는 확정되면 따로
-알려드립니다.`; once it settles (at most one 5-minute recovery later) a second message to the same
+After an update and after a rollback, `{sessions}` says how Cataly came back and which work
+sessions run again, such as `Cataly를 이어서 열었습니다. 작업 세션 2개를 이어서 열었습니다: a, b.`.
+If Cataly is held, the notice says why and how to resume it. The message waits up to a minute
+for the sessions. A session still recovering is reported as recovering, not as a final result,
+such as `Cataly는 이전 대화를 복구하는 중입니다(대화와 작업은 보존됨).`; once it settles (at most
+one 5-minute recovery later) a second message to the same
 place gives the final result: `{latest} 업데이트 후 세션 최종 결과: {sessions}` (in English,
 `After the update to {latest}: {sessions}`). `cataly update` itself prints the same recovering or
 final line.
@@ -788,14 +853,14 @@ check = true
 ## `[ops]`
 
 The ops room, `#cataly-ops` after setup: one status panel and the few alerts worth a ping, kept
-apart from your talks with the lead. Events a job routes to this destination are not posted as
+apart from your talks with Cataly. Events a job routes to this destination are not posted as
 lines; the panel words them, in `[hub] language`, and the event log keeps them as before.
 
 | Key | Type | Default | Allowed | What it does |
 |---|---|---|---|---|
 | `destination` | string | `"cataly-ops"` when that is a Discord destination | a Discord destination in `[destinations]`; `""` turns the room off | Where the panel and alerts go. |
 | `mute` | duration | `"1h"` | 1m–24h | How long the mute button silences new alerts. |
-| `alerts.pressure` | boolean | `true` | | Post when the host has been in alert for five minutes (`pressure.alert`). |
+| `alerts.pressure` | boolean | `true` | | Post when the host is low on memory or disk (`host.low`). |
 | `alerts.quota` | boolean | `true` | | Post when a provider limit reaches an alert level (`quota.level`). |
 | `alerts.jobs` | boolean | `true` | | Post when a job routed here fails twice in a row. |
 | `alerts.backup` | boolean | `true` | | Post when a backup is refused (`backup.refused`). |
@@ -809,27 +874,26 @@ then edited in place: at most once a minute when something shown changed (a stat
 colour, a count, a job, a recent event), and at most once every 15 minutes when only the moving
 numbers did (load, free memory and disk, usage shares and reset times); 🔄 shows them at once. It
 follows the [board](#coordination-coord) rule otherwise. After an uncertain create it is never
-posted again: it stays in doubt until the lead names the message it found (board destination
+posted again: it stays in doubt until Cataly names the message it found (board destination
 `panel:<channel id>`). A panel an earlier Cataly posted as an embed is deleted once the new one is
 up, with its record (destination `ops:<channel id>`), so a rolled-back hub posts its own panel
 again; the new panel it leaves behind can be deleted by hand.
 The accent colour of its container is the worst state: green when all is fine, amber when
-something is worth a look (host busy or recovering, a limit of a provider a live session uses at
-90 % or more, a job with a failure, the lead in error or recovering), red when it needs you (host
-in alert, the lead held by OMP's usage limit or for the owner, a job failing twice or waiting for
-your ack). A spent limit of a provider no live session uses does not change the colour. From the
+something is worth a look (a limit of a provider a live session uses at 90 % or more, a job with a
+failure, Cataly in error or recovering), red when it needs you (Cataly held by OMP's usage
+limit or for the owner, a job failing twice or waiting for your ack). The host's figures and a
+spent limit of a provider no live session uses do not change the colour. From the
 top it shows:
 
 - the banner;
 - a small "Cataly status" line with the last update as a relative time, then the state as a
   headline (🟢 All fine, 🟡 Worth a look, 🔴 Needs you); amber and red name every reason on the
-  line below, the most serious first (`디스크 여유 3 GB · 작업 실패 (github)`,
-  `anthropic limit 100%`), then the mute while alerts are muted;
-- 🖥️ host: load bar and per cent with the host's state (ready, busy, or in alert for its cause:
-  overloaded, low memory, low disk; recovering once the checks pass again until the pressure
-  job's next tick clears the alert), free memory and disk, live sessions (the lead and the lanes)
-  of `max_sessions` (load and memory rounded to 5 %);
-- 👥 lead and lanes: the lead's state and model, lanes running and waiting, and workers;
+  line below, the most serious first (`작업 실패 (github)`, `anthropic limit 100%`), then the mute
+  while alerts are muted;
+- 🖥️ host: load bar and per cent, free memory and disk, and live sessions (Cataly and the
+  work sessions), as numbers only (load and memory rounded to 5 %); a host low on memory or disk is told
+  by its alert, not by the panel's colour;
+- 👥 Cataly and work sessions: Cataly's state and model, work sessions running and waiting, workers, and the number of unanswered messages;
 - 🔋 usage: one line per provider, by the name OMP reports, with its most used limit, a bar, the
   per cent and the reset time, and the 📊 details button beside it;
 - 🛠️ jobs: all fine, or which jobs need attention;
@@ -842,29 +906,30 @@ Buttons, for the owner only (anyone else gets a private refusal): 📊 details (
 with every limit), 🔄 refresh (once a minute at most), 🔕 mute (silences new alerts for `mute`;
 while muted it turns green and unmutes; the panel keeps updating), 📡 watched channels, and Models.
 
-**Models** opens a private list of the running lead and lanes. Select a session to see its current
+**Models** opens a private list of the running sessions, including Cataly. Select a session to see its current
 model and suggestions from the hub configuration and that session's OMP host. You can also enter
 an exact `provider/id` with an optional thinking level such as `:high` or `:auto`. Cataly verifies
 the idle session before saving and sends the result privately. A Tern session can switch to an
 upstream such as `openrouter/provider/model@vendor` when OMP confirms the route. Headless OMP
 can keep the active upstream or switch to the upstream configured on a catalog model.
 
-The lead reads `[lead]` on its next start. A lane reads its saved model. An explicit thinking level
+Cataly reads `[cataly]` on its next start. A work session reads its saved model. An explicit thinking level
 also applies on restart. A bare model clears Cataly's saved thinking override. OMP uses its default
 for a new conversation and restores the recorded level when it resumes an existing one. Reopen
 Models if the process restarts or the selected conversation changes.
 
-The lead's model changes three ways: Models changes the running lead and saves `[lead]`;
-`cataly lead model` changes only the running lead; the owner's `model.set` only saves
-`[lead] model` for the next start.
+Cataly's model changes three ways: Models changes it live and saves it to the configuration;
+`cataly chat model` changes it only in the running session; the owner's `model.set` saves it
+only for the next start. Saved changes use the section that already configures Cataly.
 
 **📡 Watched channels** opens a private channel picker (text and forum channels, up to 25) with
 the watched channels already chosen. On submit the hub first asks Discord, once per newly picked
 channel and within 2 s in all, whether the bot may view it and read its history; if not, the
 whole pick is refused with the channel and the missing permission named, and nothing changes.
 Then it writes `[discord] channels` into the file as it is at that moment, keeping your other
-lines, moves `home` to a watched channel when it would no longer be one (or sets it when several
-channels are now watched and it was unset), and drops channels no longer watched from `others`.
+lines, and moves `home` to a watched channel when it would no longer be one (or sets it when
+several channels are now watched and it was unset). Leaving `#cataly-work` out stops work sessions from
+opening their posts there.
 The result is checked as `cataly config check` does and applied as `cataly config reload` does;
 a result that is not valid, or a file that cannot be written, changes nothing and is reported. A
 new channel is read from the moment the change was applied (a message sent meanwhile is caught
@@ -878,9 +943,8 @@ leaves intake alone with one `relay.held` notice naming the missing permission; 
 channels are read as before. It is checked again at the next start or channel change.
 
 **Alerts** are small embeds with the thumbnail, each kind at most once an hour and none while
-muted. One whose condition clears (`pressure.clear`, `backup.clean`, the job working again) is
-edited to show it resolved and when, instead of a new post. Busy and ready changes never post;
-they only change the panel.
+muted. One whose condition clears (`host.cleared`, `backup.clean`, the job working again) is
+edited to show it resolved and when, instead of a new post.
 
 ```toml
 [ops]
@@ -892,7 +956,7 @@ alerts = { github = false }
 
 ## `[workers.<name>]`
 
-Other machines (or other OS users) that run lanes for this hub over SSH. `cataly worker add`
+Other machines (or other OS users) that run work sessions for this hub over SSH. `cataly worker add`
 writes a section; `cataly worker remove` takes it out. Enrolment, the forced command and the
 security boundary are described in `docs/design/workers.md`.
 
@@ -903,19 +967,19 @@ security boundary are described in `docs/design/workers.md`.
 | `name` | string | the section name | The name shown (the tailnet machine name with `tailscale`) |
 | `tailscale` | bool | `false` | `worker doctor` checks the address again with `tailscale ip` |
 | `repos` | list of strings | `[]` | Git origins (normalised to `host/owner/name`): placement evidence and doctor checks |
-| `lanes` | integer 1-8 | `1` | Remote lanes at once |
-| `check` | duration 1m-24h | `"10m"` | How often the hub checks the worker while no lane keeps it connected: it connects, reads its versions, OS, load, free memory and disk, and closes the connection again. The panel shows the result; the worker's details button checks at once |
+| `work` | integer 1-8 | `1` | Remote work sessions at once (`cataly worker add --work <n>`) |
+| `check` | duration 1m-24h | `"10m"` | How often the hub checks the worker while no work session keeps it connected: it connects, reads its versions, OS, load, free memory and disk, and closes the connection again. The panel shows the result; the worker's details button checks at once |
 
 Files: the hub's key `<config>/secrets/worker-<name>` (0600), the pins `<config>/known_hosts`,
 the hub ID `<config>/hub-id`. On the worker: `<config>/worker.toml` (`omp` path and `PATH`, written
 by `worker init`) and the root `<state>/worker/<hub id>/`. Worker states are kept in the store as
 coordination documents of kind `worker` (no schema migration).
 
-Lanes on a worker: `lane.open` takes `worker = <name>` (the lead sets it only from evidence). The
-worker keeps one bare clone per Git origin under `<root>/repos/` and a worktree per lane under
+Work sessions on a worker: `work.open` takes `worker = <name>` (Cataly sets it only from evidence). The
+worker keeps one bare clone per Git origin under `<root>/repos/` and a worktree per work session under
 `<root>/lanes/<key>`, at a commit that must be on the origin; the session file stays under
-`<root>/sessions/`. A remote lane counts toward `[lanes] max` and the worker's `lanes`, not toward
-`[sessions] cap`; it runs headless only. `repos` is placement evidence, not an allow-list.
+`<root>/sessions/`. Remote starts use the worker's `work` cap and run headless only. `repos` is
+placement evidence, not an allow-list.
 
 ```toml
 [workers.linux-box]
@@ -924,7 +988,7 @@ port = 2222
 name = "linux-box"
 tailscale = true
 repos = ["github.com/vntrevx/cataly-core"]
-lanes = 1
+work = 1
 ```
 
 ---
@@ -1107,14 +1171,16 @@ missing one is created private once you say yes. Setup makes the state folder a 
 #### `health`: report problems
 
 Runs the same checks as `cataly health` and reports a warning only after `strikes` consecutive bad
-ticks, then its clearing once. Checks in `[health] ignore` are skipped.
+ticks, then its clearing once. Checks in `[health] ignore` are skipped. The `host` check is told
+as `host.low` and `host.cleared`; every other check as `health.problem` and `health.cleared`.
 
 | Key | Type | Default | Allowed | What it does |
 |---|---|---|---|---|
 | `strikes` | integer | `2` | 1–5 | Consecutive bad ticks before a problem is reported. |
 | `files` | list of tables | `[]` | each `{ path = "<absolute>", max_age = "12h" }`; `max_age` 1m–8760h, default 12h | Files that must have changed within `max_age` (check `file.<path>`). |
 
-Events: `health.problem` (`check`, `detail`), `health.cleared` (`check`).
+Events: `health.problem` (`check`, `detail`), `health.cleared` (`check`), `host.low` (`cause`:
+`disk`, `memory` or both; `detail`), `host.cleared`.
 
 #### `items`: new items from a command (mail watch)
 
@@ -1129,32 +1195,29 @@ there. The command runs at most 60 s and never longer than `timeout`.
 
 Events: `items.new` (`job`, `id`, `title`).
 
-#### `pressure`: host load, memory and disk
+#### `pressure`: host memory and disk
 
-Samples the host. Any failing check holds new session starts, and an unknown value always holds.
-Tells the lead once when the host has failed a check for five minutes in a row (alert) and once
-when it clears, and once when it becomes ready for heavy compute and once when it is busy again.
-Once in a state, the load must cross back 10 percentage points past the line before the state
-changes again (ready below `ready_load`, busy again at `ready_load` + 10; in alert above
-`alert_load`, clear at or below `alert_load` − 10), so a load near a line does not flip it every
-tick. Without a pressure job, session starts use the same rule with the defaults below.
-`alert_load` must be greater than `ready_load`.
+Measures the host: each tick it records whether free memory (or container headroom) or free disk
+is below its floor, or unreadable. The `health` job's `host` check reports that once as `host.low`
+and its end once as `host.cleared`; when no `health` job is enabled, the pressure job sends those
+two events itself. The ops panel shows the load, memory and disk as numbers. Low memory clears once
+free memory is 5 percentage points above `min_free_memory` (half the room left above a floor
+higher than 90), low disk once free disk is 8 GB above `min_free_disk_gb`, so a value near a floor
+does not flip it every tick. Neither floor gates session starts.
 
 | Key | Type | Default | Allowed | What it does |
 |---|---|---|---|---|
-| `alert_load` | integer | `150` | 1–10000 | Load per core, in per cent, above which the host is in alert. |
-| `ready_load` | integer | `80` | 1–10000 | Load per core below which heavy compute is welcome. |
-| `min_free_memory` | integer | `20` | 0–100 | Free memory (and container headroom) share, in per cent, below which starts wait. |
-| `min_free_disk_gb` | integer | `50` | 0–1000000 | Free disk in GB below which starts wait. |
+| `min_free_memory` | integer | `10` | 0–100 | Free memory (and container headroom) share, in percent, below which memory is low. |
+| `min_free_disk_gb` | integer | `16` | 0–1000000 | Free disk in GB below which disk is low. |
 | `disk_path` | string | your home folder | absolute path | File system checked for disk space. |
-| `max_sessions` | integer | `20` | 0–1000; `0` = off | Live sessions, the lead's included, at or above this hold lane starts. |
 
-Events: `pressure.alert` (`reasons`, `cause`: the failing checks among `disk`, `memory`, `load`),
-`pressure.clear`, `pressure.ready` (`load`), `pressure.busy` (`load`).
+No longer used: `alert_load`, `ready_load` and `max_sessions` (the load notices, the ready and busy
+notices and the pressure session maximum are removed; `[sessions] cap` limits sessions), and the
+templates `pressure.alert`, `pressure.clear`, `pressure.ready` and `pressure.busy`. They are
+accepted and ignored, `cataly config check` warns once for each, and they can be deleted.
 
 ```toml
 [jobs.host]
 kind = "pressure"
-min_free_disk_gb = 20
-max_sessions = 6
+min_free_disk_gb = 30
 ```

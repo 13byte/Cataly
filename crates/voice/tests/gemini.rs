@@ -1,7 +1,7 @@
 //! Gemini Live end to end against the fake Gemini server: the setup and key, a spoken exchange with
 //! the speech model's own tool calls, search and token billing, the summary through
 //! `generateContent`, resumption on a new connection at `goAway`, a refused setup, a cancelled call
-//! and the playback proof of a lead reply.
+//! and the playback proof of a reply from Cataly.
 
 #![allow(
     clippy::unwrap_used,
@@ -226,12 +226,12 @@ async fn exchange_with_tools_search_and_summary() {
         turn_ms: 200,
         tools: vec![
             (
-                "pass_to_lead".into(),
+                "pass_to_cataly".into(),
                 json!({"request": "check `the` build", "high_risk": false}),
             ),
             (
                 "read_status".into(),
-                json!({"parts": ["lanes"], "early_update": false}),
+                json!({"parts": ["work"], "early_update": false}),
             ),
         ],
         search: vec!["main build status".into()],
@@ -292,7 +292,7 @@ async fn exchange_with_tools_search_and_summary() {
     }
     let responses = h.responses();
     let pass = responses.iter().find(|r| r["id"] == "fc_0").unwrap();
-    assert_eq!(pass["name"], "pass_to_lead");
+    assert_eq!(pass["name"], "pass_to_cataly");
     assert_eq!(pass["response"]["delivered"], true);
     let status = responses.iter().find(|r| r["id"] == "fc_1").unwrap();
     assert_eq!(status["name"], "read_status");
@@ -435,7 +435,7 @@ async fn a_late_tool_result_reaches_no_later_session() {
         reply_ms: 200,
         turn_ms: 200,
         tools: vec![(
-            "pass_to_lead".into(),
+            "pass_to_cataly".into(),
             json!({"request": "check the build", "high_risk": false}),
         )],
         ..Script::default()
@@ -527,7 +527,7 @@ async fn a_call_cancelled_while_it_runs_gets_no_result() {
     let script = Script {
         turn_ms: 300,
         tools: vec![(
-            "pass_to_lead".into(),
+            "pass_to_cataly".into(),
             json!({"request": "deploy", "high_risk": true}),
         )],
         cancel: Some(0),
