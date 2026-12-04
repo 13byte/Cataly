@@ -34,7 +34,10 @@ pub(super) use image::Image;
 #[derive(Clone)]
 pub(super) struct Image;
 
+// Linux runs its own executable, so this stub needs nothing captured; the methods keep the
+// macOS `Image` signatures (`workspace_image.rs`) that the shared callers use.
 #[cfg(target_os = "linux")]
+#[allow(clippy::unused_self)]
 impl Image {
     pub(super) const fn capture() -> Self {
         Self
