@@ -61,11 +61,33 @@ pub struct LivePrices {
     pub audio_output: f64,
 }
 
+/// Who runs GPT-Live's delegated work (facts, status and work the speech model hands off).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DelegationMode {
+    /// GPT-Live calls the configured Responses model and forwards its events (`OpenAI`).
+    Responses,
+    /// GPT-Live only announces a delegation; voice runs the Responses model itself and returns
+    /// the result. The mode gateways such as Vercel AI Gateway support.
+    Client,
+}
+
+impl DelegationMode {
+    /// Parses `responses` or `client`.
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "responses" => Some(Self::Responses),
+            "client" => Some(Self::Client),
+            _ => None,
+        }
+    }
+}
+
 /// Who runs the realtime session, with what only that provider needs.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Provider {
-    /// `OpenAI` GPT-Live: the speech model delegates facts, status and work to a Responses backend
-    /// model that calls the tools.
+    /// `OpenAI` GPT-Live (directly, or through a compatible gateway): the speech model delegates
+    /// facts, status and work to a Responses backend model that calls the tools.
     OpenAi {
         /// The delegated backend model.
         backend_model: String,
@@ -73,6 +95,8 @@ pub enum Provider {
         backend_prices: Prices,
         /// Backend reasoning effort.
         reasoning_effort: String,
+        /// Who runs the backend model.
+        delegation: DelegationMode,
     },
     /// Google Gemini Live: the speech model calls the tools itself and bills its own tokens.
     Gemini {
@@ -253,11 +277,18 @@ pub fn valid_effort(e: &str) -> bool {
     matches!(e, "minimal" | "low" | "medium" | "high")
 }
 
-/// Model and voice names: 1-64 of letters, digits, `.`, `-`, `_`.
+/// Voice names: 1-64 of letters, digits, `.`, `-`, `_`.
 #[must_use]
 pub fn valid_name(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 64
         && s.chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+}
+
+/// Model names: what [`valid_name`] takes, or `provider/model` (as gateways name models), each
+/// part such a name, 1-128 characters in all.
+#[must_use]
+pub fn valid_model(s: &str) -> bool {
+    s.len() <= 128 && s.split('/').count() <= 2 && s.split('/').all(valid_name)
 }

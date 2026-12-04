@@ -18,7 +18,7 @@ use crate::host::{GatewayEvent, Posted, VoiceHost};
 use crate::ledger::{self, Caps, Day, Spend};
 use crate::link::Endpoint;
 use crate::playback::Playback;
-use crate::session::{Effect, Session, State, ToolDone};
+use crate::session::{Done, Effect, Session, State};
 use crate::settings::{Provider, Settings};
 
 /// Owner audio this long above the wake level opens a session (VOICE req. 61).
@@ -124,7 +124,7 @@ struct Core<H: VoiceHost> {
     capped: bool,
     failed: Option<String>,
     finishing: Option<JoinHandle<()>>,
-    tools_tx: mpsc::Sender<ToolDone>,
+    tools_tx: mpsc::Sender<Done>,
 }
 
 /// Runs a call with a given audio side and presence signal.
@@ -193,12 +193,7 @@ pub async fn run_with_audio<H: VoiceHost>(
                 }
                 core.effects().await;
             }
-            done = tools_rx.recv() => {
-                if let (Some(done), Some(s)) = (done, core.session.as_mut()) {
-                    s.on_tool(done, Instant::now());
-                    core.effects().await;
-                }
-            }
+            done = tools_rx.recv() => core.done(done).await,
             // Playback is cleared when the session ends; only its summary may still need
             // completion checks. Waiting for presence or speech has no periodic work.
             _ = tick.tick(), if core.session.is_some() || core.finishing.is_some() => {
@@ -434,6 +429,26 @@ impl<H: VoiceHost> Core<H> {
                     Effect::Ended => self.ended(),
                 }
             }
+        }
+    }
+
+    /// A tool or client-delegation step finished. A backend request is paid for even when its
+    /// session ended meanwhile; one whose usage report cannot be priced holds voice, so no
+    /// unpriced spending goes on, whether or not its session still runs.
+    async fn done(&mut self, done: Option<Done>) {
+        if let Some(Done::Step(step)) = &done {
+            match step.spend {
+                Some(spend) if spend > 0.0 => self.record(0.0, spend).await,
+                Some(_) => {}
+                None => {
+                    self.fail("usage report with cached and written tokens above input")
+                        .await;
+                }
+            }
+        }
+        if let (Some(done), Some(s)) = (done, self.session.as_mut()) {
+            s.on_done(done, Instant::now());
+            self.effects().await;
         }
     }
 

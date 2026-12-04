@@ -45,7 +45,7 @@ pub(crate) struct VoiceOn {
 }
 
 /// Every `[voice]` key. Misspellings are load errors whether or not voice is on.
-const KEYS: [&str; 24] = [
+const KEYS: [&str; 25] = [
     "enabled",
     "provider",
     "voice_channel",
@@ -60,6 +60,7 @@ const KEYS: [&str; 24] = [
     "search_price",
     "speech_price_per_minute",
     "reasoning_effort",
+    "delegation",
     "preferences",
     "zone",
     "daily_minutes",
@@ -195,8 +196,10 @@ fn enabled(
 ) -> Option<Box<VoiceOn>> {
     use std::time::Duration;
 
-    use cataly_voice::settings::{defaults, valid_effort, valid_name, valid_price, valid_wake};
-    use cataly_voice::{Provider, Settings, Transport};
+    use cataly_voice::settings::{
+        defaults, valid_effort, valid_model, valid_name, valid_price, valid_wake,
+    };
+    use cataly_voice::{DelegationMode, Provider, Settings, Transport};
 
     use crate::relay::discord::Snowflake;
 
@@ -214,6 +217,18 @@ fn enabled(
         let s = v.string(errors, key).map(str::to_string);
         if s.as_deref().is_some_and(|s| !valid_name(s)) {
             errors.push(v.error(key, "expected 1-64 letters, digits, '.', '-' or '_'"));
+            return None;
+        }
+        required(s, errors, v, key)
+    };
+    let model = |errors: &mut Vec<ConfigError>, v: &mut Section<'_>, key: &str| {
+        let s = v.string(errors, key).map(str::to_string);
+        if s.as_deref().is_some_and(|s| !valid_model(s)) {
+            errors.push(v.error(
+                key,
+                "expected a model name (1-64 letters, digits, '.', '-' or '_'), optionally \
+                 after a 'provider/' prefix",
+            ));
             return None;
         }
         required(s, errors, v, key)
@@ -236,8 +251,8 @@ fn enabled(
             }
         }
     };
-    let speech_model = name(errors, v, "speech_model");
-    let summary_model = name(errors, v, "summary_model");
+    let speech_model = model(errors, v, "speech_model");
+    let summary_model = model(errors, v, "summary_model");
     let voice = name(errors, v, "voice");
     let summary_prices = prices(errors, v, "summary_prices");
     let search_price = number(
@@ -256,14 +271,27 @@ fn enabled(
                 "backend_model",
                 "backend_prices",
                 "reasoning_effort",
+                "delegation",
                 "speech_price_per_minute",
             ],
             "openai",
         );
+        // Gemini names models in its own paths (`models/<name>`): no `provider/` prefix.
+        for (key, m) in [
+            ("speech_model", &speech_model),
+            ("summary_model", &summary_model),
+        ] {
+            if m.as_deref().is_some_and(|m| m.contains('/')) {
+                errors.push(v.error(
+                    key,
+                    "a 'provider/' prefix is only for provider = \"openai\"",
+                ));
+            }
+        }
         live_prices(errors, v).map(|live_prices| Provider::Gemini { live_prices })
     } else {
         only(errors, v, &["live_prices"], "gemini");
-        let backend_model = name(errors, v, "backend_model");
+        let backend_model = model(errors, v, "backend_model");
         let backend_prices = prices(errors, v, "backend_prices");
         let reasoning_effort = v
             .string(errors, "reasoning_effort")
@@ -272,13 +300,24 @@ fn enabled(
         if !valid_effort(&reasoning_effort) {
             errors.push(v.error("reasoning_effort", "expected minimal, low, medium or high"));
         }
-        backend_model
-            .zip(backend_prices)
-            .map(|(backend_model, backend_prices)| Provider::OpenAi {
+        let delegation = match v.string(errors, "delegation") {
+            None => Some(DelegationMode::Responses),
+            Some(s) => {
+                let mode = DelegationMode::parse(s);
+                if mode.is_none() {
+                    errors.push(v.error("delegation", "expected responses or client"));
+                }
+                mode
+            }
+        };
+        backend_model.zip(backend_prices).zip(delegation).map(
+            |((backend_model, backend_prices), delegation)| Provider::OpenAi {
                 backend_model,
                 backend_prices,
                 reasoning_effort,
-            })
+                delegation,
+            },
+        )
     };
     let preferences = v.string(errors, "preferences").unwrap_or("").to_string();
     let zone = v
@@ -516,6 +555,46 @@ summary_prices = { input = 0.1, cached_input = 0.01, cache_write = 0.125, output
         };
         let paths: Vec<&str> = errors.iter().map(|e| e.path.as_str()).collect();
         assert!(paths.contains(&"voice.wake_dbfs") && paths.contains(&"voice.transport"));
+        // A gateway: `provider/model` names and client delegation.
+        let gateway = base
+            .replace("\"gpt-live-1\"", "\"openai/gpt-live-1\"")
+            .replace("\"gpt-5.6-luna\"", "\"openai/gpt-5.6-luna\"")
+            .replace("\"gpt-6-luna\"", "\"openai/gpt-6-luna\"");
+        let VoiceConfig::On(on) = voice_of(&format!("{gateway}delegation = \"client\"\n")) else {
+            panic!("valid gateway settings expected");
+        };
+        assert_eq!(on.settings.speech_model, "openai/gpt-live-1");
+        assert!(matches!(
+            on.settings.provider,
+            cataly_voice::Provider::OpenAi {
+                delegation: cataly_voice::DelegationMode::Client,
+                ..
+            }
+        ));
+        let VoiceConfig::On(on) = voice_of(base) else {
+            panic!("valid voice settings expected");
+        };
+        assert!(matches!(
+            on.settings.provider,
+            cataly_voice::Provider::OpenAi {
+                delegation: cataly_voice::DelegationMode::Responses,
+                ..
+            }
+        ));
+        let refused_at = |text: &str, path: &str| {
+            let VoiceConfig::Refused(errors) = voice_of(text) else {
+                panic!("refused expected at {path}");
+            };
+            assert!(errors.iter().any(|e| e.path == path), "{path}");
+        };
+        refused_at(
+            &format!("{base}delegation = \"server\"\n"),
+            "voice.delegation",
+        );
+        refused_at(
+            &base.replace("\"gpt-live-1\"", "\"a/b/gpt-live-1\""),
+            "voice.speech_model",
+        );
     }
 
     #[cfg(feature = "voice")]
@@ -562,6 +641,12 @@ summary_prices = { input = 0.3, cached_input = 0.3, cache_write = 0.3, output = 
             ["voice.backend_model", "voice.reasoning_effort"]
         );
         assert_eq!(refused("transport = \"webrtc\"\n"), ["voice.transport"]);
+        assert_eq!(refused("delegation = \"client\"\n"), ["voice.delegation"]);
+        let slashed = base.replace("\"gemini-4-live\"", "\"google/gemini-4-live\"");
+        let VoiceConfig::Refused(errors) = voice_of(&slashed) else {
+            panic!("refused expected for a provider/ Gemini model");
+        };
+        assert_eq!(errors[0].path, "voice.speech_model");
         assert_eq!(
             refused("speech_price_per_minute = 0.05\n"),
             ["voice.speech_price_per_minute"]

@@ -43,8 +43,8 @@ use std::time::{Duration, Instant};
 
 use cataly_voice::settings::starting;
 use cataly_voice::{
-    CallAudio, Day, Io, LedgerError, Passed, Posted, Prices, Provider, Reply, Settings, StatusPart,
-    StatusRead, Transport, VoiceHost,
+    CallAudio, Day, DelegationMode, Io, LedgerError, Passed, Posted, Prices, Provider, Reply,
+    Settings, StatusPart, StatusRead, Transport, VoiceHost,
 };
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
@@ -369,6 +369,7 @@ fn settings(g: &Gate, transport: Transport) -> Settings {
                 starting::BACKEND_PRICES,
             ),
             reasoning_effort: "low".into(),
+            delegation: DelegationMode::Responses,
         },
         preferences: String::new(),
         zone: "UTC".into(),

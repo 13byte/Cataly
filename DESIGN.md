@@ -390,6 +390,15 @@ the resumed session never made; the old connection is read to its end. Closing r
 already sent before the session ends, and queued tools no longer start. CI tests it against a fake
 Gemini server (`tests/support/gemini.rs`); the gated live test covers OpenAI only.
 
+**Gateways and client delegation.** A gateway serving GPT-Live (Vercel AI Gateway) is an `api_base`
+with `provider/model` names. Where it supports only GPT-Live's client delegation
+(`[voice] delegation = "client"`), the speech model only announces a delegation; the session then
+runs the backend itself in `crates/voice/src/backend.rs`: stateless `/v1/responses` requests (the
+transcript first, then each round's calls and results, at most 8), whose calls go through the same
+tool queue and status-read rules, and whose tokens are priced at `backend_prices`. The answer, or
+a failure to say, goes back as commentary for that delegation; nothing Responses-only is sent to
+GPT-Live. CI tests it against the fake realtime server's client mode.
+
 ## 6. Job engine
 
 ### 6.1 One table, one stream

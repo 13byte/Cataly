@@ -3,7 +3,8 @@
 //! - WebSocket: `GET /v1/live/sessions` upgraded, `session.start` first, base64 PCM audio events.
 //! - WebRTC: `POST /v1/live/sessions` with the session and an SDP offer, answered by a str0m peer
 //!   (ICE lite) that carries Opus audio and the `oai-events` data channel.
-//! - `POST /v1/responses`: the summary model.
+//! - `POST /v1/responses`: the summary model, and under client delegation the backend model
+//!   (requests with `tools`): the script's calls first, then a text answer once all are answered.
 //!
 //! One scripted [`Fake`] session logic serves both transports, so a test runs the same script over
 //! either and compares what the client did.
@@ -77,6 +78,10 @@ pub struct Script {
     pub reply_once: bool,
     /// Stream 20 ms of silence every tick, as the real API streams output audio continuously.
     pub idle_audio: bool,
+    /// When set, the fake backend (client delegation) answers only once this is notified.
+    pub backend_gate: Option<Arc<tokio::sync::Notify>>,
+    /// The fake backend's usage report (default: 1000 input, 200 cached, 100 output tokens).
+    pub backend_usage: Option<Value>,
 }
 
 /// What the fake saw.
@@ -99,6 +104,8 @@ pub struct Log {
     pub auth: Vec<String>,
     /// Summary requests.
     pub summaries: Vec<Value>,
+    /// Client delegation's backend requests.
+    pub backend: Vec<Value>,
     /// Error events sent for client events the real API rejects (`check`).
     pub rejected: Vec<Value>,
 }
@@ -270,6 +277,74 @@ fn error_event(mut error: Value, event: &Value) -> Value {
     json!({"type": "error", "event_id": "evt_error_fake", "error": error})
 }
 
+/// The text answer of the fake backend once every call is answered.
+pub const BACKEND_ANSWER: &str = "The build on main is green.";
+
+/// The fake backend model under client delegation: the request against what a stateless
+/// (`store: false`) Responses request needs, then the script's calls or, once every call has its
+/// output after it, the text answer.
+fn backend_answer(script: &Script, body: &Value) -> Result<Value, Value> {
+    if body["store"] != false {
+        return Err(invalid(
+            "invalid_value",
+            "Expected store: false.".into(),
+            "store",
+        ));
+    }
+    let input = body["input"].as_array().cloned().unwrap_or_default();
+    let mut called = Vec::new();
+    let mut answered = Vec::new();
+    for item in &input {
+        let call = item["call_id"].as_str().unwrap_or("").to_string();
+        match item["type"].as_str() {
+            Some("function_call") => called.push(call),
+            Some("function_call_output") if !called.contains(&call) => {
+                return Err(invalid(
+                    "invalid_value",
+                    format!("No tool call found for function call output with call_id {call}."),
+                    "input",
+                ));
+            }
+            Some("function_call_output") => answered.push(call),
+            _ => {}
+        }
+        if item.get("id").is_some() {
+            return Err(invalid(
+                "invalid_value",
+                "Items are not persisted when store is false.".into(),
+                "input",
+            ));
+        }
+    }
+    let usage = script.backend_usage.clone().unwrap_or_else(|| {
+        json!({"input_tokens": 1000, "input_tokens_details": {"cached_tokens": 200},
+            "output_tokens": 100})
+    });
+    if called.is_empty() {
+        let output: Vec<Value> = script
+            .tools
+            .iter()
+            .enumerate()
+            .map(|(i, (name, args))| {
+                json!({"type": "function_call", "id": format!("fc_{i}"),
+                    "call_id": format!("call_{i}"), "name": name, "arguments": args})
+            })
+            .collect();
+        return Ok(json!({"id": "resp_b1", "output": output, "usage": usage}));
+    }
+    if called.iter().any(|c| !answered.contains(c)) {
+        return Err(invalid(
+            "invalid_value",
+            "No tool output found for a function call.".into(),
+            "input",
+        ));
+    }
+    Ok(
+        json!({"id": "resp_b2", "output": [{"type": "message", "content": [
+        {"type": "output_text", "text": BACKEND_ANSWER}]}], "usage": usage}),
+    )
+}
+
 /// A running fake.
 pub struct Server {
     pub base: String,
@@ -363,6 +438,21 @@ async fn post(mut stream: TcpStream, script: Arc<Script>, log: Arc<Mutex<Log>>) 
     };
     lock(&log).auth.push(auth_of(&head));
     let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    if head.starts_with("POST /v1/responses") && body.get("tools").is_some() {
+        lock(&log).backend.push(body.clone());
+        if let Some(gate) = script.backend_gate.clone() {
+            gate.notified().await;
+        }
+        match backend_answer(&script, &body) {
+            Ok(answer) => respond(&mut stream, 200, &answer.to_string()).await,
+            Err(error) => {
+                let answer = json!({"error": error});
+                lock(&log).rejected.push(answer.clone());
+                respond(&mut stream, 400, &answer.to_string()).await;
+            }
+        }
+        return;
+    }
     if head.starts_with("POST /v1/responses") {
         lock(&log).summaries.push(body);
         let answer = json!({"output": [{"type": "message", "content": [
@@ -617,6 +707,8 @@ pub struct Fake {
     later: Vec<(Instant, Value)>,
     /// The session delegates to Responses.
     responses: bool,
+    /// The session delegates to the client.
+    client: bool,
 }
 
 fn tone(ms: u32) -> Vec<i16> {
@@ -633,6 +725,7 @@ impl Fake {
             index,
             greeting: session.get("input").is_some(),
             responses: session["delegation"]["type"] == "responses",
+            client: session["delegation"]["type"] == "client",
             out: Vec::new(),
             started: false,
             loud_ms: 0,
@@ -656,7 +749,30 @@ impl Fake {
     /// Checks a client event as the real API does; a rejected one is answered with an error event
     /// and not acted on.
     fn accept(&mut self, v: &Value) -> bool {
-        match check(v, self.responses) {
+        let kind = v["type"].as_str().unwrap_or("");
+        // The fake is strict here: under client delegation there is no Responses backend to
+        // continue or feed, and a delegation's result names a delegation the session announced.
+        let client_rule = if self.client && kind.starts_with("response.") {
+            Err(invalid(
+                "invalid_value",
+                "This session delegates to the client.".into(),
+                "type",
+            ))
+        } else if self.client
+            && kind.ends_with(".append")
+            && v["delegation_id"]
+                .as_str()
+                .is_some_and(|d| d != "d1" || self.turns == 0)
+        {
+            Err(invalid(
+                "invalid_value",
+                "Unknown delegation_id.".into(),
+                "delegation_id",
+            ))
+        } else {
+            Ok(())
+        };
+        match client_rule.and_then(|()| check(v, self.responses)) {
             Ok(()) => true,
             Err(error) => {
                 let answer = error_event(error, v);
@@ -747,6 +863,15 @@ impl Fake {
     fn turn(&mut self) {
         self.turns += 1;
         self.emit(json!({"type": "session.input_transcript.delta", "delta": "check the build "}));
+        if self.turns == 1 && !self.script.tools.is_empty() && self.client {
+            // The documented client shape: no response, the client runs the work.
+            self.emit(
+                json!({"type": "session.delegation.created", "event_id": "evt_d1",
+                "offset_ms": 0, "delegation": {"id": "d1", "type": "delegation",
+                "target": "client"}}),
+            );
+            return;
+        }
         if self.turns == 1 && !self.script.tools.is_empty() {
             self.emit(
                 json!({"type": "session.delegation.created", "event_id": "evt_d1",

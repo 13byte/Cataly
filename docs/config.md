@@ -533,7 +533,18 @@ Two providers can carry the call, chosen with `provider`:
   Gemini API key from Google AI Studio.
 
 Keys only one provider takes are an error with the other: `backend_model`, `backend_prices`,
-`reasoning_effort` and `speech_price_per_minute` are OpenAI's, `live_prices` is Gemini's.
+`reasoning_effort`, `delegation` and `speech_price_per_minute` are OpenAI's, `live_prices` is
+Gemini's.
+
+With `provider = "openai"`, `api_base` can name a gateway that serves the same GPT-Live and
+Responses APIs, such as Vercel AI Gateway (`https://ai-gateway.vercel.sh`). Gateways name models
+`provider/model` (`openai/gpt-live-1`), which the OpenAI model keys accept. A gateway that runs
+GPT-Live with client delegation only takes `delegation = "client"`: GPT-Live then only announces a
+delegation, and voice runs `backend_model` itself through the gateway's `/v1/responses` (the same
+tools, at most 8 requests per delegation, nothing stored), then returns the answer for GPT-Live to
+say. The key in `key_file` is the gateway's key. Gemini model names take no `provider/` prefix.
+With a gateway `api_base`, the key and the voice transcript (up to 6000 characters, in the first
+backend request of each delegation) go to that third party.
 
 When the key is ready, the first Discord setup previews the call costs and enables voice when
 you apply the changes. `cataly setup --voice on` does the same for an existing installation.
@@ -586,16 +597,17 @@ updates its role's permissions).
 | `provider` | string | `"openai"` | `openai`, `gemini` | Who runs the speech session. |
 | `voice_channel` | string | **required** | Discord ID | Voice channel to join while you are there. |
 | `text_channel` | string | **required** | Discord ID | Text channel for the call's text. |
-| `speech_model` | string | **required** | 1–64 letters, digits, `.`, `-`, `_` | Realtime speech model. |
-| `backend_model` | string | **required** with OpenAI | same | Model that answers (OpenAI only). |
-| `summary_model` | string | **required** | same | Model that summarises. |
-| `voice` | string | **required** | same | Voice name. |
+| `speech_model` | string | **required** | 1–64 letters, digits, `.`, `-`, `_`; with OpenAI also `provider/model` | Realtime speech model. |
+| `backend_model` | string | **required** with OpenAI | as `speech_model` | Model that answers (OpenAI only). |
+| `summary_model` | string | **required** | as `speech_model` | Model that summarises. |
+| `voice` | string | **required** | 1–64 letters, digits, `.`, `-`, `_` | Voice name. |
 | `backend_prices` | table | **required** with OpenAI | `input`, `cached_input`, `cache_write`, `output`: USD per million tokens, 0 or more, all required | Prices of the backend model, for the spending cap (OpenAI only). |
 | `live_prices` | table | **required** with Gemini | `text_input`, `audio_input`, `text_output`, `audio_output`: USD per million tokens, 0 or more, all required | Prices of the speech model's tokens, for the spending cap (Gemini only). |
 | `summary_prices` | table | **required** | `input`, `cached_input`, `cache_write`, `output` as above | Prices of the summary model. |
 | `search_price` | number | **required** | USD, 0 or more | Price of one web search (with Gemini, of one Google Search query). |
 | `speech_price_per_minute` | number | none | USD, 0 or more | Price of speech per minute (OpenAI only). |
 | `reasoning_effort` | string | `"low"` | `minimal`, `low`, `medium`, `high` | Reasoning effort of the backend model (OpenAI only). |
+| `delegation` | string | `"responses"` | `responses`, `client` | Who runs the backend model: GPT-Live (`responses`), or voice itself (`client`, for gateways such as Vercel AI Gateway). OpenAI only. |
 | `preferences` | string | `""` | any | Your standing preferences for the assistant. |
 | `zone` | string | `"UTC"` | IANA zone | Time zone for the daily cap. |
 | `daily_minutes` | integer | `30` | 1–1440 | Call minutes per day. |
