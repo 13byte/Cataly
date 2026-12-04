@@ -14,9 +14,10 @@
 #
 # review  agy works in a disposable clone of --repo (default: current directory) with the same
 #         branches and tags. Without --rev the clone mirrors the working tree: HEAD plus staged,
-#         unstaged and untracked changes and the files of checked-out submodules (ignored files
-#         and untracked nested repositories are left out; unresolved merge conflicts are
-#         refused). With --rev it is that commit, without submodule contents.
+#         unstaged and untracked changes (the original's index is copied, so `git add -N` files,
+#         staged submodule commits and merge conflicts look the same) and the files of
+#         checked-out submodules (ignored files and untracked nested repositories are left
+#         out). With --rev it is that commit, without submodule contents.
 #         agy's file-edit tools are denied; builds and tests run in the
 #         clone, which is deleted afterwards (--keep keeps it). Commands have no network unless
 #         --network is given; tools that write caches elsewhere in the read-only home (cargo's
@@ -51,8 +52,8 @@
 #   state); a private /tmp; ~/.config, ~/.cache, ~/.local/state, $XDG_RUNTIME_DIR, the reviewed
 #   checkout and credential folders hidden; a cleared
 #   environment; npm, bun and XDG caches in /tmp. AGY_RUN_ISOLATE=bwrap|none|auto
-#   (default auto). Where agy's sandbox stays unavailable, commands are refused and agy can only
-#   read; the last line then says sandbox=off.
+#   (default auto). Where agy's sandbox stays unavailable, commands are refused and agy only
+#   reads (and, in a task, writes) files with its own tools; the last line then says sandbox=off.
 #
 # Output: a first line "[agy-run] model=<model that did the work>" (with the fallback reason if
 # any), agy's answer, then one line "[agy-run] mode=… status=… model=… seconds=… tool_steps=…
@@ -74,37 +75,49 @@ umask 077
 die() { printf 'agy-run: %s\n' "$1" >&2; exit "${2:-2}"; }
 note() { printf 'agy-run: %s\n' "$*" >&2; }
 
-# Variables that point git at another repository would make the clone touch the original.
+# Variables that point git at another repository would make the clone touch the original;
+# CDPATH would make `cd` print and pick other folders.
 for v in $(compgen -e); do
   case $v in GIT_*) unset "$v" ;; esac
 done
+unset CDPATH
 
 guard=()
 # --foreground keeps agy in our process group, so a kill of the caller's group reaches it.
 if command -v timeout >/dev/null; then guard=(timeout --foreground --kill-after=30s)
 elif command -v gtimeout >/dev/null; then guard=(gtimeout --foreground --kill-after=30s); fi
 
-# TERM process $1 and everything started under it.
+# TERM process $1 and everything started under it (the whole tree is listed first, so nothing
+# escapes when a parent dies before its children are found).
 kill_tree() {
-  local pid=$1 kids k
-  kids=$(ps -A -o pid= -o ppid= 2>/dev/null | awk -v p="$pid" '$2 == p {print $1}')
-  kill -TERM "$pid" 2>/dev/null || true
-  for k in $kids; do kill_tree "$k"; done
+  local table all=$1 frontier=$1 next p
+  table=$(ps -A -o pid= -o ppid= 2>/dev/null || true)
+  while [[ -n $frontier ]]; do
+    next=
+    for p in $frontier; do
+      next+=" $(awk -v p="$p" '$2 == p {print $1}' <<<"$table")"
+    done
+    next=$(echo $next)
+    all+=" $next"
+    frontier=$next
+  done
+  kill -TERM $all 2>/dev/null || true
 }
 
-# agy subcommands that only look things up get 60 seconds, with or without `timeout`.
+# Run an agy subcommand that only looks something up, output into file $1, for at most 60
+# seconds. It runs in this shell (not in $(...)), so an interrupt stops it at once.
+lookup=
+lookup_watch=
 agy_lookup() {
-  local f p w
-  f=$(mktemp)
+  local f=$1; shift
   agy "$@" >"$f" 2>/dev/null </dev/null &
-  p=$!
-  ( sleep 60; kill -TERM "$p" 2>/dev/null ) >/dev/null 2>&1 &
-  w=$!
-  wait "$p" 2>/dev/null || true
-  kill_tree "$w"
-  wait "$w" 2>/dev/null || true
-  cat "$f"
-  rm -f "$f"
+  lookup=$!
+  ( sleep 60; kill_tree "$lookup"; sleep 5; kill -KILL "$lookup" 2>/dev/null ) >/dev/null 2>&1 &
+  lookup_watch=$!
+  wait "$lookup" 2>/dev/null || true
+  kill_tree "$lookup_watch"
+  wait "$lookup_watch" 2>/dev/null || true
+  lookup= lookup_watch=
 }
 
 # Lowest remaining fraction (0..1) across the buckets of the group serving MODEL, with the
@@ -113,7 +126,8 @@ quota_low() {
   local json=$1 model=$2 group="Gemini"
   case $model in claude-*|gpt-*) group="Claude" ;; esac
   jq -r --arg g "$group" '
-    [.command.data.groups[]? | select(.name | startswith($g)) | .buckets[]?]
+    [.command.data.groups[]? | select(.name | startswith($g)) | .buckets[]?
+      | select((.remaining_fraction | type) == "number")]
     | min_by(.remaining_fraction) // empty
     | "\(.remaining_fraction) \(.reset_time)"' <<<"$json" 2>/dev/null || true
 }
@@ -130,7 +144,7 @@ to_seconds() {
   esac
 }
 
-real_dir() { (cd "$1" && pwd -P); }
+real_dir() { (cd -P -- "$1" >/dev/null && pwd -P); }
 
 # Absolute path of $1 without symlinks, for a path that may not exist yet (nothing is created).
 abs_path() {
@@ -231,6 +245,8 @@ fi
 
 caller_dir=$(pwd -P)
 home=$(real_dir "$HOME")
+[[ -d $home/.gemini ]] || die "~/.gemini is missing: sign in to agy once interactively first"
+gemini=$(real_dir "$home/.gemini")
 
 if [[ $mode == review ]]; then
   [[ -d $repo ]] || die "--repo '$repo' is not a folder"
@@ -240,8 +256,8 @@ if [[ $mode == review ]]; then
     sha=$(git -C "$repo" rev-parse --verify --quiet "$rev^{commit}") || die "--rev '$rev' is not a commit in $repo"
   else
     sha=$(git -C "$repo" rev-parse --verify --quiet "HEAD^{commit}") || die "$repo has no commit yet"
-    [[ -z $(git -C "$repo" ls-files --unmerged) ]] \
-      || die "$repo has unresolved merge conflicts; resolve them, or review a commit with --rev"
+    [[ -f $(git -C "$repo" rev-parse --path-format=absolute --git-path index) ]] \
+      || die "$repo has no index file to copy; review a commit with --rev"
   fi
   gv=$(git version | awk '{print $3}')
   [[ $(printf '%s\n' 2.35 "$gv" | sort -t. -k1,1n -k2,2n | head -n 1) == 2.35 ]] \
@@ -265,42 +281,46 @@ if [[ $mode == task ]]; then
   if [[ -n $dir ]]; then work=$(abs_path "$dir"); else work=$out/work; fi
 fi
 
-# What bwrap hides. Writable folders may not contain $HOME or anything hidden: binding them would
-# show it again.
+# Folders kept from agy: hidden inside bwrap, and never given to agy as a workspace or an input
+# folder (with or without bwrap). Folders are taken at their real path.
 hidden=()
-if [[ $isolate == bwrap ]]; then
-  for h in .ssh .gnupg .aws .azure .kube .config .cache .local/state .docker .codex .claude \
-    .netrc .git-credentials .pypirc .npmrc .cargo/credentials .cargo/credentials.toml; do
-    if [[ -e $home/$h ]]; then hidden+=("$home/$h"); fi
+keep_from_agy() {
+  if [[ -d $1 ]]; then hidden+=("$(real_dir "$1")")
+  elif [[ -e $1 ]]; then hidden+=("$1"); fi
+}
+for h in .ssh .gnupg .aws .azure .kube .config .cache .local/state .docker .codex .claude \
+  .netrc .git-credentials .pypirc .npmrc .cargo/credentials .cargo/credentials.toml "$home"/.omp*; do
+  [[ $h == /* ]] || h=$home/$h
+  keep_from_agy "$h"
+done
+for h in "${PI_CODING_AGENT_DIR:-}" "${XDG_CONFIG_HOME:-}" "${XDG_STATE_HOME:-}" "${XDG_RUNTIME_DIR:-}"; do
+  if [[ -n $h ]]; then keep_from_agy "$h"; fi
+done
+if [[ $mode == review ]]; then hidden+=("$repo"); fi
+# Run folders live under ~/.local/state, which is hidden; they are bound back on top of it.
+runs_dir=$(abs_path "$home_dir")/runs
+
+# Is folder $1 clear of $HOME, ~/.gemini and the hidden folders? Dies with $2 naming it if not.
+check_clear() {
+  local p=$1 what=$2 h
+  within "$home" "$p" && die "$what '$p' contains your home folder; pick a folder inside it"
+  if within "$p" "$gemini" || within "$gemini" "$p"; then die "$what '$p' overlaps agy's own folder ~/.gemini"; fi
+  within "$p" "$runs_dir" && return 0
+  for h in ${hidden[@]+"${hidden[@]}"}; do
+    if within "$h" "$p" || within "$p" "$h"; then die "$what '$p' overlaps the hidden folder '$h'"; fi
   done
-  for h in "$home"/.omp*; do
-    if [[ -e $h ]]; then hidden+=("$h"); fi
-  done
-  for h in "${PI_CODING_AGENT_DIR:-}" "${XDG_CONFIG_HOME:-}" "${XDG_STATE_HOME:-}" "${XDG_RUNTIME_DIR:-}"; do
-    if [[ -n $h && -d $h ]]; then hidden+=("$(real_dir "$h")"); fi
-  done
-  if [[ $mode == review ]]; then hidden+=("$repo"); fi
-fi
+}
 writable=("$out")
 if [[ $mode == task ]]; then writable+=("$work"); fi
 for w in "${writable[@]}"; do
-  within "$home" "$w" && die "'$w' contains your home folder; pick a folder inside it"
   if [[ $mode == review ]] && within "$w" "$repo"; then die "'$w' is inside the reviewed repository; pick a folder outside it"; fi
-  for h in ${hidden[@]+"${hidden[@]}"}; do
-    if within "$h" "$w"; then die "'$w' is or contains the hidden folder '$h'; pick another folder"; fi
-  done
+  check_clear "$w" "folder"
   for d in ${abs_add_dirs[@]+"${abs_add_dirs[@]}"}; do
     if within "$d" "$w" || within "$w" "$d"; then die "--add-dir '$d' overlaps the writable folder '$w'"; fi
   done
 done
 for d in ${abs_add_dirs[@]+"${abs_add_dirs[@]}"}; do
-  within "$home" "$d" && die "--add-dir '$d' contains your home folder; pass the folders you need"
-  if within "$d" "$home/.gemini" || within "$home/.gemini" "$d"; then die "--add-dir '$d' overlaps agy's own folder ~/.gemini"; fi
-  # Earlier runs' folders may be read, though they sit in a hidden folder.
-  within "$d" "$(abs_path "$home_dir")/runs" && continue
-  for h in ${hidden[@]+"${hidden[@]}"}; do
-    if within "$h" "$d" || within "$d" "$h"; then die "--add-dir '$d' overlaps the hidden folder '$h'"; fi
-  done
+  check_clear "$d" "--add-dir"
 done
 
 status_line() {
@@ -311,11 +331,19 @@ status_line() {
 snapshot=
 child=
 cleanup() {
-  if [[ -n $child ]]; then
-    kill_tree "$child"
-    wait "$child" 2>/dev/null || true
+  local code=$?
+  for p in "$child" "$lookup" "$lookup_watch"; do
+    if [[ -n $p ]]; then
+      kill_tree "$p"
+      wait "$p" 2>/dev/null || true
+    fi
+  done
+  if [[ -n $snapshot && $keep -eq 0 && -d $snapshot ]]; then
+    # Tests may leave read-only folders behind.
+    chmod -R u+w -- "$snapshot" 2>/dev/null || true
+    rm -rf -- "$snapshot" 2>/dev/null || note "could not delete $snapshot"
   fi
-  if [[ -n $snapshot && $keep -eq 0 && -d $snapshot ]]; then rm -rf -- "$snapshot"; fi
+  exit "$code"
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM HUP
@@ -331,7 +359,8 @@ if [[ $mode == task ]]; then
 fi
 
 # Quota: do not start a run that cannot finish.
-before=$(agy_lookup usage --output-format json)
+agy_lookup "$out/usage-before.json" usage --output-format json
+before=$(<"$out/usage-before.json")
 q_frac= q_reset=
 read -r q_frac q_reset < <(quota_low "$before" "$model"; echo) || true
 if [[ -n $q_frac ]]; then
@@ -381,35 +410,54 @@ if [[ $mode == review ]]; then
       | git -C "$snapshot" update-ref --no-deref --stdin \
     && git -C "$snapshot" fetch --quiet --no-tags --update-head-ok "$repo" \
       '+refs/heads/*:refs/heads/*' '+refs/remotes/*:refs/remotes/*' '+refs/tags/*:refs/tags/*' \
-    && git -C "$snapshot" -c advice.detachedHead=false checkout --quiet --detach "$sha"; } \
+    && git -C "$snapshot" config core.untrackedCache false \
+    && git -C "$snapshot" config core.fsmonitor false; } \
     || die "could not clone $repo for the review" 4
   # Symbolic refs such as origin/HEAD point where they point in the original.
   while read -r name target; do
     if [[ -n $target ]]; then git -C "$snapshot" symbolic-ref "$name" "$target"; fi
   done < <(git -C "$repo" for-each-ref --format='%(refname) %(symref)' refs/remotes)
   if [[ -z $rev ]]; then
-    plain=(-c core.quotepath=off -c diff.relative=false diff --binary --no-color --no-ext-diff
-      --no-textconv --src-prefix=a/ --dst-prefix=b/ -U3)
-    # Staged changes (submodule commits included) into the index, then the rest into the
-    # working tree, as in the original. Files added with `git add -N` are marked again.
-    { git -C "$repo" "${plain[@]}" --cached HEAD \
-        | git -C "$snapshot" apply --index --binary --allow-empty --whitespace=nowarn \
-      && git -C "$repo" "${plain[@]}" --ignore-submodules=all \
-        | git -C "$snapshot" apply --binary --allow-empty --whitespace=nowarn \
-      && git -C "$repo" -c core.quotepath=off diff -z --name-only --diff-filter=A --ignore-submodules=all \
-        | git -C "$snapshot" add --intent-to-add --pathspec-from-file=- --pathspec-file-nul 2>/dev/null; } \
-      || die "could not copy the uncommitted changes of $repo into the review clone" 4
-    untracked=()
+    # The working tree as it is: HEAD, then the original's own index (staged changes, files added
+    # with `git add -N`, submodule commits, merge conflicts), then the files on disk.
+    gitdir=$(git -C "$repo" rev-parse --path-format=absolute --git-dir)
+    { git -C "$snapshot" update-ref --no-deref HEAD "$sha" \
+      && cp "$(git -C "$repo" rev-parse --path-format=absolute --git-path index)" "$snapshot/.git/index" \
+      && for f in "$gitdir"/sharedindex.*; do
+           if [[ -e $f ]]; then cp "$f" "$snapshot/.git/"; fi
+         done
+    } || die "could not copy the index of $repo into the review clone" 4
+    # Staged content that no commit holds yet is copied over too.
+    missing=$(git -C "$repo" ls-files -s \
+      | awk '$1 != "160000" {print $2}' | sort -u \
+      | git -C "$snapshot" cat-file --batch-check='%(objectname) %(objecttype)' \
+      | awk '$2 == "missing" {print $1}')
+    if [[ -n $missing ]]; then
+      { git -C "$repo" pack-objects --stdout -q <<<"$missing" | git -C "$snapshot" unpack-objects -q; } \
+        || die "could not copy the staged changes of $repo into the review clone" 4
+    fi
+    files=()
+    while IFS= read -r -d '' f; do files+=("$f"); done < <(tracked_files "$repo")
     while IFS= read -r -d '' f; do
       # A folder here is an untracked nested repository: leave it out.
-      [[ $f == */ ]] || untracked+=("$f")
+      [[ $f == */ ]] || files+=("$f")
     done < <(git -C "$repo" ls-files -z --others --exclude-standard)
-    if [[ ${#untracked[@]} -gt 0 ]]; then
-      printf '%s\0' "${untracked[@]}" | tar -C "$repo" --null -T - -cf - | tar -C "$snapshot" -xf -
+    if [[ ${#files[@]} -gt 0 ]]; then
+      { printf '%s\0' "${files[@]}" | tar -C "$repo" --null -T - -cf - | tar -C "$snapshot" -xf -; } \
+        || die "could not copy the files of $repo into the review clone" 4
     fi
     copy_submodules "$repo" "$snapshot"
-    view="the working tree of $repo (HEAD $sha plus staged, unstaged and untracked changes)"
+    git -C "$snapshot" update-index -q --refresh >/dev/null 2>&1 || true
+    view="the working tree of $repo (HEAD $sha with the original's index: staged, unstaged and untracked changes)"
+    # A submodule whose checked-out commit differs from the index cannot show as such in the
+    # copy (its files are copied, not its repository): say so.
+    moved=$(git -C "$repo" submodule status --recursive 2>/dev/null | awk '/^\+/ {sub(/^\+/, ""); print $2 " (checked out " $1 ")"}' | tr '\n' ';' || true)
+    if [[ -n $moved ]]; then
+      view+=". Submodules whose checked-out commit differs from the index, not staged: ${moved%;}; their files in the copy are the checked-out ones"
+    fi
   else
+    git -C "$snapshot" -c advice.detachedHead=false checkout --quiet --detach "$sha" \
+      || die "could not check out $sha in the review clone" 4
     view="commit $sha of $repo"
   fi
   work=$(real_dir "$snapshot")
@@ -470,7 +518,7 @@ if [[ $isolate == bwrap ]]; then
     if [[ -d $h ]]; then box+=(--tmpfs "$h"); else box+=(--ro-bind /dev/null "$h"); fi
   done
   for d in ${abs_add_dirs[@]+"${abs_add_dirs[@]}"}; do box+=(--ro-bind "$d" "$d"); done
-  box+=(--bind "$home/.gemini" "$home/.gemini" --bind "$out" "$out")
+  box+=(--bind "$gemini" "$gemini" --bind "$out" "$out")
   if ! within "$work" "$out"; then box+=(--bind "$work" "$work"); fi
   box+=(--chdir "$work" --)
 fi
@@ -526,7 +574,7 @@ fi
 # agy's own error report: the result's error and its "error:" / "AGY_ERROR:" lines on stderr.
 failure_text() {
   printf '%s\n' "$error"
-  grep -E '^(error:|AGY_ERROR:)' "$out/stderr.log" 2>/dev/null || true
+  grep -i -E '^(error:|agy_error:)' "$out/stderr.log" 2>/dev/null || true
 }
 
 is_timeout() { [[ $rc -eq 124 || $rc -eq 137 || $error == "print timeout"* ]]; }
@@ -541,16 +589,17 @@ is_model_error() {
   [[ ${status:-} != SUCCESS && ${started:-0} == 0 ]] || return 1
   is_timeout && return 1
   is_quota_error && return 1
-  # Connection trouble is not a reason to change model.
-  failure_text | grep -qi -E 'connect|dial |timed? ?out|reset by peer|unreachable|no such host|EOF' && return 1
-  failure_text | grep -qi -E 'invalid model selection|unknown model|model [^ ]+ is not (recognized|available|supported|enabled)|(model|plan|tier|subscription)[^.]*\b(not (available|supported|enabled|included)|unavailable|denied|upgrade)\b'
+  # Connection trouble and passing overload are not reasons to change model.
+  failure_text | grep -qi -E 'connect|dial |timed? ?out|reset by peer|unreachable|no such host|EOF|\b50[0-9]\b|overload|temporar|try again' && return 1
+  failure_text | grep -qi -E 'invalid model selection|unknown model|\bmodel [^ ]+ is not (recognized|available|supported|enabled)\b|\b(model|plan|tier|subscription)\b[^.]*\b(not (available|supported|enabled|included)|unavailable|denied|requires? an? (upgrade|higher))\b|\b(plan|subscription|tier) does not include\b'
 }
 
 used=$model
 fallback_note=
 if [[ -n $fallback && $fallback != "$model" ]]; then
   # Only a list that could be read and lacks the model counts; otherwise try the model.
-  models=$(agy_lookup models | awk 'NF >= 2 && $1 ~ /^[a-z0-9][a-z0-9.-]*$/ {print $1}')
+  agy_lookup "$out/models.txt" models
+  models=$(awk 'NF >= 2 && $1 ~ /^[a-z0-9][a-z0-9.-]*$/ {print $1}' "$out/models.txt")
   if [[ -n $models ]] && ! grep -qx -- "$model" <<<"$models"; then
     fallback_note="$model is not in 'agy models'"
     used=$fallback
@@ -566,7 +615,8 @@ if [[ -z $fallback_note && -n $fallback && $fallback != "$used" ]] && is_model_e
   run_agy "$used"
 fi
 
-after=$(agy_lookup usage --output-format json)
+agy_lookup "$out/usage-after.json" usage --output-format json
+after=$(<"$out/usage-after.json")
 a_frac=
 read -r a_frac _ < <(quota_low "$after" "$used"; echo) || true
 quota_left="?"
@@ -581,21 +631,30 @@ fi
 if [[ -s $out/response.md ]]; then cat "$out/response.md"; fi
 status_line "${status:-none}" "$used" "$quota_left"
 
-if is_timeout; then
-  note "time limit ($timeout) reached; the answer above may be partial"; exit 124
+# Why the run ended without a full answer, on stdout (callers pass stdout on) and on stderr.
+report() { printf '[agy-run] %s\n' "$1"; note "$1"; }
+
+# A refused permission ends agy's turn, so whatever came before it is not a full answer.
+refused=$(jq -R -r 'fromjson? | select(.event == "step_update") | .step_update.tool_info.error.message // empty
+  | select(test("permission"; "i")) | split("\n")[0]' "$out/stream.ndjson" 2>/dev/null || true)
+denied=$(jq -r '[.denied_actions[]?.action] | join(", ")' "$out/result.json" 2>/dev/null || true)
+
+if [[ $rc -eq 130 ]]; then
+  report "interrupted"; exit 130
 fi
-if [[ ${status:-} == SUCCESS && -n $(tr -d '[:space:]' <"$out/response.md") ]]; then
+if is_timeout; then
+  report "time limit ($timeout) reached; the answer above may be partial"; exit 124
+fi
+if [[ -z $refused && -z $denied && ${status:-} == SUCCESS && -n $(tr -d '[:space:]' <"$out/response.md") ]]; then
   exit 0
 fi
 if is_quota_error; then
-  note "quota exhausted or rate limited: $(first_line "$(failure_text)")"; exit 3
+  report "quota exhausted or rate limited: $(first_line "$(failure_text)")"; exit 3
 fi
-note "no answer (status=${status:-none}, exit=$rc): ${error:-$(tail -n 3 "$out/stderr.log")}"
-# A refused permission ends agy's turn; name what was refused so the next brief can avoid it.
-refused=$(jq -R -r 'fromjson? | select(.event == "step_update") | .step_update.tool_info.error.message // empty
-  | select(test("permission")) | split("\n")[0]' "$out/stream.ndjson" 2>/dev/null || true)
-if [[ -n $refused ]]; then
-  note "refused: $(first_line "$refused")"
-  note "pass the folders the brief needs with --add-dir (task: inputs; review: anything beyond the repository)"
+if [[ -n $refused || -n $denied ]]; then
+  report "agy was refused ${denied:-a permission} and stopped: $(first_line "${refused:-see stream.ndjson}")"
+  report "pass the folders the brief needs with --add-dir (task: inputs; review: anything beyond the repository)"
+else
+  report "no answer (status=${status:-none}, exit=$rc): $(first_line "${error:-$(tail -n 3 "$out/stderr.log")}")"
 fi
 exit 4
