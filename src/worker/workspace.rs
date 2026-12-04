@@ -231,11 +231,23 @@ pub(super) fn root_id(path: &Path) -> io::Result<String> {
             Ok(()) => id,
             Err(Errno::EXIST) => read_root_id(&root)?
                 .ok_or_else(|| io::Error::other("worker workspace root identity disappeared"))?,
-            Err(error) => return Err(error.into()),
+            Err(error) => return Err(xattr_error(error)),
         }
     };
     root.sync_all()?;
     Ok(id)
+}
+
+/// An attribute write error; a filesystem without user extended attributes is named as such.
+fn xattr_error(error: Errno) -> io::Error {
+    if error == Errno::NOTSUP || error == Errno::OPNOTSUPP {
+        io::Error::other(format!(
+            "the worker's state filesystem does not support user extended attributes, which empty \
+             workspaces need ({error})"
+        ))
+    } else {
+        error.into()
+    }
 }
 
 fn random_token() -> Result<String, ring::error::Unspecified> {
@@ -450,7 +462,8 @@ fn prepare_stage(stage: &File, workspace: &WorkspaceIdentity) -> io::Result<()> 
         TOKEN_ATTR,
         workspace.token.as_bytes(),
         XattrFlags::CREATE,
-    )?;
+    )
+    .map_err(xattr_error)?;
     work.sync_all()?;
     let mut receipt = open_receipt(stage, OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL)?;
     receipt.write_all(receipt_text(workspace, &work.metadata()?).as_bytes())?;
