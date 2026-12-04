@@ -71,6 +71,7 @@ pub(crate) enum LaneWrite {
         note: Option<String>,
         /// A reopen: a new revision starts (history kept, `opened_ms` replaced).
         reopen: bool,
+        owner: Option<super::lead::OwnerAdmission>,
     },
     /// A start that failed before anything reached the agent (LANE req. 16).
     Delete {
@@ -84,7 +85,14 @@ pub(crate) enum LaneWrite {
     },
     DedupeOutcome {
         request_id: String,
+        key: String,
         outcome: String,
+    },
+    CancelQueued {
+        key: String,
+        kind: String,
+        unallocated_workspace: Option<String>,
+        request_id: Option<String>,
     },
     Report {
         key: String,
@@ -183,6 +191,7 @@ pub(crate) fn write(tx: &Transaction<'_>, w: &LaneWrite, now: i64) -> rusqlite::
             expect,
             note,
             reopen,
+            owner,
         } => {
             let stored = revision(tx, key)?;
             let mut length = match (stored, expect) {
@@ -191,6 +200,12 @@ pub(crate) fn write(tx: &Transaction<'_>, w: &LaneWrite, now: i64) -> rusqlite::
                 (Some(s), Some(e)) if s == *e => s.1,
                 _ => return Ok(LaneDone::Refused(MOVED_ON.into())),
             };
+            if let Some(owner) = owner
+                && let super::lead::LeadDone::Refused(why) =
+                    super::lead::spend_once(tx, owner, now)?
+            {
+                return Ok(LaneDone::Refused(why));
+            }
             if let Some(note) = note {
                 length += 1;
                 tx.execute(
@@ -223,20 +238,48 @@ pub(crate) fn write(tx: &Transaction<'_>, w: &LaneWrite, now: i64) -> rusqlite::
             digest,
             key,
         } => {
-            tx.execute(
+            let inserted = tx.execute(
                 "INSERT OR IGNORE INTO open_dedupe (request_id, digest, key, created_ms) VALUES (?1, ?2, ?3, ?4)",
                 params![request_id, digest, key, now],
             )?;
+            if inserted == 0 && !tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM open_dedupe WHERE request_id = ?1 AND digest = ?2 AND key = ?3)",
+                params![request_id, digest, key], |row| row.get::<_, bool>(0),
+            )? {
+                return Ok(LaneDone::Refused("this request ID was used for an open with other inputs".into()));
+            }
             LaneDone::Done
         }
         LaneWrite::DedupeOutcome {
             request_id,
+            key,
             outcome,
         } => {
             tx.execute(
-                "UPDATE open_dedupe SET outcome = ?2 WHERE request_id = ?1",
-                params![request_id, outcome],
+                "UPDATE open_dedupe SET outcome = ?2 WHERE request_id = ?1 AND key = ?3",
+                params![request_id, outcome, key],
             )?;
+            LaneDone::Done
+        }
+        LaneWrite::CancelQueued {
+            key,
+            kind,
+            unallocated_workspace,
+            request_id,
+        } => {
+            tx.execute(
+                "DELETE FROM coord WHERE kind = ?1 AND id = ?2",
+                params![kind, key],
+            )?;
+            if let Some(kind) = unallocated_workspace {
+                tx.execute(
+                    "DELETE FROM coord WHERE kind = ?1 AND id = ?2",
+                    params![kind, key],
+                )?;
+            }
+            if let Some(request_id) = request_id {
+                tx.execute("UPDATE open_dedupe SET outcome = 'cancelled' WHERE request_id = ?1 AND key = ?2", params![request_id, key])?;
+            }
             LaneDone::Done
         }
         LaneWrite::Report {
@@ -477,7 +520,45 @@ mod tests {
             expect,
             note: note.map(str::to_string),
             reopen: false,
+            owner: None,
         }
+    }
+
+    #[tokio::test]
+    async fn failed_lane_insert_does_not_consume_owner_admission() {
+        let (store, _writer, dir) = crate::store::tests::open_temp("lane-owner-atomic");
+        let db = rusqlite::Connection::open(dir.join("cataly.db")).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER fail_lane_open BEFORE INSERT ON lanes WHEN NEW.key = 'authorized' \
+             BEGIN SELECT RAISE(ABORT, 'failed initial lane insert'); END;",
+        )
+        .unwrap();
+        let mut write = save("authorized", None, Some("opened"));
+        let LaneWrite::Save { owner, .. } = &mut write else {
+            unreachable!("test fixture is a lane save");
+        };
+        let admission = super::super::lead::OwnerAdmission {
+            identity: "lane.open:authorized:owner-message".to_string(),
+            admitted_ms: crate::sys::now_ms(),
+        };
+        *owner = Some(admission.clone());
+
+        let failed = store.lanes(write.clone()).await.unwrap_err();
+        assert!(failed.to_string().contains("failed initial lane insert"));
+        assert!(
+            store
+                .read(|r| r.lane("authorized"))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        db.execute_batch("DROP TRIGGER fail_lane_open").unwrap();
+        assert_eq!(store.lanes(write).await.unwrap(), LaneDone::Saved((10, 1)));
+        let replay = store
+            .lead(super::super::lead::LeadWrite::OwnerOnce(admission))
+            .await
+            .unwrap();
+        assert!(matches!(replay, super::super::lead::LeadDone::Refused(_)));
     }
 
     #[tokio::test]
@@ -573,6 +654,7 @@ mod tests {
                 expect: None,
                 note: None,
                 reopen: false,
+                owner: None,
             };
             assert_eq!(store.lanes(write).await.unwrap(), LaneDone::Saved((10, 0)));
         }

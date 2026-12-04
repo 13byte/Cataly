@@ -33,6 +33,7 @@ impl<R: Runtime> Lanes<R> {
             expect: Some(rev),
             note: Some(format!("reopened with run {}", rec.run_id)),
             reopen: true,
+            owner: None,
         };
         match self
             .env

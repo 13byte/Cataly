@@ -14,6 +14,7 @@ use crate::host::startup::{Cleanup, Recovery};
 use crate::host::{Control, Runtime};
 use crate::jobs::event::{Emit, EventKind, Severity};
 use crate::log;
+use crate::store::lanes::Revision;
 
 /// `meta` key set once the open 0.2.10 requests went to Cataly.
 const REQUESTS_HANDED_OVER: &str = "requests_handed_over";
@@ -259,12 +260,7 @@ impl<R: Runtime> Lanes<R> {
             Err(reason) => return format!("held: recovery state unreadable: {reason}"),
         }
         let (Some(id), Some(file)) = (rec.session_id.clone(), rec.session_file.clone()) else {
-            if rec.state == State::Starting {
-                let _ = self.unconfirmed(&mut rec, rev,
-                    "the hub stopped during startup; writer ownership is unknown; work retained").await;
-                return "start interrupted; held for inspection; work retained".into();
-            }
-            return "no session to restart".into();
+            return self.recover_without_session(&mut rec, rev).await;
         };
         if rec.state == State::Starting {
             let _ = self
@@ -350,5 +346,28 @@ impl<R: Runtime> Lanes<R> {
                 .await;
         });
         futures_util::future::join_all(closes).await;
+    }
+}
+
+impl<R: Runtime> Lanes<R> {
+    async fn recover_without_session(&self, rec: &mut Record, rev: Revision) -> String {
+        if rec.state != State::Starting {
+            return "no session to restart".into();
+        }
+        if rec.retryable_empty_open()
+            && self.previous_exit(rec).await == Ok(Some(Cleanup::NotSpawned))
+        {
+            rec.startup_cleanup = Some(Cleanup::NotSpawned);
+            let why = "no writer spawned; retry the original open (work.start if queued)";
+            super::cleanup::hold_failed(rec, why);
+            self.announce_hold(rec, rev, why).await;
+            return format!("held: {why}; work retained");
+        }
+        self.unconfirmed(
+            rec,
+            rev,
+            "the hub stopped during startup; writer ownership is unknown; work retained",
+        )
+        .await
     }
 }

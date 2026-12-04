@@ -417,8 +417,6 @@ impl<R: Runtime> Lanes<R> {
         let rev = self
             .save(&rec, Some(rev), Some(format!("close intent: {note}")))
             .await?;
-        #[cfg(debug_assertions)]
-        crate::sys::fault::point("lane_after_close_intent");
         self.finish_close(rec, rev).await
     }
 
@@ -453,6 +451,20 @@ impl<R: Runtime> Lanes<R> {
             }
         }
         self.drop_session(&rec.key);
+        if rec.empty_workspace.is_some() && !intent.quiescence.confirmed() {
+            match self.previous_exit(rec).await {
+                Ok(Some(cleanup)) if cleanup.confirmed() => {
+                    intent.quiescence = cleanup;
+                    rec.startup_cleanup = Some(cleanup);
+                }
+                evidence => {
+                    let why = evidence.err().unwrap_or_else(|| "no exit proof".into());
+                    return Err(format!(
+                        "the writer's exit is unconfirmed; close held and workspace retained: {why}"
+                    ));
+                }
+            }
+        }
         intent
             .receipt
             .push(format!("session was live: {}", live.is_some()));
@@ -470,7 +482,15 @@ impl<R: Runtime> Lanes<R> {
             return Err("no recorded intent".into());
         };
         if intent.step == "intent" {
-            self.end_writer(&mut rec, &mut intent).await?;
+            #[cfg(debug_assertions)]
+            crate::sys::fault::point("lane_after_close_intent");
+            if let Err(why) = self.end_writer(&mut rec, &mut intent).await {
+                if rec.empty_workspace.is_some() {
+                    rec.intent = Some(intent);
+                    self.save(&rec, Some(rev), Some(why.clone())).await?;
+                }
+                return Err(why);
+            }
             intent.step = "gone".into();
             rec.intent = Some(intent.clone());
             rev = self.save(&rec, Some(rev), None).await?;
@@ -487,7 +507,11 @@ impl<R: Runtime> Lanes<R> {
             rev = self.save(&rec, Some(rev), None).await?;
         }
         if intent.step == "hook" {
-            if intent.outcome == "completed" {
+            if rec.empty_workspace.is_some() {
+                intent
+                    .receipt
+                    .push(format!("empty workspace {} kept", rec.cwd));
+            } else if intent.outcome == "completed" {
                 for w in &rec.worktrees {
                     intent
                         .receipt

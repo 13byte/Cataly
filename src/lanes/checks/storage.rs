@@ -142,7 +142,7 @@ mod tests {
         }
         // Old writes can forget the additive field. They must leave behind failure, not success.
         let restored: RecordChecks = serde_json::from_value(rollback).unwrap();
-        let outcomes = run_all(&restored.checks, &Place::Local, &cwd).await;
+        let outcomes = run_all(&restored.checks, &Place::Local, &cwd, None).await;
         assert_eq!(
             outcomes.iter().map(|o| o.pass).collect::<Vec<_>>(),
             [true, false, false, false]
@@ -164,7 +164,7 @@ mod tests {
             {"kind": "command", "argv": ["true"]}
         ]});
         let stored: RecordChecks = serde_json::from_value(old.clone()).unwrap();
-        let outcomes = run_all(&stored.checks, &Place::Local, &cwd).await;
+        let outcomes = run_all(&stored.checks, &Place::Local, &cwd, None).await;
         assert_eq!(
             outcomes
                 .iter()

@@ -11,6 +11,7 @@ mod setup_discord;
 mod setup_voice;
 mod worker;
 
+use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::path::Path;
 use std::process::ExitCode;
@@ -79,7 +80,20 @@ fn retired_slot(words: &[String]) -> u8 {
 
 /// Entry point of the binary.
 pub(crate) fn main() -> ExitCode {
-    let words: Vec<String> = std::env::args().skip(1).collect();
+    let mut args = std::env::args_os().skip(1);
+    let first = args.next();
+    if first.as_deref() == Some(OsStr::new(crate::worker::WORKSPACE_EXEC_ARG)) {
+        let error = crate::worker::run_workspace_child(args);
+        return ExitCode::from(fail(exit::FAILED, &error));
+    }
+    let Ok(words) = first
+        .into_iter()
+        .chain(args)
+        .map(OsString::into_string)
+        .collect::<Result<Vec<_>, _>>()
+    else {
+        return ExitCode::from(fail(exit::USAGE, "command arguments must be UTF-8"));
+    };
     if words.first().map(String::as_str) == Some("slot") {
         return ExitCode::from(retired_slot(words.get(1..).unwrap_or_default()));
     }

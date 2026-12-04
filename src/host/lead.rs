@@ -393,6 +393,7 @@ fn lead_spec(
         instructions: settings.instructions.clone(),
         look_only: false,
         worker: None,
+        workspace: None,
         quota_blocked,
     }
 }

@@ -365,6 +365,8 @@ params! {
     WORKTREE: "worktree", Type::Object(WORKTREE_FIELDS), "a worktree the session works in", [Lead], false;
     /// A worker.
     WORKER: "worker", Type::Text, "a configured worker from work.workers, only on evidence", [Lead], false;
+    /// An empty workspace on a named worker.
+    WORKSPACE: "workspace", Type::Choice(&["empty"]), "empty starts in a worker directory without a Git checkout; give worker and omit cwd and worktree", [Lead], false;
     /// How long a queued launch waits.
     EXPIRES_HOURS: "expires_hours", Type::Number, "a queued launch expires after this many hours", [Lead], false;
     /// The request ID.

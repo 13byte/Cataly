@@ -47,6 +47,7 @@ pub(crate) fn definition(name: &str) -> Value {
     kickoff? (with thread_from: one line posted first in the new thread), cwd?, model?, look_only?, \
     worktree? {path, branch, base} (the session works there), worker? (a configured worker from work.workers, only on \
     evidence: the owner named it or a platform only it has, or the repository is listed for it), \
+    workspace? (empty: for work on a worker without a Git checkout; give worker and omit cwd and worktree), \
     expires_hours? (worker-offline wait), message?: owner's word to bypass the session or worker cap), \
     work.status (key? for one work session, all? to include closed sessions; includes live state, last report and delivery doubt), \
     work.stop (key, message: the owner's request, reason?), work.submit (key, evidence?), \

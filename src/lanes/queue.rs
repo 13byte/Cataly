@@ -9,10 +9,12 @@ use serde_json::{Value, json};
 
 use super::docs::{self, QUEUED};
 use super::record::{self, OpenInput};
-use super::{Lanes, s};
+use super::workspace::{RESERVATION, Reservation};
+use super::{Lanes, Opening, remote, s};
 use crate::host::Runtime;
 use crate::jobs::event::{Emit, EventKind, Severity};
 use crate::params as p;
+use crate::store::lanes::LaneWrite;
 use crate::sys::now_ms;
 
 const STARTING: &str = "starting";
@@ -24,8 +26,14 @@ const REMOVED_INPUTS: [&str; 2] = ["ceilings", "priority"];
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Queued {
     pub(crate) key: String,
-    /// The open's inputs with the request inline under its legacy key and the directory canonical.
+    /// The open's inputs with the request inline under its legacy key and any checkout directory
+    /// canonical.
     pub(crate) input: Value,
+    /// Empty-workspace identity before a brief file becomes inline text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) workspace_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) request_id: Option<String>,
     /// Written empty for rollback; a pre-upgrade dependency launch stays held until cancelled.
     pub(crate) after: Vec<String>,
     /// No longer used; written for one version so 0.2.10 still reads the entry after a rollback.
@@ -55,6 +63,10 @@ impl Queued {
     pub(crate) fn reserves(&self) -> bool {
         self.state != STARTED
     }
+
+    fn may_start(&self) -> bool {
+        self.state == PENDING || (self.state == STARTING && self.workspace_digest.is_some())
+    }
 }
 
 impl<R: Runtime> Lanes<R> {
@@ -64,7 +76,9 @@ impl<R: Runtime> Lanes<R> {
         open: &OpenInput,
         valid: &record::Validated,
         mut input: Value,
-        kickoff: Option<String>,
+        thread_from: Option<&str>,
+        kickoff: Option<&str>,
+        digest: &str,
     ) -> Result<Value, String> {
         let key = &valid.key;
         if self.row(key).await?.is_some() {
@@ -82,22 +96,40 @@ impl<R: Runtime> Lanes<R> {
         if !hours.is_finite() || hours <= 0.0 {
             return Err("expires_hours must be a positive number".into());
         }
+        let reserved = self.workspace_reservation(valid, digest).await?;
+        if open.workspace.is_some() {
+            self.preflight_empty_owner(valid).await?;
+            self.remember_open_id(open.request_id.as_deref(), digest, key)
+                .await?;
+        }
+        if let Some(source) = thread_from {
+            self.reserve_workspace(valid, digest, reserved).await?;
+            let thread = self.thread_for(key, &valid.title, source).await?;
+            p::THREAD.set(&mut input, json!(thread));
+        }
         if let Some(m) = input.as_object_mut() {
             for param in [p::REQUEST, p::REQUEST_FILE, p::REQUEST_ID, p::EXPIRES_HOURS] {
                 m.remove(param.name());
             }
             // Keep the queued input readable by the previous release.
             m.insert(record::LEGACY_REQUEST.to_string(), json!(valid.brief));
-            m.insert(
-                p::CWD.name().to_string(),
-                json!(valid.cwd.display().to_string()),
-            );
+            if let Some(checkout) = &valid.checkout {
+                m.insert(
+                    p::CWD.name().to_string(),
+                    json!(checkout.cwd.display().to_string()),
+                );
+            }
+            if let Some(worker) = &valid.worker {
+                m.insert(p::WORKER.name().into(), json!(worker));
+            }
         }
         let now = now_ms();
         #[allow(clippy::cast_possible_truncation)]
         let q = Queued {
             key: key.clone(),
             input,
+            workspace_digest: open.workspace.map(|_| digest.to_string()),
+            request_id: open.workspace.and(open.request_id.clone()),
             after: Vec::new(),
             priority: record::default_priority(),
             created_ms: now,
@@ -105,7 +137,7 @@ impl<R: Runtime> Lanes<R> {
             state: PENDING.into(),
             told: None,
             note: None,
-            kickoff,
+            kickoff: kickoff.map(str::to_string),
             owner_message: valid.owner_word.as_ref().map(crate::hub::owner::Word::tag),
         };
         // A started entry of an earlier lane under this key is replaced.
@@ -117,8 +149,8 @@ impl<R: Runtime> Lanes<R> {
     /// A fresh worker launch is ready once its worker answers; old dependency launches stay held,
     /// and so does a launch this version would refuse to open (a 0.2.10 entry with a `pr_policy`
     /// check), as `refused` with the reason.
-    async fn readiness(&self, q: &Queued, now: i64) -> Result<(), String> {
-        if now >= q.expires_ms {
+    async fn readiness(&self, q: &Queued, now: i64, admitted: bool) -> Result<(), String> {
+        if !admitted && now >= q.expires_ms {
             return Err("expired".into());
         }
         if !q.after.is_empty() {
@@ -132,7 +164,11 @@ impl<R: Runtime> Lanes<R> {
         let worker = q
             .worker()
             .ok_or("this legacy queued launch has no worker; cancel it")?;
-        self.worker_up(worker).await.map(drop)
+        if q.workspace_digest.is_some() {
+            self.empty_worker(worker).await.map(drop)
+        } else {
+            self.worker_up(worker).await.map(drop)
+        }
     }
 
     /// The launch the entry opens, parsed and checked as a fresh open is.
@@ -159,10 +195,12 @@ impl<R: Runtime> Lanes<R> {
         };
         let now = now_ms();
         for (mut q, version) in all {
-            if q.state != PENDING {
+            if !q.may_start()
+                || (q.state == STARTING && !matches!(self.row(&q.key).await, Ok(None)))
+            {
                 continue;
             }
-            let state = match self.readiness(&q, now).await {
+            let state = match self.readiness(&q, now, false).await {
                 Ok(()) => "ready".to_string(),
                 Err(e) if e == "expired" || e.starts_with("refused") => e,
                 Err(e) => format!("held: {e}"),
@@ -223,36 +261,56 @@ impl<R: Runtime> Lanes<R> {
 
     /// Starts a queued launch for the lead or the owner after the re-checks (LANE req. 26).
     pub(super) async fn start_queued(self: &Arc<Self>, key: &str) -> Result<Value, String> {
+        let _opening = Opening::enter(&self.opening, key)?;
         let (mut q, version) = docs::get::<Queued>(&self.env.store, QUEUED, key)
             .await?
             .ok_or_else(|| format!("no queued launch {key}"))?;
-        if q.state != PENDING {
+        // A hub that stopped before saving the lane could not have spawned its writer. Reuse
+        // only that empty workspace reservation; a saved lane owns its recovery from here on.
+        let prior = if q.state == STARTING {
+            self.open_row(key).await?
+        } else {
+            None
+        };
+        if !q.may_start()
+            || prior
+                .as_ref()
+                .is_some_and(|(rec, _)| !rec.retryable_empty_open())
+        {
             return Err(format!(
                 "queued launch {key} is {}; it is never retried automatically",
                 q.state
             ));
         }
         let now = now_ms();
-        self.readiness(&q, now)
+        self.readiness(&q, now, prior.is_some())
             .await
             .map_err(|e| format!("not ready: {e}"))?;
         let (open, mut valid) = self.queued_open(&q)?;
-        if let Some(message) = &q.owner_message {
+        remote::placement(&self.cfg(), &valid)?;
+        if prior.is_none()
+            && let Some(message) = &q.owner_message
+        {
             valid.owner_word =
                 Some(crate::hub::owner::word(&self.env.store, &json!({"message": message})).await?);
         }
+        let digest = match open.workspace {
+            Some(_) => q
+                .workspace_digest
+                .clone()
+                .ok_or("queued workspace has no request digest")?,
+            None => record::open_digest(&open, &valid, None, None, None),
+        };
         q.state = STARTING.into();
         let version = docs::put(&self.env.store, QUEUED, key, &q, Some(version)).await?;
-        let digest = record::digest(&open);
         let outcome = self
-            .open_one(valid, None, digest, None, q.kickoff.clone())
+            .open_one(valid, q.request_id.clone(), digest, None, q.kickoff.clone())
             .await
             .map(|(outcome, _)| outcome);
         match &outcome {
             // The kickoff may have reached the agent: left for inspection, never retried.
             Ok(o) if o.starts_with("unconfirmed") => q.note = Some(o.clone()),
             Ok(_) => q.state = STARTED.into(),
-            // Only a proven unused rollback releases the key for another fresh attempt.
             // A retained lane owns its allocation and must be inspected, not opened again.
             Err(e) => {
                 q.state = if self.row(key).await?.is_some() {
@@ -270,13 +328,31 @@ impl<R: Runtime> Lanes<R> {
 
     /// Cancels a queued launch; refused once a lane record exists (LANE req. 27).
     pub(super) async fn cancel_queued(&self, key: &str) -> Result<String, String> {
+        let _opening = Opening::enter(&self.opening, key)?;
         if self.row(key).await?.is_some() {
             return Err(format!("work session {key} exists; close it instead"));
         }
-        docs::get::<Queued>(&self.env.store, QUEUED, key)
+        let (q, _) = docs::get::<Queued>(&self.env.store, QUEUED, key)
             .await?
             .ok_or_else(|| format!("no queued launch {key}"))?;
-        docs::delete(&self.env.store, QUEUED, key).await?;
+        let unallocated_workspace = if q.workspace_digest.is_some() {
+            docs::get::<Reservation>(&self.env.store, RESERVATION, key)
+                .await?
+                .is_some_and(|(rec, _)| rec.root_id.is_none())
+                .then(|| RESERVATION.to_string())
+        } else {
+            None
+        };
+        self.env
+            .store
+            .lanes(LaneWrite::CancelQueued {
+                key: key.into(),
+                kind: QUEUED.into(),
+                unallocated_workspace,
+                request_id: q.request_id,
+            })
+            .await
+            .map_err(|e| e.to_string())?;
         Ok(format!("queued launch {key} cancelled"))
     }
 
@@ -288,7 +364,13 @@ impl<R: Runtime> Lanes<R> {
             if p::KEY.text(input).is_some_and(|k| k != q.key) {
                 continue;
             }
-            let ready = self.readiness(&q, now).await;
+            let admitted = q.state == STARTING
+                && q.workspace_digest.is_some()
+                && self
+                    .open_row(&q.key)
+                    .await?
+                    .is_some_and(|(rec, _)| rec.retryable_empty_open());
+            let ready = self.readiness(&q, now, admitted).await;
             out.push(json!({
                 "key": q.key,
                 "state": q.state,

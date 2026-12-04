@@ -63,7 +63,8 @@ impl<R: Runtime> Lanes<R> {
                 })
             });
             let delivery = self.delivery_doubt(&rec).await;
-            out.push(json!({
+            let (next, queue_error) = self.next_step(&rec).await;
+            let mut entry = json!({
                 "key": rec.key,
                 "title": rec.title,
                 "summary": work::summary(&rec.title, ThreadStatus::of(rec.state), language),
@@ -84,7 +85,7 @@ impl<R: Runtime> Lanes<R> {
                 "held_by": rec.held_by,
                 "reason": rec.hold_reason.as_ref().or(rec.intent.as_ref().map(|i| &i.note)),
                 "resume_condition": rec.intent.as_ref().and_then(|i| i.condition.as_ref()),
-                "continue_with": continue_with(rec.state),
+                "continue_with": next,
                 "lost": rec.lost,
                 "claim": rec.claim,
                 "objection": rec.objection,
@@ -98,9 +99,29 @@ impl<R: Runtime> Lanes<R> {
                 "dialogs": dialogs,
                 "last_report": report,
                 "delivery_doubt": delivery,
-            }));
+            });
+            mark_empty(&mut entry, &rec, queue_error);
+            out.push(entry);
         }
         Ok(Value::Array(out))
+    }
+
+    /// How the owner continues a work session, and why its queued retry is unreadable if it is.
+    /// An empty workspace whose open failed before OMP spawned retries that open (or its queued
+    /// start); one held with a recorded close finishes the close.
+    async fn next_step(&self, rec: &Record) -> (Option<&'static str>, Option<String>) {
+        if rec.state == State::Held && rec.empty_workspace.is_some() {
+            if rec.intent.is_some() {
+                return (Some("close"), None);
+            }
+            if rec.retryable_empty_open() {
+                return match self.empty_retry_action(&rec.key).await {
+                    Ok(action) => (Some(action), None),
+                    Err(error) => (None, Some(error)),
+                };
+            }
+        }
+        (continue_with(rec.state), None)
     }
 
     /// One pending dialog, kept separate from list rows so large prompts cannot fill the list.
@@ -115,6 +136,16 @@ impl<R: Runtime> Lanes<R> {
             .find(|dialog| dialog.id == id)
             .ok_or_else(|| format!("no such pending dialog '{id}'"))?;
         serde_json::to_string(dialog).map_err(|e| e.to_string())
+    }
+}
+
+/// Marks an empty-workspace row and names an unreadable queued retry.
+fn mark_empty(entry: &mut Value, rec: &Record, queue_error: Option<String>) {
+    if rec.empty_workspace.is_some() {
+        crate::params::WORKSPACE.set(entry, json!(super::record::WorkspaceMode::Empty));
+    }
+    if let (Some(error), Some(object)) = (queue_error, entry.as_object_mut()) {
+        object.insert("queue_error".into(), json!(error));
     }
 }
 

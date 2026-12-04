@@ -190,6 +190,10 @@ impl<R: Runtime> Lanes<R> {
         let Ok((rec, _)) = self.load(key).await else {
             return false;
         };
+        // Startup notices belong in the home room until a fresh workspace has a session.
+        if rec.empty_kickoff_pending || rec.unbound_empty_open() {
+            return false;
+        }
         let Some(room) = rec.room() else {
             return false;
         };

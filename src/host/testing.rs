@@ -97,6 +97,7 @@ pub(crate) fn spec(handle: &str, expected: Option<(&str, PathBuf)>) -> StartSpec
         instructions: None,
         look_only: false,
         worker: None,
+        workspace: None,
         quota_blocked: None,
     }
 }

@@ -9,7 +9,7 @@ use serde_json::Value;
 
 use crate::sys::command::{self, Exit, Output, Spec};
 use crate::sys::secrets;
-use crate::worker::Place;
+use crate::worker::{Place, WorkspaceIdentity, link};
 
 pub(super) mod storage;
 
@@ -148,6 +148,7 @@ pub(crate) const CLEAN_ENV: [(&str, &str); 2] = [("LC_ALL", "C"), ("GIT_TERMINAL
 async fn command_check(
     place: &Place,
     cwd: &Path,
+    workspace: Option<&WorkspaceIdentity>,
     argv: &[String],
     expected_exit: u8,
     pattern: Option<&str>,
@@ -157,18 +158,24 @@ async fn command_check(
         Ok(re) => re,
         Err(e) => return (false, format!("bad pattern: {e}")),
     };
-    let done = match place
-        .run(&Spec {
-            argv,
-            cwd: Some(cwd),
-            env: &CLEAN_ENV,
-            timeout: Duration::from_secs(timeout),
-            kill_grace: command::KILL_GRACE,
-            output_cap: OUTPUT_CAP,
-            output: Output::Capture,
-        })
-        .await
-    {
+    let spec = Spec {
+        argv,
+        cwd: Some(cwd),
+        env: &CLEAN_ENV,
+        timeout: Duration::from_secs(timeout),
+        kill_grace: command::KILL_GRACE,
+        output_cap: OUTPUT_CAP,
+        output: Output::Capture,
+    };
+    // An empty workspace runs its command in the directory the worker verified for this session.
+    let ran = match (place, workspace) {
+        (Place::Worker(name), Some(workspace)) => match link::connect(name).await {
+            Ok(link) => link.exec_in_workspace(&spec, workspace).await,
+            Err(error) => Err(error),
+        },
+        _ => place.run(&spec).await,
+    };
+    let done = match ran {
         Ok(done) => done,
         Err(error) => return (false, error),
     };
@@ -243,8 +250,14 @@ fn resolve(path: &str, cwd: &Path) -> std::path::PathBuf {
     }
 }
 
-/// Reads each proof item live, preserving its place in the list.
-pub(super) async fn run_all(signals: &[Signal], place: &Place, cwd: &Path) -> Vec<Outcome> {
+/// Reads each proof item live, preserving its place in the list. `workspace` names a verified
+/// empty workspace on a worker, whose commands run in that directory.
+pub(super) async fn run_all(
+    signals: &[Signal],
+    place: &Place,
+    cwd: &Path,
+    workspace: Option<&WorkspaceIdentity>,
+) -> Vec<Outcome> {
     let futures = signals.iter().map(|signal| async move {
         let (label, pass, detail, owner) = match signal {
             Signal::Command {
@@ -261,6 +274,7 @@ pub(super) async fn run_all(signals: &[Signal], place: &Place, cwd: &Path) -> Ve
                 let (pass, detail) = command_check(
                     place,
                     cwd,
+                    workspace,
                     argv,
                     *expected_exit,
                     pattern.as_deref(),
@@ -278,7 +292,8 @@ pub(super) async fn run_all(signals: &[Signal], place: &Place, cwd: &Path) -> Ve
                     };
                     let argv = ["test".to_string(), "-e".into(), target];
                     let (pass, detail) =
-                        command_check(place, cwd, &argv, 0, None, DEFAULT_TIMEOUT).await;
+                        command_check(place, cwd, workspace, &argv, 0, None, DEFAULT_TIMEOUT)
+                            .await;
                     (format!("file {path}"), pass, detail, false)
                 }
                 Some(StoredFile::Owner(text)) => ("owner confirmation".into(), false, text, true),
@@ -364,7 +379,7 @@ mod tests {
             {"kind": "owner", "text": "Review the screenshot"}
         ]))
         .unwrap();
-        let out = run_all(&signals, &Place::Local, &dir).await;
+        let out = run_all(&signals, &Place::Local, &dir, None).await;
         assert_eq!(
             out.iter().map(|o| (o.pass, o.owner)).collect::<Vec<_>>(),
             [(true, false), (false, false), (false, false), (false, true)]
@@ -387,7 +402,7 @@ mod tests {
             {"kind": "command", "argv": [dir.join(token)]}
         ]))
         .unwrap();
-        let out = run_all(&signals, &Place::Local, &dir).await;
+        let out = run_all(&signals, &Place::Local, &dir, None).await;
         for item in [&out[0], &out[1]] {
             assert!(!item.pass);
             assert!(item.detail.contains("[masked] z"), "{item:?}");

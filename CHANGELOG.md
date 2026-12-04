@@ -245,6 +245,15 @@
 - A worker whose connection ends while nothing runs on it stays idle instead of turning offline; a
   worker is offline only when its connection or check failed, or its connection dropped under a lane.
 
+### Workers
+
+- `work.open` takes `workspace: "empty"` with a named `worker` (and no `cwd` or `worktree`)
+  for a work session that needs no repository. It runs in `<worker root>/lanes/<key>/work` with
+  the worker's OMP setup, and its proof commands run in that directory on the worker. The directory,
+  its files and the session are kept after close, and reopening resumes them there. The worker's
+  state filesystem needs user extended attributes. With `workspace` omitted, a work session on a
+  worker still uses a worktree at a pushed commit.
+
 ### Setup
 
 - `cataly setup` now creates `#cataly`, `#cataly-ops` and the forum `#cataly-work` inside a

@@ -937,6 +937,15 @@ worker keeps one bare clone per Git origin under `<root>/repos/` and a worktree 
 `<root>/sessions/`. Remote starts use the worker's `work` cap and run headless only. `repos` is
 placement evidence, not an allow-list.
 
+For work without a checkout, pass `"workspace": "empty"` and an explicit `worker` name, and omit
+`cwd` and `worktree`. Cataly ignores `[work] cwd` for this open and starts OMP in
+`<root>/lanes/<key>/work` on the worker. The directory, its files and the exact OMP session are
+kept when the work session closes, and reopening resumes them there. The worker's state
+filesystem must support user extended attributes (`user.*` xattrs) on directories; the open fails
+with that reason otherwise. Proof commands run in that directory on the worker. Run
+`cataly worker update <name>` from the hub if the worker reports that it lacks empty workspace
+support.
+
 ```toml
 [workers.linux-box]
 destination = "dev@100.101.102.103"

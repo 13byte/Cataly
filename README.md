@@ -186,6 +186,10 @@ of the repository at a pushed commit, so uncommitted edits on the hub stay behin
 first line says so. If the worker is offline the work waits and starts once it is reachable; if
 the connection drops, it resumes on the same session when the worker is back.
 
+For a task that needs no repository, such as checking disk usage, Cataly can open the work session
+on a named worker with `workspace: "empty"`: an empty directory on that worker that keeps its files
+and session across close and reopen.
+
 ## Help
 
 Problems and ideas: [Issues](https://github.com/vntrevx/Cataly/issues). Please

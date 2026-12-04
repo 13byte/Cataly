@@ -24,9 +24,9 @@ Tailscale claims cite their public documentation (Sources at the end). Estimates
   bridge and carries each bridge connection as a channel of the SSH stream. No `-R` forwarding. The
   extension file is the one the worker's own `cataly` installs. `cataly.ts` does not change.
 - **Placement from evidence.** `lane.open` gains `worker`. The lead uses it only when the owner names the
-  machine or a platform only it offers, or the repository is listed for that worker. Repositories match
-  by Git origin; the worker uses its own clone and a worktree at the requested commit; uncommitted hub
-  edits are not carried, and the open says so.
+  machine or a platform only it offers, or the repository is listed for that worker. For repository
+  work, the worker matches the Git origin and uses its own worktree at the requested commit.
+  `workspace: "empty"` gives a lane on a named worker its own directory for work without a checkout.
 - **Checks where the facts are.** `command` and `file` run on the worker; `pr_merged`, `issue_closed`,
   and `web` run on the hub.
 
@@ -100,15 +100,20 @@ one audited server, and `known_hosts`, keys and forced commands are standard, do
 
 | Method | Does | Bound |
 | --- | --- | --- |
-| `hello` | Protocols (worker, bridge), version, OS, arch, root path, `omp` and `git` versions, bridge-link check | 10 s |
+| `hello` | Protocols (worker, bridge), version, OS, arch, root path, `omp` and `git` versions, bridge-link check, `empty_workspace` capability | 10 s |
 | `status` | Load, free memory and disk, through the same `sys::host` readers | 5 s |
 | `exec` | One bounded subprocess (argv, cwd, env names, timeout, cap), as `sys::command` | per call |
 | `spawn` / `signal` | Start the worker's own OMP (argv[0] must be `omp`, replaced by the configured path) on a new channel for the hub's `attempt` token (required; `session` optional, for the lease check), recorded before the process exists; TERM or KILL only its own children | start budget |
 | `attempts` | The state of up to 64 attempt tokens: `running` (with PID), `reaped` (with exit and lease) or `unknown` (with reason) | 10 s |
 | `read` / `stat` / `write` | Bounded file access, confined to the worker root | 8 MiB, 10 s |
+| `workspace` | Create or verify a lane's empty workspace under the worker root using `{key, token, create}`, returning `{cwd}` with its canonical path | 10 s |
 | `find` / `verify` | The hub's delivery-marker search and resume check of a session file, run where the file is | 10 s |
 | `forget` | Remove this hub's line from `authorized_keys` | 5 s |
 
+- **Workspace ownership.** The hub saves a token for the lane before sending `workspace` with
+  `create: true`. Retries with the same inputs and brief contents reuse the token.
+  For an empty workspace, `spawn` carries `workspace: {key, token}` and verifies that identity
+  on the worker before entering the directory. A verify-only `workspace` request never allocates.
 - **Transcript moves.** `verify` also accepts `{path, session, previous}`: both paths are confined to
   the worker root. A canonical alias or a matching session header's `previousSessionFiles` trace
   returns `{file}` with the canonical destination; an unproven move returns `null`. The header check
@@ -218,28 +223,54 @@ add a write path into OMP's folder, fight the worker's own install link, and loa
 sessions on that machine. Skew is caught by the bridge protocol number (2.8), which today is 1 and rarely
 changes, because tools come from the hub.
 
-### 2.6 Placement and repositories
+### 2.6 Placement and workspaces
 
-- `lane.open` gains `worker` (a configured name). The hub refuses: an unknown worker; one that is not
+- `lane.open` takes `worker` (a configured name). The hub refuses: an unknown worker; one that is not
   connected or cannot connect within 10 s ("offline since …"); a full one (`lanes` reached); an
   incompatible one; a tern lane.
 - **Lead rule**, in its guidance: set `worker` only when the owner named that machine or a platform only
   it offers ("리눅스에서 테스트해" while the hub is a Mac), or the repository's origin is listed in that
   worker's `repos`. Never for load or speed alone. Two candidates: ask. `lane.workers` lists name, OS and
   arch, state, lanes in use, and repos.
-- **Repository.** The lane's `cwd` is a hub checkout. The hub reads its `origin` URL and normalises it
-  (`github.com/owner/name`). It resolves the commit: `worktree.base` if given, else `HEAD`. The worker
-  keeps one clone per origin under `<root>/repos/`, fetches, checks that the commit exists there, and
+- **Default workspace.** With `workspace` omitted, the lane's `cwd` is a hub checkout. The hub reads
+  its `origin` URL and normalises it (`github.com/owner/name`). It resolves the commit from
+  `worktree.base` if given, or `HEAD` by default. The worker keeps one clone per origin under
+  `<root>/repos/`, fetches, checks that the commit exists there, and
   adds a worktree at `<root>/lanes/<key>` on the lane's branch. A commit that is not on the origin is
   refused ("push it first, or open the lane here"). `repos` is placement evidence and a doctor check
   list, not an allow-list: the worker fetches with its own Git credentials.
 - **Not synced:** uncommitted edits and untracked files of the hub checkout. The open reply carries a
   warning when the hub checkout is dirty, and the thread shows the commit used.
+- **Empty workspace.** `workspace: "empty"` requires an explicit `worker` and the omission of `cwd`
+  and `worktree`. The hub ignores `[work] cwd` for the open. The worker prepares
+  `<root>/lanes/<key>/work` for its usual headless OMP session and keeps the directory when the
+  work session is completed, stopped or abandoned. Reopen verifies the existing workspace and binds
+  the exact recorded OMP session there.
+- The hub records a reservation before asking the worker to allocate an empty workspace. The
+  reservation includes the owner's request, thread request, kickoff and owner authorization. A
+  supplied request ID is reserved before thread creation or allocation and follows an offline
+  launch into startup. The hub binds allocation to the worker's durable state-root identity
+  before the first allocation request. Cancelling a queue entry releases a reservation whose
+  allocation has yet to be attempted. The first session record and the consumption of any owner
+  authorization commit together. The worker stages the directory in its private state and
+  publishes it with its ownership receipt without replacing an existing path. The worker's state
+  filesystem must support exclusive rename and user extended attributes (`user.*` xattrs) on
+  directories; without them the open fails and names the missing support. A retry must present
+  the original reservation. A close with uncertain writer exit stays held until the worker can
+  account for the attempt. If startup failed before spawning OMP, the original open can retry the
+  same workspace and thread.
+- For a session in an empty workspace, the worker enters the directory through the file descriptor
+  it verified, then executes OMP in that process. A replacement at the same path cannot become
+  the working directory of a new or resumed session.
+- Oversight tracks reported evidence and session activity in empty workspaces. Stall notices
+  describe those signals. The stuck verdict requires a complete file sample, so it is unavailable
+  for empty workspaces.
 - Remote starts use the selected worker's `lanes` cap instead of the hub's session admission check.
 
 ### 2.7 Done checks
 
-`command` runs through `exec` in the lane's worktree with its item timeout. The submission
+`command` runs through `exec` in the lane's worktree, or the verified empty workspace directory, with
+its item timeout. The submission
 card names where each command ran and shows a masked excerpt. A worker can lie about its
 own output (2.9); it cannot confirm an owner item or authorise a merge. File evidence for
 a step uses `stat`, `read` (8 MiB at most) and `stat` again on the worker, hashed on the hub.
@@ -250,7 +281,9 @@ there reads as missing, as `stat` does not tell the reason.
 
 - **Compatible** = same worker protocol major in `hello` *and* the worker's bridge protocol (reported in
   `hello`, checked again in `bridge.hello`) equal to the hub's (today 1). Product versions may differ.
-  Fields are only added within a major; unknown fields are ignored.
+  Fields are only added within a major; unknown fields are ignored. `empty_workspace` defaults to
+  false in the hub's reading of `hello`. The hub calls `workspace` only when a worker advertises
+  support and an empty workspace is requested. An older compatible worker can still run Git lanes.
 - Incompatible: no new lane is placed, a lost lane is not resumed, the worker shows
   "incompatible: update cataly on linux-box" in the panel and `worker list`, and the lead is told once.
   Nothing runs half-compatible.
@@ -286,7 +319,7 @@ there reads as missing, as `stat` does not tell the reason.
 | --- | --- |
 | Worker disappears mid-lane | 45 s heartbeat → its lanes are `lost` ("linux-box unreachable"); deliveries in flight follow 9.3; one urgent `worker.offline` event; reconnect with backoff 1 s doubling to 60 s while any lane is lost on it |
 | Connection ends while idle | No lane and no operation on it for 10 s: the worker stays `idle`, no event; its check is due at once and decides. A failed check makes it `offline` (one `worker.offline` event) |
-| Worker reboots | Same as a drop. The OMP children are gone; worktrees and session files are on its disk; after sshd is up the hub reconnects and resumes |
+| Worker reboots | Same as a drop. The OMP children are gone; lane directories and session files are on its disk; after sshd is up the hub reconnects and resumes |
 | Hub restarts | Its `ssh` children end, so `serve` closes the OMP children; hub start recovers remote lanes like local ones |
 | Host key changed | `ssh` refuses. The worker becomes `refused: host key changed`, lanes stay lost, the owner is told once. Fix: `worker init` again on the worker, `worker add … --host-key SHA256:…` on the hub. Never auto-accepted |
 | Forced command missing | Marker command runs → `refused: no forced command` |
@@ -369,14 +402,14 @@ there reads as missing, as `stat` does not tell the reason.
 
 | Module | Change |
 | --- | --- |
-| `worker` (new, about four files) | `mux` (frames, channels, credit, heartbeat), `link` (hub: `ssh` child, connect, backoff, channel-0 client, `Place::Worker`), `serve` (worker: forced-command entry, `serve.lock` takeover, the nine methods, bridge socket), `enrol` (keys, `authorized_keys` line, pins, `tailscale ip`) |
+| `worker` | `mux` (frames, channels, credit, heartbeat), `link` (hub: `ssh` child, connect, backoff, channel-0 client, `Place::Worker`), `serve` (worker: forced-command entry, `serve.lock` takeover, channel-0 methods, bridge socket), `enrol` (keys, `authorized_keys` line, pins, `tailscale ip`) |
 | `sys::command` | Unchanged; `worker::Place` calls it locally or forwards the same `Spec` over `exec` |
 | `omp::transcript` | Reads through a byte source (local file or `read`); every parser unchanged |
 | `omp::launch` | Remote session env: no hub credentials, `CATALY_SOCKET` = worker socket; overlay and instructions written to the worker root |
 | `host::headless` | `start` takes a `Place`; no PID adoption for remote children; stderr log from the channel, 1 MiB cap |
 | `hub::bridge`, `hub::socket` | Bridge connections from worker channels: `bridge.*` only, tokens scoped to the worker |
-| `lanes` | `OpenInput.worker`, `Record.worker`; validation (2.6); worktree prepare, unsent check, fingerprint and removal through `Place`; check routing; drop → `lost`; reattach through `recover_one` |
-| `hub::tool` | `lane.open` `worker?`; `lane.workers`; placement rule in the lead's guidance |
+| `lanes` | Workspace selection and placement validation (2.6); worktree prepare, unsent check, fingerprint and removal through `Place`; empty workspace preparation on the worker; check routing; drop → `lost`; reattach through `recover_one` |
+| `hub::tool` | `lane.open` `worker?` and `workspace?`; `lane.workers`; placement rule in the lead's guidance |
 | `config` | `[workers.<name>]` parse, validate, reload; written with `cli::setup::set_key` |
 | `jobs::ops` | Panel line per worker; events `worker.offline` (urgent), `worker.online` (quiet), `worker.refused` (urgent) |
 | `cli` | `worker` verbs (4.2); `worker serve` refuses to run on a terminal |
@@ -416,9 +449,11 @@ separately. SSH arguments use the unbracketed `user@host` form and pass the port
 - Store, migration `0010_workers.sql` (additive): `workers (name PK, state, reason, version, protocol,
   bridge, os, arch, omp, seen_ms, changed_ms)` and `sessions.worker TEXT NULL`. The lane record is a
   JSON column, so `worker` is a new field with a default and needs no SQL.
-- Protocols: new worker protocol v1 (2.2) in `proto`. Bridge protocol unchanged (1); its hello gains
-  nothing. Control protocol gains `worker.list`, `worker.doctor` and `worker.remove` (owner authority);
-  `worker add` applies its config change with the existing `config reload`.
+- Protocols: worker protocol v2 adds `hello.empty_workspace`, the `workspace` method and an optional
+  `workspace` identity in `spawn` (2.2, 2.8).
+  The bridge protocol is still 1, and the tool schema comes from the hub. The control protocol
+  has `worker.list`, `worker.doctor` and `worker.remove` (owner authority), and `worker add` applies
+  its config change with the existing `config reload`.
 
 ## 5. Tests
 
