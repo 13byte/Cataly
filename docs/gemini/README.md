@@ -84,9 +84,9 @@ The first line of the output names the model that did the work; the status line 
 answer (`[agy-run] mode=…`) gives status, time, tool steps, tokens, quota left, sandbox and
 isolation, and the run folder. A run that fails after starting adds `[agy-run]` lines with the
 reason after it; a run refused for quota before it starts ends at the status line
-(`status=QUOTA`) and gives the reason on stderr. If agy-run itself is interrupted (a signal to
-its process, exit 130), it stops agy and exits without printing these lines; other failures
-before agy starts (a usage error, a clone that fails) print their reason on stderr only.
+(`status=QUOTA`) and gives the reason on stderr. If agy-run itself gets INT, TERM or HUP once it
+has started its work, it stops agy and exits 130 without printing these lines. Failures while
+preparing (a usage error, a review clone that fails) print their reason on stderr only.
 
 ## Default models
 

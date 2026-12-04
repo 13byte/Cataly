@@ -78,7 +78,9 @@ agy-run task --add-dir "$PWD/drafts" -- \
 - stdout: a first line `[agy-run] model=…`, agy's final answer, then the status line
   `[agy-run] mode=… status=… model=… seconds=… tool_steps=… tokens=… quota_left=…% sandbox=… isolate=… run=<folder>`;
   a run that fails after starting adds `[agy-run]` lines with the reason after it (a run refused
-  for quota before it starts ends at `status=QUOTA` and gives the reason on stderr).
+  for quota before it starts ends at `status=QUOTA` and gives the reason on stderr). If agy-run
+  itself gets INT, TERM or HUP once it has started its work, it stops agy and exits 130 without
+  these lines; failures while preparing (usage, review clone) give their reason on stderr only.
 - The run folder (`~/.local/state/agy-run/runs/<time>-task-<pid>/` by default) keeps
   `prompt.txt`, `settings.json`, `stream.ndjson` (every step and tool call agy made),
   `agy.log`, `stderr.log`, `result.json`, `response.md` and, by default, `work/`.
