@@ -60,6 +60,46 @@ pub(crate) fn definitions() -> Value {
     ])
 }
 
+/// Gemini Live's tool list: Google Search and the same three functions, their parameters in
+/// Gemini's `Schema` form (upper-case types, no `additionalProperties`).
+pub(crate) fn gemini_definitions() -> Value {
+    let functions: Vec<Value> = definitions()
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|t| t["type"] == "function")
+        .map(|f| {
+            json!({"name": f["name"], "description": f["description"],
+                "parameters": gemini_schema(&f["parameters"])})
+        })
+        .collect();
+    json!([{"googleSearch": {}}, {"functionDeclarations": functions}])
+}
+
+fn gemini_schema(schema: &Value) -> Value {
+    let Some(fields) = schema.as_object() else {
+        return schema.clone();
+    };
+    let mut out = serde_json::Map::new();
+    for (k, v) in fields {
+        let converted = match k.as_str() {
+            "additionalProperties" => continue,
+            "type" => json!(v.as_str().unwrap_or_default().to_uppercase()),
+            "items" => gemini_schema(v),
+            "properties" => Value::Object(
+                v.as_object()
+                    .into_iter()
+                    .flatten()
+                    .map(|(name, s)| (name.clone(), gemini_schema(s)))
+                    .collect(),
+            ),
+            _ => v.clone(),
+        };
+        out.insert(k.clone(), converted);
+    }
+    Value::Object(out)
+}
+
 /// A parsed call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Call {
@@ -221,6 +261,26 @@ mod tests {
                 request: "check ci".into(),
                 high_risk: false
             })
+        );
+    }
+
+    #[test]
+    fn gemini_declarations_mirror_the_functions() {
+        let tools = gemini_definitions();
+        assert_eq!(tools[0], json!({"googleSearch": {}}));
+        let functions = tools[1]["functionDeclarations"].as_array().unwrap();
+        let names: Vec<&str> = functions
+            .iter()
+            .filter_map(|f| f["name"].as_str())
+            .collect();
+        assert_eq!(names, ["read_status", "leave_note", "pass_to_cataly"]);
+        assert_eq!(
+            functions[0]["parameters"],
+            json!({"type": "OBJECT", "properties": {
+                "parts": {"type": "ARRAY", "minItems": 1,
+                    "items": {"type": "STRING", "enum": ["work", "reports"]}},
+                "early_update": {"type": "BOOLEAN"}},
+                "required": ["parts", "early_update"]})
         );
     }
 }

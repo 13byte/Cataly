@@ -373,6 +373,23 @@ tested in CI against a fake realtime server and, before each release that change
 API under the gated live test (`tests/live_voice.rs`). OMP's own live voice (`live_connect`, docs) is not
 used: it binds voice to Cataly's process and Codex sign-in and has no spending ledger.
 
+**A second provider, Gemini Live.** With `[voice] provider = "gemini"` the same session logic runs on
+Google's Gemini Live API through a third `RealtimeLink`, over WebSocket only: `setup` first, the key in
+`x-goog-api-key`, PCM in `realtimeInput`, audio back in `serverContent` (JSON in text or binary frames).
+Gemini has no delegation: its speech model calls the tools and Google Search itself, so the session
+answers its `toolCall`s directly (same queue and status-read rules), sends no result or partial status
+for a call Gemini cancels, and offers the greeting, the limit notice, partial status and reply pieces as
+user turns. Gemini acknowledges none of them, so a reply piece is offered only while no model turn is
+pending (none since the owner last spoke, by the local level or a transcript, or since the session sent
+anything that asks for one), owner speech meanwhile puts it back, and the playback proof counts only what
+follows. Every `usageMetadata` report is priced at `live_prices` by modality and added to the ledger,
+since Gemini bills each turn's whole context. At `goAway` the link moves the session at the next
+resumption checkpoint (or when the old connection ends) to a resumed connection: what the session sends
+meanwhile is held and sent there in order, except a result for a call made after that checkpoint, which
+the resumed session never made; the old connection is read to its end. Closing reads what the provider
+already sent before the session ends, and queued tools no longer start. CI tests it against a fake
+Gemini server (`tests/support/gemini.rs`); the gated live test covers OpenAI only.
+
 ## 6. Job engine
 
 ### 6.1 One table, one stream

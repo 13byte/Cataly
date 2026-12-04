@@ -170,6 +170,7 @@ pub(crate) const COMMANDS: [Spec; 48] = [
             "--slack-token-file",
             "--slack-owner",
             "--voice",
+            "--voice-provider",
             "--voice-channel",
             "--voice-daily-minutes",
             "--voice-cap-usd",
@@ -181,9 +182,9 @@ pub(crate) const COMMANDS: [Spec; 48] = [
                   once; again later it changes only what a flag names. --yes answers in scripts; \
                   --owner <id|app>, --guild <id>, --model <provider/id>, --approvals/--backup/--service \
                   on|off, --backup-repo owner/name, --profile re-applies the bot's avatar and banner; \
-                  --voice on|off turns Discord voice calls on (paid, on your OpenAI key) or off, with \
-                  --voice-channel <id|name>, --voice-daily-minutes <n>, --voice-cap-usd <usd> and \
-                  --voice-key-file <path>",
+                  --voice on|off turns Discord voice calls on (paid, on your OpenAI or Gemini key) or \
+                  off, with --voice-provider openai|gemini, --voice-channel <id|name>, \
+                  --voice-daily-minutes <n>, --voice-cap-usd <usd> and --voice-key-file <path>",
     },
     Spec {
         path: &["health"],

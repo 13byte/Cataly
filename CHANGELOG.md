@@ -235,6 +235,20 @@
 - The ops panel's lanes line uses the same words as the tags (`레인: 진행 2 · 확인 필요 1`), taken
   from the stored work-session state.
 
+### Voice
+
+- Discord voice can run on Google's Gemini Live API (`[voice] provider = "gemini"`, default
+  `"openai"`), set up with `cataly setup --voice on --voice-provider gemini`: `gemini-4-live`, the
+  voice `Kore`, and `gemini-3.5-flash-lite` for the session summary, on a Gemini API key in
+  `secrets/voice-key`. The speech model calls `read_status`, `leave_note`, `pass_to_cataly` and
+  Google Search itself; there is no backend model. Gemini's token usage counts toward the
+  spending cap at `live_prices` (audio and text apart, every turn's report added up, as Gemini
+  bills), and each search query at `search_price`. A connection Gemini ends after about ten
+  minutes is resumed on a new one without a break, and a sliding context window carries a call
+  past Gemini's 15-minute session limit. A refused setup or key holds voice with Gemini's reason.
+  `--voice-provider openai|gemini` on a later run switches the models, voice and prices and
+  drops the other provider's keys; `cataly voice status` names the provider.
+
 ### Workers on the ops panel
 
 - A worker no lane keeps connected is checked every 10 minutes (`[workers.<name>] check`, jittered,

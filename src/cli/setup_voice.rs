@@ -4,8 +4,11 @@
 //! The defaults: the voice channel named by `--voice-channel`, else the server's only voice
 //! channel, else the one named "General" or "일반", else a `Cataly` voice channel found or created;
 //! the text channel is the lead's home channel; the models, voice and prices are the voice
-//! crate's starting values; the zone is the system's; the caps keep voice's defaults unless
-//! `--voice-daily-minutes` or `--voice-cap-usd` says otherwise. The provider key is the file named
+//! crate's starting values for the provider (`--voice-provider openai|gemini`, else the file's,
+//! else `OpenAI`); the zone is the system's; the caps keep voice's defaults unless
+//! `--voice-daily-minutes` or `--voice-cap-usd` says otherwise. Naming the other provider while
+//! voice is on replaces the provider's models, voice and prices with that provider's starting
+//! values and drops the keys only the old one takes. The provider key is the file named
 //! by `--voice-key-file`, else `secrets/voice-key`. Cataly does not look for a key stored by OMP:
 //! OMP keeps provider keys in its own credential store, and no public OMP command names a key file
 //! without reading the key itself. An explicit request to enable voice requires a key.
@@ -21,17 +24,28 @@ use super::setup::{Item, in_file, switch};
 use super::setup_discord::Discord;
 use super::{Failure, setup_discord};
 use crate::config;
-use crate::config::file::{set_rendered, toml_string};
+use crate::config::file::{remove_key, remove_section, set_rendered, toml_string};
 use crate::relay::discord::Snowflake;
 use crate::sys::paths::Paths;
 
 /// The flags that change one voice setting while voice is on.
-const TUNING: [&str; 4] = [
+const TUNING: [&str; 5] = [
+    "--voice-provider",
     "--voice-channel",
     "--voice-daily-minutes",
     "--voice-cap-usd",
     "--voice-key-file",
 ];
+/// Starting values that are not the provider's own: a provider switch keeps them.
+const CAPS: [&str; 2] = ["daily_minutes", "spending_cap_usd"];
+/// Keys only `OpenAI` takes, and only Gemini; `api_base` belongs to whichever is configured.
+const OPENAI_ONLY: [&str; 4] = [
+    "backend_model",
+    "backend_prices",
+    "reasoning_effort",
+    "speech_price_per_minute",
+];
+const GEMINI_ONLY: [&str; 1] = ["live_prices"];
 /// The voice channel setup creates when the server has no obvious one.
 const CHANNEL: &str = "Cataly";
 /// Names Discord gives a new server's voice channel.
@@ -126,7 +140,7 @@ pub(super) fn decide(
             } else {
                 items.push(Item::new(
                     "voice",
-                    "off: `--voice on` adds Discord voice calls, paid on your OpenAI key",
+                    "off: `--voice on` adds Discord voice calls, paid on your OpenAI or Gemini key",
                     false,
                 ));
             }
@@ -145,14 +159,24 @@ fn turn_on(
     items: &mut Vec<Item>,
     fill: bool,
 ) -> Result<(String, Option<Pending>), Failure> {
-    let starting = starting()?;
+    let gemini = provider(p, &text)?;
+    // A switch whenever the flag names another provider than the file's (absent means OpenAI);
+    // a value voice would refuse is replaced too.
+    let configured = table(&text).get("provider").cloned();
+    let switching = p.value("--voice-provider").is_some_and(|wanted| {
+        configured
+            .as_ref()
+            .map_or(Some("openai"), toml::Value::as_str)
+            != Some(wanted)
+    });
+    let starting = starting(gemini)?;
     let Some(d) = discord else {
         return Err(Failure::Refused(
             "voice calls take place in Discord; set Discord up first (`cataly setup`)".into(),
         ));
     };
     let before = text.clone();
-    let key = key_file(p, paths, &text, fill)?;
+    let key = key_file(p, paths, &text, fill, gemini)?;
     if fill && !enabled(&text) {
         text = set_rendered(&text, SECTION, "enabled", "true");
     }
@@ -185,6 +209,9 @@ fn turn_on(
         }
         Channel::Create(name) => Some(name),
     };
+    if switching {
+        text = switched(text, gemini, &starting);
+    }
     if fill {
         for (k, v) in starting {
             if !in_file(&text, SECTION, k) {
@@ -224,7 +251,7 @@ fn turn_on(
     let fills = text != before || create.is_some() || text_channel;
     let cost = |t: &str| {
         let v = table(t);
-        ["daily_minutes", "spending_cap_usd", "key_file"].map(|k| v.get(k).cloned())
+        ["provider", "daily_minutes", "spending_cap_usd", "key_file"].map(|k| v.get(k).cloned())
     };
     let cost_change = cost(&before) != cost(&text);
     describe(&text, planned, create.as_deref(), items, fills, cost_change);
@@ -266,13 +293,25 @@ fn describe(
             .home()
             .map_or_else(|| format!("#{}", setup_discord::LEAD), |h| format!("#{h}"))
     };
+    let gemini = gemini_in(text);
+    let models = if gemini {
+        format!(
+            "gemini, models {} / {}",
+            shown("speech_model"),
+            shown("summary_model")
+        )
+    } else {
+        format!(
+            "models {} / {} / {}",
+            shown("speech_model"),
+            shown("backend_model"),
+            shown("summary_model")
+        )
+    };
     items.push(Item::new(
         "voice",
         format!(
-            "on: {channel}, its text in {home}; models {} / {} / {}, voice {}",
-            shown("speech_model"),
-            shown("backend_model"),
-            shown("summary_model"),
+            "on: {channel}, its text in {home}; {models}, voice {}",
             shown("voice")
         ),
         change,
@@ -283,14 +322,70 @@ fn describe(
         .get("key_file")
         .and_then(toml::Value::as_str)
         .unwrap_or("secrets/voice-key");
+    let (owner, list) = if gemini {
+        ("Gemini", "Google's Gemini API")
+    } else {
+        ("OpenAI", "OpenAI's")
+    };
     items.push(Item::new(
         "voice cost",
         format!(
-            "calls cost money on your OpenAI key ({key}); capped at {minutes} minutes and {usd} USD \
-             a day; check the prices in [voice] against OpenAI's price list"
+            "calls cost money on your {owner} key ({key}); capped at {minutes} minutes and {usd} \
+             USD a day; check the prices in [voice] against {list} price list"
         ),
         cost_change,
     ));
+}
+
+/// Whether the run is for Gemini: `--voice-provider`, else what the file says.
+fn provider(p: &Parsed, text: &str) -> Result<bool, Failure> {
+    match p.value("--voice-provider") {
+        None => Ok(gemini_in(text)),
+        Some("openai") => Ok(false),
+        Some("gemini") => Ok(true),
+        Some(_) => Err(Failure::Usage(
+            "--voice-provider: expected openai or gemini".into(),
+        )),
+    }
+}
+
+/// Whether the file's voice runs on Gemini.
+fn gemini_in(text: &str) -> bool {
+    table(text).get("provider").and_then(toml::Value::as_str) == Some("gemini")
+}
+
+/// Moves the file's voice to the other provider: its models, voice and prices become that
+/// provider's starting values, and what only the old provider takes goes, its API address and a
+/// transport Gemini cannot use included. Caps, channels and the key file stay. A key may be
+/// written in `[voice]` or as its own `[voice.<key>]` table; either form is replaced.
+fn switched(mut text: String, gemini: bool, starting: &[(&'static str, String)]) -> String {
+    let name = if gemini { "gemini" } else { "openai" };
+    text = set_rendered(&text, SECTION, "provider", &toml_string(name));
+    let old: &[&str] = if gemini { &OPENAI_ONLY } else { &GEMINI_ONLY };
+    for key in old.iter().chain(&["api_base"]) {
+        text = without_table(&remove_key(&text, SECTION, key), key);
+    }
+    if gemini && table(&text).get("transport").and_then(toml::Value::as_str) == Some("webrtc") {
+        text = remove_key(&text, SECTION, "transport");
+    }
+    for (k, v) in starting.iter().filter(|(k, _)| !CAPS.contains(k)) {
+        text = set_rendered(&without_table(&text, k), SECTION, k, v);
+    }
+    text
+}
+
+/// The text without a `[voice.<key>]` table, if it has one.
+fn without_table(text: &str, key: &str) -> String {
+    let sub = format!("{SECTION}.{key}");
+    let header = format!("[{sub}]");
+    let has = text
+        .lines()
+        .any(|l| l.split('#').next().unwrap_or_default().trim() == header);
+    if has {
+        remove_section(text, &sub)
+    } else {
+        text.to_string()
+    }
 }
 
 /// After the owner's yes and once the Discord channels are settled: creates the voice channel if
@@ -396,22 +491,29 @@ fn channel(p: &Parsed, text: &str, d: &Discord, fill: bool) -> Result<Channel, F
 
 /// The key file to write, if one is to be written. Turning voice on needs the file to exist,
 /// owner-only; without one the run stops here, before anything is enabled.
-fn key_file(p: &Parsed, paths: &Paths, text: &str, fill: bool) -> Result<Option<PathBuf>, Failure> {
+fn key_file(
+    p: &Parsed,
+    paths: &Paths,
+    text: &str,
+    fill: bool,
+    gemini: bool,
+) -> Result<Option<PathBuf>, Failure> {
+    let whose = if gemini { "Gemini" } else { "OpenAI" };
     if let Some(flag) = p.value("--voice-key-file") {
         let path = std::path::absolute(flag)
             .map_err(|e| Failure::Usage(format!("--voice-key-file: {e}")))?;
-        check_key(&path)?;
+        check_key(&path, whose)?;
         return Ok(Some(path));
     }
     if !fill {
         return Ok(None);
     }
     if let Some(set) = table(text).get("key_file").and_then(toml::Value::as_str) {
-        check_key(Path::new(set))?;
+        check_key(Path::new(set), whose)?;
         return Ok(None);
     }
     let default = default_key(paths);
-    check_key(&default)?;
+    check_key(&default, whose)?;
     Ok(Some(default))
 }
 
@@ -423,18 +525,18 @@ fn default_key(paths: &Paths) -> PathBuf {
         .join("secrets/voice-key")
 }
 
-fn check_key(path: &Path) -> Result<(), Failure> {
+fn check_key(path: &Path, whose: &str) -> Result<(), Failure> {
     let shown = path.display();
     match std::fs::metadata(path) {
         Ok(m) if !m.is_file() => Err(Failure::Refused(format!(
-            "{shown} is not a file; save your OpenAI API key there, then run setup again"
+            "{shown} is not a file; save your {whose} API key there, then run setup again"
         ))),
         Ok(m) if m.mode() & 0o077 != 0 => Err(Failure::Refused(format!(
             "{shown} is open to others; run `chmod 600 {shown}`, then run setup again"
         ))),
         Ok(_) => Ok(()),
         Err(_) => Err(Failure::Refused(format!(
-            "no voice key: save your OpenAI API key in {shown} (`chmod 600 {shown}`), or name \
+            "no voice key: save your {whose} API key in {shown} (`chmod 600 {shown}`), or name \
              another file with --voice-key-file <path>, then run `cataly setup --voice on` again; \
              voice was not enabled"
         ))),
@@ -467,49 +569,99 @@ fn zone() -> String {
         .to_string()
 }
 
-/// The starting models, voice, prices and caps, rendered as TOML.
+/// The starting models, voice, prices and caps of `OpenAI` or Gemini, rendered as TOML.
 #[cfg(feature = "voice")]
 #[allow(
     clippy::unnecessary_wraps,
     reason = "the same signature as the build without voice, which refuses"
 )]
-fn starting() -> Result<Vec<(&'static str, String)>, Failure> {
-    use cataly_voice::Prices;
+fn starting(gemini: bool) -> Result<Vec<(&'static str, String)>, Failure> {
     use cataly_voice::settings::{defaults, starting as s};
+    use cataly_voice::{LivePrices, Prices};
     let prices = |p: Prices| {
         format!(
             "{{ input = {:?}, cached_input = {:?}, cache_write = {:?}, output = {:?} }}",
             p.input, p.cached_input, p.cache_write, p.output
         )
     };
-    Ok(vec![
-        ("speech_model", toml_string(s::SPEECH_MODEL)),
-        ("backend_model", toml_string(s::BACKEND_MODEL)),
-        ("summary_model", toml_string(s::SUMMARY_MODEL)),
-        ("voice", toml_string(s::VOICE)),
-        ("backend_prices", prices(s::BACKEND_PRICES)),
-        ("summary_prices", prices(s::SUMMARY_PRICES)),
-        ("search_price", format!("{:?}", s::SEARCH_PRICE)),
-        (
-            "speech_price_per_minute",
-            format!("{:?}", s::SPEECH_PRICE_PER_MINUTE),
-        ),
-        (
-            "daily_minutes",
-            (defaults::DAILY_CAP.as_secs() / 60).to_string(),
-        ),
-        (
-            "spending_cap_usd",
-            format!("{:?}", defaults::SPENDING_CAP_USD),
-        ),
-    ])
+    let live = |p: LivePrices| {
+        format!(
+            "{{ text_input = {:?}, audio_input = {:?}, text_output = {:?}, audio_output = {:?} }}",
+            p.text_input, p.audio_input, p.text_output, p.audio_output
+        )
+    };
+    let mut values = if gemini {
+        vec![
+            ("provider", toml_string("gemini")),
+            ("speech_model", toml_string(s::gemini::SPEECH_MODEL)),
+            ("summary_model", toml_string(s::gemini::SUMMARY_MODEL)),
+            ("voice", toml_string(s::gemini::VOICE)),
+            ("live_prices", live(s::gemini::LIVE_PRICES)),
+            ("summary_prices", prices(s::gemini::SUMMARY_PRICES)),
+            ("search_price", format!("{:?}", s::gemini::SEARCH_PRICE)),
+        ]
+    } else {
+        vec![
+            ("speech_model", toml_string(s::SPEECH_MODEL)),
+            ("backend_model", toml_string(s::BACKEND_MODEL)),
+            ("summary_model", toml_string(s::SUMMARY_MODEL)),
+            ("voice", toml_string(s::VOICE)),
+            ("backend_prices", prices(s::BACKEND_PRICES)),
+            ("summary_prices", prices(s::SUMMARY_PRICES)),
+            ("search_price", format!("{:?}", s::SEARCH_PRICE)),
+            (
+                "speech_price_per_minute",
+                format!("{:?}", s::SPEECH_PRICE_PER_MINUTE),
+            ),
+        ]
+    };
+    values.push((
+        "daily_minutes",
+        (defaults::DAILY_CAP.as_secs() / 60).to_string(),
+    ));
+    values.push((
+        "spending_cap_usd",
+        format!("{:?}", defaults::SPENDING_CAP_USD),
+    ));
+    Ok(values)
 }
 
 #[cfg(not(feature = "voice"))]
-fn starting() -> Result<Vec<(&'static str, String)>, Failure> {
+fn starting(_gemini: bool) -> Result<Vec<(&'static str, String)>, Failure> {
     Err(Failure::Refused(
         "this cataly is built without voice; install a release with voice, then \
          `cataly setup --voice on`"
             .into(),
     ))
+}
+
+#[cfg(all(test, feature = "voice"))]
+mod tests {
+    use super::*;
+
+    /// A switch replaces a key whether `[voice]` sets it or its own table does, replaces a
+    /// provider value voice refuses, and leaves valid TOML with the caps and other sections kept.
+    #[test]
+    fn a_switch_replaces_keys_in_either_form() {
+        let text = "[voice]\nenabled = true\nprovider = \"bard\"\nspeech_model = \"gpt-live-1\"\n\
+            backend_model = \"gpt-5.6-luna\"\napi_base = \"https://api.openai.com\"\n\
+            transport = \"webrtc\"\ndaily_minutes = 10\n\n[voice.backend_prices]\ninput = 0.25\n\
+            cached_input = 0.025\ncache_write = 0.3\noutput = 2.0\n\n[voice.summary_prices]\n\
+            input = 1.0\ncached_input = 1.0\ncache_write = 1.0\noutput = 1.0\n\n[other]\nx = 1\n";
+        let Ok(values) = starting(true) else {
+            panic!("a voice build has starting values");
+        };
+        let out = switched(text.to_string(), true, &values);
+        let parsed: toml::Table = toml::from_str(&out).expect("valid TOML");
+        let v = parsed["voice"].as_table().unwrap();
+        assert_eq!(v["provider"].as_str(), Some("gemini"));
+        for key in ["backend_model", "backend_prices", "api_base", "transport"] {
+            assert!(!v.contains_key(key), "{key} left in:\n{out}");
+        }
+        assert_eq!(v["summary_prices"]["output"].as_float(), Some(2.5));
+        assert_eq!(v["speech_model"].as_str(), Some("gemini-4-live"));
+        assert!(v.contains_key("live_prices"));
+        assert_eq!(v["daily_minutes"].as_integer(), Some(10));
+        assert_eq!(parsed["other"]["x"].as_integer(), Some(1));
+    }
 }

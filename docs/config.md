@@ -148,7 +148,7 @@ Then the defaults, each applied only where the config says nothing yet:
 | Home backup | to `<gh login>/cataly-home`, private, created if absent, when `gh` is logged in (see [Home backup](#home-backup)) | `--backup on\|off`, `--backup-repo owner/name` |
 | Jobs | `[jobs.health]` and `[jobs.pressure]` with their defaults, notices to `#cataly-ops`, unless a job of that kind exists | |
 | Service | the user service, enabled and started (see [`cataly service enable`](#cataly-service-enable)); only for an installed release, and not once you turned it off (`[setup] service = false`) | `--service on\|off` |
-| Voice | on for a first Discord setup with a private OpenAI key file; otherwise text chat works without voice. Existing installations keep their setting. `--voice off` saves the opt-out and keeps the other keys. See [Voice](#voice). | `--voice on\|off`, `--voice-channel <id\|name>`, `--voice-daily-minutes <n>`, `--voice-cap-usd <usd>`, `--voice-key-file <path>` |
+| Voice | on for a first Discord setup with a private OpenAI key file; otherwise text chat works without voice. Voice runs on OpenAI's GPT-Live, or Google's Gemini Live with `--voice-provider gemini`. Existing installations keep their setting. `--voice off` saves the opt-out and keeps the other keys. See [Voice](#voice). | `--voice on\|off`, `--voice-provider openai\|gemini`, `--voice-channel <id\|name>`, `--voice-daily-minutes <n>`, `--voice-cap-usd <usd>`, `--voice-key-file <path>` |
 
 Setup then shows one short summary (a `+` marks what this run changes; it also shows whether
 browser and computer use are on, from `[cataly] eval` and `[work] eval`) and asks once; nothing
@@ -518,20 +518,48 @@ it waits for you. Silence closes only the paid provider session: while you remai
 the bot stays connected so your next speech can wake it. Holds and minute and spending caps still
 govern whether a paid session can start.
 
+Two providers can carry the call, chosen with `provider`:
+
+- `openai` (the default): OpenAI's GPT-Live. The speech model hands facts, status and work to a
+  backend model (`backend_model`), which calls the tools. Speech is billed by the minute; the
+  backend by its tokens.
+- `gemini`: Google's Gemini Live API (`gemini-4-live`). The speech model calls the same tools and
+  Google Search itself; there is no backend model. Gemini bills the speech model's tokens by
+  modality, audio and text apart, and bills every turn's whole context again, so voice adds up
+  each usage report Gemini sends at the `live_prices`, plus `search_price` for each search query.
+  Gemini ends a connection after about ten minutes; voice then resumes the session on a new
+  connection without a break, and a sliding context window lets a call outlast Gemini's
+  15-minute audio session limit. Gemini runs over `websocket` only. The key in `key_file` is a
+  Gemini API key from Google AI Studio.
+
+Keys only one provider takes are an error with the other: `backend_model`, `backend_prices`,
+`reasoning_effort` and `speech_price_per_minute` are OpenAI's, `live_prices` is Gemini's.
+
 When the key is ready, the first Discord setup previews the call costs and enables voice when
 you apply the changes. `cataly setup --voice on` does the same for an existing installation.
 Both fill only missing keys; a later run changes only what a voice flag names:
 
+- `provider`: `gemini` with `--voice-provider gemini`; OpenAI otherwise. Naming the other provider
+  while voice is on (`--voice-provider openai|gemini`) replaces the models, voice and prices with
+  that provider's starting values and removes the keys only the old provider takes, `api_base`
+  included; channels, caps and the key file stay.
 - `voice_channel`: the voice channel `--voice-channel <id|name>` names (a name that does not exist
   is created), else the server's only voice channel, else the one named `General` or `일반`, else a
   voice channel `Cataly`, found or created.
 - `text_channel`: Cataly's home channel.
-- `speech_model = "gpt-live-1"`, `backend_model = "gpt-5.6-luna"`, `summary_model = "gpt-6-luna"`,
-  `voice = "marin"`; `backend_prices` and `summary_prices` 0.25 / 0.025 / 0.3 / 2.0 USD per million
-  tokens (input, cached input, cache write, output), `search_price = 0.01`,
-  `speech_price_per_minute = 0.06`. These are the starting values the live voice test also uses.
-  The prices only feed the spending cap's estimate, and they are yours to check: compare them with
-  [OpenAI's price list](https://openai.com/api/pricing/) and correct them in the file.
+- With OpenAI: `speech_model = "gpt-live-1"`, `backend_model = "gpt-5.6-luna"`,
+  `summary_model = "gpt-6-luna"`, `voice = "marin"`; `backend_prices` and `summary_prices`
+  0.25 / 0.025 / 0.3 / 2.0 USD per million tokens (input, cached input, cache write, output),
+  `search_price = 0.01`, `speech_price_per_minute = 0.06`. These are the starting values the live
+  voice test also uses. Compare them with [OpenAI's price list](https://openai.com/api/pricing/).
+- With Gemini: `speech_model = "gemini-4-live"`, `summary_model = "gemini-3.5-flash-lite"`,
+  `voice = "Kore"`; `live_prices` 0.75 / 3.0 / 4.5 / 12.0 USD per million tokens (text input,
+  audio input, text output, audio output); `summary_prices` 0.3 / 0.3 / 0.3 / 2.5;
+  `search_price = 0.014`. Compare them with
+  [the Gemini API price list](https://ai.google.dev/gemini-api/docs/pricing).
+
+  The prices only feed the spending cap's estimate, and they are yours to check and correct in
+  the file.
 - `zone`: the system's time zone.
 - `daily_minutes = 30` and `spending_cap_usd = 3.0`, or what `--voice-daily-minutes` and
   `--voice-cap-usd` say.
@@ -541,9 +569,9 @@ Both fill only missing keys; a later run changes only what a voice flag names:
   first setup leaves voice off and finishes the rest. Save the key (`chmod 600`), then run
   `cataly setup --voice on`. Explicitly enabling voice without a private key stops setup.
 
-The summary says plainly that calls cost money on your OpenAI key and shows the caps. On yes setup
-creates the voice channel if one is to be made, checks that voice would start with what it wrote,
-and asks a running hub to reload.
+The summary says plainly that calls cost money on your OpenAI or Gemini key and shows the caps. On
+yes setup creates the voice channel if one is to be made, checks that voice would start with what
+it wrote, and asks a running hub to reload.
 
 Before it enables voice (or moves it with `--voice-channel`), setup reads the bot's permissions
 in the chosen voice channel: its roles, then the channel's overwrites. An overwrite may grant
@@ -555,17 +583,19 @@ updates its role's permissions).
 | Key | Type | Default | Allowed | What it does |
 |---|---|---|---|---|
 | `enabled` | boolean | `false` | | Turns voice on. |
+| `provider` | string | `"openai"` | `openai`, `gemini` | Who runs the speech session. |
 | `voice_channel` | string | **required** | Discord ID | Voice channel to join while you are there. |
 | `text_channel` | string | **required** | Discord ID | Text channel for the call's text. |
 | `speech_model` | string | **required** | 1–64 letters, digits, `.`, `-`, `_` | Realtime speech model. |
-| `backend_model` | string | **required** | same | Model that answers. |
+| `backend_model` | string | **required** with OpenAI | same | Model that answers (OpenAI only). |
 | `summary_model` | string | **required** | same | Model that summarises. |
 | `voice` | string | **required** | same | Voice name. |
-| `backend_prices` | table | **required** | `input`, `cached_input`, `cache_write`, `output`: USD per million tokens, 0 or more, all required | Prices of the backend model, for the spending cap. |
-| `summary_prices` | table | **required** | same | Prices of the summary model. |
-| `search_price` | number | **required** | USD, 0 or more | Price of one web search. |
-| `speech_price_per_minute` | number | none | USD, 0 or more | Price of speech per minute. |
-| `reasoning_effort` | string | `"low"` | `minimal`, `low`, `medium`, `high` | Reasoning effort of the backend model. |
+| `backend_prices` | table | **required** with OpenAI | `input`, `cached_input`, `cache_write`, `output`: USD per million tokens, 0 or more, all required | Prices of the backend model, for the spending cap (OpenAI only). |
+| `live_prices` | table | **required** with Gemini | `text_input`, `audio_input`, `text_output`, `audio_output`: USD per million tokens, 0 or more, all required | Prices of the speech model's tokens, for the spending cap (Gemini only). |
+| `summary_prices` | table | **required** | `input`, `cached_input`, `cache_write`, `output` as above | Prices of the summary model. |
+| `search_price` | number | **required** | USD, 0 or more | Price of one web search (with Gemini, of one Google Search query). |
+| `speech_price_per_minute` | number | none | USD, 0 or more | Price of speech per minute (OpenAI only). |
+| `reasoning_effort` | string | `"low"` | `minimal`, `low`, `medium`, `high` | Reasoning effort of the backend model (OpenAI only). |
 | `preferences` | string | `""` | any | Your standing preferences for the assistant. |
 | `zone` | string | `"UTC"` | IANA zone | Time zone for the daily cap. |
 | `daily_minutes` | integer | `30` | 1–1440 | Call minutes per day. |
@@ -573,9 +603,23 @@ updates its role's permissions).
 | `spending_cap_usd` | number | `3.0` | above 0 | Spending cap. |
 | `idle_close_seconds` | integer | `120` | 1–3600 | Close the paid session after this much silence, staying in Discord while you are there so speech can wake it. |
 | `wake_dbfs` | number | `-45.0` | between -120 and 0, exclusive | Sound level that counts as speech. |
-| `transport` | string | `"websocket"` | `websocket`, `webrtc` | Connection to the speech provider. |
-| `api_base` | string | `"https://api.openai.com"` | URL | Speech provider address. |
+| `transport` | string | `"websocket"` | `websocket`, `webrtc` (OpenAI only) | Connection to the speech provider. |
+| `api_base` | string | `"https://api.openai.com"`, with Gemini `"https://generativelanguage.googleapis.com"` | URL | Speech provider address. |
 | `key_file` | string | `secrets/voice-key` | absolute path | Provider key file. |
+
+```toml
+[voice]
+enabled = true
+provider = "gemini"
+voice_channel = "100000000000000020"
+text_channel = "100000000000000010"
+speech_model = "gemini-4-live"
+summary_model = "gemini-3.5-flash-lite"
+voice = "Kore"
+live_prices = { text_input = 0.75, audio_input = 3.0, text_output = 4.5, audio_output = 12.0 }
+summary_prices = { input = 0.3, cached_input = 0.3, cache_write = 0.3, output = 2.5 }
+search_price = 0.014
+```
 
 No longer used: `[transcribe]` and the `cataly transcribe` command are removed. The section is
 accepted and ignored, `cataly config check` warns once, and it can be deleted.

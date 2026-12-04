@@ -306,7 +306,7 @@ async fn serve(stream: TcpStream, script: Arc<Script>, log: Arc<Mutex<Log>>) {
     }
 }
 
-async fn read_request(stream: &mut TcpStream) -> Option<(String, Vec<u8>)> {
+pub async fn read_request(stream: &mut TcpStream) -> Option<(String, Vec<u8>)> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
     let head_end = loop {
@@ -338,7 +338,7 @@ async fn read_request(stream: &mut TcpStream) -> Option<(String, Vec<u8>)> {
     Some((head, buf[head_end..head_end + len].to_vec()))
 }
 
-async fn respond(stream: &mut TcpStream, status: u16, body: &str) {
+pub async fn respond(stream: &mut TcpStream, status: u16, body: &str) {
     let text = format!(
         "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
         body.len()
@@ -865,7 +865,7 @@ impl Fake {
 
 const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-fn b64(bytes: &[u8]) -> String {
+pub fn b64(bytes: &[u8]) -> String {
     let mut out = String::new();
     for c in bytes.chunks(3) {
         let n = (u32::from(c[0]) << 16)
@@ -882,7 +882,7 @@ fn b64(bytes: &[u8]) -> String {
     out
 }
 
-fn unb64(s: &str) -> Vec<u8> {
+pub fn unb64(s: &str) -> Vec<u8> {
     let val = |c: u8| ALPHABET.iter().position(|&a| a == c).unwrap_or(0) as u32;
     let mut out = Vec::new();
     for q in s.as_bytes().chunks(4) {

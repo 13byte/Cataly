@@ -732,7 +732,14 @@ fn print_voice(v: &Value) {
     if v.get("reason").is_some_and(|r| !r.is_null()) {
         out::line(&format!("reason   {}", field("reason")));
     }
-    for k in ["transport", "held", "call", "present", "replies_waiting"] {
+    for k in [
+        "provider",
+        "transport",
+        "held",
+        "call",
+        "present",
+        "replies_waiting",
+    ] {
         if v.get(k).is_some() {
             out::line(&format!("{k:<8} {}", field(k)));
         }

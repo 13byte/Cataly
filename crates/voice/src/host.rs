@@ -137,11 +137,12 @@ pub trait VoiceHost: Send + Sync + 'static {
         port: u16,
     ) -> impl Future<Output = Result<Box<dyn Io>, String>> + Send;
 
-    /// POSTs a JSON body with a bearer key, one attempt bounded by `deadline`, never repeated.
+    /// POSTs a JSON body with the provider key in `auth` (a header name and its value), one attempt
+    /// bounded by `deadline`, never repeated.
     fn post_json(
         &self,
         url: &str,
-        key: &str,
+        auth: (&'static str, &str),
         body: Vec<u8>,
         deadline: Duration,
     ) -> impl Future<Output = Posted> + Send;

@@ -45,8 +45,9 @@ pub(crate) struct VoiceOn {
 }
 
 /// Every `[voice]` key. Misspellings are load errors whether or not voice is on.
-const KEYS: [&str; 22] = [
+const KEYS: [&str; 24] = [
     "enabled",
+    "provider",
     "voice_channel",
     "text_channel",
     "speech_model",
@@ -55,6 +56,7 @@ const KEYS: [&str; 22] = [
     "voice",
     "backend_prices",
     "summary_prices",
+    "live_prices",
     "search_price",
     "speech_price_per_minute",
     "reasoning_effort",
@@ -194,7 +196,7 @@ fn enabled(
     use std::time::Duration;
 
     use cataly_voice::settings::{defaults, valid_effort, valid_name, valid_price, valid_wake};
-    use cataly_voice::{Settings, Transport};
+    use cataly_voice::{Provider, Settings, Transport};
 
     use crate::relay::discord::Snowflake;
 
@@ -218,11 +220,25 @@ fn enabled(
     };
     let voice_channel = snowflake(errors, v, "voice_channel");
     let text_channel = snowflake(errors, v, "text_channel");
+    let gemini = match v.string(errors, "provider") {
+        None | Some("openai") => false,
+        Some("gemini") => true,
+        Some(_) => {
+            errors.push(v.error("provider", "expected openai or gemini"));
+            false
+        }
+    };
+    // Keys only the other provider takes are refused, not ignored.
+    let only = |errors: &mut Vec<ConfigError>, v: &Section<'_>, keys: &[&str], who: &str| {
+        for key in keys {
+            if v.table.contains_key(*key) {
+                errors.push(v.error(key, &format!("only for provider = \"{who}\"")));
+            }
+        }
+    };
     let speech_model = name(errors, v, "speech_model");
-    let backend_model = name(errors, v, "backend_model");
     let summary_model = name(errors, v, "summary_model");
     let voice = name(errors, v, "voice");
-    let backend_prices = prices(errors, v, "backend_prices");
     let summary_prices = prices(errors, v, "summary_prices");
     let search_price = number(
         errors,
@@ -232,13 +248,38 @@ fn enabled(
         "expected a price in USD (0 or more)",
     );
     let search_price = required(search_price, errors, v, "search_price");
-    let reasoning_effort = v
-        .string(errors, "reasoning_effort")
-        .map_or(defaults::REASONING_EFFORT, |e| e)
-        .to_string();
-    if !valid_effort(&reasoning_effort) {
-        errors.push(v.error("reasoning_effort", "expected minimal, low, medium or high"));
-    }
+    let provider = if gemini {
+        only(
+            errors,
+            v,
+            &[
+                "backend_model",
+                "backend_prices",
+                "reasoning_effort",
+                "speech_price_per_minute",
+            ],
+            "openai",
+        );
+        live_prices(errors, v).map(|live_prices| Provider::Gemini { live_prices })
+    } else {
+        only(errors, v, &["live_prices"], "gemini");
+        let backend_model = name(errors, v, "backend_model");
+        let backend_prices = prices(errors, v, "backend_prices");
+        let reasoning_effort = v
+            .string(errors, "reasoning_effort")
+            .map_or(defaults::REASONING_EFFORT, |e| e)
+            .to_string();
+        if !valid_effort(&reasoning_effort) {
+            errors.push(v.error("reasoning_effort", "expected minimal, low, medium or high"));
+        }
+        backend_model
+            .zip(backend_prices)
+            .map(|(backend_model, backend_prices)| Provider::OpenAi {
+                backend_model,
+                backend_prices,
+                reasoning_effort,
+            })
+    };
     let preferences = v.string(errors, "preferences").unwrap_or("").to_string();
     let zone = v
         .string(errors, "zone")
@@ -275,13 +316,17 @@ fn enabled(
         "expected dBFS strictly between -120 and 0",
     )
     .unwrap_or(defaults::WAKE_DBFS);
-    let speech_price = number(
-        errors,
-        v,
-        "speech_price_per_minute",
-        valid_price,
-        "expected USD per minute (0 or more)",
-    );
+    let speech_price = if gemini {
+        None
+    } else {
+        number(
+            errors,
+            v,
+            "speech_price_per_minute",
+            valid_price,
+            "expected USD per minute (0 or more)",
+        )
+    };
     let transport = match v.string(errors, "transport") {
         None => Transport::WebSocket,
         Some(t) => Transport::parse(t).unwrap_or_else(|| {
@@ -289,9 +334,17 @@ fn enabled(
             Transport::WebSocket
         }),
     };
+    if gemini && transport == Transport::WebRtc {
+        errors.push(v.error("transport", "Gemini Live runs over websocket only"));
+    }
+    let default_base = if gemini {
+        defaults::GEMINI_API_BASE
+    } else {
+        defaults::API_BASE
+    };
     let api_base = v
         .string(errors, "api_base")
-        .unwrap_or(defaults::API_BASE)
+        .unwrap_or(default_base)
         .to_string();
     if let Err(e) = cataly_voice::link::Endpoint::parse(&api_base) {
         errors.push(v.error("api_base", &e));
@@ -321,14 +374,14 @@ fn enabled(
     v.used.push("enabled");
     let all = (
         (voice_channel, text_channel, guild, owner),
-        (speech_model, backend_model, summary_model, voice),
-        (backend_prices, summary_prices, search_price),
+        (speech_model, summary_model, voice),
+        (provider, summary_prices, search_price),
     );
     match all {
         (
             (Some(voice_channel), Some(text_channel), Some(guild), Some(owner)),
-            (Some(speech_model), Some(backend_model), Some(summary_model), Some(voice)),
-            (Some(backend_prices), Some(summary_prices), Some(search_price)),
+            (Some(speech_model), Some(summary_model), Some(voice)),
+            (Some(provider), Some(summary_prices), Some(search_price)),
         ) => Some(Box::new(VoiceOn {
             settings: Settings {
                 guild,
@@ -336,13 +389,11 @@ fn enabled(
                 voice_channel,
                 text_channel,
                 speech_model,
-                backend_model,
                 summary_model,
                 voice,
-                backend_prices,
                 summary_prices,
                 search_price,
-                reasoning_effort,
+                provider,
                 preferences,
                 zone,
                 daily_cap: daily,
@@ -358,6 +409,34 @@ fn enabled(
         })),
         _ => None,
     }
+}
+
+/// `live_prices`: Gemini's per-million-token prices by modality, all four required.
+#[cfg(feature = "voice")]
+fn live_prices(
+    errors: &mut Vec<ConfigError>,
+    s: &mut Section<'_>,
+) -> Option<cataly_voice::LivePrices> {
+    use cataly_voice::settings::valid_price;
+    let key = "live_prices";
+    let table = s.table(errors, key);
+    let mut t = required(table, errors, s, key)?;
+    let expect = "expected a price in USD per million tokens (0 or more)";
+    let one = |errors: &mut Vec<ConfigError>, t: &mut Section<'_>, k: &'static str| {
+        let n = number(errors, t, k, valid_price, expect);
+        required(n, errors, t, k)
+    };
+    let text_input = one(errors, &mut t, "text_input");
+    let audio_input = one(errors, &mut t, "audio_input");
+    let text_output = one(errors, &mut t, "text_output");
+    let audio_output = one(errors, &mut t, "audio_output");
+    t.finish(errors);
+    Some(cataly_voice::LivePrices {
+        text_input: text_input?,
+        audio_input: audio_input?,
+        text_output: text_output?,
+        audio_output: audio_output?,
+    })
 }
 
 #[cfg(test)]
@@ -437,5 +516,70 @@ summary_prices = { input = 0.1, cached_input = 0.01, cache_write = 0.125, output
         };
         let paths: Vec<&str> = errors.iter().map(|e| e.path.as_str()).collect();
         assert!(paths.contains(&"voice.wake_dbfs") && paths.contains(&"voice.transport"));
+    }
+
+    #[cfg(feature = "voice")]
+    #[test]
+    fn gemini_settings_and_keys_of_the_other_provider() {
+        let base = r#"
+[discord]
+guild = "100000000000000001"
+owner = "100000000000000002"
+channels = ["100000000000000005"]
+[voice]
+enabled = true
+provider = "gemini"
+voice_channel = "100000000000000003"
+text_channel = "100000000000000004"
+speech_model = "gemini-4-live"
+summary_model = "gemini-3.5-flash-lite"
+voice = "Kore"
+search_price = 0.014
+live_prices = { text_input = 0.75, audio_input = 3.0, text_output = 4.5, audio_output = 12.0 }
+summary_prices = { input = 0.3, cached_input = 0.3, cache_write = 0.3, output = 2.5 }
+"#;
+        let VoiceConfig::On(on) = voice_of(base) else {
+            panic!("valid Gemini settings expected");
+        };
+        assert_eq!(
+            on.settings.provider,
+            cataly_voice::Provider::Gemini {
+                live_prices: cataly_voice::settings::starting::gemini::LIVE_PRICES
+            }
+        );
+        assert_eq!(
+            on.settings.api_base,
+            "https://generativelanguage.googleapis.com"
+        );
+        let refused = |extra: &str| -> Vec<String> {
+            let VoiceConfig::Refused(errors) = voice_of(&format!("{base}{extra}")) else {
+                panic!("refused expected for {extra}");
+            };
+            errors.into_iter().map(|e| e.path).collect()
+        };
+        assert_eq!(
+            refused("backend_model = \"gpt-5.6-luna\"\nreasoning_effort = \"low\"\n"),
+            ["voice.backend_model", "voice.reasoning_effort"]
+        );
+        assert_eq!(refused("transport = \"webrtc\"\n"), ["voice.transport"]);
+        assert_eq!(
+            refused("speech_price_per_minute = 0.05\n"),
+            ["voice.speech_price_per_minute"]
+        );
+        let missing = base.replace("live_prices", "#live_prices");
+        let VoiceConfig::Refused(errors) = voice_of(&missing) else {
+            panic!("refused expected without live_prices");
+        };
+        assert_eq!(errors[0].path, "voice.live_prices");
+        let unknown = base.replace("\"gemini\"\n", "\"bard\"\n");
+        let VoiceConfig::Refused(errors) = voice_of(&unknown) else {
+            panic!("refused expected for an unknown provider");
+        };
+        assert!(errors.iter().any(|e| e.path == "voice.provider"));
+        let openai = base.replace("provider = \"gemini\"\n", "");
+        let VoiceConfig::Refused(errors) = voice_of(&openai) else {
+            panic!("refused expected: live_prices without Gemini");
+        };
+        assert!(errors.iter().any(|e| e.path == "voice.live_prices"));
     }
 }

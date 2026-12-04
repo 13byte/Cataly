@@ -70,6 +70,8 @@ pub struct Seen {
     pub spoken: Vec<(i64, usize)>,
     pub logs: Vec<String>,
     pub joins: Vec<Option<u64>>,
+    /// Passes that reached the gate (`pass_gate`), run or still waiting.
+    pub gated: usize,
 }
 
 /// A fake host: loopback network, an in-memory ledger and reply queue, scripted lead outcomes.
@@ -81,6 +83,8 @@ pub struct FakeHost {
     pub held: Mutex<Option<String>>,
     pub replies: Mutex<BTreeMap<i64, Reply>>,
     pub gateway: Mutex<Option<tokio::sync::mpsc::Sender<GatewayEvent>>>,
+    /// When set, a pass to the lead waits for this before it runs.
+    pub pass_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
 }
 
 impl FakeHost {
@@ -96,6 +100,7 @@ impl FakeHost {
             held: Mutex::default(),
             replies: Mutex::default(),
             gateway: Mutex::default(),
+            pass_gate: Mutex::default(),
         })
     }
 }
@@ -109,7 +114,13 @@ impl VoiceHost for FakeHost {
         Ok(Box::new(s))
     }
 
-    async fn post_json(&self, url: &str, key: &str, body: Vec<u8>, deadline: Duration) -> Posted {
+    async fn post_json(
+        &self,
+        url: &str,
+        (header, value): (&'static str, &str),
+        body: Vec<u8>,
+        deadline: Duration,
+    ) -> Posted {
         let rest = url.strip_prefix("http://").unwrap();
         let (authority, path) = rest.split_at(rest.find('/').unwrap());
         let work = async {
@@ -117,7 +128,7 @@ impl VoiceHost for FakeHost {
                 .await
                 .map_err(|e| e.to_string())?;
             let head = format!(
-                "POST {path} HTTP/1.1\r\nhost: {authority}\r\nauthorization: Bearer {key}\r\n\
+                "POST {path} HTTP/1.1\r\nhost: {authority}\r\n{header}: {value}\r\n\
                  content-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
                 body.len()
             );
@@ -151,6 +162,11 @@ impl VoiceHost for FakeHost {
     }
 
     async fn pass_to_lead(&self, request_id: &str, text: &str) -> Passed {
+        let gate = lock(&self.pass_gate).clone();
+        if let Some(gate) = gate {
+            lock(&self.seen).gated += 1;
+            gate.notified().await;
+        }
         lock(&self.seen)
             .passes
             .push((request_id.into(), text.into()));

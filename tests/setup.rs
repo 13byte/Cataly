@@ -864,6 +864,79 @@ fn voice_on_follows_the_home_the_channel_picker_wrote() {
     assert_eq!(config_warnings(&hub), json!([]));
 }
 
+/// `--voice-provider gemini` fills in Gemini's starting values; naming `openai` later moves the
+/// models, voice and prices back and drops what only Gemini takes, keeping the caps.
+#[cfg(feature = "voice")]
+#[test]
+fn voice_provider_gemini_and_back() {
+    let (hub, fake) = sandbox(false);
+    let token = hub.private_file("discord-token", TOKEN);
+    fake.join(GUILD, "home");
+    fake.named(LEAD, "cataly", 0, GUILD);
+    fake.named("500000000000000020", "General", 2, GUILD);
+    voice_key(&hub);
+    let base = script(&token);
+
+    let (ok, _, stderr) = run_with(&hub, &base, &["--voice", "on", "--voice-provider", "bard"]);
+    assert!(!ok);
+    assert!(stderr.contains("expected openai or gemini"), "{stderr}");
+
+    let (ok, done, stderr) = run_with(
+        &hub,
+        &base,
+        &[
+            "--voice",
+            "on",
+            "--voice-provider",
+            "gemini",
+            "--voice-cap-usd",
+            "5",
+            "--yes",
+        ],
+    );
+    assert!(ok, "{stderr}");
+    let voice = item(&done, "voice")["value"].as_str().unwrap();
+    assert!(
+        voice.contains("gemini, models gemini-4-live / gemini-3.5-flash-lite, voice Kore"),
+        "{voice}"
+    );
+    let cost = item(&done, "voice cost")["value"].as_str().unwrap();
+    assert!(cost.contains("cost money on your Gemini key"), "{cost}");
+    let text = read(&hub.config_path());
+    for line in [
+        "provider = \"gemini\"",
+        "speech_model = \"gemini-4-live\"",
+        "summary_model = \"gemini-3.5-flash-lite\"",
+        "voice = \"Kore\"",
+        "live_prices = { text_input = 0.75, audio_input = 3.0, text_output = 4.5, audio_output = 12.0 }",
+        "summary_prices = { input = 0.3, cached_input = 0.3, cache_write = 0.3, output = 2.5 }",
+        "search_price = 0.014",
+        "spending_cap_usd = 5.0",
+    ] {
+        assert!(text.contains(line), "{line} missing:\n{text}");
+    }
+    for key in ["backend_model", "backend_prices", "speech_price_per_minute"] {
+        assert!(!text.contains(key), "{key} is OpenAI's:\n{text}");
+    }
+    assert_eq!(config_warnings(&hub), json!([]), "Gemini voice would start");
+
+    let (ok, _, stderr) = run_with(&hub, &base, &["--voice-provider", "openai", "--yes"]);
+    assert!(ok, "{stderr}");
+    let text = read(&hub.config_path());
+    for line in [
+        "provider = \"openai\"",
+        "speech_model = \"gpt-live-1\"",
+        "backend_model = \"gpt-5.6-luna\"",
+        "voice = \"marin\"",
+        "speech_price_per_minute = 0.06",
+        "spending_cap_usd = 5.0",
+    ] {
+        assert!(text.contains(line), "{line} missing:\n{text}");
+    }
+    assert!(!text.contains("live_prices"), "{text}");
+    assert_eq!(config_warnings(&hub), json!([]), "OpenAI voice would start");
+}
+
 #[test]
 fn voice_off_keeps_the_other_keys() {
     let (hub, fake) = sandbox(false);

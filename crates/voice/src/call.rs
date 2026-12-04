@@ -19,7 +19,7 @@ use crate::ledger::{self, Caps, Day, Spend};
 use crate::link::Endpoint;
 use crate::playback::Playback;
 use crate::session::{Effect, Session, State, ToolDone};
-use crate::settings::Settings;
+use crate::settings::{Provider, Settings};
 
 /// Owner audio this long above the wake level opens a session (VOICE req. 61).
 const WAKE: Duration = Duration::from_millis(200);
@@ -64,6 +64,8 @@ pub struct VoiceStatus {
     pub state: String,
     /// Why voice is held, if it is.
     pub held: Option<String>,
+    /// The configured provider.
+    pub provider: String,
     /// The configured transport.
     pub transport: String,
     /// Whether the owner is present and output audible.
@@ -257,6 +259,7 @@ impl<H: VoiceHost> Core<H> {
                 })
                 .to_string(),
             held: self.held.clone(),
+            provider: self.settings.provider.name().to_string(),
             transport: self.settings.transport.name().to_string(),
             present: self.present,
             today: self.today.clone(),
@@ -524,10 +527,15 @@ async fn summarize<H: VoiceHost>(
         let said = format!("Owner: {owner}\nAssistant: {model}");
         match summary_call(host, settings, key, &said).await {
             Ok((text, spend)) => {
+                // An answer without text was still billed.
                 if let Err(e) = host.record(&settings.zone, 0.0, 0, spend).await {
                     let _ = host.hold(&format!("ledger write failed: {}", e.0)).await;
                 }
-                text
+                if text.is_empty() {
+                    "no summary: the summary was empty".to_string()
+                } else {
+                    text
+                }
             }
             Err(e) => format!("no summary: {e}"),
         }
@@ -540,10 +548,12 @@ async fn summarize<H: VoiceHost>(
             post.push_str(o);
         }
     }
-    if let (Some(rate), Ok((day, _))) = (
-        settings.speech_price_per_minute,
-        host.ledger(&settings.zone).await,
-    ) {
+    // Gemini's token spending already holds the speech; `OpenAI` bills time on top of the backend.
+    let per_minute = match settings.provider {
+        Provider::Gemini { .. } => Some(0.0),
+        Provider::OpenAi { .. } => settings.speech_price_per_minute,
+    };
+    if let (Some(rate), Ok((day, _))) = (per_minute, host.ledger(&settings.zone).await) {
         let estimate = day.speech_seconds / 60.0 * rate + day.spend_usd;
         let _ = write!(post, "\nEstimated cost today: {estimate:.2} USD");
     }
@@ -578,18 +588,35 @@ async fn summary_call<H: VoiceHost>(
     said: &str,
 ) -> Result<(String, f64), String> {
     let endpoint = Endpoint::parse(&settings.api_base)?;
-    let body = json!({
-        "model": settings.summary_model,
-        "instructions": "Summarise this voice conversation in 3 to 5 short lines, in the language \
-            the owner spoke. Report only what was said and done.",
-        "input": said,
-        "max_output_tokens": SUMMARY_TOKENS,
-        "store": false,
-    });
+    let instructions = "Summarise this voice conversation in 3 to 5 short lines, in the language \
+        the owner spoke. Report only what was said and done.";
+    let gemini = matches!(settings.provider, Provider::Gemini { .. });
+    let (path, body) = if gemini {
+        (
+            format!("/v1beta/models/{}:generateContent", settings.summary_model),
+            json!({
+                "systemInstruction": {"parts": [{"text": instructions}]},
+                "contents": [{"role": "user", "parts": [{"text": said}]}],
+                "generationConfig": {"maxOutputTokens": SUMMARY_TOKENS},
+            }),
+        )
+    } else {
+        (
+            "/v1/responses".to_string(),
+            json!({
+                "model": settings.summary_model,
+                "instructions": instructions,
+                "input": said,
+                "max_output_tokens": SUMMARY_TOKENS,
+                "store": false,
+            }),
+        )
+    };
+    let (header, value) = settings.provider.auth(key);
     match host
         .post_json(
-            &endpoint.url("/v1/responses"),
-            key,
+            &endpoint.url(&path),
+            (header, &value),
             body.to_string().into_bytes(),
             SUMMARY,
         )
@@ -598,27 +625,50 @@ async fn summary_call<H: VoiceHost>(
         Posted::Done(bytes) => {
             let v: Value =
                 serde_json::from_slice(&bytes).map_err(|_| "unreadable summary".to_string())?;
-            let spend = Spend::from_usage(v.get("usage").unwrap_or(&Value::Null))
+            let (usage, text) = if gemini {
+                (
+                    Spend::from_gemini(v.get("usageMetadata").unwrap_or(&Value::Null)),
+                    gemini_text(&v),
+                )
+            } else {
+                (
+                    Spend::from_usage(v.get("usage").unwrap_or(&Value::Null)),
+                    responses_text(&v),
+                )
+            };
+            let spend = usage
                 .cost(&settings.summary_prices)
                 .map_err(|_| "invalid summary usage".to_string())?;
-            let text: String = v
-                .get("output")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .flat_map(|o| o["content"].as_array().into_iter().flatten())
-                .filter(|c| c["type"] == "output_text")
-                .filter_map(|c| c["text"].as_str())
-                .collect::<Vec<_>>()
-                .join("\n");
-            if text.trim().is_empty() {
-                return Err("the summary was empty".into());
-            }
             Ok((text.trim().to_string(), spend))
         }
         Posted::Rejected(status, _) => Err(format!("the summary call was refused ({status})")),
         Posted::Uncertain(e) | Posted::Failed(e) => Err(format!("the summary call failed: {e}")),
     }
+}
+
+/// The output text of a Responses answer.
+fn responses_text(v: &Value) -> String {
+    v.get("output")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .flat_map(|o| o["content"].as_array().into_iter().flatten())
+        .filter(|c| c["type"] == "output_text")
+        .filter_map(|c| c["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The text of a Gemini `generateContent` answer's first candidate, without thought parts.
+fn gemini_text(v: &Value) -> String {
+    v.pointer("/candidates/0/content/parts")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|p| p["thought"] != true)
+        .filter_map(|p| p["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("")
 }
 
 /// Cuts text into pieces of at most `max` characters, at line ends where possible.

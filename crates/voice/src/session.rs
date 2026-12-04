@@ -9,17 +9,18 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use crate::host::{Passed, Reply, StatusPart, StatusRead, VoiceHost};
-use crate::ledger::Spend;
+use crate::ledger::{self, Spend};
 use crate::link::{self, Endpoint, Link, LinkEvent};
 use crate::pace::Pacer;
 use crate::playback::Playback;
-use crate::settings::{Settings, Transport};
+use crate::settings::{Provider, Settings, Transport};
 use crate::text;
 use crate::tools::{self, Call};
 
@@ -42,6 +43,11 @@ const ACK: Duration = Duration::from_secs(15);
 const FINISH: Duration = Duration::from_secs(30);
 /// Usage is recorded at least this often (VOICE req. 81).
 const RECORD: Duration = Duration::from_secs(1);
+/// Gemini: a model response expected this long without its turn ending no longer holds offers.
+const MODEL_WAIT: Duration = Duration::from_secs(10);
+
+/// Numbers sessions, so a tool that finishes after its session ended reaches no later one.
+static SERIAL: AtomicU64 = AtomicU64::new(0);
 
 /// Session states (VOICE req. 63).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,6 +87,8 @@ pub(crate) enum Effect {
 /// A finished tool.
 #[derive(Debug)]
 pub(crate) struct ToolDone {
+    /// The session that ran it: one that finishes after its session ended belongs to no other.
+    session: u64,
     delegation: String,
     call_id: String,
     output: String,
@@ -91,6 +99,18 @@ pub(crate) struct ToolDone {
     status: bool,
 }
 
+/// A tool call not yet answered.
+#[derive(Debug)]
+struct OpenCall {
+    id: String,
+    /// The function name, which Gemini's tool response repeats.
+    name: String,
+    /// A status read.
+    status: bool,
+}
+
+/// A delegated backend response (GPT-Live), or, under [`GEMINI_CALLS`], the tool calls Gemini's
+/// speech model makes itself.
 #[derive(Debug)]
 struct Delegation {
     id: String,
@@ -99,18 +119,35 @@ struct Delegation {
     responding: bool,
     failed: bool,
     last_event: Instant,
-    /// Calls not yet answered, by call ID, with whether each is a status read.
-    open_calls: Vec<(String, bool)>,
+    /// Calls not yet answered.
+    open_calls: Vec<OpenCall>,
     /// Calls answered since the last continuation request.
     answered: usize,
     finished: Option<Instant>,
 }
 
 impl Delegation {
+    fn new(id: String, response: Option<String>, responding: bool, now: Instant) -> Self {
+        Self {
+            id,
+            response,
+            responding,
+            failed: false,
+            last_event: now,
+            open_calls: Vec::new(),
+            answered: 0,
+            finished: None,
+        }
+    }
+
     fn running(&self) -> bool {
         self.responding || !self.open_calls.is_empty()
     }
 }
+
+/// The delegation that holds a Gemini session's tool calls: Gemini has no backend responses, so
+/// its calls share one entry, and running means a call is still unanswered.
+const GEMINI_CALLS: &str = "gemini";
 
 #[derive(Debug)]
 struct Offer {
@@ -150,16 +187,46 @@ pub(crate) struct Session<H: VoiceHost> {
     pub(crate) outcomes: Vec<String>,
     replies: VecDeque<Reply>,
     offer: Option<Offer>,
-    partial: Option<(String, String)>,
+    /// A partial status waiting for a pause: its delegation, the status read's call ID and text.
+    partial: Option<(String, String, String)>,
     last_owner_speech: Instant,
     last_output: Instant,
     next_id: u64,
     effects: Vec<Effect>,
     ended: bool,
+    /// This session's number (see [`SERIAL`]).
+    serial: u64,
+    /// Gemini: the greeting, sent once the session is set up.
+    greeting: Option<String>,
+    /// Gemini: calls the provider cancelled while they ran; their results are not sent.
+    cancelled: HashSet<String>,
+    /// Gemini: search queries already charged in the current model turn.
+    searched: HashSet<String>,
+    /// Gemini: since when a model turn is expected (owner speech, a user turn or a tool result
+    /// sent) and has not ended. Gemini acknowledges nothing, so a reply piece is offered only while
+    /// the model is idle, and only output after it counts towards the piece.
+    model_busy_since: Option<Instant>,
 }
 
-/// The `session` object shared by `session.start` (WebSocket) and the WebRTC POST.
+/// The session configuration: GPT-Live's `session` object (shared by `session.start` over the
+/// WebSocket and the WebRTC POST), or Gemini's `setup`.
 pub(crate) fn config(settings: &Settings, greeting: Option<&str>) -> Value {
+    match &settings.provider {
+        Provider::OpenAi {
+            backend_model,
+            reasoning_effort,
+            ..
+        } => gpt_live(settings, backend_model, reasoning_effort, greeting),
+        Provider::Gemini { .. } => gemini_setup(settings),
+    }
+}
+
+fn gpt_live(
+    settings: &Settings,
+    backend_model: &str,
+    reasoning_effort: &str,
+    greeting: Option<&str>,
+) -> Value {
     // WebRTC negotiates the audio format in SDP; only the WebSocket names it.
     let audio = if settings.transport == Transport::WebSocket {
         json!({"output": {"voice": settings.voice},
@@ -171,7 +238,7 @@ pub(crate) fn config(settings: &Settings, greeting: Option<&str>) -> Value {
     session.insert("model".into(), json!(settings.speech_model));
     session.insert(
         "instructions".into(),
-        json!(text::instructions(&settings.preferences)),
+        json!(text::instructions(&settings.preferences, true)),
     );
     session.insert("store".into(), json!(false));
     session.insert("audio".into(), audio);
@@ -180,12 +247,12 @@ pub(crate) fn config(settings: &Settings, greeting: Option<&str>) -> Value {
         json!({
             "type": "responses",
             "responses": {
-                "model": settings.backend_model,
+                "model": backend_model,
                 "instructions": text::backend_instructions(),
                 "tools": tools::definitions(),
                 "tool_choice": "auto",
                 "parallel_tool_calls": true,
-                "reasoning": {"effort": settings.reasoning_effort},
+                "reasoning": {"effort": reasoning_effort},
             }
         }),
     );
@@ -202,6 +269,31 @@ pub(crate) fn config(settings: &Settings, greeting: Option<&str>) -> Value {
     Value::Object(session)
 }
 
+/// Gemini Live's `setup`: audio out in the configured voice, both transcriptions (the summary and
+/// the playback proof read them), the tools, and resumption with a sliding context window so a
+/// call may outlast one connection and the 15-minute audio session limit.
+fn gemini_setup(settings: &Settings) -> Value {
+    json!({
+        "model": format!("models/{}", settings.speech_model),
+        "generationConfig": {
+            "responseModalities": ["AUDIO"],
+            "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": settings.voice}}},
+        },
+        "systemInstruction": {"parts": [{"text": text::instructions(&settings.preferences, false)}]},
+        "tools": tools::gemini_definitions(),
+        "inputAudioTranscription": {},
+        "outputAudioTranscription": {},
+        "sessionResumption": {},
+        "contextWindowCompression": {"slidingWindow": {}},
+    })
+}
+
+/// A Gemini user turn that the model answers at once.
+fn gemini_turn(text: &str) -> Value {
+    json!({"clientContent": {"turns": [{"role": "user", "parts": [{"text": text}]}],
+        "turnComplete": true}})
+}
+
 impl<H: VoiceHost> Session<H> {
     /// Opens the configured transport. `lead_in` (wake on speech) goes out first.
     pub(crate) async fn open(
@@ -215,12 +307,20 @@ impl<H: VoiceHost> Session<H> {
     ) -> Result<Self, String> {
         let endpoint = Endpoint::parse(&settings.api_base)?;
         let now = Instant::now();
+        // GPT-Live takes the greeting in its configuration; Gemini gets it once set up.
+        let gemini = matches!(settings.provider, Provider::Gemini { .. });
+        let (inline, greeting) = if gemini {
+            (None, greeting)
+        } else {
+            (greeting, None)
+        };
         let link = link::open(
+            &settings.provider,
             settings.transport,
             host,
             &endpoint,
             key,
-            config(settings, greeting.as_deref()),
+            config(settings, inline.as_deref()),
         )
         .await?;
         let mut pacer = Pacer::new(now);
@@ -254,6 +354,11 @@ impl<H: VoiceHost> Session<H> {
             next_id: 0,
             effects: Vec::new(),
             ended: false,
+            serial: SERIAL.fetch_add(1, Ordering::Relaxed),
+            greeting,
+            cancelled: HashSet::new(),
+            searched: HashSet::new(),
+            model_busy_since: None,
         })
     }
 
@@ -298,6 +403,31 @@ impl<H: VoiceHost> Session<H> {
         }
     }
 
+    fn gemini(&self) -> bool {
+        matches!(self.settings.provider, Provider::Gemini { .. })
+    }
+
+    /// Asks the speech model to say something now (a reply piece, a partial status): GPT-Live's
+    /// commentary, or a Gemini user turn. Returns the event ID GPT-Live acknowledges.
+    fn commentary(&mut self, kind: &str, content: &str) -> String {
+        let id = self.id(kind);
+        let event = if self.gemini() {
+            self.model_busy_since = Some(Instant::now());
+            gemini_turn(content)
+        } else {
+            json!({"type": "session.commentary.append", "event_id": id,
+                "delegation_id": null, "content": content})
+        };
+        self.send(event);
+        id
+    }
+
+    /// Gemini: whether no model turn is pending (or the pending one is overdue).
+    fn model_idle(&self, now: Instant) -> bool {
+        self.model_busy_since
+            .is_none_or(|t| now.saturating_duration_since(t) >= MODEL_WAIT)
+    }
+
     /// A failure: close at once, hold voice.
     pub(crate) fn fail(&mut self, reason: String) {
         if self.ended {
@@ -318,7 +448,9 @@ impl<H: VoiceHost> Session<H> {
         self.effects.push(Effect::Ended);
     }
 
-    /// Asks the provider to close; the transport ends at `session.closed` or after 15 s.
+    /// Asks the provider to close; the transport ends at `session.closed` or after 15 s. Gemini has
+    /// no close message: its connection ends once the events it already received are in, so the
+    /// last usage report and transcript still count.
     pub(crate) fn close(&mut self, why: &str) {
         match self.state {
             State::Closing | State::Closed => {}
@@ -327,8 +459,14 @@ impl<H: VoiceHost> Session<H> {
                 self.state = State::Closing;
                 self.closing_since = Some(Instant::now());
                 let _ = why;
-                let id = self.id("close");
-                self.send(json!({"type": "session.close", "event_id": id}));
+                if self.gemini() {
+                    if !self.link.end() {
+                        self.finish();
+                    }
+                } else {
+                    let id = self.id("close");
+                    self.send(json!({"type": "session.close", "event_id": id}));
+                }
             }
         }
     }
@@ -346,10 +484,13 @@ impl<H: VoiceHost> Session<H> {
         self.offer = None;
         self.partial = None;
         let id = self.id("limit");
-        self.send(
+        let event = if self.gemini() {
+            gemini_turn(text::LIMIT)
+        } else {
             json!({"type": "session.instructions.append", "event_id": id,
-            "delegation_id": null, "content": text::LIMIT}),
-        );
+                "delegation_id": null, "content": text::LIMIT})
+        };
+        self.send(event);
     }
 
     /// Owner audio for the provider (24 kHz mono PCM bytes). `loud` is whether it was above the wake
@@ -357,6 +498,11 @@ impl<H: VoiceHost> Session<H> {
     pub(crate) fn input(&mut self, pcm: &[u8], loud: bool, now: Instant) {
         if loud {
             self.last_owner_speech = now;
+            // Gemini: the owner is heard here before any transcript says so, and a model turn
+            // follows; until it ends, nothing said can be told apart from an offered piece.
+            if self.gemini() {
+                self.model_busy_since = Some(now);
+            }
         }
         match self.state {
             State::Closing | State::Closed => {}
@@ -474,7 +620,7 @@ impl<H: VoiceHost> Session<H> {
                 self.close("idle");
             }
             self.check_offer(playback, now);
-            if self.state == State::Live && self.pause(playback, now) {
+            if self.state == State::Live && self.pause(playback, now) && self.model_idle(now) {
                 self.offer_partial();
                 if !self.backend_blocking() && self.offer.is_none() {
                     self.offer_reply(playback, now);
@@ -485,20 +631,18 @@ impl<H: VoiceHost> Session<H> {
     }
 
     fn offer_partial(&mut self) {
-        let Some((delegation, text)) = self.partial.take() else {
+        let Some((delegation, _, text)) = self.partial.take() else {
             return;
         };
         let pending = self
             .delegations
             .iter()
-            .any(|d| d.id == delegation && d.open_calls.iter().any(|(_, status)| !status))
+            .any(|d| d.id == delegation && d.open_calls.iter().any(|c| !c.status))
             || self.queue.iter().any(|(d, _, _)| *d == delegation);
         if !pending {
             return;
         }
-        let id = self.id("partial");
-        self.send(json!({"type": "session.commentary.append", "event_id": id,
-            "delegation_id": null, "content": text::partial_status(&text)}));
+        self.commentary("partial", &text::partial_status(&text));
     }
 
     fn offer_reply(&mut self, playback: &Playback, now: Instant) {
@@ -511,21 +655,22 @@ impl<H: VoiceHost> Session<H> {
         let last = upto >= reply.text.len();
         let content = text::reply_piece(&reply.subject, &piece, last);
         let reply_id = reply.id;
-        let id = self.id("reply");
+        let id = self.commentary("reply", &content);
+        // Gemini acknowledges nothing: a sent piece counts as taken, and the transcript and
+        // playback below prove it was spoken.
+        let acked = self.gemini();
         self.offer = Some(Offer {
-            event_id: id.clone(),
+            event_id: id,
             reply: reply_id,
             upto,
             needed: text::coverage_needed(&piece),
             sent: now,
-            acked: false,
+            acked,
             generation: playback.generation(),
-            played_at_ack: 0,
+            played_at_ack: if acked { playback.played() } else { 0 },
             covered: 0,
             drained_since: None,
         });
-        self.send(json!({"type": "session.commentary.append", "event_id": id,
-            "delegation_id": null, "content": content}));
     }
 
     /// The playback proof of VOICE req. 78-79.
@@ -593,6 +738,7 @@ impl<H: VoiceHost> Session<H> {
                     self.fail("playback buffer overflow (over 5 s queued)".into());
                 }
             }
+            LinkEvent::Event(v) if self.gemini() => self.on_gemini(&v, playback, now),
             LinkEvent::Event(v) => self.on_event(&v, playback, now),
         }
     }
@@ -622,14 +768,7 @@ impl<H: VoiceHost> Session<H> {
                 self.owner_said.push_str(v["delta"].as_str().unwrap_or(""));
             }
             "session.output_transcript.delta" => {
-                let delta = v["delta"].as_str().unwrap_or("");
-                self.model_said.push_str(delta);
-                self.last_output = now;
-                if let Some(o) = self.offer.as_mut()
-                    && o.acked
-                {
-                    o.covered += text::visible(delta);
-                }
+                self.output_said(v["delta"].as_str().unwrap_or(""), now);
             }
             "session.commentary.appended" | "session.instructions.appended" => {
                 let client = v["client_event_id"].as_str().unwrap_or("");
@@ -645,21 +784,151 @@ impl<H: VoiceHost> Session<H> {
                 let delegation = &v["delegation"];
                 let id = delegation["id"].as_str().unwrap_or("").to_string();
                 if !id.is_empty() && !self.delegations.iter().any(|d| d.id == id) {
-                    self.delegations.push(Delegation {
+                    self.delegations.push(Delegation::new(
                         id,
-                        response: delegation["response_id"].as_str().map(str::to_string),
-                        responding: true,
-                        failed: false,
-                        last_event: now,
-                        open_calls: Vec::new(),
-                        answered: 0,
-                        finished: None,
-                    });
+                        delegation["response_id"].as_str().map(str::to_string),
+                        true,
+                        now,
+                    ));
                 }
             }
             "response.event" => self.on_backend(v, now),
             "error" => self.on_error(v),
             _ => {}
+        }
+    }
+
+    /// What the speech model said, by transcript: it counts as output and towards an offered
+    /// piece's coverage.
+    fn output_said(&mut self, delta: &str, now: Instant) {
+        self.model_said.push_str(delta);
+        self.last_output = now;
+        if let Some(o) = self.offer.as_mut()
+            && o.acked
+        {
+            o.covered += text::visible(delta);
+        }
+    }
+
+    /// One Gemini server message (its output audio already taken out by the link). Gemini reports
+    /// failures by closing the connection, which the link turns into `Closed`.
+    fn on_gemini(&mut self, v: &Value, playback: &mut Playback, now: Instant) {
+        if let (Some(usage), Provider::Gemini { live_prices }) =
+            (v.get("usageMetadata"), &self.settings.provider)
+        {
+            self.unrecorded_spend += ledger::live_cost(usage, live_prices);
+        }
+        if v.get("setupComplete").is_some() {
+            if self.state == State::Starting {
+                self.state = State::Live;
+                if let Some(g) = self.greeting.take() {
+                    self.model_busy_since = Some(now);
+                    self.send(gemini_turn(&g));
+                }
+                // What waited for the start goes out at once, before more input arrives.
+                self.send_input(now);
+            }
+            return;
+        }
+        if let Some(content) = v.get("serverContent") {
+            if let Some(t) = content
+                .pointer("/inputTranscription/text")
+                .and_then(Value::as_str)
+            {
+                self.owner_said.push_str(t);
+                // The owner spoke: a model turn follows, and what is said next cannot be told
+                // apart from a piece offered meanwhile, so that piece goes back for later.
+                self.model_busy_since = Some(now);
+                self.offer = None;
+            }
+            if let Some(t) = content
+                .pointer("/outputTranscription/text")
+                .and_then(Value::as_str)
+            {
+                self.output_said(t, now);
+            }
+            if content["interrupted"] == true {
+                // The owner spoke over the model: what it had queued is not to be played.
+                playback.clear();
+            }
+            // Each Google Search query is billed; a turn may repeat its grounding.
+            let queries = content
+                .pointer("/groundingMetadata/webSearchQueries")
+                .and_then(Value::as_array);
+            for q in queries.into_iter().flatten().filter_map(Value::as_str) {
+                if self.searched.insert(q.to_string()) {
+                    self.unrecorded_spend += self.settings.search_price;
+                    self.outcomes.push("web search: completed".into());
+                }
+            }
+            if content["turnComplete"] == true {
+                self.searched.clear();
+                self.model_busy_since = None;
+            }
+        }
+        if let Some(calls) = v
+            .pointer("/toolCall/functionCalls")
+            .and_then(Value::as_array)
+        {
+            if !self.delegations.iter().any(|d| d.id == GEMINI_CALLS) {
+                self.delegations
+                    .push(Delegation::new(GEMINI_CALLS.into(), None, false, now));
+            }
+            for call in calls {
+                if let Some(d) = self.delegations.iter_mut().find(|d| d.id == GEMINI_CALLS) {
+                    d.last_event = now;
+                }
+                let id = call["id"].as_str().unwrap_or("").to_string();
+                let name = call["name"].as_str().unwrap_or("");
+                let args = call
+                    .get("args")
+                    .map_or_else(|| "{}".into(), Value::to_string);
+                self.on_call(GEMINI_CALLS, id, name, &args);
+            }
+        }
+        if let Some(ids) = v
+            .pointer("/toolCallCancellation/ids")
+            .and_then(Value::as_array)
+        {
+            for id in ids.iter().filter_map(Value::as_str) {
+                self.cancel(id, now);
+            }
+        }
+    }
+
+    /// Gemini cancelled a call (the owner spoke over it): a queued one never runs; a running one
+    /// finishes, but its result is not sent.
+    fn cancel(&mut self, call_id: &str, now: Instant) {
+        // A status read that already finished may have left a partial status: it is not spoken.
+        if self
+            .partial
+            .as_ref()
+            .is_some_and(|(_, call, _)| call == call_id)
+        {
+            self.partial = None;
+        }
+        let open = self
+            .delegations
+            .iter()
+            .any(|d| d.open_calls.iter().any(|c| c.id == call_id));
+        if !open {
+            return;
+        }
+        if let Some(i) = self.queue.iter().position(|(_, c, _)| c == call_id) {
+            if let Some((_, _, call)) = self.queue.remove(i) {
+                self.outcomes.push(format!(
+                    "{}: cancelled by the provider, not run",
+                    call.kind()
+                ));
+            }
+            for d in &mut self.delegations {
+                d.open_calls.retain(|c| c.id != call_id);
+                if d.id == GEMINI_CALLS && d.open_calls.is_empty() {
+                    d.finished = Some(now);
+                }
+            }
+        } else {
+            self.cancelled.insert(call_id.to_string());
         }
     }
 
@@ -705,8 +974,9 @@ impl<H: VoiceHost> Session<H> {
         ) && let Some(id) = event.pointer("/response/id").and_then(Value::as_str)
             && let Some(usage) = event.pointer("/response/usage").filter(|u| !u.is_null())
             && self.counted.insert(id.to_string())
+            && let Provider::OpenAi { backend_prices, .. } = &self.settings.provider
         {
-            let Ok(c) = Spend::from_usage(usage).cost(&self.settings.backend_prices) else {
+            let Ok(c) = Spend::from_usage(usage).cost(backend_prices) else {
                 self.fail("usage report with cached and written tokens above input".into());
                 return;
             };
@@ -785,7 +1055,11 @@ impl<H: VoiceHost> Session<H> {
         };
         let status = matches!(parsed, Ok(Call::Status { .. }));
         if let Some(d) = self.delegations.iter_mut().find(|d| d.id == delegation) {
-            d.open_calls.push((call_id.clone(), status));
+            d.open_calls.push(OpenCall {
+                id: call_id.clone(),
+                name: name.to_string(),
+                status,
+            });
             d.finished = None;
         }
         match parsed {
@@ -806,8 +1080,16 @@ impl<H: VoiceHost> Session<H> {
         }
     }
 
-    /// Runs the next queued non-status tool, one at a time in arrival order (VOICE req. 66).
+    /// Runs the next queued non-status tool, one at a time in arrival order (VOICE req. 66). Once
+    /// the session is closing, queued tools no longer start.
     fn run_next(&mut self) {
+        if matches!(self.state, State::Closing | State::Closed) {
+            while let Some((_, _, call)) = self.queue.pop_front() {
+                self.outcomes
+                    .push(format!("{}: not run, the session ended", call.kind()));
+            }
+            return;
+        }
         if self.tool_running {
             return;
         }
@@ -818,25 +1100,32 @@ impl<H: VoiceHost> Session<H> {
     }
 
     fn spawn(&self, delegation: String, call_id: String, call: Call) {
-        let (host, settings, tx) = (
+        let (host, settings, tx, session) = (
             Arc::clone(&self.host),
             Arc::clone(&self.settings),
             self.tools_tx.clone(),
+            self.serial,
         );
         tokio::spawn(async move {
-            let done = execute(&host, &settings, delegation, call_id, call).await;
+            let done = execute(&host, &settings, session, delegation, call_id, call).await;
             let _ = tx.send(done).await;
         });
     }
 
     /// A tool finished: its output goes back, and when nothing is left the backend continues.
     pub(crate) fn on_tool(&mut self, done: ToolDone, now: Instant) {
+        if done.session != self.serial {
+            return;
+        }
         if !done.status {
             self.tool_running = false;
         }
         self.outcomes.push(done.outcome);
-        if let Some(p) = done.partial {
-            self.partial = Some((done.delegation.clone(), p));
+        // A partial status of a call Gemini cancelled is not spoken either.
+        if let Some(p) = done.partial
+            && !self.cancelled.contains(&done.call_id)
+        {
+            self.partial = Some((done.delegation.clone(), done.call_id.clone(), p));
         }
         if self.ended {
             return;
@@ -856,15 +1145,40 @@ impl<H: VoiceHost> Session<H> {
         if matches!(self.state, State::Closing | State::Closed) {
             return;
         }
-        let id = self.id("result");
-        self.send(json!({"type": "response.item.create", "event_id": id,
-            "item": {"type": "function_call_output", "call_id": call_id, "output": output}}));
+        let name = self
+            .delegations
+            .iter()
+            .flat_map(|d| &d.open_calls)
+            .find(|c| c.id == call_id)
+            .map_or_else(String::new, |c| c.name.clone());
+        if !self.gemini() {
+            let id = self.id("result");
+            self.send(json!({"type": "response.item.create", "event_id": id,
+                "item": {"type": "function_call_output", "call_id": call_id, "output": output}}));
+        } else if !self.cancelled.remove(call_id) {
+            // Gemini takes the result as an object; every tool output is one.
+            let response = serde_json::from_str::<Value>(output)
+                .ok()
+                .filter(Value::is_object)
+                .unwrap_or_else(|| json!({"output": output}));
+            self.model_busy_since = Some(Instant::now());
+            self.send(json!({"toolResponse": {"functionResponses": [
+                {"id": call_id, "name": name, "response": response}]}}));
+        }
+        let gemini = self.gemini();
         let mut resume = false;
         if let Some(d) = self.delegations.iter_mut().find(|d| d.id == delegation) {
-            d.open_calls.retain(|(c, _)| c != call_id);
+            d.open_calls.retain(|c| c.id != call_id);
             d.answered += 1;
-            // A response still running may name more calls; it continues once, after its end.
-            resume = d.open_calls.is_empty() && !d.responding;
+            if gemini {
+                // Gemini continues by itself; finished work still holds idle close a moment.
+                if d.open_calls.is_empty() {
+                    d.finished = Some(Instant::now());
+                }
+            } else {
+                // A response still running may name more calls; it continues once, after its end.
+                resume = d.open_calls.is_empty() && !d.responding;
+            }
         }
         if resume {
             self.resume(delegation);
@@ -915,6 +1229,7 @@ impl<H: VoiceHost> Session<H> {
 async fn execute<H: VoiceHost>(
     host: &Arc<H>,
     settings: &Settings,
+    session: u64,
     delegation: String,
     call_id: String,
     call: Call,
@@ -957,6 +1272,7 @@ async fn execute<H: VoiceHost>(
                 p
             });
             ToolDone {
+                session,
                 delegation,
                 call_id,
                 output: json!({"ok": true, "status": out, "data_only": true}).to_string(),
@@ -977,6 +1293,7 @@ async fn execute<H: VoiceHost>(
                 ),
             };
             ToolDone {
+                session,
                 delegation,
                 call_id,
                 output: output.to_string(),
@@ -995,6 +1312,7 @@ async fn execute<H: VoiceHost>(
                 .await;
             let ok = passed == Passed::Received;
             ToolDone {
+                session,
                 delegation,
                 call_id,
                 output: json!({"delivered": ok, "result": passed.describe()}).to_string(),

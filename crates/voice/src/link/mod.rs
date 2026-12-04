@@ -1,13 +1,17 @@
 //! The realtime model link (VOICE-11, VOICE-12; owner decision 11). One session logic talks to the
-//! provider through a [`Link`]: JSON events both ways, 24 kHz mono PCM in and out. The two
+//! provider through a [`Link`]: JSON messages both ways, 24 kHz mono PCM in and out. The
 //! [`RealtimeLink`] transports differ only in how they start the session and carry those:
 //!
-//! - [`WebSocket`]: `session.start` as the first event; audio as base64 PCM inside JSON events.
-//! - [`WebRtc`]: the session configuration and an SDP offer in one HTTPS POST; audio as Opus over
-//!   SRTP; events over the `oai-events` data channel (str0m, sans-I/O).
+//! - [`WebSocket`] (GPT-Live): `session.start` as the first event; audio as base64 PCM inside JSON
+//!   events.
+//! - [`WebRtc`] (GPT-Live): the session configuration and an SDP offer in one HTTPS POST; audio as
+//!   Opus over SRTP; events over the `oai-events` data channel (str0m, sans-I/O).
+//! - [`Gemini`] (Gemini Live): `setup` as the first message; audio as base64 PCM inside JSON
+//!   messages; each connection is resumed on a new one before the server ends it.
 //!
-//! Config selects the transport; the other is never started.
+//! Config selects the provider and transport; no other is ever started.
 
+mod gemini;
 mod rtc;
 mod ws;
 
@@ -18,8 +22,9 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use crate::host::VoiceHost;
-use crate::settings::Transport;
+use crate::settings::{Provider, Transport};
 
+pub use gemini::{GEMINI_PATH, Gemini};
 pub use rtc::WebRtc;
 pub use ws::WebSocket;
 
@@ -33,7 +38,7 @@ pub const SESSIONS_PATH: &str = "/v1/live/sessions";
 /// What the provider sent.
 #[derive(Debug, Clone)]
 pub enum LinkEvent {
-    /// A JSON event (other than output audio).
+    /// A JSON event or message (other than output audio).
     Event(Value),
     /// Output audio, 24 kHz mono.
     Audio(Vec<i16>),
@@ -88,6 +93,12 @@ impl Link {
             .recv()
             .await
             .unwrap_or_else(|| LinkEvent::Closed("link ended".into()))
+    }
+
+    /// Asks the transport to end after what it already received: those events still arrive, then
+    /// `Closed`. False when the link is gone or stuck.
+    pub(crate) fn end(&self) -> bool {
+        self.tx.try_send(Out::Close).is_ok()
     }
 
     /// Ends the transport now (the force-terminate of VOICE req. 64).
@@ -155,8 +166,9 @@ impl Endpoint {
 
 /// A transport that can start a realtime session.
 pub trait RealtimeLink {
-    /// Starts the session described by `session` (the `session` object of `session.start`) and
-    /// returns the running link. The link reports `session.started` like any other event.
+    /// Starts the session described by `session` (the `session` object of `session.start`, or
+    /// Gemini's `setup`) and returns the running link. The link reports the provider's start
+    /// (`session.started`, `setupComplete`) like any other event.
     fn open<H: VoiceHost>(
         host: &Arc<H>,
         endpoint: &Endpoint,
@@ -165,17 +177,28 @@ pub trait RealtimeLink {
     ) -> impl Future<Output = Result<Link, String>> + Send;
 }
 
-/// Opens the configured transport.
+/// Opens the configured provider and transport.
 pub(crate) async fn open<H: VoiceHost>(
+    provider: &Provider,
     transport: Transport,
     host: &Arc<H>,
     endpoint: &Endpoint,
     key: &str,
     session: Value,
 ) -> Result<Link, String> {
-    match transport {
-        Transport::WebSocket => WebSocket::open(host, endpoint, key, session).await,
-        Transport::WebRtc => WebRtc::open(host, endpoint, key, session).await,
+    match (provider, transport) {
+        (Provider::OpenAi { .. }, Transport::WebSocket) => {
+            WebSocket::open(host, endpoint, key, session).await
+        }
+        (Provider::OpenAi { .. }, Transport::WebRtc) => {
+            WebRtc::open(host, endpoint, key, session).await
+        }
+        (Provider::Gemini { .. }, Transport::WebSocket) => {
+            Gemini::open(host, endpoint, key, session).await
+        }
+        (Provider::Gemini { .. }, Transport::WebRtc) => {
+            Err("Gemini Live runs over WebSocket only".into())
+        }
     }
 }
 

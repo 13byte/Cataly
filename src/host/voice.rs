@@ -25,7 +25,7 @@ use crate::store::Store;
 use crate::store::coord::{CoordDone, CoordWrite};
 use crate::sys::now_ms;
 use hyper::Method;
-use hyper::header::{AUTHORIZATION, HeaderValue};
+use hyper::header::{HeaderName, HeaderValue};
 
 /// Ledger rows, one per day in the configured zone (VOICE req. 81).
 const DAY: &str = "voice_day";
@@ -286,7 +286,13 @@ impl<R: Runtime> VoiceHost for HubVoice<R> {
         Ok(Box::new(io))
     }
 
-    async fn post_json(&self, url: &str, key: &str, body: Vec<u8>, deadline: Duration) -> Posted {
+    async fn post_json(
+        &self,
+        url: &str,
+        (header, value): (&'static str, &str),
+        body: Vec<u8>,
+        deadline: Duration,
+    ) -> Posted {
         let split = url
             .find("://")
             .map(|i| i + 3)
@@ -302,13 +308,16 @@ impl<R: Runtime> VoiceHost for HubVoice<R> {
             Ok(b) => b,
             Err(e) => return Posted::Failed(e),
         };
-        let Ok(auth) = HeaderValue::from_str(&format!("Bearer {key}")) else {
+        let (Ok(name), Ok(auth)) = (
+            HeaderName::from_bytes(header.as_bytes()),
+            HeaderValue::from_str(value),
+        ) else {
             return Posted::Failed("the key is not a valid header value".into());
         };
         let req = Request {
             method: Method::POST,
             path,
-            headers: vec![(AUTHORIZATION, auth)],
+            headers: vec![(name, auth)],
             json: Some(body.into()),
             kind: Kind::Once,
         };
