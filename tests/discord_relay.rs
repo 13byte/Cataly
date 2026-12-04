@@ -52,7 +52,7 @@ fn relay_hub(fake: &FakeDiscord, fixtures: &[&str], discord_extra: &str) -> Test
 }
 
 fn status(hub: &TestHub) -> Value {
-    hub.json(&["discord", "status", "--json"])
+    hub.json(&["status", "discord", "--json"])
 }
 
 /// Waits until intake is connected, caught up and the lead is live.
@@ -1205,6 +1205,7 @@ fn a_lane_thread_keeps_the_leads_answer_in_the_channel() {
     fake.put(msg.clone());
     fake.start_thread(CH, source, support::discord::BOT);
     let params = json!({
+        "op": "open",
         "key": "w-1",
         "title": "Work w-1",
         "brief": "Do the work.",
@@ -1212,12 +1213,7 @@ fn a_lane_thread_keeps_the_leads_answer_in_the_channel() {
         "thread": format!("discord:{source}"),
         "cwd": work,
     });
-    let out = hub.cli(&["lane", "open", "--json", "--params", &params.to_string()]);
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    hub.call("lane", params).unwrap();
     fake.gw(Gw::Dispatch("MESSAGE_CREATE", msg));
     settled(&hub);
     let answers = |channel: &str| {
@@ -1245,7 +1241,7 @@ fn a_lane_thread_keeps_the_leads_answer_in_the_channel() {
         OWNER,
         "follow-up for the lane",
     ));
-    let lanes = hub.json(&["lane", "list", "--json", "--params", "{\"all\":true}"]);
+    let lanes = hub.json(&["status", "lanes", "--all", "--json"]);
     let file = lanes[0]["session_file"].as_str().unwrap().to_string();
     hub.until(WAIT, || {
         std::fs::read_to_string(&file)
@@ -1292,6 +1288,7 @@ fn a_lane_hand_off_is_left_to_the_lane_while_the_lead_works() {
     ));
     fake.start_thread(CH, thread, support::discord::BOT);
     let params = json!({
+        "op": "open",
         "key": "w-1",
         "title": "Work w-1",
         "brief": "Do the work.",
@@ -1299,14 +1296,9 @@ fn a_lane_hand_off_is_left_to_the_lane_while_the_lead_works() {
         "thread": format!("discord:{thread}"),
         "cwd": work,
     });
-    let out = hub.cli(&["lane", "open", "--json", "--params", &params.to_string()]);
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    hub.call("lane", params).unwrap();
     // The lane's kickoff turn ends before the lead's long turn holds the fake.
-    let lanes = hub.json(&["lane", "list", "--json", "--params", "{\"all\":true}"]);
+    let lanes = hub.json(&["status", "lanes", "--all", "--json"]);
     let file = lanes[0]["session_file"].as_str().unwrap().to_string();
     hub.until(WAIT, || {
         std::fs::read_to_string(&file)
@@ -1375,6 +1367,7 @@ fn a_lane_thread_goes_on_after_a_hand_off_in_doubt() {
     fake.put(msg.clone());
     fake.start_thread(CH, source, support::discord::BOT);
     let params = json!({
+        "op": "open",
         "key": "w-2",
         "title": "Work w-2",
         "brief": "Do the work.",
@@ -1382,15 +1375,10 @@ fn a_lane_thread_goes_on_after_a_hand_off_in_doubt() {
         "thread": format!("discord:{source}"),
         "cwd": work,
     });
-    let out = hub.cli(&["lane", "open", "--json", "--params", &params.to_string()]);
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    hub.call("lane", params).unwrap();
     fake.gw(Gw::Dispatch("MESSAGE_CREATE", msg));
     settled(&hub);
-    let lanes = hub.json(&["lane", "list", "--json", "--params", "{\"all\":true}"]);
+    let lanes = hub.json(&["status", "lanes", "--all", "--json"]);
     let file = lanes[0]["session_file"].as_str().unwrap().to_string();
     let in_lane = |text: &str| {
         std::fs::read_to_string(&file)
@@ -1401,7 +1389,7 @@ fn a_lane_thread_goes_on_after_a_hand_off_in_doubt() {
     // are made now.
     let lost = now_id();
     let next = lost + 1;
-    hub.until(WAIT, || in_lane("Lane instructions").then_some(()));
+    hub.until(WAIT, || in_lane("Work session instructions").then_some(()));
     // The lane's OMP takes the message but never writes its entry.
     hub.fixture("omp", "noentry", Some(""));
     fake.say(FakeDiscord::message(source, lost, OWNER, "lost on the way"));
@@ -1431,13 +1419,17 @@ fn a_lane_thread_goes_on_after_a_hand_off_in_doubt() {
     // lanes' alert.
     let named = format!("{source}/{lost}");
     hub.until(WAIT, || {
-        (prompts_with(&hub, &["[in-doubt delivery]", "for lane w-2", &named]) == 1).then_some(())
+        (prompts_with(
+            &hub,
+            &["[in-doubt delivery]", "for work session w-2", &named],
+        ) == 1)
+            .then_some(())
     });
     assert_eq!(prompts_with(&hub, &["[in-doubt delivery]", &named]), 1);
     let alerts = hub
         .events()
         .into_iter()
-        .filter(|e| e["kind"] == "lane.alert" && e.to_string().contains("닿았는지 확실하지 않아"))
+        .filter(|e| e["kind"] == "work.alert" && e.to_string().contains("닿았는지 확실하지 않아"))
         .count();
     assert_eq!(alerts, 0, "{kinds:?}");
     assert!(hub.stop().success());
@@ -1470,7 +1462,8 @@ fn with_lane_threads_to_the_lead_the_lead_takes_a_lane_thread() {
     assert!(
         request.contains(&format!(
             "[discord {source}/{asked}] request from the owner"
-        )) && request.contains("[lane] This room is the thread of lane w-3"),
+        )) && request.contains("[work session] This room is the thread of work session w-3")
+            && request.contains("op work.send of the cataly tool"),
         "{request}"
     );
     // The lead's answer is the reply, in the thread; the owed reply settles.
@@ -1551,6 +1544,7 @@ fn lane_thread_to_lead(fake: &FakeDiscord, source: &str) -> (TestHub, String, u6
     fake.put(started);
     fake.start_thread(CH, source, BOT);
     let params = json!({
+        "op": "open",
         "key": "w-3",
         "title": "Work w-3",
         "brief": "Do the work.",
@@ -1558,18 +1552,13 @@ fn lane_thread_to_lead(fake: &FakeDiscord, source: &str) -> (TestHub, String, u6
         "thread": format!("discord:{source}"),
         "cwd": work,
     });
-    let out = hub.cli(&["lane", "open", "--json", "--params", &params.to_string()]);
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let lanes = hub.json(&["lane", "list", "--json", "--params", "{\"all\":true}"]);
+    hub.call("lane", params).unwrap();
+    let lanes = hub.json(&["status", "lanes", "--all", "--json"]);
     let file = lanes[0]["session_file"].as_str().unwrap().to_string();
     hub.until(WAIT, || {
         std::fs::read_to_string(&file)
             .unwrap_or_default()
-            .contains("Lane instructions")
+            .contains("Work session instructions")
             .then_some(())
     });
     (hub, file, now_id())
@@ -2348,7 +2337,7 @@ fn gateway_faults_resume_and_catch_up() {
     let c = fake.wait_connections(4, WAIT);
     assert_eq!(c[3], "identify", "op 9 false identifies again");
     ready(&hub);
-    let stats = hub.json(&["stats", "--json"]);
+    let stats = hub.json(&["status", "stats", "--json"]);
     assert!(
         stats["discord_catch_up_latency"]["count"].as_u64().unwrap() >= 3,
         "{stats}"
@@ -3160,7 +3149,7 @@ fn a_local_approval_is_announced_once_in_the_request_room() {
     assert!(content.contains("Approve this fake write?"), "{content}");
     assert!(content.contains("remote approvals are off"), "{content}");
     assert!(
-        content.contains(r#"`cataly lead answer approval-1 '{"value":"Approve Once"}'`"#),
+        content.contains(r#"`cataly chat answer approval-1 '{"value":"Approve Once"}'`"#),
         "{content}"
     );
     assert_eq!(reference(&notice).as_deref(), Some("800000000000000081"));
@@ -3201,6 +3190,7 @@ fn an_approval_replies_to_the_leads_request_not_a_lane_message() {
     ));
     fake.start_thread(CH, source, support::discord::BOT);
     let params = json!({
+        "op": "open",
         "key": "w-1",
         "title": "Work w-1",
         "brief": "Do the work.",
@@ -3208,12 +3198,7 @@ fn an_approval_replies_to_the_leads_request_not_a_lane_message() {
         "thread": format!("discord:{source}"),
         "cwd": work,
     });
-    let out = hub.cli(&["lane", "open", "--json", "--params", &params.to_string()]);
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    hub.call("lane", params).unwrap();
     // Request A goes to the lead, which holds its turn.
     fake.say(FakeDiscord::message(
         CH,
@@ -3234,7 +3219,7 @@ fn an_approval_replies_to_the_leads_request_not_a_lane_message() {
         OWNER,
         "follow-up for the lane",
     ));
-    let lanes = hub.json(&["lane", "list", "--json", "--params", "{\"all\":true}"]);
+    let lanes = hub.json(&["status", "lanes", "--all", "--json"]);
     let file = lanes[0]["session_file"].as_str().unwrap().to_string();
     hub.until(WAIT, || {
         std::fs::read_to_string(&file)
@@ -3824,6 +3809,7 @@ fn a_lanes_eval_approval_is_the_owners_card_in_its_thread() {
     ));
     fake.start_thread(CH, source, support::discord::BOT);
     let params = json!({
+        "op": "open",
         "key": "w-1",
         "title": "Work w-1",
         "brief": "Do the work.",
@@ -3831,19 +3817,12 @@ fn a_lanes_eval_approval_is_the_owners_card_in_its_thread() {
         "thread": format!("discord:{source}"),
         "cwd": work,
     });
-    let out = hub.cli(&["lane", "open", "--json", "--params", &params.to_string()]);
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let send = json!({ "key": "w-1", "text": "run the EVALASK cell" });
-    let out = hub.cli(&["lane", "send", "--json", "--params", &send.to_string()]);
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    hub.call("lane", params).unwrap();
+    hub.call(
+        "lane",
+        json!({ "op": "send", "key": "w-1", "text": "run the EVALASK cell" }),
+    )
+    .unwrap();
     let card = fake.wait(WAIT, |f| {
         f.bot_messages(source)
             .into_iter()
@@ -4433,7 +4412,7 @@ fn with_tool_answers_only_the_answer_call_posts() {
     let (mut lead, hello) = LeadBridge::connect(&hub);
     let guidance = hello["guidance"].as_str().unwrap();
     assert!(
-        guidance.contains("unless the request says to answer with `cataly_lead` op `answer`"),
+        guidance.contains("unless the request says to answer with the `cataly` tool's `answer` op"),
         "{guidance}"
     );
     let (said, error) = lead.tool(&json!({
@@ -4469,7 +4448,7 @@ fn with_tool_answers_only_the_answer_call_posts() {
         "text": "x"
     }));
     assert!(
-        error && said.contains("not an owner message handed to the lead"),
+        error && said.contains("not an owner message handed to Cataly"),
         "{said}"
     );
     assert!(hub.stop().success());
@@ -4539,10 +4518,7 @@ fn the_lead_may_answer_a_message_in_doubt() {
         (handoff_state(&hub, source).as_deref() == Some("in_doubt")).then_some(())
     });
     hub.until(WAIT, || {
-        (prompts_with(
-            &hub,
-            &["[in-doubt delivery]", source, "cataly_lead op answer"],
-        ) == 1)
+        (prompts_with(&hub, &["[in-doubt delivery]", source, "cataly op answer"]) == 1)
             .then_some(())
     });
     let (mut lead, _) = LeadBridge::connect(&hub);
@@ -4944,7 +4920,7 @@ fn a_reload_changes_how_the_next_message_is_answered() {
     hub.start();
     ready(&hub);
     let first = ask_tool_lead(&hub, &fake, 800_000_000_000_000_347, "in flight");
-    assert!(!requests(&hub)[0].contains("cataly_lead op answer"));
+    assert!(!requests(&hub)[0].contains("[answer]"));
     hub.tool_answers();
     assert!(hub.cli(&["config", "reload"]).status.success());
     hub.fixture("omp", "release", Some(""));
@@ -5167,6 +5143,7 @@ fn lane_in_thread(hub: &TestHub, fake: &FakeDiscord, id: u64, cwd: &std::path::P
     fake.put(FakeDiscord::message(CH, id, OWNER, "lane work"));
     fake.start_thread(CH, &thread, BOT);
     let params = json!({
+        "op": "open",
         "key": "w-1",
         "title": "Work w-1",
         "brief": "Do the work.",
@@ -5174,12 +5151,7 @@ fn lane_in_thread(hub: &TestHub, fake: &FakeDiscord, id: u64, cwd: &std::path::P
         "thread": format!("discord:{thread}"),
         "cwd": cwd,
     });
-    let out = hub.cli(&["lane", "open", "--json", "--params", &params.to_string()]);
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    hub.call("lane", params).unwrap();
     thread
 }
 
@@ -5200,13 +5172,11 @@ fn a_dialog_of_a_run_lane_events_woke_goes_to_the_lanes_thread() {
                 .then_some(())
         });
         let lane = lane_in_thread(&hub, &fake, 800_000_000_000_000_511, &work);
-        let params = json!({"key": "w-1", "evidence": word});
-        let out = hub.cli(&["lane", "submit", "--params", &params.to_string()]);
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        hub.call(
+            "lane",
+            json!({ "op": "submit", "key": "w-1", "evidence": word }),
+        )
+        .unwrap();
         let shows = |m: &Value| m["content"].as_str().is_some_and(|t| t.contains(said));
         fake.wait(WAIT, |f| f.bot_messages(&lane).into_iter().find(shows));
         assert!(

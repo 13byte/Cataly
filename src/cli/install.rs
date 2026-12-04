@@ -21,7 +21,9 @@ use crate::sys::package::{Manager, Package};
 use crate::sys::paths::Paths;
 use crate::sys::release::{self, Version};
 
+mod rollback_config;
 mod say;
+use rollback_config::{PublishedConfig, RollbackConfig};
 use say::Say;
 
 /// The daemon socket answer that decides "running" (IR req. 26).
@@ -204,8 +206,8 @@ async fn sessions_note(paths: &Paths, say: Say) -> String {
             let text = crate::jobs::update::resumed_text(language, Some(r));
             let watch = match (settled, korean) {
                 (true, _) => "",
-                (false, true) => " 진행 상황은 `cataly lead status`로 볼 수 있습니다.",
-                (false, false) => " `cataly lead status` shows the progress.",
+                (false, true) => " 진행 상황은 `cataly chat status`로 볼 수 있습니다.",
+                (false, false) => " `cataly chat status` shows the progress.",
             };
             if text.is_empty() {
                 text
@@ -215,12 +217,12 @@ async fn sessions_note(paths: &Paths, say: Say) -> String {
         }
         None if korean => format!(
             "\n새 허브의 세션은 {}초가 지나도록 아직 복구 중입니다(대화와 작업은 보존됨). \
-             최종 결과는 홈 방으로 알려드리며, `cataly lead status`로 lead를 볼 수 있습니다.",
+             최종 결과는 홈 방으로 알려드리며, `cataly chat status`로 Cataly 상태를 볼 수 있습니다.",
             STOP_WAIT.as_secs()
         ),
         None => format!(
             "\nthe new hub's sessions are still recovering after {} s (conversations and work are kept); \
-             the final result goes to your home room, and `cataly lead status` shows the lead",
+             the final result goes to your home room, and `cataly chat status` shows Cataly's status",
             STOP_WAIT.as_secs()
         ),
     }
@@ -459,7 +461,7 @@ async fn switch_to(
         return Outcome::Held(e);
     }
     if let Some(closed) = closed {
-        return restart_switch(l, paths, &version, current, closed, say).await;
+        return restart_switch(l, paths, &version, current, closed, say, None).await;
     }
     match activate(l, &version, current) {
         Ok(()) => Outcome::Done(say.switched_files(current, &version, answering)),
@@ -482,10 +484,19 @@ async fn restart_switch(
     was: &str,
     closed: Instant,
     say: Say,
+    config: Option<PublishedConfig>,
 ) -> Outcome {
     if let Err(e) = layout_ops::switch(l, version)
         .and_then(|()| layout_ops::settle_records(l, Some(was)).map(drop))
     {
+        let e = if l.current_version().as_deref() == Some(was) {
+            match rollback_config::restore(config, &paths.config_file) {
+                Ok(()) => e,
+                Err(restore) => format!("{e}; {restore}"),
+            }
+        } else {
+            e
+        };
         return Outcome::NeedsAttention(say.stopped_see_status_install(&e));
     }
     match start_and_wait(l, paths, version, say).await {
@@ -516,9 +527,21 @@ async fn restart_switch(
             if let Err(e) = back {
                 return Outcome::NeedsAttention(say.switch_back_failed(&why, was, &e));
             }
-            match start_and_wait(l, paths, was, say).await {
-                Ok(()) => Outcome::SwitchedBack(say.came_back(version, &why, was)),
-                Err(e) => Outcome::NeedsAttention(say.neither_came_up(version, &why, was, &e)),
+            let restored = rollback_config::restore(config, &paths.config_file);
+            let started = start_and_wait(l, paths, was, say).await;
+            match (started, restored) {
+                (Ok(()), Ok(())) => Outcome::SwitchedBack(say.came_back(version, &why, was)),
+                (Ok(()), Err(restore)) => Outcome::NeedsAttention(format!(
+                    "{}; {restore}",
+                    say.came_back(version, &why, was)
+                )),
+                (Err(e), Ok(())) => {
+                    Outcome::NeedsAttention(say.neither_came_up(version, &why, was, &e))
+                }
+                (Err(e), Err(restore)) => Outcome::NeedsAttention(format!(
+                    "{}; {restore}",
+                    say.neither_came_up(version, &why, was, &e)
+                )),
             }
         }
     }
@@ -1106,27 +1129,67 @@ async fn rollback(p: &Parsed, paths: &Paths, say: Say) -> Outcome {
     if let Err(why) = store_preflight(paths, &report, &current) {
         return Outcome::Held(why);
     }
+    let config = match RollbackConfig::prepare(&l, &paths.config_file, &binary).await {
+        Ok(config) => config,
+        Err(e) => return Outcome::Held(say.nothing_changed(&format!("{}: {e}", previous.version))),
+    };
     let answering = hub_version(paths).is_some();
     let running = answering && !p.flag("--no-restart");
-    if running && let Err(why) = stop_hub(paths, say).await {
-        return Outcome::Held(why);
+    if running {
+        if let Err(e) = config.verify(&paths.config_file) {
+            return Outcome::Held(e);
+        }
+        if let Err(why) = stop_hub(paths, say).await {
+            return Outcome::Held(why);
+        }
     }
+    let config = match config.publish(&paths.config_file, say) {
+        Ok(config) => config,
+        Err(e) => {
+            if running && start_and_wait(&l, paths, &current, say).await.is_err() {
+                return Outcome::NeedsAttention(say.not_started_again(&e));
+            }
+            return Outcome::Held(e);
+        }
+    };
     // Only now is the restart known not to be held: the version rolled back from is never
     // announced again (IR req. 37).
     if let Err(e) = crate::sys::fs::write_atomic(&l.silenced(), current.as_bytes()) {
-        if running && start_and_wait(&l, paths, &current, say).await.is_err() {
-            return Outcome::NeedsAttention(say.not_started_again(&e.to_string()));
-        }
-        return Outcome::Held(e.to_string());
+        let restored = rollback_config::restore(config, &paths.config_file);
+        let restarted = !running || start_and_wait(&l, paths, &current, say).await.is_ok();
+        return match (restarted, restored) {
+            (true, Ok(())) => Outcome::Held(e.to_string()),
+            (false, Ok(())) => Outcome::NeedsAttention(say.not_started_again(&e.to_string())),
+            (true, Err(restore)) => Outcome::NeedsAttention(format!("{e}; {restore}")),
+            (false, Err(restore)) => {
+                Outcome::NeedsAttention(say.not_started_again(&format!("{e}; {restore}")))
+            }
+        };
     }
     if running {
-        return restart_switch(&l, paths, &previous.version, &current, Instant::now(), say).await;
+        return restart_switch(
+            &l,
+            paths,
+            &previous.version,
+            &current,
+            Instant::now(),
+            say,
+            config,
+        )
+        .await;
     }
     match layout_ops::switch(&l, &previous.version)
         .and_then(|()| layout_ops::settle_records(&l, Some(&current)).map(drop))
     {
         Ok(()) => Outcome::Done(say.rolled_back_files(&current, &previous.version, answering)),
-        Err(e) => Outcome::NeedsAttention(say.see_status_install(&e)),
+        Err(mut e) => {
+            if l.current_version().as_deref() == Some(&current)
+                && let Err(restore) = rollback_config::restore(config, &paths.config_file)
+            {
+                e = format!("{e}; {restore}");
+            }
+            Outcome::NeedsAttention(say.see_status_install(&e))
+        }
     }
 }
 
@@ -1817,7 +1880,8 @@ mod tests {
         layout_ops::prepare_root(&layout).unwrap();
         // Missing binaries reproduce the two start errors without running another hub.
         let english = Say(Language::English);
-        let outcome = restart_switch(&layout, &paths, "new", "old", Instant::now(), english).await;
+        let outcome =
+            restart_switch(&layout, &paths, "new", "old", Instant::now(), english, None).await;
         let Outcome::NeedsAttention(reason) = outcome else {
             panic!("an incompatible automatic rollback must need owner attention");
         };
@@ -1859,19 +1923,19 @@ mod tests {
             en.already_installed("0.2.8"),
             "cataly 0.2.8 is already installed; nothing changed"
         );
-        let busy = "리드가 작업 중";
+        let busy = "Cataly가 작업 중";
         assert_eq!(
             ko.busy_waiting(busy),
-            "작업 중인 세션을 기다리는 중입니다 (리드가 작업 중). 최대 60초 기다립니다."
+            "작업 중인 세션을 기다리는 중입니다 (Cataly가 작업 중). 최대 60초 기다립니다."
         );
         assert!(ko.busy_held(busy).ends_with("아무것도 바뀌지 않았습니다."));
         assert_eq!(
-            en.busy_waiting("the lead is working"),
-            "waiting for a busy session (the lead is working), up to 60 s"
+            en.busy_waiting("Cataly is working"),
+            "waiting for a busy session (Cataly is working), up to 60 s"
         );
         assert!(
-            en.busy_held("the lead is working")
-                .starts_with("the update is waiting for a busy session (the lead is working)")
+            en.busy_held("Cataly is working")
+                .starts_with("the update is waiting for a busy session (Cataly is working)")
         );
         assert_eq!(
             ko.came_back("0.2.8", "no answer", "0.2.7"),

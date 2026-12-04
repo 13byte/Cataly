@@ -47,6 +47,7 @@ use crate::host::Runtime;
 use crate::log;
 use crate::store::Store;
 use crate::store::relay::{Arrived, PositionRow, QueueRow, RelayWrite};
+use crate::sys::backoff::Backoff;
 use crate::sys::now_ms;
 
 /// The relay's store key.
@@ -974,7 +975,7 @@ struct Socket<T: Runtime> {
 
 impl<T: Runtime> Socket<T> {
     async fn run(self, mut shutdown: watch::Receiver<bool>) -> Stop {
-        let mut backoff = BACKOFF_FIRST;
+        let mut backoff = Backoff::new(BACKOFF_FIRST, BACKOFF_MAX);
         loop {
             let started = Instant::now();
             let down = self.connect(&mut shutdown).await;
@@ -990,14 +991,12 @@ impl<T: Runtime> Socket<T> {
                     });
                 }
             }
-            if started.elapsed() >= Duration::from_secs(60) {
-                backoff = BACKOFF_FIRST;
-            }
+            backoff.reset_after(started.elapsed(), Duration::from_secs(60));
+            let wait = backoff.next_delay();
             tokio::select! {
-                () = tokio::time::sleep(backoff) => {}
+                () = tokio::time::sleep(wait) => {}
                 _ = shutdown.changed() => return Stop::Shutdown,
             }
-            backoff = (backoff * 2).min(BACKOFF_MAX);
         }
     }
 

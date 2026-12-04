@@ -162,7 +162,7 @@ impl<R: Runtime> Lanes<R> {
             || !matches!(rec.state, State::Running | State::Rejected)
         {
             return Err(format!(
-                "a {} lane cannot submit this run",
+                "a {} work session cannot submit this run",
                 rec.state.name()
             ));
         }

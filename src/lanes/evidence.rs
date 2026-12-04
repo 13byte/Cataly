@@ -19,6 +19,7 @@ pub(crate) struct ReportInput {
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Needs {
     Owner,
+    #[serde(rename = "cataly", alias = "lead")]
     Lead,
 }
 

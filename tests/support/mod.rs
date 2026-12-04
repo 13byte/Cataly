@@ -286,6 +286,37 @@ impl TestHub {
         serde_json::from_str(&self.try_request(line).expect("no reply")).unwrap()
     }
 
+    /// Calls the owner protocol, including operations that wait for a session to start. A hub that
+    /// closes the connection without a reply (a crash point fired) is an error, as the CLI reports it.
+    pub fn call(&self, method: &str, params: Value) -> Result<Value, String> {
+        let mut stream = UnixStream::connect(self.socket()).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(240)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut request = json!({"v": 1, "id": 1, "method": method});
+        request["params"] = params;
+        writeln!(stream, "{request}").unwrap();
+        let mut line = String::new();
+        match BufReader::new(stream).read_line(&mut line) {
+            Ok(0) => return Err("the hub closed the connection without a reply".into()),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {
+                return Err(format!(
+                    "the hub closed the connection without a reply: {e}"
+                ));
+            }
+            Err(e) => panic!("no reply from the hub: {e}"),
+        }
+        let response: Value = serde_json::from_str(&line).unwrap();
+        match response.get("ok") {
+            Some(value) => Ok(value.clone()),
+            None => Err(response["err"]["message"].as_str().unwrap().to_owned()),
+        }
+    }
+
     pub fn signal(&self, sig: &str) {
         let status = Command::new("kill")
             .args([sig, &self.pid().to_string()])
@@ -359,7 +390,7 @@ impl TestHub {
     }
 
     pub fn job(&self, name: &str) -> serde_json::Value {
-        let list = self.json(&["job", "list", "--json"]);
+        let list = self.json(&["status", "jobs", "--json"]);
         list["jobs"]
             .as_array()
             .unwrap()
@@ -770,7 +801,7 @@ impl LeadBridge {
         };
         let hello = bridge.call(
             "bridge.hello",
-            &json!({ "ext": 1, "key": key, "session": session, "agent": "main" }),
+            &json!({ "ext": 1, "key": key, "session": session, "agent": "main", "renamed_tools": true }),
         );
         (bridge, hello)
     }

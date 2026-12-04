@@ -343,9 +343,9 @@ fn card_of(
 fn local_notice(dialog: &Dialog, remote_approvals: bool) -> String {
     let approval = dialog.kind == DialogKind::Approval;
     let what = if approval {
-        "a permission request from the lead"
+        "a permission request from Cataly"
     } else {
-        "a question from the lead"
+        "a question from Cataly"
     };
     let why = if dialog.secret {
         "it asks for a secret"
@@ -376,7 +376,7 @@ fn local_notice(dialog: &Dialog, remote_approvals: bool) -> String {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':'));
     if !plain_id {
-        text.push_str("`cataly lead status` shows its ID, `cataly lead answer` answers it.");
+        text.push_str("`cataly chat status` shows its ID, `cataly chat answer` answers it.");
     } else if approval {
         let has = |o: &str| dialog.options.iter().flatten().any(|x| x == o);
         let approve = if has("Approve Once") {
@@ -386,12 +386,12 @@ fn local_notice(dialog: &Dialog, remote_approvals: bool) -> String {
         };
         let _ = write!(
             text,
-            "`cataly lead answer {id} '{{\"value\":\"{approve}\"}}'` or `cataly lead answer {id} '{{\"value\":\"Deny\"}}'`."
+            "`cataly chat answer {id} '{{\"value\":\"{approve}\"}}'` or `cataly chat answer {id} '{{\"value\":\"Deny\"}}'`."
         );
     } else {
         let _ = write!(
             text,
-            "`cataly lead answer {id} '<answer as JSON>'`; `cataly lead status` shows what it asks."
+            "`cataly chat answer {id} '<answer as JSON>'`; `cataly chat status` shows what it asks."
         );
     }
     text
@@ -2111,7 +2111,7 @@ mod tests {
         assert!(text.contains("@\u{200b}everyone \\*now\\*"), "{text}");
         assert!(text.contains("(remote approvals are off)"), "{text}");
         assert!(
-            text.contains(r#"`cataly lead answer a-1 '{"value":"Approve Once"}'`"#),
+            text.contains(r#"`cataly chat answer a-1 '{"value":"Approve Once"}'`"#),
             "{text}"
         );
         assert!(text.contains(r#"'{"value":"Deny"}'"#), "{text}");

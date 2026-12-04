@@ -97,14 +97,9 @@ impl Lanes {
     }
 
     fn lane(&self, op: &str, params: &Value) -> Result<Value, String> {
-        let out = self
-            .hub
-            .cli(&["lane", op, "--json", "--params", &params.to_string()]);
-        if out.status.success() {
-            Ok(serde_json::from_slice(&out.stdout).unwrap())
-        } else {
-            Err(String::from_utf8_lossy(&out.stderr).into_owned())
-        }
+        let mut params = params.clone();
+        params["op"] = op.into();
+        self.hub.call("lane", params)
     }
 
     fn open(&self, key: &str) -> Value {
@@ -118,7 +113,7 @@ impl Lanes {
     }
 
     fn record(&self, key: &str) -> Value {
-        let all = self.lane("list", &json!({ "all": true })).unwrap();
+        let all = self.lane("status", &json!({ "all": true })).unwrap();
         all.as_array()
             .unwrap()
             .iter()
@@ -134,7 +129,7 @@ impl Lanes {
     }
 
     fn rss(&self) -> u64 {
-        self.hub.json(&["stats", "--json"])["rss_bytes"]
+        self.hub.json(&["status", "stats", "--json"])["rss_bytes"]
             .as_u64()
             .unwrap()
     }
@@ -148,6 +143,11 @@ fn open_report_submit_close_in_stock_omp() {
         return;
     }
     let mut l = Lanes::new();
+    let tool = if std::env::var("CATALY_CONTRACT_LEGACY_BRIDGE").as_deref() == Ok("1") {
+        "cataly_lane"
+    } else {
+        "cataly_work"
+    };
     l.start();
     let opened = l.open("cycle-1");
     assert!(opened.to_string().contains("started"), "{opened}");
@@ -158,7 +158,7 @@ fn open_report_submit_close_in_stock_omp() {
     let report = json!({ "op": "report", "text": "built the first part" });
     let sent = l.lane(
         "send",
-        &json!({ "key": "cycle-1", "text": format!("Report now.\nCALL cataly_lane {report}") }),
+        &json!({ "key": "cycle-1", "text": format!("Report now.\nCALL {tool} {report}") }),
     );
     assert!(sent.is_ok(), "{sent:?}");
     // Cataly's own tools carry an allow approval policy, so OMP runs the lane tool without asking.
@@ -177,7 +177,7 @@ fn open_report_submit_close_in_stock_omp() {
     );
     l.lane(
         "send",
-        &json!({ "key": "cycle-1", "text": "Submit now.\nCALL cataly_lane {\"op\":\"submit\",\"evidence\":\"report 1\"}" }),
+        &json!({ "key": "cycle-1", "text": format!("Submit now.\nCALL {tool} {{\"op\":\"submit\",\"evidence\":\"report 1\"}}") }),
     )
     .unwrap();
     let closed = l.hub.until(WAIT, || {
@@ -253,7 +253,7 @@ fn hub_restart_brings_three_stock_lanes_back() {
             .then_some(r)
     });
     let with = l.rss();
-    let stats = l.hub.json(&["stats", "--json"]);
+    let stats = l.hub.json(&["status", "stats", "--json"]);
     eprintln!(
         "MEASURE lane_start={} hub_rss_base={base} hub_rss_three_lanes={with}",
         stats["lane_start_latency"]
@@ -384,7 +384,7 @@ fn update_resumes_the_lead_and_lanes_with_their_history() {
     let said = String::from_utf8_lossy(&out.stdout).into_owned();
     eprintln!("cataly update: {said}");
     assert!(
-        said.contains("lead를 이어서 열었습니다. lane 1개를 이어서 열었습니다: u-1."),
+        said.contains("Cataly를 이어서 열었습니다. 작업 세션 1개를 이어서 열었습니다: u-1."),
         "{said}"
     );
     let _ = old.wait();

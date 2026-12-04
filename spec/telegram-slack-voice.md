@@ -1,6 +1,6 @@
 # Telegram, Slack and voice: behaviour spec
 
-Behaviour spec used to write Cataly 0.2; see docs/provenance.md.
+Behaviour spec written for Cataly 0.2.0 and edited up to 0.2.10; for what changed in 0.2.11, see `CHANGELOG.md`. Origin: `docs/provenance.md`.
 
 ## Purpose
 
@@ -429,3 +429,10 @@ Totals: KEEP 36, SIMPLIFY 12, MERGE 3, DROP 11 (62 capabilities).
 3. Voice: drop WebRTC and provider standby, keeping WebSocket with idle close and wake?
 4. Telegram sends: restrict to your DM and the configured group/topic?
 5. Voice notes: transcribe Telegram and Discord voice notes automatically, or only on request?
+
+## Naming correspondence in 0.2.11
+
+The lead is now **Cataly**. A separate lane is a **work session**, not a separate relay or bot.
+The realtime voice tools use `pass_to_cataly` and the `work` part of `read_status`.
+
+See the [0.2.11 naming guide](../docs/config.md#names-in-0211) for current names and compatibility.

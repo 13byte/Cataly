@@ -3,9 +3,7 @@
 //! router continues with other destinations. Local commands are never replayed after uncertainty.
 
 use std::fmt::Write as _;
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,17 +13,12 @@ use crate::config::Destination;
 use crate::log;
 use crate::relay::discord::{ChannelRef, Sent};
 use crate::relay::text::{DISCORD_LIMIT, utf16_len};
-use crate::store::{Delivery, EventRecord, Store};
+use crate::store::{Delivery, EventRecord};
 use crate::sys::ErrorClass;
 use crate::sys::command::{self, KILL_GRACE, Output, Spec};
-use crate::sys::fs::open_append_private;
 
 use super::{Ctx, JobsError};
 
-/// The event log rotates to `<name>.1` at this size, so the last 5 to 10 MiB stay readable.
-const LOG_ROTATE_BYTES: u64 = 5 * 1024 * 1024;
-/// Tail read to find the last logged event.
-const LOG_TAIL: u64 = 64 * 1024;
 /// Event commands: 30 s each (DESIGN 9.4).
 const DESTINATION_TIMEOUT: Duration = Duration::from_secs(30);
 const DESTINATION_OUTPUT_CAP: u64 = 64 * 1024;
@@ -34,10 +27,8 @@ const DISCORD_DEADLINE: Duration = Duration::from_secs(30);
 const PAGE: u32 = 256;
 
 pub(super) async fn router(ctx: Arc<Ctx>) -> Result<(), JobsError> {
-    let mut log = EventLog::open(ctx.event_log.clone())?;
     let mut shutdown = ctx.shutdown.clone();
     loop {
-        log.catch_up(&ctx.store).await?;
         deliver_waiting(&ctx).await?;
         if *shutdown.borrow() {
             return Ok(());
@@ -47,91 +38,6 @@ pub(super) async fn router(ctx: Arc<Ctx>) -> Result<(), JobsError> {
             _ = shutdown.changed() => {}
         }
     }
-}
-
-/// The owner-readable JSON-lines event log.
-struct EventLog {
-    path: PathBuf,
-    file: File,
-    size: u64,
-    last_id: i64,
-}
-
-impl EventLog {
-    fn open(path: PathBuf) -> Result<Self, JobsError> {
-        let fail = |e: crate::sys::fs::FsError| JobsError::Refused(format!("event log: {e}"));
-        let mut file = open_append_private(&path).map_err(fail)?;
-        let size = file.metadata().map_or(0, |m| m.len());
-        let last_id = last_logged_id(&mut file, size);
-        Ok(Self {
-            path,
-            file,
-            size,
-            last_id,
-        })
-    }
-
-    async fn catch_up(&mut self, store: &Store) -> Result<(), JobsError> {
-        loop {
-            let after = self.last_id;
-            let events = store.read(move |r| r.events_after(after, PAGE)).await?;
-            let Some(last) = events.last().map(|e| e.id) else {
-                return Ok(());
-            };
-            let mut text = String::new();
-            for event in &events {
-                if let Ok(line) = serde_json::to_string(event) {
-                    text.push_str(&line);
-                    text.push('\n');
-                }
-            }
-            self.rotate_if_full();
-            if let Err(e) = self.file.write_all(text.as_bytes()) {
-                log::warn(
-                    "event log write failed",
-                    &[("path", &self.path.display()), ("error", &e)],
-                );
-            }
-            self.size = self
-                .size
-                .saturating_add(u64::try_from(text.len()).unwrap_or(0));
-            self.last_id = last;
-        }
-    }
-
-    fn rotate_if_full(&mut self) {
-        if self.size < LOG_ROTATE_BYTES {
-            return;
-        }
-        let mut old = self.path.clone().into_os_string();
-        old.push(".1");
-        if std::fs::rename(&self.path, &old).is_ok()
-            && let Ok(fresh) = open_append_private(&self.path)
-        {
-            self.file = fresh;
-            self.size = 0;
-        }
-    }
-}
-
-/// ID of the last complete line in the log, so a restart appends exactly what is missing.
-fn last_logged_id(file: &mut File, size: u64) -> i64 {
-    let start = size.saturating_sub(LOG_TAIL);
-    let mut tail = String::new();
-    if file.seek(SeekFrom::Start(start)).is_err()
-        || file.take(LOG_TAIL).read_to_string(&mut tail).is_err()
-    {
-        return 0;
-    }
-    tail.lines()
-        .rev()
-        .find_map(|line| {
-            serde_json::from_str::<serde_json::Value>(line)
-                .ok()?
-                .get("id")?
-                .as_i64()
-        })
-        .unwrap_or(0)
 }
 
 async fn deliver_waiting(ctx: &Arc<Ctx>) -> Result<(), JobsError> {
@@ -248,8 +154,8 @@ async fn attempt(
 }
 
 /// The text of a job post: the event line, then the body in a code block when the whole fits one
-/// Discord message, else a pointer to where the body is (WS req. 64).
-fn post_text(event: &EventRecord, log: &Path) -> String {
+/// Discord message, else the command to read the stored body (WS req. 64).
+fn post_text(event: &EventRecord) -> String {
     let mut text = event.text.clone();
     if let Some(body) = event.body.as_deref().filter(|b| !b.trim().is_empty()) {
         let with_body = format!(
@@ -259,7 +165,7 @@ fn post_text(event: &EventRecord, log: &Path) -> String {
         if utf16_len(&with_body) <= DISCORD_LIMIT {
             return with_body;
         }
-        let _ = write!(text, "\n(output in {}, event {})", log.display(), event.id);
+        let _ = write!(text, "\n(output: `cataly events --body {}`)", event.id);
     } else if let Some(path) = &event.body_path {
         let _ = write!(text, "\n(output in {path})");
     }
@@ -279,7 +185,7 @@ async fn post_discord(
         class: ErrorClass::Rejected,
         detail,
     })?;
-    let text = post_text(event, &ctx.event_log);
+    let text = post_text(event);
     let seed = format!("event:{}:{name}", event.id);
     let posted = timeout(
         DISCORD_DEADLINE,
@@ -321,7 +227,7 @@ async fn post_telegram(
     let api = Api::from_config(&config, &ctx.config_file).map_err(refused)?;
     let scope = Scope::of(&config.telegram)
         .ok_or_else(|| refused("set [telegram] owner before posting to Telegram".into()))?;
-    let text = post_text(event, &ctx.event_log);
+    let text = post_text(event);
     crate::relay::text::check(&text, &config.outgoing)
         .map_err(|e| refused(format!("refused by the outgoing text checks: {e}")))?;
     let sent = timeout(
@@ -357,7 +263,7 @@ async fn post_slack(
         class: ErrorClass::Rejected,
         detail,
     })?;
-    let text = post_text(event, &ctx.event_log);
+    let text = post_text(event);
     let sent = timeout(
         DISCORD_DEADLINE,
         slack::send(&api, &ctx.store, channel, thread, &text, &config.outgoing),
@@ -556,7 +462,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn log_and_command_destination() {
+    async fn long_post_points_to_its_stored_body() {
+        let (ctx, _stop, _dir) = ctx_with("", "route-body");
+        let mut rich = event("j", "run.done", &[]);
+        rich.body = Some("full job output\n".repeat(256));
+        let records = ctx.stream.append(vec![rich]).await.unwrap();
+        let record = &records[0];
+
+        let posted = post_text(record);
+
+        assert!(posted.contains(&format!("`cataly events --body {}`", record.id)));
+        assert!(!posted.contains("full job output"));
+        assert!(utf16_len(&posted) <= DISCORD_LIMIT);
+    }
+
+    #[tokio::test]
+    async fn command_destination_records_delivery_outcomes() {
         let cfg = "[destinations.sink]\nkind = \"command\"\nargv = [\"sh\", \"-c\", \"printf %s \\\"$CATALY_EVENT\\\" > \\\"$0.out\\\"\", \"PLACEHOLDER\"]\n\
                    [destinations.broken]\nkind = \"command\"\nargv = [\"sh\", \"-c\", \"echo nope >&2; exit 4\"]\n";
         let (_c, _s, dir) = ctx_with("", "route-tmp");
@@ -588,24 +509,7 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(dir.join("delivered.out")).unwrap())
                 .unwrap();
         assert_eq!(delivered["kind"], "run.done");
-        let log = std::fs::read_to_string(&ctx.event_log).unwrap();
-        assert_eq!(log.lines().count(), 1);
         stop.send(true).unwrap();
         task.await.unwrap().unwrap();
-        // A new router appends only what is missing.
-        ctx.stream
-            .append(vec![event("j", "run.done", &[])])
-            .await
-            .unwrap();
-        let mut log2 = EventLog::open(ctx.event_log.clone()).unwrap();
-        assert_eq!(log2.last_id, 1);
-        log2.catch_up(&ctx.store).await.unwrap();
-        assert_eq!(
-            std::fs::read_to_string(&ctx.event_log)
-                .unwrap()
-                .lines()
-                .count(),
-            2
-        );
     }
 }

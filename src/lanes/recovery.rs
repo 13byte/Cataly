@@ -33,7 +33,7 @@ impl<R: Runtime> Lanes<R> {
                 rec.pending_reopen.as_ref().is_some_and(|p| p.owner),
             )
             .await?;
-        self.tern_spend(config, rec).await?;
+        self.tern_spend(rec).await?;
         Ok(exe)
     }
 

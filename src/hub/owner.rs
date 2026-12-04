@@ -47,7 +47,7 @@ const CHILD_OUTPUT: u64 = 8 * 1024;
 /// The owner-bound ops besides `update.install` (`hub::updater`), each the owner's CLI verb.
 pub(crate) const OPS: [&str; 12] = [
     "hub.restart",
-    "lead.restart",
+    "chat.restart",
     "config.reload",
     "job.enable",
     "job.disable",
@@ -97,8 +97,12 @@ pub(crate) fn cited(text: &str) -> Option<(&str, &str, &str)> {
 
 /// The owner's word the op's `message` names, or why there is none.
 pub(crate) async fn word(store: &Store, input: &Value) -> Result<Word, String> {
-    let named = p::MESSAGE.text(input).ok_or(CITE)?;
-    let (relay, room, message) = cited(named).ok_or(CITE)?;
+    word_at(store, p::MESSAGE.text(input).ok_or(CITE)?, CITE).await
+}
+
+/// The owner's word `named` cites; `cite` says what to send when `named` is no message reference.
+async fn word_at(store: &Store, named: &str, cite: &str) -> Result<Word, String> {
+    let (relay, room, message) = cited(named).ok_or(cite)?;
     let (relay, room, message) = (relay.to_string(), room.to_string(), message.to_string());
     let found = {
         let (relay, room, message) = (relay.clone(), room.clone(), message.clone());
@@ -127,6 +131,35 @@ pub(crate) async fn word(store: &Store, input: &Value) -> Result<Word, String> {
     }
 }
 
+/// The owner's request `named` cites, as `<relay>:<room>/<message>` and as it was handed to the
+/// lead: his words, the attachments as data and the context lines, without the lead's own answer
+/// instructions. Once that hand-off is no longer kept, his words as the owed reply holds them (the
+/// first 500 UTF-16 units).
+pub(crate) async fn request(store: &Store, named: &str) -> Result<(String, String), String> {
+    const CITE_ORIGIN: &str = "origin: the owner's message the work comes from, as you received \
+                               it (discord:<room>/<message> or [discord <room>/<message>])";
+    let word = word_at(store, named, CITE_ORIGIN).await?;
+    let request_id = format!("{}:{}:{}", word.relay, word.room, word.message);
+    let handed = store
+        .read(move |r| r.received_text(crate::host::inbox::LEAD, &request_id))
+        .await
+        .map_err(|e| e.to_string())?;
+    let text = if let Some(text) = handed {
+        text.lines()
+            .filter(|l| !l.starts_with("[answer] "))
+            .collect::<Vec<_>>()
+            .join("\n")
+    } else {
+        let quoted: Vec<String> = word.text.lines().map(|l| format!("> {l}")).collect();
+        format!(
+            "[{}] request from the owner (authenticated)\nThe owner wrote:\n{}",
+            word.tag(),
+            quoted.join("\n")
+        )
+    };
+    Ok((word.tag(), text))
+}
+
 /// Spends `word` on `what` once: the same owner message never runs it a second time.
 pub(crate) async fn once(store: &Store, word: &Word, what: &str) -> Result<(), String> {
     let spend = LeadWrite::OwnerOnce {
@@ -134,7 +167,7 @@ pub(crate) async fn once(store: &Store, word: &Word, what: &str) -> Result<(), S
         admitted_ms: word.admitted_ms,
     };
     match store.lead(spend).await.map_err(|e| e.to_string())? {
-        LeadDone::Refused(why) => Err(format!("{what}: {why}; it runs once per owner message")),
+        LeadDone::Refused(why) => Err(format!("{why}; this action runs once per owner message")),
         _ => Ok(()),
     }
 }
@@ -147,7 +180,7 @@ pub(crate) async fn act(hub: &Arc<Hub>, op: &str, input: &Value) -> Result<Strin
     let word = word(&hub.store, input).await?;
     let done = match op {
         "hub.restart" => return restart(hub, word).await,
-        "lead.restart" => return lead_restart(hub, word).await,
+        "chat.restart" => return lead_restart(hub, word).await,
         "config.reload" => call(hub, method::CONFIG_RELOAD, json!({})).await?,
         "job.enable" | "job.disable" => {
             let name = p::NAME.need(input, 64, true)?;
@@ -223,7 +256,7 @@ async fn restart(hub: &Arc<Hub>, word: Word) -> Result<String, String> {
         "Nothing else is running.".to_string()
     } else {
         format!(
-            "It interrupts: {}. Lanes come back on their own sessions.",
+            "It interrupts: {}. Work sessions resume in their existing conversations.",
             cut.join("; ")
         )
     };
@@ -254,11 +287,12 @@ async fn restart(hub: &Arc<Hub>, word: Word) -> Result<String, String> {
     Ok(said)
 }
 
-/// `lead.restart`: once the reply is posted and the lead is idle, `lead stop` then `lead start`.
+/// `chat.restart`: once the reply is posted and Cataly is idle, `chat stop` then `chat start`.
 async fn lead_restart(hub: &Arc<Hub>, word: Word) -> Result<String, String> {
+    // Keep the same spend identity across upgrades and rollbacks.
     once(&hub.store, &word, "lead.restart").await?;
     let said = format!(
-        "lead restart accepted on the owner's message {}. End this turn now: once your reply is \
+        "Cataly restart accepted on the owner's message {}. End this turn now: once your reply is \
          posted, your session stops and starts again on its own file; the owner is told how it went.",
         word.tag()
     );
@@ -275,7 +309,7 @@ async fn lead_restart(hub: &Arc<Hub>, word: Word) -> Result<String, String> {
         } else {
             "not done: the reply was not posted within 10 minutes, or the hub stopped".into()
         };
-        record(&hub, "lead.restart", &word, &done, true).await;
+        record(&hub, "chat.restart", &word, &done, true).await;
     });
     Ok(said)
 }
@@ -303,27 +337,13 @@ async fn voice_reply(hub: &Hub, input: &Value) -> Result<String, String> {
     call(hub, method::VOICE_REPLY, params).await
 }
 
-/// `model.set`: the lead's model and the fallback, written as `cataly setup` writes them, then
-/// the config reloaded.
+/// `model.set`: write the lead's model as `cataly setup` does, then reload the config.
 async fn model(hub: &Hub, input: &Value) -> Result<String, String> {
-    let mut values = Vec::new();
-    for (flag, value) in [
-        ("--lead-model", p::MODEL.text(input)),
-        ("--fallback-chain", p::FALLBACK.text(input)),
-        ("--fallback-on", p::FALLBACK_ON.text(input)),
-    ] {
-        if let Some(v) = value {
-            values.push((flag, v));
-        }
-    }
-    if values.is_empty() {
-        return Err("model, fallback or fallback_on is required".into());
-    }
-    crate::cli::setup::set_managed(&hub.paths, &values)?;
+    crate::cli::setup::set_model(&hub.paths, p::MODEL.some(input)?)?;
     call(hub, method::CONFIG_RELOAD, json!({})).await?;
     Ok(
-        "written to the config and reloaded. A new lead model applies from the lead's next start \
-         (lead.restart); a fallback from the next hub start (hub.restart)."
+        "written to the config and reloaded. The new model applies next time Cataly starts \
+         (chat.restart)."
             .into(),
     )
 }
@@ -347,8 +367,12 @@ async fn worker_add(input: &Value) -> Result<String, String> {
             argv.extend([flag.into(), v.into()]);
         }
     }
-    if let Some(lanes) = p::LANES.int(input) {
-        argv.extend(["--lanes".into(), lanes.to_string()]);
+    let mut capacity = input.clone();
+    if p::WORK.rename_alias(&mut capacity, "lanes")? {
+        p::deprecated("worker.add lanes", "worker.add work");
+    }
+    if let Some(work) = p::WORK.int(&capacity) {
+        argv.extend(["--work".into(), work.to_string()]);
     }
     if p::TAILSCALE.flag(input) {
         argv.push("--tailscale".into());

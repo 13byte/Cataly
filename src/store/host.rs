@@ -769,6 +769,22 @@ impl Reads {
             .optional()
     }
 
+    /// The text a request ID put in `target`'s inbox, as handed over; `None` once it is gone.
+    pub(crate) fn received_text(
+        &self,
+        target: &str,
+        request_id: &str,
+    ) -> rusqlite::Result<Option<String>> {
+        self.0
+            .query_row(
+                "SELECT i.text FROM receipts r JOIN inbox i ON i.id = r.inbox_id \
+                 WHERE r.target = ?1 AND r.request_id = ?2",
+                params![target, request_id],
+                |r| r.get(0),
+            )
+            .optional()
+    }
+
     /// Whether an owner message with this request ID would be stored now and its batch recorded
     /// under `delivery`: the ID left no receipt and no delivery has that ID (decision 15: the wake
     /// writes before its commit lands, so it decides first).

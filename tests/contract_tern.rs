@@ -136,7 +136,7 @@ fn spread(mut v: Vec<Duration>) -> String {
 }
 
 fn report(label: &str, hub: &TestHub, runs: &[(Duration, Duration)]) {
-    let stats: Value = hub.json(&["stats", "--json"]);
+    let stats: Value = hub.json(&["status", "stats", "--json"]);
     eprintln!(
         "MEASURE {label} cli_to_model_ms {} | cli_exit_ms {} | hub_send_to_written {} | written_to_agent_start {}",
         spread(runs.iter().map(|r| r.0).collect()),
@@ -288,7 +288,7 @@ fn model_picker_reads_a_terminal_side_change_in_stock_omp() {
     });
     let panel = ModelPanel::new(&fake, OPS, OWNER);
     let menu = panel.targets(&panel_id);
-    let binding = target_binding(&menu, "Lead");
+    let binding = target_binding(&menu, "Cataly");
     let mut input = input.join().unwrap();
     input.write_all(b"\x10").unwrap(); // OMP's cycle-model key, Ctrl+P.
     input.flush().unwrap();
@@ -323,14 +323,10 @@ fn effort_sandbox(model: &FakeModel) -> TestHub {
     hub
 }
 
-/// One lane operation through the CLI, as the lead runs it.
-fn lane_op(hub: &TestHub, op: &str, params: &Value) -> Value {
-    hub.json(&["lane", op, "--json", "--params", &params.to_string()])
-}
-
-/// The lane's row in the list of all lanes.
+/// The lane's status row, even when it is closed.
 fn lane_row(hub: &TestHub, key: &str) -> Value {
-    lane_op(hub, "list", &json!({ "all": true }))
+    hub.call("lane", json!({ "op": "status", "key": key }))
+        .unwrap()
         .as_array()
         .unwrap()
         .iter()
@@ -361,7 +357,7 @@ fn model_hold(db: &rusqlite::Connection, key: &str, after: i64) -> Option<String
 
     db.query_row(
         "SELECT json_extract(fields, '$.detail') FROM events WHERE subject = ?1 AND id > ?2 \
-         AND kind = 'lane.alert' AND json_extract(fields, '$.what') = 'model hold' ORDER BY id LIMIT 1",
+         AND kind = 'work.alert' AND json_extract(fields, '$.what') = 'model hold' ORDER BY id LIMIT 1",
         rusqlite::params![key, after],
         |row| row.get(0),
     ).optional().unwrap()
@@ -396,9 +392,12 @@ fn tern_lane_resume_checks_live_thinking_in_stock_omp() {
     });
     let seen = |text: &str| model.bodies().iter().any(|b| b.to_string().contains(text));
     let input = typing(&hub);
-    let open = json!({ "key": KEY, "title": "Check resumed thinking", "brief": "Wait for instructions.",
-        "model": "fake/primary:high", "checks": [{ "kind": "command", "argv": ["true"] }] });
-    lane_op(&hub, "open", &open);
+    hub.call(
+        "lane",
+        json!({ "op": "open", "key": KEY, "title": "Check resumed thinking", "brief": "Wait for instructions.",
+            "model": "fake/primary:high", "checks": [{ "kind": "command", "argv": ["true"] }] }),
+    )
+    .unwrap();
     let (before, file) = hub.until(WAIT, || {
         let row = lane_row(&hub, KEY);
         let file = PathBuf::from(row["session_file"].as_str()?);
@@ -458,7 +457,10 @@ fn tern_lane_resume_checks_live_thinking_in_stock_omp() {
         (seen("run at the resumed pin") || model_hold(&db, KEY, after).is_some()).then_some(())
     });
     hub.until(WAIT, || {
-        (lane_op(&hub, "read", &json!({ "key": KEY }))["status"] == "idle").then_some(())
+        let read = hub
+            .call("lane", json!({ "op": "read", "key": KEY }))
+            .unwrap();
+        (read["status"] == "idle").then_some(())
     });
     assert_eq!(model_hold(&db, KEY, after), None);
     assert!(seen("run at the resumed pin"));
@@ -789,19 +791,13 @@ fn tern_lane_lost_and_restored_in_stock_omp() {
     let mut hub = sandbox(&model, "tern", "", &|_| "[hub]\nlanguage = \"en\"\n".into());
     hub.start();
     settled(&hub);
-    let params = json!({ "key": "far-1", "title": "Work far-1", "brief": "Do the work.",
-        "checks": [{ "kind": "command", "argv": ["true"] }] });
-    let out = hub.cli(&["lane", "open", "--json", "--params", &params.to_string()]);
-    assert!(out.status.success(), "{out:?}");
-    let record = || {
-        let all = hub.json(&["lane", "list", "--json", "--params", r#"{"all":true}"#]);
-        all.as_array()
-            .unwrap()
-            .iter()
-            .find(|l| l["key"] == "far-1")
-            .cloned()
-            .unwrap()
-    };
+    hub.call(
+        "lane",
+        json!({ "op": "open", "key": "far-1", "title": "Work far-1", "brief": "Do the work.",
+            "checks": [{ "kind": "command", "argv": ["true"] }] }),
+    )
+    .unwrap();
+    let record = || lane_row(&hub, "far-1");
     // The lane's goal is set in stock OMP's goal mode, so the start ends running, not held.
     let rec = hub.until(WAIT, || {
         let r = record();
@@ -832,7 +828,7 @@ fn tern_lane_lost_and_restored_in_stock_omp() {
         hub.events()
             .iter()
             .any(|e| {
-                e["kind"] == "lane.alert"
+                e["kind"] == "work.alert"
                     && e["subject"] == "far-1"
                     && e["text"]
                         == "far-1: Its connection is not responding. Its process may still be running."
@@ -876,32 +872,26 @@ fn tern_lane_stops_while_working_and_reopens_its_conversation() {
     let mut hub = sandbox(&model, "tern", "", &|_| String::new());
     hub.start();
     settled(&hub);
-    let brief = "Run this first.\nCALL bash {\"command\":\"sleep 60\"}";
-    let params = json!({ "key": "busy-1", "title": "Work busy-1", "brief": brief,
-        "checks": [{ "kind": "command", "argv": ["true"] }] });
-    let lane = |op: &str, p: Value| hub.cli(&["lane", op, "--json", "--params", &p.to_string()]);
-    let out = lane("open", params);
-    assert!(out.status.success(), "{out:?}");
+    let kickoff = "Run this first.";
+    let request = format!("{kickoff}\nCALL bash {{\"command\":\"sleep 60\"}}");
+    hub.call(
+        "lane",
+        json!({ "op": "open", "key": "busy-1", "title": "Work busy-1", "request": request,
+            "checks": [{ "kind": "command", "argv": ["true"] }] }),
+    )
+    .unwrap();
     let read = || {
-        let out = lane("read", json!({ "key": "busy-1", "count": 1 }));
-        serde_json::from_slice::<Value>(&out.stdout).unwrap_or(Value::Null)
+        hub.call("lane", json!({ "op": "read", "key": "busy-1", "count": 1 }))
+            .unwrap_or(Value::Null)
     };
-    let state = || {
-        let all = hub.json(&["lane", "list", "--json", "--params", r#"{"all":true}"#]);
-        all.as_array()
-            .unwrap()
-            .iter()
-            .find(|l| l["key"] == "busy-1")
-            .cloned()
-            .unwrap()
-    };
+    let state = || lane_row(&hub, "busy-1");
     // The kickoff turn runs the long `bash` call under an active goal.
     let deadline = Instant::now() + WAIT;
     loop {
         let asked = model
             .bodies()
             .iter()
-            .any(|b| b.to_string().contains("[lane busy-1]"));
+            .any(|b| b.to_string().contains(kickoff));
         let r = read();
         if asked && r["status"] == "working" && r["goal"]["status"] == "active" {
             break;
@@ -917,25 +907,22 @@ fn tern_lane_stops_while_working_and_reopens_its_conversation() {
     assert_eq!(state()["state"], "running");
     let before = state();
     let asked = Instant::now();
-    let out = lane(
-        "stop",
-        json!({ "key": "busy-1", "reason": "owner said wait" }),
+    let out = hub.call(
+        "lane",
+        json!({ "op": "stop", "key": "busy-1", "reason": "owner said wait" }),
     );
     let took = asked.elapsed();
-    assert!(out.status.success(), "{out:?}");
-    assert!(
-        String::from_utf8_lossy(&out.stdout).contains("closed parked"),
-        "{out:?}"
-    );
+    let out = out.unwrap();
+    assert!(out.as_str().unwrap().contains("closed parked"), "{out:?}");
     assert!(took < Duration::from_secs(20), "stopped after {took:?}");
     let stopped = state();
     assert_eq!(stopped["state"], "closed", "{stopped}");
     assert_eq!(stopped["live"], false, "{stopped}");
     assert_eq!(stopped["session_id"], before["session_id"]);
     assert_eq!(stopped["session_file"], before["session_file"]);
-    let out = lane("reopen", json!({ "key": "busy-1" }));
-    assert!(out.status.success(), "{out:?}");
-    let said = String::from_utf8_lossy(&out.stdout).to_string();
+    let said = hub
+        .call("lane", json!({ "op": "reopen", "key": "busy-1" }))
+        .unwrap();
     let reopened = state();
     assert_eq!(
         reopened["state"], "running",

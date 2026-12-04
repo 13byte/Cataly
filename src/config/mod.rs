@@ -1,5 +1,5 @@
 //! The owner's TOML configuration (WS req. 79-82, OJ req. 2): `[hub]`, `[omp]`, `[discord]`,
-//! `[outgoing]`, `[limits]`, `[health]`, `[destinations.<name>]` and `[jobs.<name>]`. Validation is
+//! `[outgoing]`, `[health]`, `[destinations.<name>]` and `[jobs.<name>]`. Validation is
 //! strict and every error names its setting path. A missing file means built-in defaults; an invalid
 //! file is never applied.
 
@@ -34,7 +34,7 @@ pub(crate) use owner::Owner;
 
 /// Largest config file accepted.
 const FILE_MAX: u64 = 1024 * 1024;
-/// The built-in destination that keeps events locally (store and event log only).
+/// The built-in destination that keeps events only in the store.
 pub(crate) const LOG_DESTINATION: &str = "log";
 /// The built-in destination for the owner's home room: the lead's Discord channel, else the
 /// Telegram group (and topic) or DM. Not a valid configured name, so it cannot clash with one.
@@ -44,9 +44,38 @@ pub(crate) const DISCORD_DESTINATION_PREFIX: &str = "@discord:";
 const PROBE_MIN: Duration = Duration::from_secs(30);
 const DAY: Duration = Duration::from_hours(24);
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
-/// Account-limits cache period: default and minimum (WS req. 38).
-const LIMITS_CACHE: Duration = Duration::from_mins(5);
-const LIMITS_CACHE_MIN: Duration = Duration::from_mins(1);
+
+#[derive(Clone, Copy)]
+struct Alias {
+    canonical: &'static str,
+    legacy: &'static str,
+}
+
+const CATALY_SECTION: Alias = Alias {
+    canonical: "cataly",
+    legacy: "lead",
+};
+const WORK_SECTION: Alias = Alias {
+    canonical: "work",
+    legacy: "lanes",
+};
+const WORK_THREADS: Alias = Alias {
+    canonical: "work_threads",
+    legacy: "lane_threads",
+};
+const WORK_CAPACITY: Alias = WORK_SECTION;
+
+impl Alias {
+    /// Select the spelling already present, defaulting to the canonical name for a new setting.
+    /// Neither spelling wins when both are declared.
+    fn select(self, present: impl Fn(&str) -> bool) -> Option<&'static str> {
+        if present(self.legacy) {
+            (!present(self.canonical)).then_some(self.legacy)
+        } else {
+            Some(self.canonical)
+        }
+    }
+}
 
 /// A validated configuration.
 #[derive(Debug, Clone)]
@@ -58,11 +87,11 @@ pub(crate) struct Config {
     pub(crate) slack: relays::SlackSettings,
     pub(crate) context: relays::ContextSettings,
     pub(crate) outgoing: Checks,
-    pub(crate) limits: LimitsSettings,
     pub(crate) health: HealthSettings,
     pub(crate) sessions: session::SessionSettings,
     pub(crate) lead: Option<session::LeadSettings>,
-    pub(crate) fallback: session::FallbackSettings,
+    /// A 0.2.10 `[fallback]`, still passed to OMP for this version.
+    pub(crate) fallback: Option<session::FallbackSettings>,
     pub(crate) lanes: lanes::LaneSettings,
     pub(crate) coord: coord::CoordSettings,
     pub(crate) update: release::UpdateSettings,
@@ -75,6 +104,8 @@ pub(crate) struct Config {
     pub(crate) workers: BTreeMap<String, workers::WorkerSettings>,
     /// Settings of removed features still in the file, by path: accepted and ignored.
     pub(crate) retired: Vec<String>,
+    /// Functional compatibility aliases in the file, distinct from ignored or retired settings.
+    pub(crate) alias_warnings: Vec<String>,
 }
 
 impl Default for Config {
@@ -93,21 +124,17 @@ impl Default for Config {
             ops: ops::OpsSettings::default(),
             setup: SetupSettings::default(),
             outgoing: Checks::default(),
-            limits: LimitsSettings {
-                enabled: false,
-                cache: LIMITS_CACHE,
-                warn_percent: None,
-            },
             health: HealthSettings::default(),
             sessions: session::SessionSettings::default(),
             lead: None,
-            fallback: session::FallbackSettings::default(),
+            fallback: None,
             lanes: lanes::LaneSettings::default(),
             coord: coord::CoordSettings::default(),
             destinations: BTreeMap::new(),
             jobs: BTreeMap::new(),
             voice: voice::VoiceConfig::default(),
             retired: Vec::new(),
+            alias_warnings: Vec::new(),
             workers: BTreeMap::new(),
         }
     }
@@ -237,14 +264,14 @@ impl Config {
             .collect()
     }
 
-    /// The lead answers with its tool only (`[lead] answers = "tool"`).
+    /// Cataly answers with its tool only (`[cataly] answers = "tool"`).
     pub(crate) fn tool_answers(&self) -> bool {
         self.lead
             .as_ref()
             .is_some_and(|l| l.answers == session::Answers::Tool)
     }
 
-    /// The lead takes the owner's messages in lanes' threads too (`[lead] lane_threads = "lead"`).
+    /// Cataly takes the owner's messages in work threads too (`[cataly] work_threads = "cataly"`).
     pub(crate) fn lead_takes_lane_threads(&self) -> bool {
         self.lead
             .as_ref()
@@ -278,14 +305,6 @@ impl Config {
             },
         })
     }
-}
-
-/// `[limits]`: the account-limits view (WS req. 37-38, 81).
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct LimitsSettings {
-    pub(crate) enabled: bool,
-    pub(crate) cache: Duration,
-    pub(crate) warn_percent: Option<u8>,
 }
 
 /// `[health]`: check names left out of the report's status (WS req. 78).
@@ -642,7 +661,7 @@ fn destination(
     dest
 }
 
-/// `[omp]`, `[discord]`, `[outgoing]`, `[limits]` and `[health]`.
+/// `[omp]`, `[discord]`, `[outgoing]`, `[health]`, and the session and relay sections.
 fn sections(errors: &mut Vec<ConfigError>, root: &mut Section<'_>, config: &mut Config) {
     if let Some(mut omp) = root.table(errors, "omp") {
         if let Some(path) = omp.string(errors, "path") {
@@ -699,16 +718,8 @@ fn sections(errors: &mut Vec<ConfigError>, root: &mut Section<'_>, config: &mut 
         }
         o.finish(errors);
     }
-    if let Some(mut l) = root.table(errors, "limits") {
-        config.limits.enabled = l.bool(errors, "enabled").unwrap_or(false);
-        if let Some(cache) = l.duration(errors, "cache", LIMITS_CACHE_MIN, DAY) {
-            config.limits.cache = cache;
-        }
-        config.limits.warn_percent = l
-            .integer(errors, "warn_percent", 1, 100)
-            .and_then(|p| u8::try_from(p).ok());
-        l.finish(errors);
-    }
+    root.retired("limits", &mut config.retired);
+    config.fallback = session::fallback(errors, root);
     if let Some(mut h) = root.table(errors, "health") {
         config.health.ignore = h.strings(errors, "ignore").unwrap_or_default();
         h.finish(errors);
@@ -718,9 +729,15 @@ fn sections(errors: &mut Vec<ConfigError>, root: &mut Section<'_>, config: &mut 
         root,
         &mut config.sessions,
         &mut config.lead,
-        &mut config.fallback,
+        &mut config.alias_warnings,
     );
-    lanes::parse(errors, root, &mut config.lanes, &mut config.retired);
+    lanes::parse(
+        errors,
+        root,
+        &mut config.lanes,
+        &mut config.retired,
+        &mut config.alias_warnings,
+    );
     coord::parse(errors, root, &mut config.coord, &mut config.retired);
     relays::parse(
         errors,
@@ -733,7 +750,12 @@ fn sections(errors: &mut Vec<ConfigError>, root: &mut Section<'_>, config: &mut 
     release::parse(errors, root, &mut config.update);
     config.voice = voice::parse(errors, root, &config.discord);
     root.retired("transcribe", &mut config.retired);
-    workers::parse(errors, root, &mut config.workers);
+    workers::parse(
+        errors,
+        root,
+        &mut config.workers,
+        &mut config.alias_warnings,
+    );
 }
 
 fn job(
@@ -1108,6 +1130,34 @@ impl<'a> Section<'a> {
         Some(v)
     }
 
+    /// Select an active spelling and warn on legacy use, without masking a duplicate declaration.
+    fn aliased_key(
+        &mut self,
+        errors: &mut Vec<ConfigError>,
+        warnings: &mut Vec<String>,
+        alias: Alias,
+    ) -> Option<&'static str> {
+        let Some(key) = alias.select(|key| self.table.contains_key(key)) else {
+            self.used.extend([alias.canonical, alias.legacy]);
+            errors.push(self.error(
+                alias.canonical,
+                &format!(
+                    "cannot be declared together with {}",
+                    self.child(alias.legacy)
+                ),
+            ));
+            return None;
+        };
+        if key == alias.legacy {
+            warnings.push(format!(
+                "{} is deprecated; use {}",
+                self.child(alias.legacy),
+                self.child(alias.canonical),
+            ));
+        }
+        Some(key)
+    }
+
     /// A setting of a removed feature: accepted whatever it holds, ignored, its path noted.
     fn retired(&mut self, key: &str, out: &mut Vec<String>) {
         if self.get(key).is_some() {
@@ -1312,6 +1362,89 @@ dry_run = true
     }
 
     #[test]
+    fn renamed_config_and_legacy_config_have_the_same_effective_settings() {
+        for (work_threads, lane_threads, cataly_takes_threads) in
+            [("work", "lane", false), ("cataly", "lead", true)]
+        {
+            let canonical = parse(&format!(
+                "[cataly]\nmodel = 'fake/chat'\ncwd = '/main'\nautostart = false\neval = 'deny'\n\
+                 answers = 'tool'\nwork_threads = '{work_threads}'\n\
+                 [work]\nmodel = 'fake/work'\ncwd = '/project'\neval = 'deny'\n\
+                 thread_member = false\nowner_alerts = false\n\
+                 [workers.box]\ndestination = 'dev@box'\nwork = 3\n",
+            ))
+            .unwrap();
+            let legacy = parse(&format!(
+                "[lead]\nmodel = 'fake/chat'\ncwd = '/main'\nautostart = false\neval = 'deny'\n\
+                 answers = 'tool'\nlane_threads = '{lane_threads}'\n\
+                 [lanes]\nmodel = 'fake/work'\ncwd = '/project'\neval = 'deny'\n\
+                 thread_member = false\nowner_alerts = false\n\
+                 [workers.box]\ndestination = 'dev@box'\nlanes = 3\n",
+            ))
+            .unwrap();
+            assert_eq!(canonical.lead, legacy.lead);
+            assert_eq!(canonical.lanes, legacy.lanes);
+            assert_eq!(canonical.workers, legacy.workers);
+            assert_eq!(canonical.lead_takes_lane_threads(), cataly_takes_threads);
+            assert_eq!(canonical.lanes.model.as_deref(), Some("fake/work"));
+            assert_eq!(canonical.workers["box"].lanes, 3);
+            assert_eq!(canonical.alias_warnings, Vec::<String>::new());
+            assert_eq!(legacy.retired, Vec::<String>::new());
+        }
+    }
+
+    #[test]
+    fn renamed_config_refuses_duplicate_spellings_and_names_the_invalid_input() {
+        for (text, path, other) in [
+            (
+                "[cataly]\nmodel = 'a/b'\n[lead]\nmodel = 'a/b'\n",
+                "cataly",
+                "lead",
+            ),
+            (
+                "lanes = { cwd = '/tmp' }\n[work]\nmodel = 'a/b'\n",
+                "work",
+                "lanes",
+            ),
+            (
+                "[cataly]\nmodel = 'a/b'\nwork_threads = 'cataly'\nlane_threads = 'lead'\n",
+                "cataly.work_threads",
+                "cataly.lane_threads",
+            ),
+            (
+                "[workers.a]\ndestination = 'dev@a'\nwork = 2\nlanes = 1\n",
+                "workers.a.work",
+                "workers.a.lanes",
+            ),
+        ] {
+            let errors = parse(text).unwrap_err();
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            assert_eq!(errors[0].path, path);
+            assert!(errors[0].message.contains(other), "{errors:?}");
+        }
+        for (text, path) in [
+            ("cataly = false", "cataly"),
+            ("work = []", "work"),
+            (
+                "[cataly]\nmodel = 'a/b'\nwork_threads = 'both'\n",
+                "cataly.work_threads",
+            ),
+            (
+                "[cataly]\nmodel = 'a/b'\nwork_threads = true\n",
+                "cataly.work_threads",
+            ),
+            (
+                "[workers.a]\ndestination = 'dev@a'\nwork = 0\n",
+                "workers.a.work",
+            ),
+        ] {
+            let errors = parse(text).unwrap_err();
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            assert_eq!(errors[0].path, path);
+        }
+    }
+
+    #[test]
     fn valid_config_parses() {
         let c = parse(VALID).unwrap();
         assert_eq!(c.hub.log_level, Level::Debug);
@@ -1413,6 +1546,27 @@ dry_run = true
     }
 
     #[test]
+    fn removed_limits_warn_once_and_fallback_is_read_for_one_more_version() {
+        for text in [
+            "limits = false",
+            "[limits]\nenabled = 'yes'\nwarn_percent = -1\ncache = []",
+        ] {
+            let config = parse(text).unwrap();
+            assert_eq!(config.retired, ["limits"]);
+        }
+        let c =
+            parse("[fallback]\non = 'usage-limit'\n[fallback.chains]\ndefault = ['p/b']").unwrap();
+        let fallback = c.fallback.unwrap();
+        assert_eq!(fallback.on.as_deref(), Some("usage-limit"));
+        assert_eq!(fallback.chains["default"], ["p/b"]);
+        assert_eq!(c.retired, Vec::<String>::new());
+        let errors =
+            parse("[fallback]\non = 'never'\n[fallback.chains]\ndefault = ['x']").unwrap_err();
+        let paths: Vec<&str> = errors.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(paths, ["fallback.on", "fallback.chains.default"]);
+    }
+
+    #[test]
     fn durations_and_names() {
         assert_eq!(parse_duration("1h30m"), Some(Duration::from_mins(90)));
         assert_eq!(parse_duration("45s"), Some(Duration::from_secs(45)));
@@ -1439,9 +1593,6 @@ dry_run = true
         let lead = c.lead.as_ref().expect("[lead]");
         assert_eq!(lead.model, "anthropic/claude-sonnet-4-5");
         assert!(c.discord.intake());
-        assert_eq!(c.fallback.on.as_deref(), Some("usage-limit"));
-        assert_ne!(c.fallback.chains["default"].len(), 0);
-        assert!(c.limits.enabled);
         assert!(matches!(
             c.destinations["owner-dm"],
             Destination::Discord { .. }

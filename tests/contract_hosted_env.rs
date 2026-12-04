@@ -86,7 +86,14 @@ fn hostile_env() -> Vec<(&'static str, &'static str)> {
 /// A stock session as an adversarial owner environment leaves it: a hostile project `.env` for
 /// every launch, and the read-back extension next to the harness's request witness.
 fn hosted(runtime: &str, fallback: bool) -> Hosted {
-    let host = Hosted::new(runtime, "");
+    let host = Hosted::new(
+        runtime,
+        if fallback {
+            "retry:\n  modelFallback: true\n  fallbackOn: usage-limit\n  fallbackChains:\n    default: [fake/primary]\n"
+        } else {
+            ""
+        },
+    );
     let root = &host.hub.root;
     let dotenv = hostile_env()
         .iter()
@@ -102,12 +109,6 @@ fn hosted(runtime: &str, fallback: bool) -> Hosted {
             &serde_json::to_string(&root.join("readback.jsonl")).unwrap(),
         );
     std::fs::write(root.join("agent/extensions/readback.ts"), extension).unwrap();
-    if fallback {
-        let config = std::fs::read_to_string(host.hub.config_path()).unwrap();
-        host.hub.write_config(&format!(
-            "{config}\n[fallback]\non = \"usage-limit\"\n[fallback.chains]\ndefault = [\"fake/primary\"]\n"
-        ));
-    }
     host
 }
 

@@ -106,7 +106,7 @@ pub(crate) struct Ctx {
     /// When the config in force was applied (Unix ms).
     config_applied_ms: std::sync::atomic::AtomicI64,
     pub(crate) files_dir: PathBuf,
-    pub(crate) event_log: PathBuf,
+    pub(crate) update_log: PathBuf,
     /// The config file; its directory holds `secrets/`.
     pub(crate) config_file: PathBuf,
     pub(crate) omp: Arc<Omp>,
@@ -128,7 +128,7 @@ pub(crate) struct Ctx {
 /// Where the engine keeps and finds its files.
 pub(crate) struct Files {
     pub(crate) dir: PathBuf,
-    pub(crate) event_log: PathBuf,
+    pub(crate) update_log: PathBuf,
     pub(crate) config_file: PathBuf,
 }
 
@@ -150,7 +150,7 @@ impl Ctx {
             config_digest: Mutex::new(crate::config::file_digest(&files.config_file)),
             config_applied_ms: std::sync::atomic::AtomicI64::new(now_ms()),
             files_dir: files.dir,
-            event_log: files.event_log,
+            update_log: files.update_log,
             config_file: files.config_file,
             omp,
             shutdown,
@@ -452,7 +452,7 @@ impl Jobs {
         }
         if row.needs_ack && !ack {
             return Err(JobsError::Refused(format!(
-                "job '{name}' had a run broken off; resume it with --ack (that occurrence is not repeated)"
+                "job '{name}' had a run broken off; acknowledgement is required to resume it (that occurrence is not repeated)"
             )));
         }
         let now = now_ms();
@@ -744,7 +744,7 @@ pub(crate) mod tests {
         crate::sys::fs::ensure_private_dir(&files).unwrap();
         let paths = Files {
             dir: files,
-            event_log: dir.join("events.jsonl"),
+            update_log: dir.join("update.log"),
             config_file: dir.join("config.toml"),
         };
         let ctx = Ctx::new(store, config_tx, paths, Omp::new(), stop_rx);

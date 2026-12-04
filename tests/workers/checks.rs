@@ -104,7 +104,7 @@ fn an_idle_worker_is_checked_and_shown_on_the_panel() {
     assert!(checked["resources"]["disk_free_gb"].is_u64(), "{checked}");
     assert!(checked["seen_ms"].is_i64(), "{checked}");
     assert_eq!(connections(&hub), enrolled + 1);
-    let line = format!("🛰️ box ⚪ 쉬는 중 (연결 가능) · Cataly {version} · 레인 0/1 · 부하 ");
+    let line = format!("🛰️ box ⚪ 쉬는 중 (연결 가능) · Cataly {version} · 작업 세션 0/1 · 부하 ");
     hub.until(CHECKED, || panel_text(&fake).contains(&line).then_some(()));
     assert!(
         !w.root.join("bin/omp-data/launch").exists(),
@@ -161,7 +161,7 @@ fn a_failed_check_shows_the_worker_offline() {
     );
     hub.until(CHECKED, || {
         panel_text(&fake)
-            .contains("🛰️ box 🔴 연결 끊김 · 레인 0/1\n")
+            .contains("🛰️ box 🔴 연결 끊김 · 작업 세션 0/1\n")
             .then_some(())
     });
     let tries = connections(&hub);

@@ -203,7 +203,7 @@ fn first_run_at_a_terminal_then_a_second_run_changes_nothing() {
         format!("owner = \"{APP_OWNER}\""),
         "remote_approvals = true".to_string(),
         "[destinations.cataly-ops]\nkind = \"discord\"".to_string(),
-        format!("[lead]\nmodel = \"{MODEL}\""),
+        format!("[cataly]\nmodel = \"{MODEL}\""),
         "[jobs.health]\nkind = \"health\"\ndestinations = [\"cataly-ops\"]".to_string(),
         "[jobs.home]\nkind = \"backup\"".to_string(),
         format!("path = \"{}\"", hub.root.join("bin/omp").display()),
@@ -508,7 +508,7 @@ fn a_script_sets_up_with_yes_and_flags() {
         token.to_str().unwrap(),
         "--owner",
         owner,
-        "--lead-model",
+        "--model",
         "openai-codex/gpt-5",
         "--approvals",
         "off",
@@ -574,6 +574,56 @@ fn a_script_sets_up_with_yes_and_flags() {
             .all(|i| i["change"] == false),
         "{again}"
     );
+}
+
+#[test]
+fn legacy_setup_flags_update_the_existing_chat_section() {
+    let hub = TestHub::new(
+        "# keep this\n[lead] # existing chat settings\nmodel = \"fake/old\"\ncwd = \"/srv/old\"\n\
+         [telegram]\nowner = 7\n",
+    );
+    let (ok, report, stderr) = json_run(
+        &hub,
+        &[
+            "--yes",
+            "--lead-model",
+            "fake/new",
+            "--lead-cwd",
+            "/srv/new",
+            "--service",
+            "off",
+            "--backup",
+            "off",
+        ],
+    );
+    assert!(ok, "{stderr}\n{report}");
+    assert_eq!(report["applied"], true);
+    for (legacy, canonical) in [("--lead-model", "--model"), ("--lead-cwd", "--cwd")] {
+        assert!(
+            stderr.lines().any(|line| {
+                line.contains(legacy) && line.contains(canonical) && line.contains("deprecated")
+            }),
+            "{stderr}"
+        );
+    }
+    let sources = report["sources"].as_array().unwrap();
+    for (setting, value) in [("cataly.model", "fake/new"), ("cataly.cwd", "/srv/new")] {
+        assert!(
+            sources.iter().any(|s| {
+                s["setting"] == setting
+                    && s["value"] == value
+                    && s["source"].as_str().unwrap().starts_with("this file")
+            }),
+            "{sources:?}"
+        );
+    }
+    let text = read(&hub.config_path());
+    assert!(
+        text.contains("# keep this\n[lead] # existing chat settings"),
+        "{text}"
+    );
+    assert!(!text.contains("[cataly]"), "{text}");
+    assert!(hub.cli(&["config", "check"]).status.success());
 }
 
 #[test]
@@ -1161,14 +1211,14 @@ fn confirmed_setup_greets_the_configured_home_of_a_running_hub_without_a_config_
     );
     hub.write_config(&format!(
         "{config}\n[hub]\nlanguage = \"en\"\n[update]\ncheck = false\n\
-         [lead]\nmodel = \"{MODEL}\"\n[setup]\nservice = false\nbackup = false\n\
+         [cataly]\nmodel = \"{MODEL}\"\n[setup]\nservice = false\nbackup = false\n\
          [jobs.health]\nkind = \"health\"\ndestinations = [\"cataly-ops\"]\n"
     ));
     let before = read(&hub.config_path());
     let flags = script(&token);
     hub.start();
     hub.until(Duration::from_secs(20), || {
-        let lead = hub.json(&["lead", "status", "--json"]);
+        let lead = hub.json(&["chat", "status", "--json"]);
         (lead["phase"] == "live").then_some(())
     });
 

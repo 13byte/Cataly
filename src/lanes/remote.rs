@@ -64,11 +64,11 @@ pub(super) fn placement(config: &Config, v: &Validated) -> Result<(), String> {
         return Ok(());
     };
     if !config.workers.contains_key(worker) {
-        return Err(format!("no worker named {worker}; see lane.workers"));
+        return Err(format!("no worker named {worker}; see `work.workers`"));
     }
     if config.sessions.runtime == crate::config::session::RuntimeKind::Tern {
         return Err(format!(
-            "a lane on {worker} runs headless only; the terminal runtime needs this screen"
+            "a work session on {worker} runs headless only; the terminal runtime needs this screen"
         ));
     }
     Ok(())
@@ -146,7 +146,7 @@ impl<R: Runtime> Lanes<R> {
         let used = link.lanes.load(std::sync::atomic::Ordering::Acquire);
         if !owner && used >= usize::try_from(settings.lanes).unwrap_or(usize::MAX) {
             return Err(format!(
-                "{worker} runs {used} lane(s), its maximum of {}",
+                "{worker} runs {used} work session(s), its maximum of {}",
                 settings.lanes
             ));
         }
@@ -163,7 +163,7 @@ impl<R: Runtime> Lanes<R> {
         let url = url.trim().to_string();
         if !ok || url.is_empty() {
             return Err(format!(
-                "{} has no Git origin; a lane on {worker} starts from a pushed commit",
+                "{} has no Git origin; a work session on {worker} starts from a pushed commit",
                 v.cwd.display()
             ));
         }
@@ -246,7 +246,7 @@ impl<R: Runtime> Lanes<R> {
             .is_err()
         {
             return Err(format!(
-                "commit {} is not on the origin {origin}; push it first, or open the lane here",
+                "commit {} is not on the origin {origin}; push it first, or open the work session here",
                 commit.get(..7).unwrap_or(&commit)
             ));
         }
@@ -385,10 +385,12 @@ impl<R: Runtime> Lanes<R> {
         let text = match (back, korean) {
             (false, true) => format!("작업 PC {worker} 연결이 끊겼어요. 다시 연결되면 이어서 해요"),
             (false, false) => {
-                format!("Work PC {worker} disconnected. The lane continues once it reconnects.")
+                format!(
+                    "Work PC {worker} disconnected. The work session continues once it reconnects."
+                )
             }
             (true, true) => "다시 연결돼서 이어서 해요".to_string(),
-            (true, false) => "Reconnected; the lane continues.".to_string(),
+            (true, false) => "Reconnected; the work session continues.".to_string(),
         };
         let seed = format!(
             "worker-{}:{}:{}",

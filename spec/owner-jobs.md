@@ -1,6 +1,6 @@
 # Owner jobs: behaviour spec
 
-Behaviour spec used to write Cataly 0.2; see docs/provenance.md.
+Behaviour spec written for Cataly 0.2.0 and edited up to 0.2.10; for what changed in 0.2.11, see `CHANGELOG.md`. Origin: `docs/provenance.md`.
 
 ## Purpose
 
@@ -306,3 +306,9 @@ messages; `[discord] others`, `others_alert` and `others_drop` are accepted, war
 2. Reading your group DMs, searching your mentions and posting as you all need your personal Discord token, which
    Discord's terms forbid. Drop them (this spec), or keep them as an opt-in you accept the risk for?
 3. Should the quota hold also pause scheduled jobs that start sessions, and should its default level stay at 85 %?
+
+## Naming correspondence in 0.2.11
+
+The lead is now **Cataly** and a lane is a **work session**. The jobs and owner-bound job operations still use their existing names; the tool that invokes those operations is `cataly`.
+
+See the [0.2.11 naming guide](../docs/config.md#names-in-0211) for current names and compatibility.

@@ -27,13 +27,16 @@ pub(crate) fn stop(key: &str, run: &str, lang: Language) -> Value {
     )
 }
 
+/// The same title and state shown in the owner panel and `status lanes`.
+pub(crate) fn summary(title: &str, status: ThreadStatus, lang: Language) -> String {
+    let title = cut(&crate::sys::secrets::mask(title), 100);
+    let title = title.replace(char::is_control, " ");
+    format!("{title} · {}", status.word(lang))
+}
+
 fn row(line: &Line, lang: Language) -> (String, Value) {
     (
-        format!(
-            "{} · {}",
-            plain(&cut(&crate::sys::secrets::mask(&line.title), 100)),
-            line.status.word(lang)
-        ),
+        plain(&summary(&line.title, line.status, lang)),
         stop(&line.key, &line.run, lang),
     )
 }

@@ -1,6 +1,6 @@
 # Operating contract: behaviour spec
 
-Behaviour spec used to write Cataly 0.2; see docs/provenance.md.
+Behaviour spec written for Cataly 0.2.0 and edited up to 0.2.10; for what changed in 0.2.11, see `CHANGELOG.md`. Origin: `docs/provenance.md`.
 
 ## Purpose
 
@@ -353,3 +353,9 @@ Verdict count: KEEP 67, SIMPLIFY 21, DROP 5.
 4. Onboarding reads mail, chat and documents in depth after consent. Keep that depth, or limit to titles and
    metadata by default?
 5. Daily owner-profile distillation: keep it (simplified), or rely on ordinary memory only?
+
+## Naming correspondence in 0.2.11
+
+The lead is now **Cataly** and a lane is a **work session**. Use the `cataly` tool to manage work sessions (`work.*`), and `cataly_work` inside one. A work session starts from the owner's own message (`origin` or `thread_from`); naming it as the start does not authorize a distinct owner action.
+
+See the [0.2.11 naming guide](../docs/config.md#names-in-0211) for current names and compatibility.

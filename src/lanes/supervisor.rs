@@ -44,7 +44,7 @@ fn cancelled() -> StartError {
         stage: StartupStage::Spawn,
         outcome: StartupOutcome::Cancelled,
         cleanup: Cleanup::NotSpawned,
-        detail: "lane startup cancelled; work retained".into(),
+        detail: "work session startup cancelled; work retained".into(),
     }
 }
 
@@ -230,7 +230,7 @@ impl<R: Runtime> Lanes<R> {
                 Some(id) => {
                     format!("still starting existing session {id}; conversation and work retained")
                 }
-                None => "still starting the new lane session".into(),
+                None => "still starting the new work session".into(),
             };
             self.alert(&launch.record.key, "session starting", &detail, true)
                 .await;

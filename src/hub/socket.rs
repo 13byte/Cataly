@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::unix::OwnedWriteHalf;
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{Semaphore, broadcast};
+use tokio::sync::Semaphore;
 
 use super::Hub;
 use super::dispatch::{self, Authority};
@@ -239,8 +239,8 @@ async fn answer(
     true
 }
 
-/// Streams events until the caller closes the connection: first those after `after` from the store,
-/// then live ones. A follower that falls behind the live channel catches up from the store.
+/// Streams committed events from the store by cursor until the caller closes the connection.
+/// Subscribe before reading the first cursor so a racing commit cannot be missed.
 async fn follow(
     hub: &Arc<Hub>,
     id: u64,
@@ -270,41 +270,31 @@ async fn follow(
             }
         },
     };
-    let mut catching_up = true;
     let mut closed = [0u8; 1];
     let mut stop = hub.shutdown.clone();
     loop {
         if *hub.shutdown.borrow() {
             return;
         }
-        if catching_up {
-            let after = last;
-            let Ok(page) = hub
-                .store
-                .read(move |r| r.events_after(after, FOLLOW_PAGE))
-                .await
-            else {
+        let after = last;
+        let Ok(page) = hub
+            .store
+            .read(move |r| r.events_after(after, FOLLOW_PAGE))
+            .await
+        else {
+            return;
+        };
+        let full_page = u32::try_from(page.len()).unwrap_or(u32::MAX) == FOLLOW_PAGE;
+        for event in page {
+            if !emit(writer, id, &event, &mut last).await {
                 return;
-            };
-            catching_up = u32::try_from(page.len()).unwrap_or(u32::MAX) == FOLLOW_PAGE;
-            for event in page {
-                if !emit(writer, id, &event, &mut last).await {
-                    return;
-                }
             }
+        }
+        if full_page {
             continue;
         }
         tokio::select! {
-            received = live.recv() => match received {
-                Ok(event) if event.id > last => {
-                    if !emit(writer, id, event.as_ref(), &mut last).await {
-                        return;
-                    }
-                }
-                Ok(_) => {}
-                Err(broadcast::error::RecvError::Lagged(_)) => catching_up = true,
-                Err(broadcast::error::RecvError::Closed) => return,
-            },
+            wake = live.changed() => if wake.is_err() { return; },
             // Any input or end of input from the follower ends the stream.
             _ = tokio::io::AsyncReadExt::read(reader, &mut closed) => return,
             _ = stop.changed() => return,

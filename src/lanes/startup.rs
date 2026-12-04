@@ -8,7 +8,7 @@ use super::record::{Record, State};
 use super::{Lanes, record, supervisor};
 use crate::config::Config;
 use crate::host::inbox::ReceiptState;
-use crate::host::{Role, Runtime, StartError, StartSpec};
+use crate::host::{Control as _, Role, Runtime, StartError, StartSpec};
 use crate::jobs::event::{Emit, EventKind, Severity};
 use crate::omp::launch::Target;
 use crate::store::lanes::Revision;
@@ -163,6 +163,11 @@ impl<R: Runtime> Lanes<R> {
             self.alert(&rec.key, "start held: model", &reason, true)
                 .await;
             return "start held: model".into();
+        }
+        // A headless lane keeps working on the model OMP runs: the check is told once and shown in
+        // its status (O11).
+        if let Some(reason) = session.model_check() {
+            self.alert(&rec.key, "model check", &reason, false).await;
         }
         if ownership.identity().is_some() {
             return "started".into();

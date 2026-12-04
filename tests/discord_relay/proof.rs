@@ -12,16 +12,19 @@ fn open(hub: &TestHub, fake: &FakeDiscord, work: &Path, key: &str, checks: &Valu
     fake.put(FakeDiscord::message(CH, source, OWNER, "start work"));
     fake.start_thread(CH, &thread, BOT);
     let params = json!({
-        "key": key, "title": key, "brief": "Do the work.", "checks": checks,
+        "op": "open", "key": key, "title": key, "brief": "Do the work.", "checks": checks,
         "thread": format!("discord:{thread}"), "cwd": work,
     });
-    hub.json(&["lane", "open", "--json", "--params", &params.to_string()]);
+    hub.call("lane", params).unwrap();
     thread
 }
 
 fn submit(hub: &TestHub, key: &str, evidence: &str) {
-    let params = json!({ "key": key, "evidence": evidence });
-    hub.json(&["lane", "submit", "--json", "--params", &params.to_string()]);
+    hub.call(
+        "lane",
+        json!({ "op": "submit", "key": key, "evidence": evidence }),
+    )
+    .unwrap();
 }
 
 fn contains(message: &Value, needle: &str) -> bool {

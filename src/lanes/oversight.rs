@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 
 use super::attach;
-use super::evidence::{self, ReportInput};
+use super::evidence::{self, Needs, ReportInput};
 use super::record::{Record, State};
 use super::{Lanes, Posted};
 use crate::host::dialogs::GoalStatus;
@@ -97,13 +97,13 @@ impl<R: Runtime> Lanes<R> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(rec.key.clone(), posted);
-        let (lanes, rec, needs) = (Arc::clone(self), rec.clone(), needs.map(str::to_string));
+        let (lanes, rec, needs) = (Arc::clone(self), rec.clone(), r.needs);
         tokio::spawn(async move {
             if let Some(mut before) = before {
                 // A sender dropped without finishing (a panicked post) also lets the next one go.
                 let _ = before.wait_for(|finished| *finished).await;
             }
-            lanes.relay(&rec, &row, needs.as_deref()).await;
+            lanes.relay(&rec, &row, needs).await;
             let _ = done.send(true);
         });
         let files = match uploads.len() {
@@ -144,7 +144,7 @@ impl<R: Runtime> Lanes<R> {
     }
 
     /// Posts a stored message to its thread at most once.
-    async fn relay(&self, rec: &Record, row: &ReportRow, needs: Option<&str>) {
+    async fn relay(&self, rec: &Record, row: &ReportRow, needs: Option<Needs>) {
         let set = |relay: String| LaneWrite::Relay {
             key: row.key.clone(),
             number: row.number,
@@ -158,10 +158,14 @@ impl<R: Runtime> Lanes<R> {
             let _ = self.env.store.lanes(set("held: no thread".into())).await;
             return;
         };
-        let mark = needs.map_or_else(String::new, |who| format!("[needs: {who}] "));
+        let mark = match needs {
+            None => "",
+            Some(Needs::Owner) => "[needs: owner] ",
+            Some(Needs::Lead) => "[needs: cataly] ",
+        };
         let (files, left_out) = attach::load(&attach::of_evidence(&row.evidence));
         let text = format!(
-            "Lane update: {mark}{}{left_out}",
+            "Work session update: {mark}{}{left_out}",
             evidence::thread_text(&row.text)
         );
         let seed = format!("lane-report:{}:{}", row.key, row.number);
@@ -352,9 +356,9 @@ impl<R: Runtime> Lanes<R> {
                 &rec.key,
                 "messages undelivered",
                 &format!(
-                    "{waiting} message(s) from the owner or the lead wait undelivered: {why}. \
-                     Run cataly lane pause --params '{{\"key\":\"{key}\",\"reason\":\"resume terminal goal\"}}', then cataly lane resume --params '{{\"key\":\"{key}\"}}' to resume explicitly; a budget stop needs the owner.",
-                    key = rec.key
+                    "{waiting} message(s) from the owner or Cataly wait undelivered: {why}. \
+                     Ask the owner to reopen work session {}; a budget stop needs the owner.",
+                    rec.key
                 ),
                 true,
             )
