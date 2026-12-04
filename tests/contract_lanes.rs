@@ -4,7 +4,7 @@
 //!
 //! Cases: one open-report-claim-close cycle, the report sent by the lane's own model through the
 //! bridge's lane tool; and acceptance check 10, a hub restart with three lanes (two with active
-//! goals resumed, one paused stays paused) and the recap. Both print the slice-3a measurements.
+//! goals resumed, one paused stays paused) and the restart notice. Both print the slice-3a measurements.
 
 #![allow(
     clippy::unwrap_used,
@@ -97,14 +97,9 @@ impl Lanes {
     }
 
     fn lane(&self, op: &str, params: &Value) -> Result<Value, String> {
-        let out = self
-            .hub
-            .cli(&["lane", op, "--json", "--params", &params.to_string()]);
-        if out.status.success() {
-            Ok(serde_json::from_slice(&out.stdout).unwrap())
-        } else {
-            Err(String::from_utf8_lossy(&out.stderr).into_owned())
-        }
+        let mut params = params.clone();
+        params["op"] = op.into();
+        self.hub.call("lane", params)
     }
 
     fn open(&self, key: &str) -> Value {
@@ -118,7 +113,7 @@ impl Lanes {
     }
 
     fn record(&self, key: &str) -> Value {
-        let all = self.lane("list", &json!({ "all": true })).unwrap();
+        let all = self.lane("status", &json!({ "all": true })).unwrap();
         all.as_array()
             .unwrap()
             .iter()
@@ -134,7 +129,7 @@ impl Lanes {
     }
 
     fn rss(&self) -> u64 {
-        self.hub.json(&["stats", "--json"])["rss_bytes"]
+        self.hub.json(&["status", "stats", "--json"])["rss_bytes"]
             .as_u64()
             .unwrap()
     }
@@ -148,6 +143,11 @@ fn open_report_submit_close_in_stock_omp() {
         return;
     }
     let mut l = Lanes::new();
+    let tool = if std::env::var("CATALY_CONTRACT_LEGACY_BRIDGE").as_deref() == Ok("1") {
+        "cataly_lane"
+    } else {
+        "cataly_work"
+    };
     l.start();
     let opened = l.open("cycle-1");
     assert!(opened.to_string().contains("started"), "{opened}");
@@ -158,7 +158,7 @@ fn open_report_submit_close_in_stock_omp() {
     let report = json!({ "op": "report", "text": "built the first part" });
     let sent = l.lane(
         "send",
-        &json!({ "key": "cycle-1", "text": format!("Report now.\nCALL cataly_lane {report}") }),
+        &json!({ "key": "cycle-1", "text": format!("Report now.\nCALL {tool} {report}") }),
     );
     assert!(sent.is_ok(), "{sent:?}");
     // Cataly's own tools carry an allow approval policy, so OMP runs the lane tool without asking.
@@ -177,7 +177,7 @@ fn open_report_submit_close_in_stock_omp() {
     );
     l.lane(
         "send",
-        &json!({ "key": "cycle-1", "text": "Submit now.\nCALL cataly_lane {\"op\":\"submit\",\"evidence\":\"report 1\"}" }),
+        &json!({ "key": "cycle-1", "text": format!("Submit now.\nCALL {tool} {{\"op\":\"submit\",\"evidence\":\"report 1\"}}") }),
     )
     .unwrap();
     let closed = l.hub.until(WAIT, || {
@@ -253,7 +253,7 @@ fn hub_restart_brings_three_stock_lanes_back() {
             .then_some(r)
     });
     let with = l.rss();
-    let stats = l.hub.json(&["stats", "--json"]);
+    let stats = l.hub.json(&["status", "stats", "--json"]);
     eprintln!(
         "MEASURE lane_start={} hub_rss_base={base} hub_rss_three_lanes={with}",
         stats["lane_start_latency"]
@@ -269,6 +269,13 @@ fn hub_restart_brings_three_stock_lanes_back() {
     )
     .unwrap();
     assert_eq!(l.record("r-3")["live"], false);
+    let resumed_events = |hub: &TestHub| -> Vec<Value> {
+        hub.events()
+            .into_iter()
+            .filter(|e| e["kind"] == "hub.resumed")
+            .collect()
+    };
+    let earlier = resumed_events(&l.hub).len();
     assert!(l.hub.stop().success());
     l.start();
     // Running lanes come back on their exact files; stopped work needs an explicit reopen.
@@ -287,18 +294,14 @@ fn hub_restart_brings_three_stock_lanes_back() {
     }
     assert_eq!(after[2]["live"], false, "{}", after[2]);
     assert_eq!(after[2]["state"], "closed", "{}", after[2]);
-    let recap = l.hub.until(WAIT, || {
-        let r: Vec<Value> = l
-            .hub
-            .events()
-            .into_iter()
-            .filter(|e| e["kind"] == "lane.recap")
-            .collect();
-        (!r.is_empty()).then_some(r)
-    });
-    let text = recap[0]["text"].as_str().unwrap();
-    assert!(!text.contains("r-3:"), "{text}");
-    assert!(text.contains("r-1: restarted; goal active"), "{text}");
+    let resumed = l
+        .hub
+        .until(WAIT, || resumed_events(&l.hub).get(earlier).cloned());
+    // The sandbox hub speaks its default language: two running work sessions came back.
+    assert_eq!(
+        resumed["text"], "재시작: 작업 세션 2개 재개, 답할 메시지 0개",
+        "{resumed}"
+    );
     assert!(l.model.seen().iter().all(|m| m == "primary"));
     assert!(l.hub.stop().success());
 }
@@ -381,7 +384,7 @@ fn update_resumes_the_lead_and_lanes_with_their_history() {
     let said = String::from_utf8_lossy(&out.stdout).into_owned();
     eprintln!("cataly update: {said}");
     assert!(
-        said.contains("lead를 이어서 열었습니다. lane 1개를 이어서 열었습니다: u-1."),
+        said.contains("Cataly를 이어서 열었습니다. 작업 세션 1개를 이어서 열었습니다: u-1."),
         "{said}"
     );
     let _ = old.wait();

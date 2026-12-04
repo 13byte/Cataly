@@ -140,14 +140,21 @@ fn open_terminal_lane(owner_paused: bool) -> (TestHub, PathBuf, std::thread::Joi
     if owner_paused {
         std::fs::write(file.with_extension("owner-pause"), "").unwrap();
     }
-    let params = json!({"key":"tern-lane","title":"Tern lane","brief":"Work.","checks":[{"kind":"command","argv":["true"]}]}).to_string();
-    let mut opening = hub
-        .command(&["lane", "open", "--json", "--params", &params])
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
+    let params = json!({"op":"open","key":"tern-lane","title":"Tern lane","brief":"Work.","checks":[{"kind":"command","argv":["true"]}]});
+    let mut opening = UnixStream::connect(hub.socket()).unwrap();
+    opening.set_read_timeout(Some(WAIT)).unwrap();
+    opening.set_write_timeout(Some(WAIT)).unwrap();
+    writeln!(
+        opening,
+        "{}",
+        json!({"v":1,"id":1,"method":"lane","params":params})
+    )
+    .unwrap();
     let first = bridge_block(&hub, &file, 0);
-    assert!(opening.wait().unwrap().success());
+    let mut line = String::new();
+    BufReader::new(opening).read_line(&mut line).unwrap();
+    let opened: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(opened["ok"]["outcome"], "started", "{opened}");
     let before = record(&hub, "tern-lane");
     assert_eq!(before["live"], true);
     assert_eq!(before["state"], "running");
@@ -182,12 +189,8 @@ fn tern_lane_reconciles_its_exit_journal_after_block_shutdown() {
 fn terminal_pause_keeps_the_answer_until_stop_and_explicit_reopen() {
     let (mut hub, file, bridge) = open_terminal_lane(true);
     hub.until(WAIT, || {
-        let status = hub.json(&["lane", "status", "tern-lane", "--json"]);
-        status
-            .as_str()
-            .unwrap()
-            .contains("goal paused")
-            .then_some(())
+        let status = hub.json(&["status", "lanes", "tern-lane", "--json"]);
+        (status[0]["goal"] == "paused").then_some(())
     });
     lane(
         &hub,
@@ -201,7 +204,7 @@ fn terminal_pause_keeps_the_answer_until_stop_and_explicit_reopen() {
             .contains("TERMINAL-ANSWER")
     );
     let alert = hub.until(WAIT, || {
-        events_of(&hub, "lane.alert")
+        events_of(&hub, "work.alert")
             .into_iter()
             .find(|event| event.to_string().contains("아직 받지 못하고"))
     });
@@ -215,19 +218,20 @@ fn terminal_pause_keeps_the_answer_until_stop_and_explicit_reopen() {
     .unwrap();
     bridge.join().unwrap();
     assert_eq!(record(&hub, "tern-lane")["live"], false);
-    let mut reopening = hub
-        .command(&[
-            "lane",
-            "reopen",
-            "--json",
-            "--params",
-            r#"{"key":"tern-lane"}"#,
-        ])
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut reopening = UnixStream::connect(hub.socket()).unwrap();
+    reopening.set_read_timeout(Some(WAIT)).unwrap();
+    reopening.set_write_timeout(Some(WAIT)).unwrap();
+    writeln!(
+        reopening,
+        "{}",
+        json!({"v":1,"id":1,"method":"lane","params":{"op":"reopen","key":"tern-lane"}})
+    )
+    .unwrap();
     let resumed = bridge_block(&hub, &file, 1);
-    assert!(reopening.wait().unwrap().success());
+    let mut line = String::new();
+    BufReader::new(reopening).read_line(&mut line).unwrap();
+    let reply: Value = serde_json::from_str(&line).unwrap();
+    assert!(reply.get("ok").is_some(), "{reply}");
     hub.until(WAIT, || {
         std::fs::read_to_string(&file)
             .unwrap()

@@ -1,18 +1,21 @@
-//! `[sessions]`, `[lead]` and `[fallback]` (HOST req. 17-18, 21, 89; DESIGN 4.2, 9.2): the session cap,
-//! the provider credentials and extra flags OMP children get, the owner's spend-offer phrases, the
-//! standing lead, and the model fallback OMP may apply.
+//! `[sessions]`, `[cataly]` and `[fallback]` (HOST req. 17-18, 21, 89; DESIGN 4.2, 9.2): the
+//! session cap, the provider credentials and extra flags OMP children get, the owner's spend-offer
+//! phrases, the standing chat session, and the 0.2.10 model fallback carried to OMP for one more
+//! version.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use super::{ConfigError, Section};
+use super::{CATALY_SECTION, ConfigError, Section, WORK_THREADS};
 use crate::omp::tools::Eval;
 use crate::omp::transcript::model_selector;
 
+pub(crate) mod profile_migration;
+
 /// Live OMP children allowed by default (HOST req. 89).
 const DEFAULT_CAP: u32 = 8;
-/// `[lead] idle_sleep`: the default, and the range of a sleep that is on (`0s` turns it off).
+/// `[cataly] idle_sleep`: the default, and the range of a sleep that is on (`0s` turns it off).
 const IDLE_SLEEP: Duration = Duration::from_hours(2);
 const IDLE_SLEEP_MIN: Duration = Duration::from_mins(5);
 const IDLE_SLEEP_MAX: Duration = Duration::from_hours(720);
@@ -21,7 +24,7 @@ pub(crate) const THINKING: [&str; 8] = [
     "off", "minimal", "low", "medium", "high", "xhigh", "max", "auto",
 ];
 /// `retry.fallbackOn` values.
-pub(crate) const FALLBACK_ON: [&str; 3] = ["any", "usage-limit", "except-usage-limit"];
+const FALLBACK_ON: [&str; 3] = ["any", "usage-limit", "except-usage-limit"];
 /// Flags the hub sets itself or that would change what the hub controls (HOST req. 18-19).
 const RESERVED_FLAGS: [&str; 23] = [
     "mode",
@@ -110,7 +113,7 @@ impl Default for SessionSettings {
     }
 }
 
-/// `[lead]`: present means the hub keeps one standing lead session.
+/// `[cataly]`: present means the hub keeps a standing chat session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LeadSettings {
     /// `provider/id`.
@@ -135,7 +138,7 @@ pub(crate) struct LeadSettings {
     pub(crate) eval: Eval,
 }
 
-/// `[lead] answers`: who posts the lead's answer to an owner message.
+/// `[cataly] answers`: who posts Cataly's answer to an owner message.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum Answers {
     /// The hub posts the final message of the turn the request started.
@@ -145,7 +148,7 @@ pub(crate) enum Answers {
     Tool,
 }
 
-/// `[lead] answers`: `final` (the default) or `tool`.
+/// `[cataly] answers`: `final` (the default) or `tool`.
 fn answers(errors: &mut Vec<ConfigError>, l: &mut Section<'_>) -> Answers {
     match l.string(errors, "answers") {
         None | Some("final") => Answers::Final,
@@ -157,7 +160,7 @@ fn answers(errors: &mut Vec<ConfigError>, l: &mut Section<'_>) -> Answers {
     }
 }
 
-/// `[lead] lane_threads`: who takes the owner's messages in a lane's thread.
+/// `[cataly] work_threads`: who takes the owner's messages in a work thread.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum LaneThreads {
     /// The lane that names the thread (DISC-IN req. 41-42).
@@ -167,19 +170,38 @@ pub(crate) enum LaneThreads {
     Lead,
 }
 
-/// `[lead] lane_threads`: `lane` (the default) or `lead`.
-fn lane_threads(errors: &mut Vec<ConfigError>, l: &mut Section<'_>) -> LaneThreads {
-    match l.string(errors, "lane_threads") {
-        None | Some("lane") => LaneThreads::Lane,
-        Some("lead") => LaneThreads::Lead,
+/// `[cataly] work_threads`: `work` (the default) or `cataly`.
+fn lane_threads(
+    errors: &mut Vec<ConfigError>,
+    l: &mut Section<'_>,
+    warnings: &mut Vec<String>,
+) -> LaneThreads {
+    let Some(key) = l.aliased_key(errors, warnings, WORK_THREADS) else {
+        return LaneThreads::default();
+    };
+    match l.string(errors, key) {
+        None | Some("work") => LaneThreads::Lane,
+        Some("cataly") => LaneThreads::Lead,
+        Some(legacy @ ("lane" | "lead")) => {
+            let (canonical, routing) = if legacy == "lane" {
+                ("work", LaneThreads::Lane)
+            } else {
+                ("cataly", LaneThreads::Lead)
+            };
+            warnings.push(format!(
+                "{} value {legacy:?} is deprecated; use {canonical:?}",
+                l.child(key),
+            ));
+            routing
+        }
         Some(_) => {
-            errors.push(l.error("lane_threads", "expected lane or lead"));
-            LaneThreads::Lane
+            errors.push(l.error(key, "expected work or cataly"));
+            LaneThreads::default()
         }
     }
 }
 
-/// `[lead] eval` and `[lanes] eval`: `ask` (the default) or `deny`. An invalid value refuses the
+/// `[cataly] eval` and `[work] eval`: `ask` (the default) or `deny`. An invalid value refuses the
 /// whole file, so neither is ever guessed.
 pub(super) fn eval(errors: &mut Vec<ConfigError>, s: &mut Section<'_>) -> Eval {
     match s.string(errors, "eval") {
@@ -192,13 +214,49 @@ pub(super) fn eval(errors: &mut Vec<ConfigError>, s: &mut Section<'_>) -> Eval {
     }
 }
 
-/// `[fallback]`: carried into the overlay only when set (DESIGN 9.2).
+/// `[fallback]` of a 0.2.10 file (DESIGN 9.2). This version still writes it into the overlay as
+/// OMP's `retry.*` settings, and `config check` asks to move it there; the next drops it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct FallbackSettings {
     /// `retry.fallbackOn`.
     pub(crate) on: Option<String>,
     /// `retry.fallbackChains`: role -> ordered `provider/id` list.
     pub(crate) chains: BTreeMap<String, Vec<String>>,
+}
+
+/// `[fallback]`, read as 0.2.10 read it: `None` when the file has no such section.
+pub(super) fn fallback(
+    errors: &mut Vec<ConfigError>,
+    root: &mut Section<'_>,
+) -> Option<FallbackSettings> {
+    let mut f = root.table(errors, "fallback")?;
+    let mut fallback = FallbackSettings::default();
+    if let Some(on) = f.string(errors, "on") {
+        if FALLBACK_ON.contains(&on) {
+            fallback.on = Some(on.to_string());
+        } else {
+            errors.push(f.error("on", &format!("expected one of {}", FALLBACK_ON.join(", "))));
+        }
+    }
+    if let Some(mut chains) = f.table(errors, "chains") {
+        for (role, value) in chains.entries() {
+            let path = chains.child(role);
+            let list: Option<Vec<String>> = value
+                .as_array()
+                .and_then(|a| a.iter().map(|v| v.as_str().map(str::to_string)).collect());
+            match list {
+                Some(list) if list.iter().all(|m| model_selector(m)) => {
+                    fallback.chains.insert(role.clone(), list);
+                }
+                _ => errors.push(ConfigError {
+                    path,
+                    message: "expected a list of provider/id models".into(),
+                }),
+            }
+        }
+    }
+    f.finish(errors);
+    Some(fallback)
 }
 
 fn absolute(
@@ -266,7 +324,7 @@ fn runtime(errors: &mut Vec<ConfigError>, s: &mut Section<'_>, sessions: &mut Se
         .map(str::to_string);
 }
 
-/// `[lead] idle_sleep`: default 2 h, `0s` off, else 5 m to 720 h.
+/// `[cataly] idle_sleep`: default 2 h, `0s` off, else 5 m to 720 h.
 fn idle_sleep(errors: &mut Vec<ConfigError>, l: &mut Section<'_>) -> Option<Duration> {
     match l.duration(errors, "idle_sleep", Duration::ZERO, IDLE_SLEEP_MAX) {
         None => Some(IDLE_SLEEP),
@@ -279,8 +337,12 @@ fn idle_sleep(errors: &mut Vec<ConfigError>, l: &mut Section<'_>) -> Option<Dura
     }
 }
 
-/// `[lead]`: `None` without a valid model.
-fn lead_section(errors: &mut Vec<ConfigError>, mut l: Section<'_>) -> Option<LeadSettings> {
+/// `[cataly]`: `None` without a valid model.
+fn lead_section(
+    errors: &mut Vec<ConfigError>,
+    mut l: Section<'_>,
+    warnings: &mut Vec<String>,
+) -> Option<LeadSettings> {
     let model = l.required_string(errors, "model").map(str::to_string);
     if let Some(m) = &model
         && !model_selector(m)
@@ -309,7 +371,7 @@ fn lead_section(errors: &mut Vec<ConfigError>, mut l: Section<'_>) -> Option<Lea
     let autostart = l.bool(errors, "autostart").unwrap_or(true);
     let idle_sleep = idle_sleep(errors, &mut l);
     let answers = answers(errors, &mut l);
-    let lane_threads = lane_threads(errors, &mut l);
+    let lane_threads = lane_threads(errors, &mut l, warnings);
     let eval = eval(errors, &mut l);
     l.finish(errors);
     let model = model.filter(|m| model_selector(m))?;
@@ -332,7 +394,7 @@ pub(super) fn parse(
     root: &mut Section<'_>,
     sessions: &mut SessionSettings,
     lead: &mut Option<LeadSettings>,
-    fallback: &mut FallbackSettings,
+    warnings: &mut Vec<String>,
 ) {
     if let Some(mut s) = root.table(errors, "sessions") {
         if let Some(cap) = s.integer(errors, "cap", 1, 32) {
@@ -364,35 +426,10 @@ pub(super) fn parse(
         runtime(errors, &mut s, sessions);
         s.finish(errors);
     }
-    if let Some(l) = root.table(errors, "lead") {
-        *lead = lead_section(errors, l);
-    }
-    if let Some(mut f) = root.table(errors, "fallback") {
-        if let Some(on) = f.string(errors, "on") {
-            if FALLBACK_ON.contains(&on) {
-                fallback.on = Some(on.to_string());
-            } else {
-                errors.push(f.error("on", &format!("expected one of {}", FALLBACK_ON.join(", "))));
-            }
-        }
-        if let Some(mut chains) = f.table(errors, "chains") {
-            for (role, value) in chains.entries() {
-                let path = chains.child(role);
-                let list: Option<Vec<String>> = value
-                    .as_array()
-                    .and_then(|a| a.iter().map(|v| v.as_str().map(str::to_string)).collect());
-                match list {
-                    Some(list) if list.iter().all(|m| model_selector(m)) => {
-                        fallback.chains.insert(role.clone(), list);
-                    }
-                    _ => errors.push(ConfigError {
-                        path,
-                        message: "expected a list of provider/id models".into(),
-                    }),
-                }
-            }
-        }
-        f.finish(errors);
+    if let Some(key) = root.aliased_key(errors, warnings, CATALY_SECTION)
+        && let Some(l) = root.table(errors, key)
+    {
+        *lead = lead_section(errors, l, warnings);
     }
 }
 
@@ -425,15 +462,13 @@ mod tests {
     fn sections_parse_and_name_their_errors() {
         let config = crate::config::parse(
             "[sessions]\ncap = 4\ncredentials = [\"ANTHROPIC_API_KEY\"]\nspend_phrases = [\"Top Up\"]\n\
-             [lead]\nmodel = \"p/m\"\nthinking = \"low\"\n\
-             [fallback]\non = \"usage-limit\"\n[fallback.chains]\ndefault = [\"p/n\"]\n",
+             [lead]\nmodel = \"p/m\"\nthinking = \"low\"\n",
         )
         .unwrap();
         assert_eq!(config.sessions.cap, 4);
         assert_eq!(config.sessions.spend_phrases, ["top up"]);
         assert_eq!(config.lead.as_ref().unwrap().model, "p/m");
         assert_eq!(config.lead.as_ref().unwrap().answers, Answers::Final);
-        assert_eq!(config.fallback.chains["default"], ["p/n"]);
         let tool = crate::config::parse("[lead]\nmodel = \"p/m\"\nanswers = \"tool\"\n").unwrap();
         assert_eq!(tool.lead.unwrap().answers, Answers::Tool);
         assert!(crate::config::parse("[lead]\nmodel = \"p/m\"\nanswers = \"auto\"\n").is_err());
@@ -456,20 +491,22 @@ mod tests {
             assert!(errors.iter().any(|e| e.path == "lead.eval"), "{bad}");
         }
         let errors = crate::config::parse(
-            "[sessions]\ncap = 99\ncredentials = [\"CATALY_X\"]\n[lead]\nmodel = \"bad\"\n\
-             [fallback]\non = \"never\"\n[fallback.chains]\ndefault = [\"x\"]\n",
+            "[sessions]\ncap = 99\ncredentials = [\"CATALY_X\"]\n[lead]\nmodel = \"bad\"\n",
         )
         .unwrap_err();
         let paths: Vec<&str> = errors.iter().map(|e| e.path.as_str()).collect();
-        for p in [
-            "sessions.cap",
-            "sessions.credentials",
-            "lead.model",
-            "fallback.on",
-            "fallback.chains.default",
-        ] {
+        for p in ["sessions.cap", "sessions.credentials", "lead.model"] {
             assert!(paths.contains(&p), "{p}: {paths:?}");
         }
+    }
+
+    #[test]
+    fn lead_instructions_still_require_an_absolute_path() {
+        let errors = crate::config::parse(
+            "[lead]\nmodel = \"p/m\"\ninstructions = \"relative/prompt.md\"\n",
+        )
+        .unwrap_err();
+        assert!(errors.iter().any(|e| e.path == "lead.instructions"));
     }
 
     #[test]

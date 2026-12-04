@@ -110,8 +110,9 @@ impl Hosted {
     }
 
     pub(crate) fn lane(&self, op: &str, params: &Value) -> Value {
-        self.hub
-            .json(&["lane", op, "--json", "--params", &params.to_string()])
+        let mut params = params.clone();
+        params["op"] = op.into();
+        self.hub.call("lane", params).unwrap()
     }
 
     pub(crate) fn open(&self, key: &str, look_only: bool) {
@@ -147,7 +148,7 @@ impl Hosted {
     }
 
     pub(crate) fn lane_session(&self, key: &str) -> String {
-        let lanes = self.lane("list", &json!({"all": true}));
+        let lanes = self.lane("status", &json!({"all": true}));
         lanes
             .as_array()
             .unwrap()

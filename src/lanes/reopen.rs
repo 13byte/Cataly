@@ -58,7 +58,7 @@ impl<R: Runtime> Lanes<R> {
             && rec.pending_reopen.is_none()
             && owner.is_none()
         {
-            return Err("only a closed, lost or parked lane is reopened".into());
+            return Err("only a closed, lost or parked work session is reopened".into());
         }
         let worktree_use = self.worktree_use.read().await;
         let (id, file) = self.reopen_source(&rec, note).await?;
@@ -70,7 +70,7 @@ impl<R: Runtime> Lanes<R> {
         let exe = self
             .admission(&config, rec.worker.as_deref(), authorized)
             .await?;
-        self.tern_spend(&config, &rec).await?;
+        self.tern_spend(&rec).await?;
         if let Some(word) = &owner {
             crate::hub::owner::once(&self.env.store, word, &format!("lane.reopen:{key}")).await?;
         }
@@ -112,7 +112,7 @@ impl<R: Runtime> Lanes<R> {
                     &rec,
                     Some(rev),
                     Some(format!(
-                        "owner restart interrupted the lane: {}",
+                        "owner restart interrupted the work session: {}",
                         stopped.detail
                     )),
                 )
@@ -134,7 +134,7 @@ impl<R: Runtime> Lanes<R> {
             .await;
         if outcome != "started" {
             return Err(format!(
-                "reopen did not confirm the session ({outcome}); the lane stays held for inspection"
+                "reopen did not confirm the session ({outcome}); the work session stays held for inspection"
             ));
         }
         self.finish_reopen(key).await
@@ -215,7 +215,7 @@ impl<R: Runtime> Lanes<R> {
                 .as_deref()
                 .ok_or("reopened session identity disappeared")?;
             let note_state = if let Some(note) = &pending.note {
-                let session = self.session(key).ok_or("the lane's session ended")?;
+                let session = self.session(key).ok_or("the work session ended")?;
                 Some(
                     self.deliver_wait(
                         key,

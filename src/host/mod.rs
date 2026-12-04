@@ -336,10 +336,9 @@ pub(crate) struct OnFallback {
     pub(crate) model: String,
     /// Why, in OMP's words.
     pub(crate) reason: String,
-    /// The requested model hit a usage or rate limit: OMP returns to it once the limit's cooldown
-    /// ends (`retry.fallbackRevertPolicy: cooldown-expiry`). Any other cause concerns the request,
-    /// not the model: above all a refusal of one message, a fallback OMP 19.x keeps for good. The
-    /// hub then returns to the requested model before the next turn it starts.
+    /// The requested model hit a usage or rate limit: OMP owns its recovery policy.
+    /// Other causes concern the request rather than the model, so the hub returns
+    /// to the requested model before the next turn it starts.
     pub(crate) limit: bool,
 }
 
@@ -482,6 +481,12 @@ pub(crate) trait Control: Send + Sync + 'static {
     ) -> impl Future<Output = Result<(), String>> + Send;
     /// Accepts the observed model after a mismatch hold (HOST req. 27).
     fn accept_model(&self) -> Result<(), String>;
+    /// What the model check at binding found when the model OMP runs is not the one asked for
+    /// or could not be checked, while the session keeps working (O11). A session that holds for
+    /// its model instead reports the hold as its reason and nothing here.
+    fn model_check(&self) -> Option<String> {
+        None
+    }
     fn close(&self, force: bool) -> impl Future<Output = Result<StopRecord, String>> + Send;
 }
 

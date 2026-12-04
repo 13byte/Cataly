@@ -1213,7 +1213,7 @@ pub(crate) const NO_REPLY: &str = " No reply to a relayed owner message in doubt
 /// The same with `[lead] answers = "tool"` (DISC-OUT req. 21): the lead's `answer` call may still
 /// reply to it.
 const TOOL_REPLY: &str = " A relayed owner message in doubt can be answered only with \
-    cataly_lead op answer, message \"<relay>:<room>/<message>\" as in its tag.";
+    cataly op answer, message \"<relay>:<room>/<message>\" as in its tag.";
 
 /// What an in-doubt notice says about a reply, by how the lead answers.
 pub(crate) fn no_reply(tool_answers: bool) -> &'static str {
@@ -1224,8 +1224,8 @@ pub(crate) fn no_reply(tool_answers: bool) -> &'static str {
 /// alert covers any other batch).
 pub(crate) fn lane_in_doubt_notice(lane: &str, rows: &[InboxRow], reason: &str) -> String {
     let mut text = format!(
-        "[in-doubt delivery] {} owner message(s) for lane {lane} may or may not have reached it \
-         ({reason}). They are not resent, and later messages from their rooms still go to the lane:",
+        "[in-doubt delivery] {} owner message(s) for work session {lane} may or may not have reached it \
+         ({reason}). They are not resent, and later messages from their rooms still go to the work session:",
         rows.len()
     );
     for row in rows {
@@ -1530,8 +1530,9 @@ mod tests {
                 assert!(notes.is_empty(), "{notes:?}");
             }
         };
-        // Held: a bridge older than the hub leaves the model unverified.
-        let (store, _writer, _dir) = open_temp("inbox-held");
+        // A bridge older than the hub leaves the model unverified: the check is reported, and a
+        // headless lead takes the message all the same (O11).
+        let (store, _writer, _dir) = open_temp("inbox-unverified");
         let mailbox = Mailbox {
             target: LEAD.into(),
             store,
@@ -1539,13 +1540,12 @@ mod tests {
         let fake = Fake::start();
         fake.set(|s| s.resolution_version = None);
         let (session, bound) = fake.bind(spec("h1", None)).await.unwrap();
-        assert!(bound.held.is_some() && session.snapshot().status == Status::Idle);
-        tries(mailbox.clone(), Arc::clone(&session)).await;
-        assert_eq!(deliveries(&mailbox).await.unwrap(), 0);
-        assert_eq!(fake.seen("prompt").len(), 0);
-        session.accept_model().unwrap();
-        let notes = mailbox.flush(Some(&*session), false).await.unwrap();
-        assert!(matches!(notes.as_slice(), [Note::Sent { .. }]), "{notes:?}");
+        assert!(bound.held.is_none() && session.model_check().is_some());
+        assert_eq!(session.snapshot().status, Status::Idle);
+        mailbox
+            .deliver(&owner("waits", None), Some(&*session), false)
+            .await
+            .unwrap();
         assert_eq!(deliveries(&mailbox).await.unwrap(), 1);
 
         // A paused goal reads idle, and a delivery to it is refused all the same.

@@ -7,7 +7,6 @@ use tokio::sync::oneshot;
 
 use super::{Lanes, Posted};
 use crate::host::Runtime;
-use crate::jobs::event::{Emit, EventKind, Severity};
 use crate::store::host::episode::Episode;
 
 #[derive(Default)]
@@ -37,7 +36,7 @@ impl Reply {
         let deadline =
             jiff::Timestamp::from_millisecond(episode.deadline_ms).map_err(|e| e.to_string())?;
         let text = format!(
-            "recovering: retry attempt {} of ≤5, next retry in {} s, episode ends by {deadline}; the work and worktree are kept. Watch cataly lane status {key} and the lane's thread",
+            "recovering: retry attempt {} of ≤5, next retry in {} s, episode ends by {deadline}; the work and worktree are kept. Watch cataly status work {key} and the work session's thread",
             episode.retries,
             delay.as_millis().div_ceil(1000)
         );
@@ -75,8 +74,8 @@ impl<R: Runtime> Lanes<R> {
             let result = lanes
                 .reopen_task(&key, note.as_deref(), owner, &mut reply)
                 .await;
-            let (resumed, text) = match result {
-                Ok(text) => (true, text),
+            let text = match result {
+                Ok(text) => text,
                 Err(why) => {
                     if reply.begun
                         && !lanes
@@ -86,14 +85,11 @@ impl<R: Runtime> Lanes<R> {
                     {
                         lanes.reopen_refused(&key, &why).await;
                     }
-                    (
-                        false,
-                        format!("held: {why}; the work and worktree are kept"),
-                    )
+                    format!("held: {why}; the work and worktree are kept")
                 }
             };
             if reply.continuing {
-                lanes.reopen_finished(&key, &text, resumed).await;
+                lanes.reopen_finished(&key, &text).await;
             } else {
                 reply.send(text);
             }
@@ -159,16 +155,7 @@ impl<R: Runtime> Lanes<R> {
         self.announce_hold(&rec, rev, why).await;
     }
 
-    async fn reopen_finished(&self, key: &str, text: &str, resumed: bool) {
-        // Terminal failure already emits the start-held lane alert at the failure owner.
-        if resumed {
-            self.emit(
-                Emit::new(EventKind::LaneRecap, Severity::Info, true, key)
-                    .for_owner()
-                    .with("lane", key)
-                    .with("detail", text),
-            );
-        }
+    async fn reopen_finished(&self, key: &str, text: &str) {
         let rec = match self.load(key).await {
             Ok((rec, _)) => rec,
             Err(why) => {

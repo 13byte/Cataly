@@ -1,6 +1,6 @@
 # OMP patch removal: behaviour spec
 
-Behaviour spec used to write Cataly 0.2; see docs/provenance.md.
+Behaviour spec written for Cataly 0.2.0 and edited up to 0.2.10; for what changed in 0.2.11, see `CHANGELOG.md`. Origin: `docs/provenance.md`.
 
 ## Purpose
 
@@ -242,3 +242,9 @@ paginate for results that do not exist.
    option, eval kernels, todo empty targets, grep completeness) with OMP, or simply drop them?
 3. Which OMP version is the minimum at first release (installed today: 19.1.1), and should a newer untested major be
    allowed with a warning (rule 19) or refused until the contract suite has passed on it?
+
+## Naming correspondence in 0.2.11
+
+A lane is now called a **work session**. It starts from the owner's own message named by `origin` or `thread_from` in `work.open`, not from a briefing Cataly writes. These names do not change the OMP interfaces described above.
+
+See the [0.2.11 naming guide](../docs/config.md#names-in-0211) for current names and compatibility.

@@ -83,7 +83,7 @@ impl<R: Runtime> Lanes<R> {
         };
         let (mut rec, rev, session) = self.control_session(key, revision).await?;
         if panel.is_some_and(|(handle, _)| session.snapshot().handle != handle) {
-            return Err("the lane session changed".into());
+            return Err("the work session changed".into());
         }
         let resolved = session
             .set_model_for(selector, panel.map(|(_, target)| target))
@@ -92,7 +92,7 @@ impl<R: Runtime> Lanes<R> {
         rec.thinking = resolved.requested;
         self.save(&rec, Some(rev), None).await.map_err(|error| {
             format!(
-                "Live lane model changed to {}. Saving the lane model pin failed ({error}).",
+                "Live work session model changed to {}. Saving the work session model pin failed ({error}).",
                 rec.model
             )
         })?;

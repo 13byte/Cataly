@@ -13,9 +13,9 @@ use serde_json::{Map, Value, json};
 /// The tools the hub registers for an OMP session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Tool {
-    /// The lead's `cataly_lead` tool.
+    /// The `cataly` tool.
     Lead,
-    /// A lane's `cataly_lane` tool.
+    /// The work session's `cataly_work` tool.
     Lane,
 }
 
@@ -127,17 +127,6 @@ impl Param {
         Ok(text)
     }
 
-    /// An ID: a text, or a number written as text.
-    pub(crate) fn id(&self, input: &Value) -> Option<String> {
-        input.get(self.name).and_then(|v| {
-            v.as_str()
-                .map(str::trim)
-                .map(str::to_string)
-                .or_else(|| v.as_i64().map(|n| n.to_string()))
-                .filter(|t| !t.is_empty())
-        })
-    }
-
     /// An integer; a number written as text counts too.
     pub(crate) fn int(&self, input: &Value) -> Option<i64> {
         input.get(self.name).and_then(|v| {
@@ -193,6 +182,29 @@ impl Param {
             map.remove(self.name);
         }
     }
+
+    /// Moves a legacy key to this parameter before parsing.
+    pub(crate) fn rename_alias(&self, input: &mut Value, legacy: &str) -> Result<bool, String> {
+        let Some(map) = input.as_object_mut() else {
+            return Ok(false);
+        };
+        let Some(value) = map.remove(legacy) else {
+            return Ok(false);
+        };
+        if map.contains_key(self.name) {
+            return Err(format!("give only {}, not {legacy} as well", self.name));
+        }
+        map.insert(self.name.to_string(), value);
+        Ok(true)
+    }
+}
+
+/// Tool compatibility warnings go to the hub log without altering result payloads.
+pub(crate) fn deprecated(old: &str, canonical: &str) {
+    crate::log::warn(
+        "deprecated tool input; supported for one version",
+        &[("old", &old), ("use", &canonical)],
+    );
 }
 
 /// Parses a tool's input into a typed input, dropping the operation name.
@@ -297,34 +309,22 @@ params! {
     OP: "op", Type::Text, "the operation", [Lead, Lane], true;
     /// Include closed, retired and inactive ones.
     ALL: "all", Type::Flag, "include closed and inactive ones", [Lead], false;
-    /// A question or message ID.
-    ID: "id", Type::Text, "a question or message ID", [Lead], false;
+    /// A message's idempotency key.
+    ID: "id", Type::Text, "work.send: a stable message ID", [Lead], false;
+    /// A voice reply's subject.
+    TITLE: "title", Type::Text, "voice.reply: the subject", [Lead], false;
+    /// The work session's existing thread.
+    THREAD: "thread", Type::Text, "the work session's thread", [Lead], false;
     /// The text of the operation.
-    TEXT: "text", Type::Text, "the text: next step, note, result, question or answer", [Lead, Lane], false;
-    /// One line.
-    TITLE: "title", Type::Text, "one line", [Lead], false;
-    /// Where the item came from.
-    SOURCE: "source", Type::Text, "where it came from, such as discord:<room>:<message>; question.ask: lane:<key> for a lane's question", [Lead], false;
-    /// The thread or room.
-    THREAD: "thread", Type::Text, "the thread or room it belongs to; question.ask posts in a discord:<id> thread when room is not given", [Lead], false;
-    /// The channel to ask in.
-    ROOM: "room", Type::Text, "question.ask: the Discord channel ID to post in (default the discord:<id> thread, else the request's room, else the room of a lane:<key> source or of the lane events you are handling, else the home channel); answer: another room to post in", [Lead], false;
+    TEXT: "text", Type::Text, "the report or answer text", [Lead, Lane], false;
+    /// Another room to answer in.
+    ROOM: "room", Type::Text, "another room to post the answer in", [Lead], false;
     /// Files posted as Discord attachments.
     ATTACH: "attach", Type::Texts, "files to show as Discord attachments (images inline): at most 10, 24 MiB together; relative to your working directory", [Lead, Lane], false;
     /// A message ID.
     MESSAGE: "message", Type::Text, "the owner's message as received (discord:<room>/<message>), or the announcing message ID", [Lead], false;
     /// Why.
     REASON: "reason", Type::Text, "why", [Lead], false;
-    /// The question's options.
-    OPTIONS: "options", Type::Texts, "0 to 9 options, one line each; none asks for a free answer", [Lead], false;
-    /// The recommended option.
-    RECOMMENDED: "recommended", Type::Int, "the recommended option, from 1", [Lead], false;
-    /// The chosen option.
-    OPTION: "option", Type::Int, "the chosen option, from 1", [Lead], false;
-    /// Who settles it.
-    SETTLE: "settle", Type::Choice(&["owner", "lead"]), "owner (default) or lead", [Lead], false;
-    /// The request-log item a question belongs to.
-    REQUEST: "request", Type::Int, "the request-log item the question belongs to", [Lead], false;
     /// A job, integration or worker name.
     NAME: "name", Type::Text, "a name: the job's, the integration's or the worker's", [Lead], false;
     /// A job's command.
@@ -341,36 +341,30 @@ params! {
     LOW: "low", Type::Flag, "matches wait for the next wake", [Lead], false;
     /// Where the digest starts.
     SINCE: "since", Type::Text, "ISO instant the digest starts at", [Lead], false;
-    /// An onboarding answer.
-    REPLY: "reply", Type::Text, "onboarding: yes|no for consent, allowed|declined for a tool", [Lead], false;
-    /// What a tool would read.
-    READS: "reads", Type::Text, "onboarding: what the tool would read and why", [Lead], false;
-    /// Reopening onboarding.
-    REOPEN: "reopen", Type::Flag, "onboarding.start after the owner raised it again", [Lead], false;
-    /// The lane's key.
-    KEY: "key", Type::Text, "the lane's key", [Lead], false;
-    /// The brief.
-    BRIEF: "brief", Type::Text, "the brief: the request, the evidence and the constraints", [Lead], false;
-    /// A brief file.
-    BRIEF_FILE: "brief_file", Type::Text, "an absolute path to the brief instead", [Lead], false;
+    /// The work session's key.
+    KEY: "key", Type::Text, "the work session's key", [Lead], false;
+    /// The request, from callers before 0.2.11.
+    REQUEST: "request", Type::Text, "deprecated for one version: give origin instead", [Lead], false;
+    /// A request file, from callers before 0.2.11.
+    REQUEST_FILE: "request_file", Type::Text, "deprecated for one version: give origin instead", [Lead], false;
     /// The completion signals.
     CHECKS: "checks", Type::Each(&Type::Object(CHECK_FIELDS)), "the completion signals: a non-empty list", [Lead], false;
-    /// Where the lane starts from.
-    THREAD_FROM: "thread_from", Type::Text, "discord:<room>/<message>: the message the lane starts from", [Lead], false;
+    /// Where the work session starts from.
+    THREAD_FROM: "thread_from", Type::Text, "discord:<room>/<message>: the message the work session starts from", [Lead], false;
     /// The first line in a new thread.
     KICKOFF: "kickoff", Type::Text, "one line posted first in the new thread; with thread_from", [Lead], false;
     /// The working directory.
     CWD: "cwd", Type::Text, "the working directory", [Lead], false;
     /// The model.
     MODEL: "model", Type::Text, "the model, such as provider/name", [Lead], false;
-    /// The origin.
-    ORIGIN: "origin", Type::Text, "the Discord, Telegram or Slack message it comes from", [Lead], false;
-    /// A read-only lane.
+    /// The owner's message a work session comes from; its words start the session.
+    ORIGIN: "origin", Type::Text, "the owner's Discord, Telegram or Slack message the work comes from: his words start the session", [Lead], false;
+    /// A read-only work session.
     LOOK_ONLY: "look_only", Type::Flag, "read only: no edits and no pushes", [Lead], false;
     /// A worktree.
-    WORKTREE: "worktree", Type::Object(WORKTREE_FIELDS), "a worktree the lane works in", [Lead], false;
+    WORKTREE: "worktree", Type::Object(WORKTREE_FIELDS), "a worktree the session works in", [Lead], false;
     /// A worker.
-    WORKER: "worker", Type::Text, "a configured worker from lane.workers, only on evidence", [Lead], false;
+    WORKER: "worker", Type::Text, "a configured worker from work.workers, only on evidence", [Lead], false;
     /// How long a queued launch waits.
     EXPIRES_HOURS: "expires_hours", Type::Number, "a queued launch expires after this many hours", [Lead], false;
     /// The request ID.
@@ -380,11 +374,11 @@ params! {
     /// A pull request.
     PR: "pr", Type::Text, "the pull request, as owner/name#N", [Lead], false;
     /// A close note.
-    NOTE: "note", Type::Text, "a note for the record", [Lead], false;
-    /// A lane's revision.
+    NOTE: "note", Type::Text, "a note: for work.open one line after the owner's words", [Lead], false;
+    /// A work session's revision.
     REVISION: "revision", Type::Text, "opened:length, the revision the caller saw", [Lead], false;
     /// Steering a message.
-    STEER: "steer", Type::Flag, "steer the lane now instead of queueing the message", [Lead], false;
+    STEER: "steer", Type::Flag, "steer the work session now instead of queueing the message", [Lead], false;
     /// How many lines to read.
     COUNT: "count", Type::Int, "how many lines to read", [Lead], false;
     /// A dialog.
@@ -395,20 +389,16 @@ params! {
     EVIDENCE: "evidence", Type::Text, "a link or path that shows it", [Lead, Lane], false;
     /// A worktree path.
     PATH: "path", Type::Text, "a worktree path", [Lane], false;
-    /// Who the lane needs a reply from.
-    NEEDS: "needs", Type::Choice(&["owner", "lead"]), "who needs to respond", [Lane], false;
+    /// Who the work session needs a reply from.
+    NEEDS: "needs", Type::Choice(&["owner", "cataly", "lead"]), "who needs to respond: owner or cataly (lead is deprecated)", [Lane], false;
     /// A voice request ID.
     VOICE: "voice", Type::Text, "voice.reply: the ID in [voice request <id>]", [Lead], false;
-    /// The fallback models.
-    FALLBACK: "fallback", Type::Text, "model.set: the models to fall back to, in order, provider/id separated by commas", [Lead], false;
-    /// When to fall back.
-    FALLBACK_ON: "fallback_on", Type::Choice(&["any", "usage-limit", "except-usage-limit"]), "model.set: on which errors OMP falls back", [Lead], false;
     /// A worker's address.
     HOST: "host", Type::Text, "worker.add: user@host[:port]", [Lead], false;
     /// A worker's host key.
     HOST_KEY: "host_key", Type::Text, "worker.add: the SHA256:… fingerprint `worker init` printed there", [Lead], false;
-    /// A worker's lane count.
-    LANES: "lanes", Type::Int, "worker.add: lanes it runs at once, 1 to 8", [Lead], false;
+    /// A worker's work-session count.
+    WORK: "work", Type::Int, "worker.add: work sessions it runs at once, 1 to 8", [Lead], false;
     /// Resolve the worker through Tailscale.
     TAILSCALE: "tailscale", Type::Flag, "worker.add: resolve the host with tailscale ip", [Lead], false;
     /// A saved reset.
@@ -469,7 +459,6 @@ mod tests {
     /// The files whose functions read a tool's input.
     const OP_FILES: &[&str] = &[
         "src/hub/tool.rs",
-        "src/hub/onboarding.rs",
         "src/hub/owner.rs",
         "src/hub/streams.rs",
         "src/hub/updater.rs",
@@ -485,8 +474,9 @@ mod tests {
         match tool {
             Tool::Lead => vec![
                 ("src/hub/tool.rs", "call"),
-                ("src/hub/onboarding.rs", "call"),
                 ("src/hub/streams.rs", "start"),
+                // The hub delegates lane operations across a receiver boundary.
+                ("src/lanes/mod.rs", "call"),
             ],
             Tool::Lane => vec![("src/lanes/mod.rs", "lane_call")],
         }
@@ -892,7 +882,7 @@ mod tests {
     /// The JSON types each accessor reads.
     fn accessor_types(method: &str) -> &'static [Type] {
         match method {
-            "text" | "some" | "need" | "id" => &[Type::Text, Type::Choice(&[])],
+            "text" | "some" | "need" => &[Type::Text, Type::Choice(&[])],
             "int" | "uint" => &[Type::Int],
             "flag" => &[Type::Flag],
             "list" => &[Type::Texts],

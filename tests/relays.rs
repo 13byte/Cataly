@@ -52,7 +52,7 @@ fn relay_hub(tg: Option<&FakeTelegram>, slack: Option<&FakeSlack>, extra: &str) 
 }
 
 fn status(hub: &TestHub, relay: &str) -> Value {
-    hub.json(&[relay, "status", "--json"])
+    hub.json(&["status", relay, "--json"])
 }
 
 /// Waits until the named relays are healthy and the lead is live.
@@ -94,6 +94,21 @@ fn requests(hub: &TestHub, tag: &str) -> Vec<String> {
         })
         .filter(|t| t.contains(tag))
         .collect()
+}
+
+/// Each Slack DM request reaches the lead exactly once, in the given order. Requests that arrive
+/// while a turn runs (the restart turn among them) can share one batched prompt.
+fn delivered_once_in_order(hub: &TestHub, ts: &[&String]) {
+    let delivered = requests(hub, &format!("[slack {DM}/")).join("\n");
+    let at: Vec<_> = ts
+        .iter()
+        .map(|ts| {
+            let tag = format!("[slack {DM}/{ts}]");
+            assert_eq!(delivered.matches(&tag).count(), 1, "{delivered}");
+            delivered.find(&tag).unwrap()
+        })
+        .collect();
+    assert!(at.is_sorted(), "{delivered}");
 }
 
 fn tg_replies_to(tg: &FakeTelegram, message: i64) -> Vec<fake_tg::Seen> {
@@ -217,7 +232,7 @@ fn telegram_and_slack_requests_are_answered_in_place_with_seen_marks() {
     );
     // Its answer replies to the edited message.
     tg.wait(WAIT, |f| (tg_replies_to(f, 11).len() == 2).then_some(()));
-    let stats = hub.json(&["stats", "--json"]);
+    let stats = hub.json(&["status", "stats", "--json"]);
     for key in [
         "telegram_wake_latency",
         "slack_wake_latency",
@@ -739,16 +754,7 @@ fn slack_acks_during_catch_up_without_overtaking_history() {
     hub.until(WAIT, || {
         (requests(&hub, &format!("[slack {DM}/{live}]")).len() == 1).then_some(())
     });
-    let delivered = requests(&hub, &format!("[slack {DM}/"));
-    let ids: Vec<_> = delivered
-        .iter()
-        .filter_map(|text| {
-            [&seed, &missed, &live]
-                .into_iter()
-                .find(|ts| text.contains(&format!("[slack {DM}/{ts}]")))
-        })
-        .collect();
-    assert_eq!(ids, [&seed, &missed, &live], "{delivered:?}");
+    delivered_once_in_order(&hub, &[&seed, &missed, &live]);
     assert!(hub.stop().success());
 }
 
@@ -886,16 +892,7 @@ fn slack_catch_up_reconnects_after_a_transient_failure() {
     hub.until(WAIT, || {
         (requests(&hub, &format!("[slack {DM}/{live}]")).len() == 1).then_some(())
     });
-    let delivered = requests(&hub, &format!("[slack {DM}/"));
-    assert_eq!(delivered.len(), 3, "{delivered:?}");
-    assert!(
-        delivered[1].contains(&format!("[slack {DM}/{missed}]")),
-        "{delivered:?}"
-    );
-    assert!(
-        delivered[2].contains(&format!("[slack {DM}/{live}]")),
-        "{delivered:?}"
-    );
+    delivered_once_in_order(&hub, &[&seed, &missed, &live]);
     assert_eq!(status(&hub, "slack")["counts"]["held"], 0);
     assert!(hub.stop().success());
 }

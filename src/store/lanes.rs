@@ -129,7 +129,7 @@ pub(crate) enum LaneDone {
 }
 
 /// The refusal of a write that met another revision (LANE req. 30).
-pub(crate) const MOVED_ON: &str = "the lane moved on";
+pub(crate) const MOVED_ON: &str = "the work session moved on";
 
 fn revision(tx: &Transaction<'_>, key: &str) -> rusqlite::Result<Option<Revision>> {
     tx.query_row(

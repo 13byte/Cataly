@@ -63,7 +63,7 @@ fn shutdown_during_recovery_leaves_the_episode_resumable() {
     assert_eq!(after["session_id"], before["session_id"]);
     assert_eq!(after["run_id"], before["run_id"]);
     assert!(
-        events_of(&hub, "lane.alert")
+        events_of(&hub, "work.alert")
             .iter()
             .all(|event| !event.to_string().contains("시작이 보류")
                 && !event.to_string().contains("시작을 보류"))
@@ -116,28 +116,28 @@ fn an_interrupted_recovery_found_past_its_window_resumes_in_a_fresh_episode() {
     hub.stop();
 }
 
-/// A reopen that comes up fenced (a model mismatch) recorded its startup, so its episode ends.
-/// Once the owner continues the lane and its process exits, recovery four minutes into that old
-/// window retries normally instead of reading the window and holding at once.
+/// A reopen on another model runs (O11): the check shows in its status and its episode ends as
+/// for any finished reopen. Once the owner continues the lane and its process exits, recovery
+/// four minutes into that old window retries normally instead of reading the window and holding
+/// at once.
 #[test]
-fn a_fenced_reopen_ends_its_episode_and_a_later_exit_recovers() {
+fn a_reopen_on_another_model_ends_its_episode_and_a_later_exit_recovers() {
     let (mut hub, _) = lane_hub("");
     start(&mut hub);
     open(&hub, "fenced", &json!({}));
     let before = record(&hub, "fenced");
     lane(&hub, "stop", &json!({"key":"fenced","reason":"later"})).unwrap();
     hub.fixture("omp", "model", Some("fake/other"));
-    let _ = lane(&hub, "reopen", &json!({"key":"fenced"}));
-    let fenced = hub.until(WAIT, || {
+    lane(&hub, "reopen", &json!({"key":"fenced"})).unwrap();
+    let reopened = hub.until(WAIT, || {
         let rec = record(&hub, "fenced");
-        (rec["live"] == true && rec["state"] == "held").then_some(rec)
+        (rec["live"] == true && rec["state"] == "running").then_some(rec)
     });
     assert!(
-        fenced["status"]
+        reopened["model_check"]
             .as_str()
-            .unwrap()
-            .contains("start held: model"),
-        "{fenced}"
+            .is_some_and(|c| c.starts_with("model mismatch")),
+        "{reopened}"
     );
     let episode = |hub: &TestHub| -> (String, i64) {
         db(hub)
@@ -148,8 +148,7 @@ fn a_fenced_reopen_ends_its_episode_and_a_later_exit_recovers() {
             )
             .unwrap()
     };
-    let (state, _) = episode(&hub);
-    assert_eq!(state, "bound", "the fenced startup ended its episode");
+    hub.until(WAIT, || (episode(&hub).0 == "bound").then_some(()));
     hub.fixture("omp", "model", None);
     lane(
         &hub,
@@ -212,13 +211,15 @@ fn held_recovery_keeps_its_first_reason_without_starting_or_alerting_again() {
     assert_eq!(before["state"], "held");
     assert_eq!(before["live"], false);
     let alerts = hub.until(WAIT, || {
-        let alerts = events_of(&hub, "lane.alert");
+        let alerts = events_of(&hub, "work.alert");
         (!alerts.is_empty()).then_some(alerts)
     });
     hub.stop();
     start(&mut hub);
     hub.until(WAIT, || {
-        (!events_of(&hub, "lane.recap").is_empty()).then_some(())
+        hub.json(&["status", "--json"])["resumed"]
+            .is_object()
+            .then_some(())
     });
     let after = record(&hub, "held");
     assert_eq!(after["reason"], before["reason"]);
@@ -229,7 +230,7 @@ fn held_recovery_keeps_its_first_reason_without_starting_or_alerting_again() {
         "no new startup attempt"
     );
     assert_eq!(after["pid"], before["pid"]);
-    assert_eq!(events_of(&hub, "lane.alert"), alerts);
+    assert_eq!(events_of(&hub, "work.alert"), alerts);
     hub.stop();
 }
 
@@ -285,7 +286,7 @@ fn in_doubt_deliveries_allow_lifecycle_settlement_but_keep_worktrees() {
     });
     for key in keys {
         let tree = work.join(key);
-        let status = hub.json(&["lane", "status", key, "--json"]);
+        let status = hub.json(&["status", "lanes", key, "--json"]);
         match key {
             "stop" => {
                 lane(&hub, key, &json!({"key":key,"reason":"owner stop"})).unwrap();
@@ -307,7 +308,13 @@ fn in_doubt_deliveries_allow_lifecycle_settlement_but_keep_worktrees() {
             let rec = record(&hub, key);
             (rec["state"] == "closed").then_some(rec)
         });
-        assert!(status.as_str().unwrap().contains("in doubt"), "{status}");
+        assert!(
+            status[0]["delivery_doubt"]
+                .as_str()
+                .unwrap()
+                .contains("in doubt"),
+            "{status}"
+        );
         assert!(tree.exists());
         assert!(after["receipt"].to_string().contains("in doubt"), "{after}");
         let count: i64 = db(&hub)

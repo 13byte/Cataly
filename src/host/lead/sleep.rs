@@ -4,7 +4,7 @@
 //!
 //! Idle means, for the whole time: no turn running and no dialog open (an approval or a question
 //! card); nothing in the lead's inbox but quiet notes (no waking message, written batch awaiting its
-//! entry or in-doubt delivery); no open owner question; no open lane; and no owed reply with a
+//! entry or in-doubt delivery); no open lane; and no owed reply with a
 //! reminder still to come, since the reminders only reach a live lead. Quiet notes wait for the
 //! next turn anyway, so they wait through a sleep and go with the first turn after the wake. Every
 //! session event, delivery, settled in-doubt entry and start counts as activity; an idle check that
@@ -155,7 +155,6 @@ impl<R: Runtime> Lead<R> {
                         .iter()
                         .all(|row| row.state == "in_doubt"
                             || (row.state == "pending" && !row.urgent && !row.owner))
-                        && r.questions(true)?.is_empty()
                         && r.lanes(true)?.is_empty()
                         && r.owed_open(since)?
                             .iter()

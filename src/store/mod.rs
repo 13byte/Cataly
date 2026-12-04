@@ -468,7 +468,7 @@ impl Store {
         Ok(async move { rx.await.map_err(|_| StoreError::WriterGone)? })
     }
 
-    /// One lead-record mutation (request log, questions, unanswered, stream jobs, reminders).
+    /// One lead-record mutation (stream jobs, meta values, once-only owner messages, reminders).
     pub(crate) async fn lead(&self, write: lead::LeadWrite) -> Result<lead::LeadDone, StoreError> {
         self.call(|r| Request::Lead(Box::new(write), r)).await
     }

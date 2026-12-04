@@ -21,6 +21,8 @@ use crate::worker::Place;
 
 /// `omp usage --json`: 15 s, 1 MiB (DESIGN 9.4).
 const USAGE_TIMEOUT: Duration = Duration::from_secs(15);
+/// Maximum age of a cached account-limits answer, in milliseconds.
+const CACHE_MS: i64 = 5 * 60 * 1_000;
 /// `omp session lease --json`: 10 s, 1 MiB.
 const LEASE_TIMEOUT: Duration = Duration::from_secs(10);
 const OUTPUT_CAP: u64 = 1024 * 1024;
@@ -381,16 +383,15 @@ impl Reader {
             .clone()
     }
 
-    /// Returns the cached answer when younger than `cache` (unless `force`), else fetches.
-    pub(crate) async fn read(&self, omp: Option<&Path>, cache: Duration, force: bool) -> Read {
+    /// Returns a fresh cached answer unless `force`, otherwise fetches.
+    pub(crate) async fn read(&self, omp: Option<&Path>, force: bool) -> Read {
         let now = now_ms();
-        let cache_ms = i64::try_from(cache.as_millis()).unwrap_or(i64::MAX);
         let cached = self
             .last
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
-        let fresh = |s: &Snapshot| s.fetched_ms <= now && now - s.fetched_ms < cache_ms;
+        let fresh = |s: &Snapshot| s.fetched_ms <= now && now - s.fetched_ms < CACHE_MS;
         if !force && let Some(s) = cached.as_ref().filter(|s| fresh(s)) {
             return Read {
                 snapshot: Some(s.clone()),

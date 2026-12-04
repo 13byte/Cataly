@@ -10,6 +10,8 @@
     clippy::indexing_slicing
 )]
 
+#[path = "discord_relay/migration.rs"]
+mod migration;
 #[path = "discord_relay/proof.rs"]
 mod proof;
 mod support;
@@ -50,7 +52,7 @@ fn relay_hub(fake: &FakeDiscord, fixtures: &[&str], discord_extra: &str) -> Test
 }
 
 fn status(hub: &TestHub) -> Value {
-    hub.json(&["discord", "status", "--json"])
+    hub.json(&["status", "discord", "--json"])
 }
 
 /// Waits until intake is connected, caught up and the lead is live.
@@ -62,26 +64,51 @@ fn ready(hub: &TestHub) {
     });
 }
 
-/// The lead's start recap (EVR req. 48), which its bridge's hello queued as a quiet note, goes out
-/// with an owner note from the command line, so the next owner message is alone in its wake: the
-/// early wake of decision 15 takes only a batch that carries nothing else, into a lead that shows
-/// idle or working. The note's delivery is confirmed once its entry is in the transcript, before
-/// the readback after its turn shows the lead idle again, so that is waited for too.
-fn recap_delivered(hub: &TestHub) {
-    notes_delivered(hub, 1, "warm up");
+/// Wait for the quiet startup event to reach the lead's inbox.
+fn startup_note(hub: &TestHub) -> Value {
+    hub.until(WAIT, || {
+        let inbox = hub.json(&["lead", "inbox", "--json"]);
+        inbox
+            .as_array()?
+            .iter()
+            .find(|row| {
+                row["preview"]
+                    .as_str()
+                    .is_some_and(|preview| preview.starts_with("[event] "))
+            })
+            .cloned()
+    })
 }
 
-/// [`recap_delivered`] for a start that queued `queued` quiet notes (a resumed lead's start also
-/// queues its resume note), sent out with the owner note `text`.
-fn notes_delivered(hub: &TestHub, queued: u64, text: &str) {
-    hub.until(WAIT, || {
-        (hub.json(&["lead", "status", "--json"])["notes"] == queued).then_some(())
-    });
+/// Drain the quiet startup notice via an owner turn so a later Discord message is alone in its
+/// wake. The early hand-off path only takes batches with nothing else in them. A resumed lead's
+/// start also queues its resume note, which may come after the restart notice; both must be in the
+/// inbox before the owner note, or the one left behind waits for a wake that never comes.
+fn startup_notice_delivered(hub: &TestHub, text: &str) {
+    startup_notes_delivered(hub, false, text);
+}
+
+fn startup_notes_delivered(hub: &TestHub, resumed: bool, text: &str) {
+    startup_note(hub);
+    if resumed {
+        hub.until(WAIT, || {
+            let inbox = hub.json(&["lead", "inbox", "--json"]);
+            inbox
+                .as_array()?
+                .iter()
+                .any(|row| {
+                    row["preview"]
+                        .as_str()
+                        .is_some_and(|preview| preview.starts_with("[resume note] "))
+                })
+                .then_some(())
+        });
+    }
     assert!(hub.cli(&["lead", "send", text]).status.success());
     let file = session_file(hub);
     hub.until(WAIT, || {
         let transcript = std::fs::read_to_string(&file).unwrap_or_default();
-        (transcript.contains(text) && transcript.contains("[recap]")).then_some(())
+        (transcript.contains(text) && transcript.contains("[event] 재시작:")).then_some(())
     });
     hub.until(WAIT, || {
         let v = hub.json(&["lead", "status", "--json"]);
@@ -1178,6 +1205,7 @@ fn a_lane_thread_keeps_the_leads_answer_in_the_channel() {
     fake.put(msg.clone());
     fake.start_thread(CH, source, support::discord::BOT);
     let params = json!({
+        "op": "open",
         "key": "w-1",
         "title": "Work w-1",
         "brief": "Do the work.",
@@ -1185,12 +1213,7 @@ fn a_lane_thread_keeps_the_leads_answer_in_the_channel() {
         "thread": format!("discord:{source}"),
         "cwd": work,
     });
-    let out = hub.cli(&["lane", "open", "--json", "--params", &params.to_string()]);
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    hub.call("lane", params).unwrap();
     fake.gw(Gw::Dispatch("MESSAGE_CREATE", msg));
     settled(&hub);
     let answers = |channel: &str| {
@@ -1218,7 +1241,7 @@ fn a_lane_thread_keeps_the_leads_answer_in_the_channel() {
         OWNER,
         "follow-up for the lane",
     ));
-    let lanes = hub.json(&["lane", "list", "--json", "--params", "{\"all\":true}"]);
+    let lanes = hub.json(&["status", "lanes", "--all", "--json"]);
     let file = lanes[0]["session_file"].as_str().unwrap().to_string();
     hub.until(WAIT, || {
         std::fs::read_to_string(&file)
@@ -1265,6 +1288,7 @@ fn a_lane_hand_off_is_left_to_the_lane_while_the_lead_works() {
     ));
     fake.start_thread(CH, thread, support::discord::BOT);
     let params = json!({
+        "op": "open",
         "key": "w-1",
         "title": "Work w-1",
         "brief": "Do the work.",
@@ -1272,14 +1296,9 @@ fn a_lane_hand_off_is_left_to_the_lane_while_the_lead_works() {
         "thread": format!("discord:{thread}"),
         "cwd": work,
     });
-    let out = hub.cli(&["lane", "open", "--json", "--params", &params.to_string()]);
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    hub.call("lane", params).unwrap();
     // The lane's kickoff turn ends before the lead's long turn holds the fake.
-    let lanes = hub.json(&["lane", "list", "--json", "--params", "{\"all\":true}"]);
+    let lanes = hub.json(&["status", "lanes", "--all", "--json"]);
     let file = lanes[0]["session_file"].as_str().unwrap().to_string();
     hub.until(WAIT, || {
         std::fs::read_to_string(&file)
@@ -1348,6 +1367,7 @@ fn a_lane_thread_goes_on_after_a_hand_off_in_doubt() {
     fake.put(msg.clone());
     fake.start_thread(CH, source, support::discord::BOT);
     let params = json!({
+        "op": "open",
         "key": "w-2",
         "title": "Work w-2",
         "brief": "Do the work.",
@@ -1355,15 +1375,10 @@ fn a_lane_thread_goes_on_after_a_hand_off_in_doubt() {
         "thread": format!("discord:{source}"),
         "cwd": work,
     });
-    let out = hub.cli(&["lane", "open", "--json", "--params", &params.to_string()]);
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    hub.call("lane", params).unwrap();
     fake.gw(Gw::Dispatch("MESSAGE_CREATE", msg));
     settled(&hub);
-    let lanes = hub.json(&["lane", "list", "--json", "--params", "{\"all\":true}"]);
+    let lanes = hub.json(&["status", "lanes", "--all", "--json"]);
     let file = lanes[0]["session_file"].as_str().unwrap().to_string();
     let in_lane = |text: &str| {
         std::fs::read_to_string(&file)
@@ -1374,7 +1389,7 @@ fn a_lane_thread_goes_on_after_a_hand_off_in_doubt() {
     // are made now.
     let lost = now_id();
     let next = lost + 1;
-    hub.until(WAIT, || in_lane("Lane instructions").then_some(()));
+    hub.until(WAIT, || in_lane("Work session instructions").then_some(()));
     // The lane's OMP takes the message but never writes its entry.
     hub.fixture("omp", "noentry", Some(""));
     fake.say(FakeDiscord::message(source, lost, OWNER, "lost on the way"));
@@ -1404,21 +1419,25 @@ fn a_lane_thread_goes_on_after_a_hand_off_in_doubt() {
     // lanes' alert.
     let named = format!("{source}/{lost}");
     hub.until(WAIT, || {
-        (prompts_with(&hub, &["[in-doubt delivery]", "for lane w-2", &named]) == 1).then_some(())
+        (prompts_with(
+            &hub,
+            &["[in-doubt delivery]", "for work session w-2", &named],
+        ) == 1)
+            .then_some(())
     });
     assert_eq!(prompts_with(&hub, &["[in-doubt delivery]", &named]), 1);
     let alerts = hub
         .events()
         .into_iter()
-        .filter(|e| e["kind"] == "lane.alert" && e.to_string().contains("닿았는지 확실하지 않아"))
+        .filter(|e| e["kind"] == "work.alert" && e.to_string().contains("닿았는지 확실하지 않아"))
         .count();
     assert_eq!(alerts, 0, "{kinds:?}");
     assert!(hub.stop().success());
 }
 
 /// With `[lead] lane_threads = "lead"` the owner's messages in a lane's thread go to the lead, not
-/// the lane: the request names the lane, the lead's answer is posted in the thread as the reply,
-/// and a reply or a press answering the lead's question there is the lead's too.
+/// the lane: the request names the lane and its reply is posted in the thread. An OMP ask goes to
+/// that thread too, and both typed and button answers there reach the original thread's turn.
 #[test]
 fn with_lane_threads_to_the_lead_the_lead_takes_a_lane_thread() {
     let fake = FakeDiscord::start();
@@ -1443,7 +1462,8 @@ fn with_lane_threads_to_the_lead_the_lead_takes_a_lane_thread() {
     assert!(
         request.contains(&format!(
             "[discord {source}/{asked}] request from the owner"
-        )) && request.contains("[lane] This room is the thread of lane w-3"),
+        )) && request.contains("[work session] This room is the thread of work session w-3")
+            && request.contains("op work.send of the cataly tool"),
         "{request}"
     );
     // The lead's answer is the reply, in the thread; the owed reply settles.
@@ -1457,50 +1477,41 @@ fn with_lane_threads_to_the_lead_the_lead_takes_a_lane_thread() {
     assert_eq!(s["counts"]["owed_open"], 0, "{s}");
     assert_eq!(s["counts"]["owed_settled"], 1, "{s}");
     assert!(!in_lane("how far is the work?"), "the lane does not get it");
-    // The lead's question in the thread: a reply answers it and reaches the lead only.
-    let mut lead = ToolBridge::connect(&hub);
-    let question = json!({ "op": "question.ask", "text": "Which?", "options": ["a", "b"],
-        "source": format!("discord:{source}/{asked}"), "room": source });
-    let ask = |lead: &mut ToolBridge| {
-        let (said, error) = lead.tool(&question);
-        assert!(
-            !error && said.contains(&format!("posted in {source}")),
-            "{said}"
-        );
-        let id = said.split_whitespace().nth(1).unwrap().to_string();
-        let message = said.split_whitespace().last().unwrap().to_string();
-        (id, message)
-    };
-    let (id, message) = ask(&mut lead);
-    let mut reply = FakeDiscord::message(source, asked + 1, OWNER, "2");
-    reply["message_reference"] = json!({ "message_id": message, "channel_id": source });
-    fake.say(reply);
-    let request = hub.until(WAIT, || {
-        requests(&hub)
-            .into_iter()
-            .find(|r| r.contains(&format!("{source}/{}]", asked + 1)))
-    });
-    // The question ledger decides first, as in `lane` mode: the lead's own question needs no line.
-    assert!(
-        request.contains(&format!("this message answers question {id}"))
-            && !request.contains("[lane]"),
-        "{request}"
-    );
-    assert_eq!(ledger(&hub, &id).0, "answered");
-    // A press on the next one answers it and tells the lead only.
-    let (id, message) = ask(&mut lead);
-    fake.press(OWNER, source, &message, &format!("cy:{id}:0"));
-    hub.until(WAIT, || {
-        let text = std::fs::read_to_string(session_file(&hub)).unwrap_or_default();
-        text.contains(&format!("question {id}: option 1 (a)"))
-            .then_some(())
-    });
-    assert_eq!(ledger(&hub, &id).0, "answered");
-    assert!(
-        !in_lane("answers question") && !in_lane(&format!("question {id}")),
-        "the lane gets no answer"
-    );
-    drop(lead);
+    for (id, typed, expected) in [
+        (asked + 1, true, "picked Blue"),
+        (asked + 3, false, "picked Red"),
+    ] {
+        fake.say(FakeDiscord::message(source, id, OWNER, "please ASK me"));
+        let card = fake.wait(WAIT, |f| {
+            f.bot_messages(source)
+                .into_iter()
+                .rev()
+                .find(|m| m["components"].as_array().is_some_and(|c| !c.is_empty()))
+        });
+        let card_id = card["id"].as_str().unwrap();
+        if typed {
+            let mut typed = FakeDiscord::message(source, asked + 2, OWNER, "2");
+            typed["message_reference"] = json!({ "message_id": card_id, "channel_id": source });
+            fake.say(typed);
+        } else {
+            fake.press(OWNER, source, card_id, &button(&card, 0));
+        }
+        let id = id.to_string();
+        fake.wait(WAIT, |f| {
+            f.bot_messages(source)
+                .into_iter()
+                .find(|m| m["message_reference"]["message_id"] == id && m["content"] == expected)
+        });
+        fake.wait(WAIT, |f| {
+            f.bot_messages(source)
+                .into_iter()
+                .find(|m| m["id"] == card_id && m["components"] == json!([]))
+        });
+    }
+    assert!(!in_lane("please ASK me"));
+    let typed_reply = format!("[discord {source}/{}]", asked + 2);
+    assert!(!in_lane(&typed_reply));
+    assert!(!requests(&hub).iter().any(|r| r.contains(&typed_reply)));
     assert!(hub.stop().success());
 }
 
@@ -1509,7 +1520,7 @@ fn with_lane_threads_to_the_lead_the_lead_takes_a_lane_thread() {
 /// message (a thread that appears while the hub runs is read from the hub's start on, so its
 /// messages are made now).
 fn lane_thread_to_lead(fake: &FakeDiscord, source: &str) -> (TestHub, String, u64) {
-    let mut hub = relay_hub(fake, &[], "");
+    let mut hub = relay_hub(fake, &["ask"], "");
     let work = hub.root.join("work");
     let config = std::fs::read_to_string(hub.config_path()).unwrap();
     hub.write_config(&format!(
@@ -1533,6 +1544,7 @@ fn lane_thread_to_lead(fake: &FakeDiscord, source: &str) -> (TestHub, String, u6
     fake.put(started);
     fake.start_thread(CH, source, BOT);
     let params = json!({
+        "op": "open",
         "key": "w-3",
         "title": "Work w-3",
         "brief": "Do the work.",
@@ -1540,18 +1552,13 @@ fn lane_thread_to_lead(fake: &FakeDiscord, source: &str) -> (TestHub, String, u6
         "thread": format!("discord:{source}"),
         "cwd": work,
     });
-    let out = hub.cli(&["lane", "open", "--json", "--params", &params.to_string()]);
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let lanes = hub.json(&["lane", "list", "--json", "--params", "{\"all\":true}"]);
+    hub.call("lane", params).unwrap();
+    let lanes = hub.json(&["status", "lanes", "--all", "--json"]);
     let file = lanes[0]["session_file"].as_str().unwrap().to_string();
     hub.until(WAIT, || {
         std::fs::read_to_string(&file)
             .unwrap_or_default()
-            .contains("Lane instructions")
+            .contains("Work session instructions")
             .then_some(())
     });
     (hub, file, now_id())
@@ -1921,7 +1928,7 @@ fn crash_at_each_wake_point_delivers_once() {
         hub.env.push(("CATALY_FAULT".into(), PathBuf::from(point)));
         hub.start();
         ready(&hub);
-        recap_delivered(&hub);
+        startup_notice_delivered(&hub, "warm up");
         let lead = hub.json(&["lead", "status", "--json"]);
         let file = PathBuf::from(lead["session"]["session_file"].as_str().unwrap());
         let id = 800_000_000_000_000_051 + n as u64;
@@ -1974,7 +1981,7 @@ fn unconfirmed_hand_offs_resend_once_or_go_on_in_doubt() {
     let mut hub = relay_hub(&fake, &[], "");
     hub.start();
     ready(&hub);
-    recap_delivered(&hub);
+    startup_notice_delivered(&hub, "warm up");
     hub.fixture("omp", "noentry", Some(""));
     fake.say(FakeDiscord::message(
         CH,
@@ -2330,7 +2337,7 @@ fn gateway_faults_resume_and_catch_up() {
     let c = fake.wait_connections(4, WAIT);
     assert_eq!(c[3], "identify", "op 9 false identifies again");
     ready(&hub);
-    let stats = hub.json(&["stats", "--json"]);
+    let stats = hub.json(&["status", "stats", "--json"]);
     assert!(
         stats["discord_catch_up_latency"]["count"].as_u64().unwrap() >= 3,
         "{stats}"
@@ -2368,7 +2375,7 @@ fn live_passes_do_not_skip_owner_messages_during_catch_up() {
         fake.put(FakeDiscord::message(CH, baseline, OTHER, "already read"));
         hub.start();
         ready(&hub);
-        recap_delivered(&hub);
+        startup_notice_delivered(&hub, "warm up");
         if restart {
             assert!(hub.stop().success());
         }
@@ -2453,8 +2460,8 @@ const FREE_THREAD: &str = "700000000000000302";
 /// allocating a 256 MiB payload; once `release_full_queue` records [`FREE_THREAD`], both are gone.
 /// The rules are installed with the hub stopped and each runs in the hub writer's transaction that
 /// records its thread: that writer never waits for the store's lock, so a write from the test while
-/// it runs can end the hub (DESIGN 2.2). Each start's quiet notes are delivered, the restart's with
-/// its resume note. Returns a read-only connection to the store.
+/// it runs can end the hub (DESIGN 2.2). Drains each startup's quiet notice. Returns a read-only
+/// connection to the store.
 fn start_with_capacity_fixture(
     hub: &mut TestHub,
     room: &str,
@@ -2462,7 +2469,7 @@ fn start_with_capacity_fixture(
 ) -> rusqlite::Connection {
     hub.start();
     ready(hub);
-    recap_delivered(hub);
+    startup_notice_delivered(hub, "warm up");
     assert!(hub.stop().success());
     let db = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
     let raw: String = db
@@ -2491,7 +2498,7 @@ fn start_with_capacity_fixture(
     .unwrap();
     hub.start();
     ready(hub);
-    notes_delivered(hub, 2, "warm up again");
+    startup_notes_delivered(hub, true, "warm up again");
     db
 }
 
@@ -3010,7 +3017,6 @@ fn plain_non_answers_to_choice_questions_reach_the_lead() {
         hub.fixture("omp", "ask.json", Some(&dialog.to_string()));
         hub.start();
         ready(&hub);
-        recap_delivered(&hub);
         assert!(hub.cli(&["lead", "send", "ASK"]).status.success());
         let q = question(&fake);
         let qid = q["id"].as_str().unwrap();
@@ -3095,13 +3101,13 @@ fn plain_owner_messages_still_answer_questions() {
         hub.fixture("omp", "ask.json", Some(&dialog.to_string()));
         hub.start();
         ready(&hub);
-        recap_delivered(&hub);
         assert!(hub.cli(&["lead", "send", "ASK"]).status.success());
+        // `[hub] language` defaults to Korean: the card heads are Cataly's own words.
         let q = fake.wait(WAIT, |f| {
             f.bot_messages(CH).into_iter().find(|m| {
-                m["content"].as_str().is_some_and(|s| {
-                    s.contains("Question from the lead") || s.contains("asked by the lead")
-                })
+                m["content"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("**Cataly의 질문**") || s.contains("**Cataly가 "))
             })
         });
         let plain = q["id"].as_str().unwrap().parse::<u64>().unwrap() + 1;
@@ -3143,7 +3149,7 @@ fn a_local_approval_is_announced_once_in_the_request_room() {
     assert!(content.contains("Approve this fake write?"), "{content}");
     assert!(content.contains("remote approvals are off"), "{content}");
     assert!(
-        content.contains(r#"`cataly lead answer approval-1 '{"value":"Approve Once"}'`"#),
+        content.contains(r#"`cataly chat answer approval-1 '{"value":"Approve Once"}'`"#),
         "{content}"
     );
     assert_eq!(reference(&notice).as_deref(), Some("800000000000000081"));
@@ -3184,6 +3190,7 @@ fn an_approval_replies_to_the_leads_request_not_a_lane_message() {
     ));
     fake.start_thread(CH, source, support::discord::BOT);
     let params = json!({
+        "op": "open",
         "key": "w-1",
         "title": "Work w-1",
         "brief": "Do the work.",
@@ -3191,12 +3198,7 @@ fn an_approval_replies_to_the_leads_request_not_a_lane_message() {
         "thread": format!("discord:{source}"),
         "cwd": work,
     });
-    let out = hub.cli(&["lane", "open", "--json", "--params", &params.to_string()]);
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    hub.call("lane", params).unwrap();
     // Request A goes to the lead, which holds its turn.
     fake.say(FakeDiscord::message(
         CH,
@@ -3217,7 +3219,7 @@ fn an_approval_replies_to_the_leads_request_not_a_lane_message() {
         OWNER,
         "follow-up for the lane",
     ));
-    let lanes = hub.json(&["lane", "list", "--json", "--params", "{\"all\":true}"]);
+    let lanes = hub.json(&["status", "lanes", "--all", "--json"]);
     let file = lanes[0]["session_file"].as_str().unwrap().to_string();
     hub.until(WAIT, || {
         std::fs::read_to_string(&file)
@@ -3239,9 +3241,10 @@ fn an_approval_replies_to_the_leads_request_not_a_lane_message() {
     assert!(hub.stop().success());
 }
 
-/// Check 7: a single recommended choice is submitted after the quiet time, and the question says so.
+/// Check 7: a single recommended choice is submitted after the quiet time the owner set, and the
+/// question says so in the owner's language.
 #[test]
-fn recommended_choice_is_used_after_the_quiet_time() {
+fn recommended_choice_is_used_after_the_quiet_time_the_owner_set() {
     let fake = FakeDiscord::start();
     let mut hub = relay_hub(&fake, &["ask"], "form_default_after = \"2s\"\n");
     hub.start();
@@ -3257,7 +3260,8 @@ fn recommended_choice_is_used_after_the_quiet_time() {
         q["content"]
             .as_str()
             .unwrap()
-            .contains("Without an answer in 2 s, choice 2 (recommended)")
+            .contains("2초 동안 답이 없으면 2번(추천)으로 진행해요."),
+        "{q}"
     );
     let answer = fake.wait(WAIT, |f| {
         f.creates()
@@ -3274,9 +3278,42 @@ fn recommended_choice_is_used_after_the_quiet_time() {
         edited["content"]
             .as_str()
             .unwrap()
-            .contains("recommended choice \"Blue\" was used")
+            .contains("추천 답 \"Blue\"으로 진행했어요"),
+        "{edited}"
     );
     assert_eq!(fake.bot_messages(CH)[0]["author"]["id"], BOT);
+    assert!(hub.stop().success());
+}
+
+/// Without `form_default_after` the lead's question waits for the owner: the card names no default,
+/// and it goes to the thread the owner's request came from, headed in the hub language.
+#[test]
+fn a_leads_question_waits_in_the_requests_thread() {
+    let fake = FakeDiscord::start();
+    let mut hub = relay_hub(&fake, &["ask"], "");
+    hub.start();
+    ready(&hub);
+    let thread = ask_with_thread(&fake, 800_000_000_000_000_072, "ASK in the thread");
+    let q = fake.wait(WAIT, |f| {
+        f.bot_messages(&thread)
+            .into_iter()
+            .find(|m| m["components"].as_array().is_some_and(|c| !c.is_empty()))
+    });
+    let text = q["content"].as_str().unwrap();
+    assert!(text.starts_with("**Cataly의 질문**"), "{q}");
+    assert!(!text.contains("진행해요"), "no default is offered: {q}");
+    assert!(
+        fake.bot_messages(CH)
+            .iter()
+            .all(|m| m["components"].as_array().is_none_or(Vec::is_empty)),
+        "the card stays out of the home channel"
+    );
+    fake.press(OWNER, &thread, q["id"].as_str().unwrap(), &button(&q, 0));
+    fake.wait(WAIT, |f| {
+        f.bot_messages(&thread)
+            .into_iter()
+            .find(|m| m["content"] == "picked Red")
+    });
     assert!(hub.stop().success());
 }
 
@@ -3286,6 +3323,11 @@ fn callbacks(fake: &FakeDiscord, n: usize) -> Vec<support::discord::Seen> {
         let c = f.calls("POST", "/callback");
         (c.len() >= n).then_some(c)
     })
+}
+
+/// The `n`-th interaction callback, once it was answered.
+fn callback(fake: &FakeDiscord, n: usize) -> support::discord::Seen {
+    callbacks(fake, n + 1).swap_remove(n)
 }
 
 /// DISC-OUT req. 63, 72 with Discord's own components: a select for the choice, a modal for the
@@ -3379,6 +3421,7 @@ fn owner_return_brings_one_digest_to_the_lead() {
             .into_iter()
             .find(|c| reference(c).as_deref() == Some("800000000000000081"))
     });
+    // The away time itself is what is tested: the next message comes after it.
     std::thread::sleep(Duration::from_secs(3));
     fake.say(FakeDiscord::message(
         CH,
@@ -3516,48 +3559,6 @@ impl ToolBridge {
     }
 }
 
-/// Records a question with `question.ask` in `CH`; its ID and the ID of its message.
-fn record_question(lead: &mut ToolBridge, input: &Value) -> (String, String) {
-    let mut input = input.clone();
-    input["op"] = json!("question.ask");
-    input["source"] = json!(format!("discord:{CH}/800000000000000001"));
-    input["room"] = json!(CH);
-    let (said, error) = lead.tool(&input);
-    assert!(!error && said.contains("posted in"), "{said}");
-    let id = said.split_whitespace().nth(1).unwrap().to_string();
-    let message = said.split_whitespace().last().unwrap().to_string();
-    (id, message)
-}
-
-/// A recorded question's state and outcome in the ledger.
-fn ledger(hub: &TestHub, id: &str) -> (String, Option<String>) {
-    let db = rusqlite::Connection::open_with_flags(
-        hub.state().join("cataly.db"),
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )
-    .unwrap();
-    db.query_row(
-        "SELECT state, outcome FROM questions WHERE id = ?1",
-        [id],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )
-    .unwrap()
-}
-
-/// The bot's message `id` in `CH` once it has no buttons any more.
-fn closed(fake: &FakeDiscord, id: &str) -> Value {
-    fake.wait(WAIT, |f| {
-        f.bot_messages(CH)
-            .into_iter()
-            .find(|m| m["id"] == id && m["components"].as_array().is_none_or(Vec::is_empty))
-    })
-}
-
-/// The `n`-th interaction callback, once it was answered.
-fn callback(fake: &FakeDiscord, n: usize) -> support::discord::Seen {
-    callbacks(fake, n + 1).swap_remove(n)
-}
-
 /// An owner reply to message `to` in `CH`.
 fn reply_to(id: u64, to: &str, text: &str) -> Value {
     let mut m = FakeDiscord::message(CH, id, OWNER, text);
@@ -3565,340 +3566,54 @@ fn reply_to(id: u64, to: &str, text: &str) -> Value {
     m
 }
 
-/// A question the lead records with `question.ask` gets one button per option, the recommended
-/// one styled primary. Someone else's press is refused and records nothing; the owner's press
-/// records the option like a reply naming it, tells the lead which question it answered and
-/// closes the buttons; a later press is refused and a later reply is not recorded again.
+/// The card must not reveal a secret in the prompt, choice, or closed message, and OMP still
+/// receives the chosen value unmodified.
 #[test]
-fn a_question_button_answers_the_recorded_question_once() {
+fn an_omp_ask_masks_secrets_without_changing_its_answer() {
     let fake = FakeDiscord::start();
-    let mut hub = relay_hub(&fake, &[], "");
+    let mut hub = relay_hub(&fake, &["ask"], "");
+    let secret = concat!("ghp_", "abcdefghijklmnopqrstuvwxyz0123456789");
+    let dialog = json!({
+        "type": "extension_ui_request", "id": "d1", "method": "form",
+        "html": format!(r#"<form><fieldset><legend>Use {secret}?</legend><label><input type="radio" name="color" value="{secret}"> {secret}</label><label><input type="radio" name="color" value="skip"> Skip</label></fieldset></form>"#)
+    });
+    hub.fixture("omp", "ask.json", Some(&dialog.to_string()));
     hub.start();
     ready(&hub);
-    let mut lead = ToolBridge::connect(&hub);
-    let (id, message) = record_question(
-        &mut lead,
-        &json!({ "text": "Ship it?", "options": ["yes", "no", "later"], "recommended": 2 }),
-    );
-    let posted = fake
-        .bot_messages(CH)
-        .into_iter()
-        .find(|m| m["id"] == message.as_str())
-        .unwrap();
-    let content = posted["content"].as_str().unwrap();
-    assert!(content.contains(&format!("**Question {id}**")), "{content}");
-    assert!(content.contains("Reply to this message with a number or your answer."));
-    let row = &posted["components"][0]["components"];
-    assert_eq!(row.as_array().unwrap().len(), 3, "{posted}");
-    assert_eq!(row[0]["label"], "1. yes");
-    assert_eq!(row[1]["custom_id"], format!("cy:{id}:1"));
-    assert_eq!(row[1]["style"], 1, "recommended is primary");
-    assert_eq!(row[0]["style"], 2);
-
-    fake.press(OTHER, CH, &message, &format!("cy:{id}:0"));
-    let refusal = callback(&fake, 0);
-    assert_eq!(refusal.body["type"], 4);
-    assert_eq!(refusal.body["data"]["flags"], 64);
-    assert_eq!(ledger(&hub, &id), ("open".into(), None));
-
-    fake.press(OWNER, CH, &message, &format!("cy:{id}:1"));
-    assert_eq!(callback(&fake, 1).body["type"], 6, "deferred update");
-    let (state, outcome) = hub.until(WAIT, || {
-        let l = ledger(&hub, &id);
-        (l.0 != "open").then_some(l)
-    });
-    assert_eq!(state, "answered");
-    let outcome = outcome.unwrap();
-    assert!(outcome.ends_with(": option 2 (no)"), "{outcome}");
-    let edited = closed(&fake, &message);
-    assert!(
-        edited["content"]
-            .as_str()
-            .unwrap()
-            .contains("Answered by Master: 2. no"),
-        "{edited}"
-    );
-    let told = hub.until(WAIT, || {
-        hub.events()
-            .into_iter()
-            .find(|e| e["kind"] == "question.answered")
-    });
-    assert_eq!(told["urgent"], true, "{told}");
-    let said = format!("question {id}: option 2 (no) — Ship it?");
-    assert!(told["text"].as_str().unwrap().contains(&said), "{told}");
-    hub.until(WAIT, || {
-        let text = std::fs::read_to_string(session_file(&hub)).unwrap_or_default();
-        (text.contains("[event question.answered]") && text.contains(&said)).then_some(())
-    });
-
-    fake.press(OWNER, CH, &message, &format!("cy:{id}:0"));
-    let late = callback(&fake, 2);
-    assert_eq!(late.body["type"], 4, "a press after the answer is refused");
-    assert_eq!(late.body["data"]["flags"], 64);
-    fake.say(reply_to(800_000_000_000_000_401, &message, "1"));
-    hub.until(WAIT, || {
-        requests(&hub)
-            .into_iter()
-            .find(|r| r.contains("800000000000000401"))
-    });
-    assert!(
-        !requests(&hub)
-            .iter()
-            .any(|r| r.contains("answers question")),
-        "the reply is an ordinary message"
-    );
-    assert_eq!(ledger(&hub, &id), ("answered".into(), Some(outcome)));
-    assert_eq!(
-        hub.events()
-            .iter()
-            .filter(|e| e["kind"] == "question.answered")
-            .count(),
-        1
-    );
-    assert!(hub.stop().success());
-}
-
-/// Question text and labels are masked before posting or cutting, but an owner's press still
-/// records the original option. Closing the question must not put the secret back on Discord.
-#[test]
-fn a_recorded_question_masks_secrets_without_changing_its_answer() {
-    let fake = FakeDiscord::start();
-    let mut hub = relay_hub(&fake, &[], "");
-    hub.start();
-    ready(&hub);
-    let mut lead = ToolBridge::connect(&hub);
-    let body_token = format!("ghp_{}", "a".repeat(36));
-    let label_token = format!("ghp_{}", "b".repeat(36));
-    let prefix = "x".repeat(60);
-    let option = format!("{prefix} {label_token}");
-    let (id, message) = record_question(
-        &mut lead,
-        &json!({ "text": format!("Use {body_token}? token: 3"),
-            "options": [option, "no"], "recommended": 1 }),
-    );
-    let posted = fake
-        .bot_messages(CH)
-        .into_iter()
-        .find(|m| m["id"] == message.as_str())
-        .unwrap();
-    let content = posted["content"].as_str().unwrap();
-    assert!(content.contains(r"Use \[masked\]? token: 3"), "{content}");
-    assert!(
-        content.contains(&format!(r"1. {prefix} \[masked\]")),
-        "{content}"
-    );
-    let first = &posted["components"][0]["components"][0];
-    assert_eq!(first["label"], format!("1. {prefix} [masked]"));
-    assert_eq!(first["custom_id"], format!("cy:{id}:0"));
-    assert_eq!(first["style"], 1);
-
-    fake.press(OWNER, CH, &message, &button(&posted, 0));
-    assert_eq!(callback(&fake, 0).body["type"], 6);
-    let result = hub.until(WAIT, || {
-        let row = ledger(&hub, &id);
-        (row.0 == "answered").then_some(row)
-    });
-    assert!(
-        result
-            .1
-            .unwrap()
-            .ends_with(&format!(": option 1 ({option})"))
-    );
-    let edited = closed(&fake, &message);
-    let content = edited["content"].as_str().unwrap();
-    assert!(content.contains(r"Use \[masked\]? token: 3"), "{content}");
-    assert!(
-        content.ends_with(&format!(r"Answered by Master: 1. {prefix} \[masked\]")),
-        "{content}"
-    );
-    assert!(!content.contains("ghp"), "{content}");
-    assert!(hub.stop().success());
-}
-
-/// A recommended option is never chosen by itself, whatever the quiet time of OMP's questions. A
-/// reply naming an option answers the question and closes its buttons; a press after that is
-/// refused and records nothing.
-#[test]
-fn a_reply_closes_the_question_buttons_and_nothing_is_chosen_by_itself() {
-    let fake = FakeDiscord::start();
-    let mut hub = relay_hub(&fake, &[], "form_default_after = \"1s\"\n");
-    hub.start();
-    ready(&hub);
-    let mut lead = ToolBridge::connect(&hub);
-    let (id, message) = record_question(
-        &mut lead,
-        &json!({ "text": "Which?", "options": ["a", "b"], "recommended": 1 }),
-    );
-    std::thread::sleep(Duration::from_secs(3));
-    assert_eq!(ledger(&hub, &id), ("open".into(), None));
-    let posted = fake
-        .bot_messages(CH)
-        .into_iter()
-        .find(|m| m["id"] == message.as_str())
-        .unwrap();
-    assert_eq!(posted["components"][0]["components"][0]["style"], 1);
-    assert!(fake.calls("POST", "/callback").is_empty());
-    assert!(
-        hub.events()
-            .iter()
-            .all(|e| e["kind"] != "question.answered")
-    );
-
-    fake.say(reply_to(800_000_000_000_000_411, &message, "2"));
-    let request = hub.until(WAIT, || {
-        requests(&hub)
-            .into_iter()
-            .find(|r| r.contains("800000000000000411"))
-    });
-    assert!(
-        request.contains(&format!(
-            "this message answers question {id} (Which?): option 2 (b)"
-        )),
-        "{request}"
-    );
-    let (state, outcome) = ledger(&hub, &id);
-    assert_eq!(state, "answered");
-    assert!(
-        outcome
-            .as_deref()
-            .unwrap()
-            .ends_with("800000000000000411: option 2 (b)")
-    );
-    let edited = closed(&fake, &message);
-    assert!(
-        edited["content"]
-            .as_str()
-            .unwrap()
-            .contains("Answered by Master: 2. b"),
-        "{edited}"
-    );
-    fake.press(OWNER, CH, &message, &format!("cy:{id}:0"));
-    assert_eq!(callback(&fake, 0).body["type"], 4);
-    std::thread::sleep(Duration::from_secs(1));
-    assert_eq!(ledger(&hub, &id), (state, outcome));
-    assert!(
-        hub.events()
-            .iter()
-            .all(|e| e["kind"] != "question.answered")
-    );
-    assert!(hub.stop().success());
-}
-
-/// A question without options (plan §7; refused before 0.2.9) posts without buttons, asks for a
-/// free answer, and takes the owner's reply, a bare number too, as that answer.
-#[test]
-fn a_question_without_options_takes_a_free_answer() {
-    let fake = FakeDiscord::start();
-    let mut hub = relay_hub(&fake, &[], "");
-    hub.start();
-    ready(&hub);
-    let mut lead = ToolBridge::connect(&hub);
-    let (id, message) = record_question(&mut lead, &json!({ "text": "Which repo?" }));
-    let posted = fake
-        .bot_messages(CH)
-        .into_iter()
-        .find(|m| m["id"] == message.as_str())
-        .unwrap();
-    assert!(
-        posted["components"].as_array().is_none_or(Vec::is_empty),
-        "{posted}"
-    );
-    assert!(
-        posted["content"]
-            .as_str()
-            .unwrap()
-            .ends_with("Reply to this message with your answer."),
-        "{posted}"
-    );
-    fake.say(reply_to(800_000_000_000_000_421, &message, "42"));
-    let (state, outcome) = hub.until(WAIT, || {
-        let l = ledger(&hub, &id);
-        (l.0 == "answered").then_some(l)
-    });
-    assert_eq!(state, "answered");
-    assert!(
-        outcome.as_deref().unwrap().ends_with("free answer: 42"),
-        "{outcome:?}"
-    );
-    assert!(hub.stop().success());
-}
-
-/// Plan §7 "you decide": the lead may settle an owner-only question once the owner says so, naming
-/// his message, and records whose word it was. Without the owner's word (none named, another
-/// person's message, a message nobody handed over) the question stays the owner's (refused before
-/// 0.2.9 in every case).
-#[test]
-fn the_lead_settles_an_owner_question_on_the_owners_word() {
-    let fake = FakeDiscord::start();
-    let mut hub = relay_hub(&fake, &[], "");
-    hub.start();
-    ready(&hub);
-    let mut lead = ToolBridge::connect(&hub);
-    let (id, message) = record_question(
-        &mut lead,
-        &json!({ "text": "Which?", "options": ["a", "b"] }),
-    );
     fake.say(FakeDiscord::message(
         CH,
-        800_000_000_000_000_431,
-        OTHER,
-        "you decide",
-    ));
-    fake.say(FakeDiscord::message(
-        CH,
-        800_000_000_000_000_432,
+        800_000_000_000_000_401,
         OWNER,
-        "네가 정해",
+        "please ASK me",
     ));
-    hub.until(WAIT, || {
-        requests(&hub)
+    let card = question(&fake);
+    let id = card["id"].as_str().unwrap();
+    assert!(
+        card["content"].as_str().unwrap().contains("masked"),
+        "{card}"
+    );
+    let label = card["components"][0]["components"][0]["label"]
+        .as_str()
+        .unwrap();
+    assert!(label.contains("masked"), "{card}");
+    assert!(!card.to_string().contains(secret), "{card}");
+    fake.press(OWNER, CH, id, &button(&card, 0));
+    let closed = fake.wait(WAIT, |f| {
+        f.bot_messages(CH)
             .into_iter()
-            .find(|r| r.contains("800000000000000432"))
+            .find(|m| m["id"] == id && m["components"] == json!([]))
     });
-    let choose = |message: Option<&str>| {
-        let mut input =
-            json!({ "op": "question.choose", "id": id, "option": 2, "reason": "smaller" });
-        if let Some(m) = message {
-            input["message"] = json!(m);
-        }
-        input
-    };
-    for (refused, why) in [
-        (choose(None), "message"),
-        (
-            choose(Some(&format!("discord:{CH}/800000000000000431"))),
-            "not an owner message",
-        ),
-        (
-            choose(Some(&format!("discord:{CH}/800000000000000499"))),
-            "not an owner message",
-        ),
-    ] {
-        let (said, error) = lead.tool(&refused);
-        assert!(
-            error && said.contains("owner's to settle") && said.contains(why),
-            "{said}"
-        );
-        assert_eq!(ledger(&hub, &id).0, "open");
-    }
-    let (said, error) = lead.tool(&choose(Some(&format!("[discord {CH}/800000000000000432]"))));
-    assert!(!error, "{said}");
-    let (state, outcome) = ledger(&hub, &id);
-    assert_eq!(state, "chosen");
-    assert!(
-        outcome.as_deref().unwrap().contains(&format!(
-            "option 2 (b) by the lead on the owner's word discord:{CH}/800000000000000432"
-        )),
-        "{outcome:?}"
-    );
-    let edited = closed(&fake, &message);
-    assert!(
-        edited["content"]
-            .as_str()
-            .unwrap()
-            .contains("Chosen by the lead, as Master asked: 2. b"),
-        "{edited}"
-    );
+    let content = closed["content"].as_str().unwrap();
+    assert!(content.contains("Answered by Master:"), "{closed}");
+    assert!(!content.contains(secret), "{closed}");
+    // The card closes once the hub sends the answer; the fake OMP records it just after.
+    let responses = hub.until(WAIT, || {
+        std::fs::read_to_string(hub.root.join("bin/omp-data/responses"))
+            .ok()
+            .filter(|s| s.ends_with('\n'))
+    });
+    let response: Value = serde_json::from_str(responses.trim()).unwrap();
+    assert_eq!(response["data"]["color"], secret);
     assert!(hub.stop().success());
 }
 
@@ -3955,96 +3670,31 @@ fn the_owners_word_shows_a_secret_as_is_to_him_alone() {
     assert!(hub.stop().success());
 }
 
-/// Settling a question with the lead's tool (an answer recorded by hand, a withdrawal) closes its
-/// buttons too, and a press after that is refused.
+/// Without buttons over the Gateway, a simple OMP ask form is text-only and a reply still answers it.
 #[test]
-fn settling_a_question_by_tool_closes_its_buttons() {
-    let fake = FakeDiscord::start();
-    let mut hub = relay_hub(&fake, &[], "");
-    hub.start();
-    ready(&hub);
-    let mut lead = ToolBridge::connect(&hub);
-    let (first, first_message) =
-        record_question(&mut lead, &json!({ "text": "One?", "options": ["a", "b"] }));
-    let (second, second_message) =
-        record_question(&mut lead, &json!({ "text": "Two?", "options": ["c", "d"] }));
-    let (said, error) =
-        lead.tool(&json!({ "op": "question.withdraw", "id": first, "reason": "moot" }));
-    assert!(!error, "{said}");
-    let edited = closed(&fake, &first_message);
-    assert!(
-        edited["content"].as_str().unwrap().contains("Withdrawn"),
-        "{edited}"
-    );
-    let (said, error) = lead.tool(&json!({
-        "op": "question.answer", "id": second, "text": "d", "message": "800000000000000421"
-    }));
-    assert!(!error, "{said}");
-    let edited = closed(&fake, &second_message);
-    assert!(
-        edited["content"].as_str().unwrap().contains("Answered"),
-        "{edited}"
-    );
-    fake.press(OWNER, CH, &first_message, &format!("cy:{first}:0"));
-    assert_eq!(callback(&fake, 0).body["type"], 4);
-    assert_eq!(ledger(&hub, &first).0, "withdrawn");
-    let (third, third_message) = record_question(
-        &mut lead,
-        &json!({ "text": "Three?", "options": ["e", "f"],
-            "settle": "lead", "thread": format!("discord:{CH}") }),
-    );
-    let (said, error) = lead.tool(&json!({
-        "op": "question.choose", "id": third, "option": 2,
-        "reason": "the agreed default", "message": "800000000000000422"
-    }));
-    assert!(!error, "{said}");
-    let edited = closed(&fake, &third_message);
-    assert!(
-        edited["content"]
-            .as_str()
-            .unwrap()
-            .contains("Chosen by the lead: 2. f"),
-        "{edited}"
-    );
-    assert_eq!(ledger(&hub, &third).0, "chosen");
-    assert!(hub.stop().success());
-}
-
-/// Without buttons over the Gateway (the application has an interactions endpoint URL) a question
-/// is posted as text only, as before; a reply still answers it.
-#[test]
-fn without_gateway_buttons_a_question_is_text_only() {
+fn without_gateway_buttons_an_omp_ask_is_text_only() {
     let fake = FakeDiscord::start();
     fake.set_interactions_url("https://example.org/interactions");
-    let mut hub = relay_hub(&fake, &[], "");
+    let mut hub = relay_hub(&fake, &["ask"], "");
     hub.start();
     ready(&hub);
-    let mut lead = ToolBridge::connect(&hub);
-    let (id, message) = record_question(
-        &mut lead,
-        &json!({ "text": "Which?", "options": ["a", "b"] }),
-    );
-    let posted = fake
-        .bot_messages(CH)
-        .into_iter()
-        .find(|m| m["id"] == message.as_str())
-        .unwrap();
-    assert!(
-        posted["components"].as_array().is_none_or(Vec::is_empty),
-        "{posted}"
-    );
-    assert!(
-        posted["content"]
-            .as_str()
-            .unwrap()
-            .ends_with("Reply to this message with a number or your answer.")
-    );
-    fake.say(reply_to(800_000_000_000_000_431, &message, "1"));
-    let (state, _) = hub.until(WAIT, || {
-        let l = ledger(&hub, &id);
-        (l.0 != "open").then_some(l)
+    let source = 800_000_000_000_000_430;
+    fake.say(FakeDiscord::message(CH, source, OWNER, "please ASK me"));
+    let posted = fake.wait(WAIT, |f| {
+        f.bot_messages(CH).into_iter().find(|m| {
+            m["content"]
+                .as_str()
+                .is_some_and(|text| text.contains("Pick a color"))
+        })
     });
-    assert_eq!(state, "answered");
+    assert_eq!(posted["components"], json!([]), "{posted}");
+    fake.say(reply_to(source + 1, posted["id"].as_str().unwrap(), "1"));
+    let reference = source.to_string();
+    fake.wait(WAIT, |f| {
+        f.bot_messages(CH).into_iter().find(|m| {
+            m["message_reference"]["message_id"] == reference && m["content"] == "picked Red"
+        })
+    });
     assert!(hub.stop().success());
 }
 
@@ -4159,6 +3809,7 @@ fn a_lanes_eval_approval_is_the_owners_card_in_its_thread() {
     ));
     fake.start_thread(CH, source, support::discord::BOT);
     let params = json!({
+        "op": "open",
         "key": "w-1",
         "title": "Work w-1",
         "brief": "Do the work.",
@@ -4166,19 +3817,12 @@ fn a_lanes_eval_approval_is_the_owners_card_in_its_thread() {
         "thread": format!("discord:{source}"),
         "cwd": work,
     });
-    let out = hub.cli(&["lane", "open", "--json", "--params", &params.to_string()]);
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let send = json!({ "key": "w-1", "text": "run the EVALASK cell" });
-    let out = hub.cli(&["lane", "send", "--json", "--params", &send.to_string()]);
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    hub.call("lane", params).unwrap();
+    hub.call(
+        "lane",
+        json!({ "op": "send", "key": "w-1", "text": "run the EVALASK cell" }),
+    )
+    .unwrap();
     let card = fake.wait(WAIT, |f| {
         f.bot_messages(source)
             .into_iter()
@@ -4223,175 +3867,46 @@ fn a_lanes_eval_approval_is_the_owners_card_in_its_thread() {
     assert!(hub.stop().success());
 }
 
-/// A press on a question near Discord's size limit (1000 characters, four options of 200): the
-/// lead's event still names the whole chosen option, and the closed message still says which
-/// option the owner chose, its question cut short to make room.
+/// A failed callback cannot settle an OMP ask; a later acknowledged choice wins instead.
 #[test]
-fn a_press_on_a_long_question_keeps_the_choice_in_view() {
+fn a_failed_omp_ask_acknowledgement_keeps_the_form_open() {
     let fake = FakeDiscord::start();
-    let mut hub = relay_hub(&fake, &[], "");
+    let mut hub = relay_hub(&fake, &["ask"], "");
     hub.start();
     ready(&hub);
-    let mut lead = ToolBridge::connect(&hub);
-    let options: Vec<String> = ["a", "b", "c", "d"].iter().map(|c| c.repeat(200)).collect();
-    let (id, message) = record_question(
-        &mut lead,
-        &json!({ "text": "q".repeat(1000), "options": options, "recommended": 1 }),
-    );
-    fake.press(OWNER, CH, &message, &format!("cy:{id}:1"));
-    let told = hub.until(WAIT, || {
-        hub.events()
-            .into_iter()
-            .find(|e| e["kind"] == "question.answered")
-    });
-    let text = told["text"].as_str().unwrap();
-    let chosen = format!("question {id}: option 2 ({})", options[1]);
-    assert!(text.contains(&chosen), "{text}");
-    let edited = closed(&fake, &message);
-    let content = edited["content"].as_str().unwrap();
-    assert!(content.encode_utf16().count() <= 2000, "{content}");
-    assert!(
-        content.ends_with(&format!("…\n\nAnswered by Master: 2. {}", options[1])),
-        "{content}"
-    );
-    assert!(hub.stop().success());
-}
-
-/// Presses recorded just before the hub stopped, their events not yet written: the next start
-/// tells the lead about each (more than one page of them) and closes the question's buttons, once.
-/// An outcome in other words than today's is passed on as recorded.
-#[test]
-fn a_press_recorded_before_a_stop_is_told_at_the_next_start() {
-    let fake = FakeDiscord::start();
-    let mut hub = relay_hub(&fake, &[], "");
-    hub.start();
-    ready(&hub);
-    let mut lead = ToolBridge::connect(&hub);
-    let (id, message) = record_question(
-        &mut lead,
-        &json!({ "text": "Which?", "options": ["a", "b"] }),
-    );
-    drop(lead);
-    assert!(hub.stop().success());
-    let db = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
-    let settled = db
-        .execute(
-            "UPDATE questions SET state = 'answered', outcome = 'owner press 7: option 2 (b)', \
-             settled_ms = CAST(strftime('%s', 'now') AS INTEGER) * 1000 WHERE id = ?1",
-            [&id],
-        )
-        .unwrap();
-    assert_eq!(settled, 1);
-    let copies = "INSERT INTO questions (id, text, source, options, state, outcome, created_ms, \
-                  settled_ms) SELECT ?1, text, source, options, state, ?2, created_ms, settled_ms \
-                  FROM questions WHERE id = ?3";
-    for n in 0..60 {
-        let outcome = "owner press 8: option 1 (a)";
-        db.execute(copies, [&format!("copy{n:02}"), outcome, &id])
-            .unwrap();
-    }
-    db.execute(copies, ["older", "owner press 9: an older wording", &id])
-        .unwrap();
-    drop(db);
-    hub.start();
-    ready(&hub);
-    let answered = |hub: &TestHub| -> Vec<Value> {
-        hub.events()
-            .into_iter()
-            .filter(|e| e["kind"] == "question.answered")
-            .collect()
-    };
-    let all = hub.until(WAIT, || Some(answered(&hub)).filter(|a| a.len() == 62));
-    let told = all.iter().find(|e| e["subject"] == id.as_str()).unwrap();
-    let older = all.iter().find(|e| e["subject"] == "older").unwrap();
-    assert!(
-        older["text"]
-            .as_str()
-            .unwrap()
-            .contains(": an older wording — Which?"),
-        "{older}"
-    );
-    let said = format!("question {id}: option 2 (b) — Which?");
-    assert!(told["text"].as_str().unwrap().contains(&said), "{told}");
-    let edited = closed(&fake, &message);
-    assert!(
-        edited["content"]
-            .as_str()
-            .unwrap()
-            .ends_with("Answered by Master: 2. b"),
-        "{edited}"
-    );
-    assert!(hub.stop().success());
-    hub.start();
-    ready(&hub);
-    std::thread::sleep(Duration::from_secs(1));
-    assert_eq!(answered(&hub).len(), 62, "told once");
-    assert!(hub.stop().success());
-}
-
-/// A failed callback cannot settle a question; a later acknowledged choice wins instead.
-#[test]
-fn a_failed_question_acknowledgement_keeps_the_question_open() {
-    let fake = FakeDiscord::start();
-    let mut hub = relay_hub(&fake, &[], "");
-    hub.start();
-    ready(&hub);
-    let mut lead = ToolBridge::connect(&hub);
-    let (id, message) =
-        record_question(&mut lead, &json!({ "text": "Ack?", "options": ["a", "b"] }));
+    let source = 800_000_000_000_000_451;
+    fake.say(FakeDiscord::message(CH, source, OWNER, "please ASK me"));
+    let card = question(&fake);
+    let id = card["id"].as_str().unwrap();
     fake.script_callbacks(&[500]);
-    fake.press(OWNER, CH, &message, &format!("cy:{id}:0"));
-    callback(&fake, 0);
-    fake.press(OWNER, CH, &message, &format!("cy:{id}:1"));
-    callback(&fake, 1);
-    let edited = closed(&fake, &message);
-    assert!(
-        edited["content"].as_str().unwrap().contains("2. b"),
-        "{edited}"
-    );
-    let (state, outcome) = ledger(&hub, &id);
-    assert_eq!(state, "answered");
-    assert!(outcome.unwrap().ends_with("option 2 (b)"));
-    assert_eq!(
-        fake.calls("POST", "/callback").len(),
-        2,
-        "no callback retry"
-    );
-    assert!(hub.stop().success());
-}
-
-/// An accepted POST with lost acknowledgements is retained, not offered for another post.
-#[test]
-fn an_unacknowledged_question_post_remains_in_the_ledger() {
-    let fake = FakeDiscord::start();
-    let mut hub = relay_hub(&fake, &[], "");
-    hub.start();
-    ready(&hub);
-    let mut lead = ToolBridge::connect(&hub);
-    fake.script_in(CH, &[500; 4]);
-    let (said, error) = lead.tool(&json!({
-        "op": "question.ask", "text": "Uncertain?", "options": ["a", "b"],
-        "source": "discord:1/2", "room": CH
-    }));
-    assert!(!error && said.contains("in doubt"), "{said}");
-    assert!(!said.contains("ask it yourself"), "{said}");
-    let id = said.split_whitespace().nth(1).unwrap();
-    assert_eq!(ledger(&hub, id), ("open".into(), None));
-    assert_eq!(
-        fake.bot_messages(CH).len(),
-        1,
-        "one nonce, one visible question"
-    );
-    let (said, error) = lead.tool(&json!({
-        "op": "question.withdraw", "id": id, "reason": "resolve the uncertain question"
-    }));
-    assert!(!error, "{said}");
-    assert_eq!(ledger(&hub, id).0, "withdrawn");
-    assert_eq!(
-        fake.bot_messages(CH).len(),
-        1,
-        "settlement never posts again"
-    );
+    fake.press(OWNER, CH, id, &button(&card, 0));
+    assert_eq!(callbacks(&fake, 1)[0].body["type"], 6);
+    // The callback being seen on the wire does not mean the hub has processed the failure.
+    // Presses while that choice is still in flight are ignored, so try the owner's second choice
+    // until it is acknowledged. A press after the accepted choice may get a closed-card refusal.
+    let acknowledgements = || {
+        fake.calls("POST", "/callback")
+            .into_iter()
+            .filter(|call| call.body["type"] == 6)
+            .count()
+    };
+    hub.until(WAIT, || {
+        if acknowledgements() >= 2 {
+            return Some(());
+        }
+        fake.press(OWNER, CH, id, &button(&card, 1));
+        None
+    });
+    let reference = source.to_string();
+    fake.wait(WAIT, |f| {
+        f.bot_messages(CH).into_iter().find(|m| {
+            m["message_reference"]["message_id"] == reference && m["content"] == "picked Blue"
+        })
+    });
+    let responses = std::fs::read_to_string(hub.root.join("bin/omp-data/responses")).unwrap();
+    let response: Value = serde_json::from_str(responses.trim()).unwrap();
+    assert_eq!(response["data"]["color"], "Blue");
+    assert_eq!(acknowledgements(), 2, "no callback retry");
     assert!(hub.stop().success());
 }
 
@@ -4897,7 +4412,7 @@ fn with_tool_answers_only_the_answer_call_posts() {
     let (mut lead, hello) = LeadBridge::connect(&hub);
     let guidance = hello["guidance"].as_str().unwrap();
     assert!(
-        guidance.contains("unless the request says to answer with `cataly_lead` op `answer`"),
+        guidance.contains("unless the request says to answer with the `cataly` tool's `answer` op"),
         "{guidance}"
     );
     let (said, error) = lead.tool(&json!({
@@ -4933,7 +4448,7 @@ fn with_tool_answers_only_the_answer_call_posts() {
         "text": "x"
     }));
     assert!(
-        error && said.contains("not an owner message handed to the lead"),
+        error && said.contains("not an owner message handed to Cataly"),
         "{said}"
     );
     assert!(hub.stop().success());
@@ -4973,10 +4488,9 @@ fn ask_tool_lead(hub: &TestHub, fake: &FakeDiscord, message: u64, text: &str) ->
 }
 
 /// Waits until the lead has `message` itself, as a lead acting on it sees it: its hand-off in the
-/// transcript and its hand-off record committed. Counting requests is not enough (an earlier
-/// message's hand-off, a recap or a reminder naming it carries a `[discord …]` tag and can enter
-/// the transcript later), and neither is the transcript alone: the lead may get a message before
-/// its record commits (decision 15), and the tool's checks read that record.
+/// transcript and its hand-off record committed. Counting transcript entries alone is not enough
+/// (an in-doubt delivery notice can also name the message); the lead may also get the message
+/// before its hand-off commits (decision 15), and the tool's checks read that record.
 fn wait_handed(hub: &TestHub, message: &str) {
     let handed = format!("[discord {CH}/{message}] request from");
     hub.until(WAIT, || {
@@ -5004,10 +4518,7 @@ fn the_lead_may_answer_a_message_in_doubt() {
         (handoff_state(&hub, source).as_deref() == Some("in_doubt")).then_some(())
     });
     hub.until(WAIT, || {
-        (prompts_with(
-            &hub,
-            &["[in-doubt delivery]", source, "cataly_lead op answer"],
-        ) == 1)
+        (prompts_with(&hub, &["[in-doubt delivery]", source, "cataly op answer"]) == 1)
             .then_some(())
     });
     let (mut lead, _) = LeadBridge::connect(&hub);
@@ -5409,7 +4920,7 @@ fn a_reload_changes_how_the_next_message_is_answered() {
     hub.start();
     ready(&hub);
     let first = ask_tool_lead(&hub, &fake, 800_000_000_000_000_347, "in flight");
-    assert!(!requests(&hub)[0].contains("cataly_lead op answer"));
+    assert!(!requests(&hub)[0].contains("[answer]"));
     hub.tool_answers();
     assert!(hub.cli(&["config", "reload"]).status.success());
     hub.fixture("omp", "release", Some(""));
@@ -5491,34 +5002,6 @@ fn turn_text_of_tool_requests_stays_unposted_after_a_reload_to_final() {
     assert!(hub.cli(&["lead", "start"]).status.success());
     ready(&hub);
     unposted(&hub);
-    assert!(hub.stop().success());
-}
-
-/// Onboarding holds no answer back (0.2.9: it only keeps the lead from reading a tool's data): an
-/// answer the lead names another room for goes there, and its follow-up after it.
-#[test]
-fn onboarding_holds_no_answer_back() {
-    const ROOM: &str = "600000000000000078";
-    let fake = FakeDiscord::start();
-    let mut hub = tool_hub(&fake, &[]);
-    fake.channel(ROOM, 0, None);
-    hub.start();
-    ready(&hub);
-    let source = ask_tool_lead(&hub, &fake, 800_000_000_000_000_351, "during onboarding");
-    let (mut lead, _) = LeadBridge::connect(&hub);
-    let (said, error) = lead.tool(&json!({ "op": "onboarding.start" }));
-    assert!(!error, "{said}");
-    let message = format!("discord:{CH}/{source}");
-    let (said, error) = lead.tool(&json!({
-        "op": "answer", "message": message, "text": "May I look at your tools?", "room": ROOM
-    }));
-    assert!(!error && said.contains("posted as its reply"), "{said}");
-    let (said, error) = lead.tool(&json!({ "op": "answer", "message": message, "text": "more" }));
-    assert!(!error && said.contains("follow-up"), "{said}");
-    let posted = fake.bot_messages(ROOM);
-    assert_eq!(posted.len(), 2, "{posted:?}");
-    assert_eq!(posted[1]["content"], "more");
-    assert!(fake.bot_messages(CH).is_empty(), "nothing in the channel");
     assert!(hub.stop().success());
 }
 
@@ -5660,6 +5143,7 @@ fn lane_in_thread(hub: &TestHub, fake: &FakeDiscord, id: u64, cwd: &std::path::P
     fake.put(FakeDiscord::message(CH, id, OWNER, "lane work"));
     fake.start_thread(CH, &thread, BOT);
     let params = json!({
+        "op": "open",
         "key": "w-1",
         "title": "Work w-1",
         "brief": "Do the work.",
@@ -5667,58 +5151,8 @@ fn lane_in_thread(hub: &TestHub, fake: &FakeDiscord, id: u64, cwd: &std::path::P
         "thread": format!("discord:{thread}"),
         "cwd": cwd,
     });
-    let out = hub.cli(&["lane", "open", "--json", "--params", &params.to_string()]);
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    hub.call("lane", params).unwrap();
     thread
-}
-
-/// A question the lead records naming no room or thread goes where its subject is: the thread of
-/// the lane its `source` names, the room of its request-log item; with neither, the home channel.
-#[test]
-fn a_recorded_question_goes_to_the_room_of_its_subject() {
-    let fake = FakeDiscord::start();
-    let (mut hub, work) = lane_hub(&fake, &[], "fake/primary");
-    let lane = lane_in_thread(&hub, &fake, 800_000_000_000_000_501, &work);
-    let item = "800000000000000502";
-    fake.put(FakeDiscord::message(
-        CH,
-        800_000_000_000_000_502,
-        OWNER,
-        "the item",
-    ));
-    fake.start_thread(CH, item, BOT);
-    let (mut lead, _) = LeadBridge::connect(&hub);
-    let (added, error) = lead.tool(&json!({ "op": "request.add", "title": "The item",
-        "source": format!("discord:{item}/1") }));
-    assert!(!error, "{added}");
-    let id: i64 = added.split_whitespace().nth(2).unwrap().parse().unwrap();
-    for (input, room) in [
-        (json!({ "source": "lane:w-1" }), lane.as_str()),
-        (json!({ "source": "discord:1:2", "request": id }), item),
-        (json!({ "source": "lane:gone" }), CH),
-    ] {
-        let mut input = input;
-        input["op"] = json!("question.ask");
-        input["text"] = json!("Which?");
-        let (said, error) = lead.tool(&input);
-        assert!(
-            !error && said.contains(&format!("posted in {room}")),
-            "{input}: {said}"
-        );
-    }
-    let asked = |room: &str| {
-        fake.bot_messages(room)
-            .iter()
-            .filter(|m| m["content"].as_str().is_some_and(|t| t.contains("Which?")))
-            .count()
-    };
-    assert_eq!((asked(&lane), asked(item), asked(CH)), (1, 1, 1));
-    drop(lead);
-    assert!(hub.stop().success());
 }
 
 /// A dialog triggered by a submitted proof belongs in the submitting lane's thread, even when
@@ -5731,15 +5165,18 @@ fn a_dialog_of_a_run_lane_events_woke_goes_to_the_lanes_thread() {
     ] {
         let fake = FakeDiscord::start();
         let (mut hub, work) = lane_hub(&fake, &[fixture], "fake/primary");
-        recap_delivered(&hub);
+        hub.until(WAIT, || {
+            hub.event_kinds()
+                .iter()
+                .any(|kind| kind == "hub.resumed")
+                .then_some(())
+        });
         let lane = lane_in_thread(&hub, &fake, 800_000_000_000_000_511, &work);
-        let params = json!({"key": "w-1", "evidence": word});
-        let out = hub.cli(&["lane", "submit", "--params", &params.to_string()]);
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        hub.call(
+            "lane",
+            json!({ "op": "submit", "key": "w-1", "evidence": word }),
+        )
+        .unwrap();
         let shows = |m: &Value| m["content"].as_str().is_some_and(|t| t.contains(said));
         fake.wait(WAIT, |f| f.bot_messages(&lane).into_iter().find(shows));
         assert!(

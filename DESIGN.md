@@ -14,7 +14,7 @@ its typings were not used as evidence.
 
 ## 1. Glossary
 
-The specs use neutral words. Cataly uses the words below, and only these, in code, CLI, logs and messages.
+These are the public names used in 0.2.11. The frozen specs use the earlier terms listed on the right; internal storage and session identities are unchanged. See [old-name compatibility](docs/config.md#names-in-0211).
 
 | Cataly word | Meaning | Spec wording it replaces |
 | --- | --- | --- |
@@ -23,38 +23,38 @@ The specs use neutral words. Cataly uses the words below, and only these, in cod
 | CLI | Short-lived `cataly <verb>` calls. Each one sends one request to the hub. | command line, local command |
 | Bridge | The TypeScript extension file `cataly.ts` that OMP loads. A forwarder, never a decider. | Cataly OMP extension |
 | Session | One OMP agent conversation the hub runs or has registered. | OMP session |
-| Lead | The standing session that alone talks to the owner. | lead session |
-| Lane | A separate session for one piece of work, with brief, directory, model and done checks. | lane, worker |
-| Run | One start of a lane (first open or a reopen). Has a random run ID. | run identity |
+| Cataly | The assistant the owner talks to, backed by one standing OMP chat session. | lead session |
+| Work session | A separate session for one piece of work, with a request, directory, model and done checks. | lane |
+| Run | One start of a work session (first open or a reopen). Has a random run ID. | run identity |
 | Runtime | How a session's OMP process is hosted: `headless` (default) or `tern` (visible Tern block). | runtime, tern path |
 | Relay | The adapter for one chat platform: Discord, Telegram or Slack. | messenger, platform |
 | Room | A conversation on a relay: channel, DM, group, Slack channel. | channel, chat, conversation |
 | Thread | A sub-conversation: Discord thread, Telegram forum topic, Slack thread. | thread, topic, sub-conversation |
 | Request | An owner message the hub has authenticated and admitted. Everything else is **data**. | owner message, request |
 | Delivery | Text the hub puts in front of a session. A **wake** starts a turn; a **note** waits for the next one. | injection, hand-off, wake line |
-| Inbox | The per-target queue of deliveries (one for the lead, one per lane key). | mailbox |
+| Inbox | The per-target queue of deliveries (one for Cataly, one per work session key). | mailbox |
 | Receipt | The durable record that an outside effect happened (admission, post, thread, push). | receipt |
 | In doubt | An effect that may or may not have happened. Never repeated automatically except where 9.3 says. | in doubt, uncertain |
 | Fence | A session or room the hub refuses to send into until someone acts (model mismatch, failed hand-off, misdelivery, repeated spend offers). | held, hold (of a session or conversation) |
-| Pause / resume | Stop and continue a lane's work while keeping its process. | hold / continue |
-| Park / abandon | Close a lane's process but keep files, with "may come back" or "given up" as outcome. | park / abandon |
-| Claim / objection | A lane says it is done; the lead may object within the window. | completion claim, objection |
-| Done checks | The machine-checkable conditions given at open (PR merged, command succeeds, ...). | completion condition, signals |
-| Report / step | A lane's typed message to the hub / a durable record of a completed external effect. | report, step record |
+| Stop / reopen | Stop a work session while keeping its conversation and files, or resume that session. | pause / resume, park / abandon |
+| Close | End a work session and keep any worktree whose removal could lose work. | close |
+| Submit | Send work for proof and, if required, owner confirmation. | completion claim |
+| Done checks | The proof supplied at open: commands with expected results or owner confirmation. | completion condition, signals |
+| Report | A work session's message to the hub, with optional attachments. | report |
 | Progress mark | Time of the latest new evidence in a run. The only progress measure. | last-progress mark |
-| Event | One typed fact in the hub's event stream, **urgent** (starts a lead turn) or **quiet** (waits). | wake line, tagged line, notice |
+| Event | One typed fact in the hub's event stream, **urgent** (starts a Cataly turn) or **quiet** (waits). | wake line, tagged line, notice |
 | Job / job kind | One configured instance / the built-in Rust code that runs it. | watcher, timer, monitor |
 | Tick | One run of a job. Compares conditions with **transition memory** and emits events only on change. | pass, sample |
-| Oversight | The per-lane watch: claim settlement, dialogs and held messages. | supervisor, lane loop |
-| Question | An owner question recorded by the lead, bound to the posted message. | owner question ledger entry |
+| Oversight | The per-session watch that settles work submissions, dialogs and held messages. | supervisor, lane loop |
+| Question | An OMP form shown to the owner for an answer. | owner question ledger entry |
 | Form / approval / dialog | OMP's `ask` form / a tool-approval prompt / any `extension_ui_request` awaiting an answer. | owner question (OMP), permission request |
 | Grant | A recorded owner authorisation naming act and target. | grant |
 | Owed reply | An admitted request that has not yet received a linked answer. | obligation |
-| Request log | The lead's list of owner requests with next step and result. | request log |
+| Work request | The task, evidence and constraints handed to a work session through `request` or `request_file`. It is not an owner authorization. | brief |
 | Board / board post | The read-only status view / its copy kept current in a chat. | status view / status message |
-| Recap | The summary put in front of the lead at start and after compaction. | recovery summary, startup summary |
+| Restart notice | A status line about resumed sessions and pending replies. | recap, recovery summary |
 | Digest | The "while you were away" summary built when the owner returns. | away digest |
-| Profile | The owner-notes file the lead keeps (likes, topics, decisions). | owner notes, owner profile |
+| Instructions | Fixed facts in an owner-configured file. OMP handles memory separately. | owner notes, owner profile |
 | Probe | The hub's start-up check of the installed OMP's version and features. | compatibility check, health check |
 | Call | A voice conversation in a Discord voice channel. | voice session |
 | Contract suite | The tests that run stock OMP and assert only what Cataly relies on. | regression suite |
@@ -80,7 +80,7 @@ the hub (**light**: the old product ran a dozen resident processes).
   are enough for I/O-bound work and keep thread stacks out of the resident set.
 - **Actors, not locks.** Each session is an actor that owns its child's stdin/stdout and processes state
   changes one at a time (HOST-21). Its latest snapshot is published on a watch channel, so status reads never
-  wait. Each lane is an actor that serialises lifecycle actions (LANE req. 31). Each relay is a task. The scheduler
+  wait. Each work session is an actor that serialises lifecycle actions (LANE req. 31). Each relay is a task. The scheduler
   is one task holding a min-heap of due times. There are no file locks between parts.
 - **Supervision.** Every long-lived task is started by a supervisor that logs its exit reason and restarts it
   with backoff (1 s doubling to 60 s). More than 5 restarts of one task in 10 minutes, or any failure of the
@@ -100,7 +100,7 @@ Targets are budgets for review, not promises; each is measured before anything i
 | Added by all owner jobs | < 5 MiB | Benchmark with every owner job enabled (OJ requirement 14). |
 | Added during a voice call | ≤ 25 MiB | Voice benchmark with recorded audio (milestone 5). |
 | Hub start to control socket answering | ≤ 150 ms | Timestamp at process start versus first successful `status` in CI. OMP probe runs after, off this path. |
-| Wake, hub part: relay frame read to `prompt` line written to OMP stdin | p50 ≤ 5 ms, p99 ≤ 25 ms. An owner request from a relay to the lead is written while its durable commit runs (decision 15), and on Discord the arrival commit runs beside the hand-off too, so no fsync is on this path there; other deliveries (lane messages, hub notes, `cataly lead send`, Telegram and Slack arrivals) still commit first | The hub stamps each request at frame read, commit, write and `agent_start`; the last 1,000 samples form a histogram served by `cataly stats latency`. |
+| Wake, hub part: relay frame read to `prompt` line written to OMP stdin | p50 ≤ 5 ms, p99 ≤ 25 ms. An owner request from a relay to Cataly is written while its durable commit runs (decision 15), and on Discord the arrival commit runs beside the hand-off too, so no fsync is on this path there; other deliveries (work session messages, hub notes, `cataly chat send`, Telegram and Slack arrivals) still commit first | The hub stamps each request at frame read, commit, write and `agent_start`; the last 1,000 samples form a histogram served by `cataly status stats`. |
 | Wake, end to end: relay frame read to OMP `agent_start` | p50 ≤ 150 ms, p95 ≤ 300 ms on the CI runner | Contract suite scenario: fake Discord Gateway, stock OMP, loopback fake model. |
 | CLI round trip (`cataly status`) | p50 ≤ 20 ms | CI benchmark, 100 calls. |
 | Bridge cost in an ordinary (non-Cataly) OMP session | < 5 ms added start-up | Contract suite: OMP start with and without the extension link (EXT problems section). |
@@ -147,7 +147,7 @@ command name for all six commands; `get_state` fields including `model`, `sessio
 | rpc `prompt` with `streamingBehavior`, `follow_up`, `steer`, `abort` | Delivery, interrupt | docs |
 | rpc `prompt_result` (`status`, `error.code`, `sessionSettled`), `session_settled` | Turn outcome, answer capture, quota errors | docs |
 | rpc `set_model` (provider, modelId, thinkingLevel) | Model change with readback (HOST-18) | docs |
-| rpc `goal` op `get/create/pause/resume/drop`, event `goal_updated`; setting `goal.continuationModes` with `rpc` | Lane goals (HOST-19) | live (`get`), docs (others) |
+| rpc `goal` op `get/create/pause/resume/drop`, event `goal_updated`; setting `goal.continuationModes` with `rpc` | Work session goals (HOST-19) | live (`get`), docs (others) |
 | rpc `set_ask_dialog` | Opt in to structured `ask` dialogs | live |
 | rpc `set_host_tools` | Probe only (host-tool support) | live |
 | rpc `get_session_lease` | Re-check before a resume | live |
@@ -182,7 +182,7 @@ command name for all six commands; `get_state` fields including `model`, `sessio
   (`goals`, `ask_dialog`, `lease_rpc`, `v2_chunks`, ...) cached in memory. Session starts never spawn a probe.
   A failed probe (an OMP that starts slowly just after an update, for one) is retried by itself after 5 s,
   15 s and 45 s, then every 5 minutes, until one works; `status`, health and the sessions refusal name the
-  next try, and the lead starts as soon as a probe works.
+  next try, and Cataly starts as soon as a probe works.
 - **Below minimum**: no session starts; health is red with found and required versions. Jobs that need no
   session keep running.
 - **Unknown newer version**: allowed. Health shows "untested above X" until the nightly contract run passes on
@@ -199,7 +199,7 @@ command name for all six commands; `get_state` fields including `model`, `sessio
 ### 3.5 Decision: session control goes through rpc, the bridge carries only what rpc cannot
 
 The extension spec (question 1) proposes control of headless sessions through the bridge connection; the
-session-host, lane, intake and evidence specs assume rpc. **Decision: headless sessions are controlled only
+The session host, work-session lifecycle, intake and evidence specs assume rpc. **Decision: headless sessions are controlled only
 over rpc-ui on the child's stdin/stdout.** The bridge connection of a headless session carries tool calls,
 hook verdicts, evidence fingerprints and observation events, but never delivery, interrupt, model change,
 goal or close.
@@ -241,7 +241,7 @@ time with immediate "busy" refusal; delivery receipts keyed by request ID (HOST-
 - Command line built from structured config (HOST-04, req. 17-18): one `omp` executable; the hub adds
   `--mode rpc-ui --config <overlay> --model <p/id> [--thinking L]` (no approval mode: decision 19) plus
   `--session-dir <dir>` (fresh) or `--resume=<file>` (resume), `--append-system-prompt <role file>` for the
-  lead and lanes, and `--tools <read-only set>` for look-only lanes (OPC-46). Extra owner flags
+  Cataly and work sessions, and `--tools <read-only set>` for look-only work sessions (OPC-46). Extra owner flags
   may not touch any of these.
 - The bridge is found through OMP's global extension folder (11.2), not passed with `-e`. Passing `-e` as
   well would load it twice. Health fails, and starts are refused, if the extension link is missing or stale.
@@ -250,10 +250,10 @@ time with immediate "busy" refusal; delivery receipts keyed by request ID (HOST-
   cooldown-expiry` (both OMP's defaults, pinned so an owner config cannot silently differ); `retry.fallbackOn`
   and `retry.fallbackChains` only when set in Cataly's `[fallback]` config (9.2).
 - One hosted-tool policy table generates hiding settings and execution denial across hosted roles.
-  `eval` follows `[lead] eval` and `[lanes] eval`: `ask` (default) sets `eval.py: true`,
+  `eval` follows `[cataly] eval` and `[work] eval`: `ask` (default) sets `eval.py: true`,
   `eval.js: true` and `tools.approval.eval: prompt` (every cell asks the owner, in every approval
   mode); `deny` sets `eval.py: false`, `eval.js: false` and `tools.approval.eval: deny`, without
-  unavailable eval-helper guidance. Look-only lanes always deny; `archive.enabled: false` (eval's
+  unavailable eval-helper guidance. Look-only work sessions always deny; `archive.enabled: false` (eval's
   archive prelude) holds either way. OMP ranks a setting's own
   environment variable above `--config` and fills an unset or empty one from `.env` files (the working
   tree's included), so the table also lists every stock variable bound to a pinned setting (`PI_PY`,
@@ -267,15 +267,15 @@ time with immediate "busy" refusal; delivery receipts keyed by request ID (HOST-
   `PI_NOTIFICATIONS=off`, `CATALY_LAUNCH=<single-use token>`, `CATALY_SOCKET=<path>`, then the policy's
   pins, which a listed credential of the same name never replaces. No relay token, no Cataly secret,
   nothing secret in argv (HOST-06, req. 21).
-- Start sequence: record first, then spawn. The lead and lanes have 60 s per attempt to confirm
+- Start sequence: record first, then spawn. Cataly and work sessions have 60 s per attempt to confirm
   readiness and identity, a notice at 15 s, and a 5-minute window for exact-session retry after a
-  timeout with proven exit. See the startup rules in [configuration](docs/config.md#lead).
+  timeout with proven exit. See the startup rules in [configuration](docs/config.md#cataly).
 - Close: end stdin, wait 15 s, SIGTERM, 5 s, SIGKILL; signals only to the hub's own unreaped child.
 - At binding time the transcript is whatever `get_state` reports, not the path the hub asked for: OMP gives a
   process a fresh sibling file (new session ID, `parentSession` set) when another live process already holds the
   transcript's lease, and the hub binds the reported pair and reports the move once. After binding, any different
   pair faults the session (HOST req. 26); the two rules do not overlap (docs, session storage).
-- Goals use rpc `goal` (verified), so lanes keep OMP goal mode (HOST-19; LANE req. 15g, 44-45).
+- Goals use rpc `goal` (verified), so work sessions keep OMP goal mode (HOST-19; LANE req. 15g, 44-45).
 
 ### 4.3 Tern (optional)
 
@@ -286,28 +286,28 @@ time with immediate "busy" refusal; delivery receipts keyed by request ID (HOST-
 - Control through the bridge: deliver (`sendMessage` custom message with the delivery ID in `details`; wake =
   `triggerTurn`, steer = `sendUserMessage` steer), interrupt (`ctx.abort`), model (`pi.setModel`), goal
   create/pause/resume (`ctx.sessionModes.set`, TUI only; OMP takes a mode change only between turns, so a tern
-  lane's goal is created before its kickoff), shutdown (`ctx.shutdown`).
+  work session's goal is created before its kickoff), shutdown (`ctx.shutdown`).
 - Dialogs belong to the person at the terminal. The hub observes approvals and reports the session blocked; it
   never answers. Forms may be mirrored to the owner's thread (EXT requirement 42); first answer wins.
 - Session switches by the user are detected and fenced as in PATCH-01 rules 6-9 and 12-14.
 - Tern work sessions support open, stop, submit, close and reopen; only remote dialog answers
   are missing. Losing the bridge connection marks the work session disconnected.
-- Automatic goal resume on an owner or lead answer is headless-only and never clears an owner
+- Automatic goal resume on an answer from the owner or Cataly is headless-only and never clears an owner
   hold or pending reopen. Tern cannot prove who paused its goal; it keeps the goal paused until
   an explicit terminal resume or a stop followed by reopen.
 
 ### 4.4 Headless on a worker
 
-- A lane may run on a worker (`docs/design/workers.md`): the headless runtime spawns the worker's own OMP over
+- A work session may run on a worker (`docs/design/workers.md`): the headless runtime spawns the worker's own OMP over
   the worker's SSH stream (`worker::Place`), with no hub credentials. Its session file stays on the worker and
   is recorded as `worker:<name>:<path>`; delivery and resume checks run there with the same parsers.
 - Git (worktree, unsent work, fingerprint) and `command`/`file` checks run on the worker; GitHub and web checks
-  on the hub. The worker uses its own bare clone per origin and a worktree per lane at a pushed commit.
-- Bridge connections are channels of the worker stream, accepted only for that worker's lanes.
-- A drop ends the remote OMP; the lane is lost and comes back through the hub-restart path (decision 9) once
+  on the hub. The worker uses its own bare clone per origin and a worktree per work session at a pushed commit.
+- Bridge connections are channels of the worker stream, accepted only for that worker's work sessions.
+- A drop ends the remote OMP; the work session is lost and comes back through the hub-restart path (decision 9) once
   the worker answers. A delivery the drop left unconfirmed is then found in the session file or ends in doubt
   (9.3); unlike a local process, the remote one ended out of the hub's sight, so its file never proves it
-  absent: only a batch carrying a relayed owner message is resent, once, in doubt. A lane for an offline
+  absent: only a batch carrying a relayed owner message is resent, once, in doubt. A work session for an offline
   worker is queued and starts when the worker is reachable.
 
 ## 5. Relays and voice
@@ -331,7 +331,7 @@ Each relay (Discord, Telegram, Slack) implements one trait; everything after nor
 | Health | Connected, last good event, receive-lag percentiles (TELE-07, MSG requirement 15). |
 
 Shared pipeline, one implementation: normalise → gate → durable arrival queue → route (open question answer,
-then the room's owning session, then the lead; DISC-IN-13) → hand-off through the target's inbox → confirm
+then the room's owning session, then Cataly; DISC-IN-13) → hand-off through the target's inbox → confirm
 in the session file → commit. One HTTP client and policy for all relays (MSG-06, DISC-OUT-23): 5 s connect,
 10 s per ordinary call (15 s for Telegram and Slack per MSG requirement 9), no redirects, 2 MiB body cap,
 reads retried with backoff, writes never retried after an uncertain outcome. Tokens never appear in logs.
@@ -346,20 +346,23 @@ turn the request started, read from the session file once that turn ends (`promp
 `agent_end` that only awaits background work), table-rendered, split, stored in the outbox part by part, and
 posted as a linked reply, or into the thread started from the request (DISC-OUT req. 25). The stop gate
 (EXT-24) remains as the rare fallback. A turn woken only by Cataly's own messages (`[event]` lines, recaps)
-answers no request, so its final message is posted nowhere: that is by design, not a lost answer. The lead
+answers no request, so its final message is posted nowhere: that is by design, not a lost answer. Cataly
 tells the owner with its tool's `answer` (a follow-up to a request) or `question.ask`. A question that names
-no room or thread goes to its request's room, else the room of the lane it names (`source` `lane:<key>`) or
-of the lane events that woke the run. OMP dialogs of such a run take that room too. Only when no room is
+no room or thread goes to its request's room, else the room of the work session it names (`source` `lane:<key>`) or
+of the work session events that woke the run. OMP dialogs of such a run take that room too. Only when no room is
 known does a question go to the home channel; an approval is then denied.
 
 ### 5.2 Voice is a separate module
 
 Voice (VOICE-01 to VOICE-24) is the `cataly-voice` crate behind a Cargo feature, so a build without it carries
 no audio code (10.1). It reaches the hub only through its `VoiceHost` trait: Discord voice events from the one
-Gateway connection (VOICE-03), the lead-delivery API with receipt proof (VOICE-15), status reads and note posts.
+Gateway connection (VOICE-03), delivery to Cataly with receipt proof (VOICE-15), status reads and note posts.
 Its parts: Discord voice connection with DAVE end-to-end encryption, Opus decode/encode, 24 kHz resampling and
 pacing, a realtime model session with delegated tools, a usage ledger with hard caps, and the playback-proof
-queue for lead replies. It has its own spending rules (9.2).
+queue for Cataly's replies. It has its own spending rules (9.2).
+
+The realtime model uses `pass_to_cataly` to pass a request to Cataly and `read_status` with the `work`
+part to read work-session status. The `VoiceHost` and its stored records keep their internal identities.
 
 **Two transports to the realtime model, one session logic (owner decision 11, VOICE-11, VOICE-12).** The
 session state machine, tools, ledger, pacing and playback proof are written once against a `RealtimeLink`
@@ -368,7 +371,7 @@ then Opus over SRTP plus a data channel for events, through str0m). Config selec
 is not started. Provider standby stays dropped: idle close plus wake on speech covers it. Both transports are
 tested in CI against a fake realtime server and, before each release that changes voice, against the real
 API under the gated live test (`tests/live_voice.rs`). OMP's own live voice (`live_connect`, docs) is not
-used: it binds voice to the lead's process and Codex sign-in and has no spending ledger.
+used: it binds voice to Cataly's process and Codex sign-in and has no spending ledger.
 
 ## 6. Job engine
 
@@ -389,10 +392,10 @@ Every timed or watching behaviour is a row in one `jobs` table plus a built-in *
 | `items` (new-items watch, e.g. mail) | OJ-19 | 30 min / 5 min | new item |
 | `digest` (owner return) | OJ-20, OJ-21 | on owner message | — |
 | `unanswered` | OJ-22 | removed in 0.2.11 | — |
-| `oversight` (per lane) | WS-10 to WS-22, COORD-06 | deadline-driven + 5 min sweep | state difference |
+| `oversight` (per work session) | WS-10 to WS-22, COORD-06 | deadline-driven + 5 min sweep | state difference |
 | `pressure` (host) | LANE-09 | 60 s | state difference |
 | `notes` (owner-notes refresh) | COORD-36 | once a day at `notes_hour` | — |
-| Ops panel publication | Ops room | on change, ≤ 1 per 60 s per destination | body difference; lane-only board removed in 0.2.9 |
+| Ops panel publication | Ops room | on change, ≤ 1 per 60 s per destination | body difference; separate work-session board removed in 0.2.9 |
 | `update` (release notice) | IR-21, IR-22 | 24 h | new version |
 
 **Model watch with fallback on (owner decision 7).** A session on a different model than requested is now
@@ -405,7 +408,7 @@ no cooldown), although a refusal concerns one message and not the model's availa
 reason names no usage or rate limit the hub returns the session to its requested model through OMP's public
 `set_model` before the next turn it starts, which ends OMP's fallback state before OMP's own check at that
 prompt, so the two never race. The old 10/20/40-minute recovery ladder is not built. If a session is still off
-model an hour after the requested provider's reset time from the quota job, the owner is told once. The lane
+model an hour after the requested provider's reset time from the quota job, the owner is told once. The work session
 model pin follows the
 same rule: the bridge's barrier (EXT-14) accepts the requested model and any model OMP itself announced as the
 fallback target in that session, and aborts on anything else. The start-time readback (HOST req. 27) still
@@ -415,8 +418,8 @@ A job instance is configuration: name, kind, enabled, cadence or trigger, per-ti
 destinations, kind settings (OJ-01). Several instances of one kind may exist (two backups, two mail watches).
 
 Every job reports through one typed `Event`: time, job, subject, kind, severity, text (≤ 400 chars), optional
-body, lane and thread links, urgent flag, dry flag (WS-01 requirement 2). Events are appended to the store and
-to a rotating owner-readable log (10 MiB), then routed: to the lead's inbox (urgent wakes, quiet waits), to
+body, work session and thread links, urgent flag, dry flag (WS-01 requirement 2). Events are appended to the store and
+to a rotating owner-readable log (10 MiB), then routed: to Cataly's inbox (urgent wakes, quiet waits), to
 relay destinations, or kept locally. Messenger posts never mention anyone and pass the outgoing text checks
 (OJ-26).
 
@@ -433,9 +436,9 @@ relay destinations, or kept locally. Messenger posts never mention anyone and pa
 - Commands: argument vector only, no shell; one per job, four across the hub; timeout, output cap, TERM then
   KILL after 5 s; stdin closed; output to private files (WS req. 59-60, OJ req. 9).
 - Dry run: full tick, events marked dry, no post, no action; dry state kept apart and discarded on going live.
-  "Run once" (dry) is open to the owner and the lead.
-- Authority: only the owner changes jobs that are owner jobs; the lead may list, run once dry, and manage its own
-  stream jobs and timed jobs (WS req. 51, 74); lanes manage nothing.
+  "Run once" (dry) is open to the owner and Cataly.
+- Authority: only the owner changes jobs that are owner jobs; Cataly may list, run once dry, and manage its own
+  stream jobs and timed jobs (WS req. 51, 74); work sessions manage nothing.
 - The scheduler sleeps until the next due time (recomputed on change and on a wall-clock jump over 30 s); no
   polling loop.
 
@@ -445,12 +448,12 @@ relay destinations, or kept locally. Messenger posts never mention anyone and pa
 
 | Data | Store | Why |
 | --- | --- | --- |
-| All records: sessions, receipts, deliveries, lanes and history, reports, steps, evidence, questions, grants, request log, owed replies, outbox, relay positions, arrival queue, inboxes, jobs, runs, transition memory, events, PR cursors, backlog, verdicts, voice ledger and reply queue, update state | **SQLite**, one file `<state>/cataly.db` | Many small records that must change together in one transaction (hand-off = queue removal + position + receipt, DISC-IN req. 49). WAL gives crash safety without the lock files, temp-file renames and torn-line repair the old product needed (EVR-41). One file to back up. Bundled SQLite means no system dependency. |
+| All records: sessions, receipts, deliveries, work sessions and history, reports, steps, evidence, questions, grants, request log, owed replies, outbox, relay positions, arrival queue, inboxes, jobs, runs, transition memory, events, PR cursors, backlog, verdicts, voice ledger and reply queue, update state | **SQLite**, one file `<state>/cataly.db` | Many small records that must change together in one transaction (hand-off = queue removal + position + receipt, DISC-IN req. 49). WAL gives crash safety without the lock files, temp-file renames and torn-line repair the old product needed (EVR-41). One file to back up. Bundled SQLite means no system dependency. |
 | Configuration | TOML file `<config>/config.toml` | Owner-edited; strict validation; reload on request (WS-35). |
 | Secrets (relay tokens, voice key) | One file each in `<config>/secrets/`, 0600 | Read only by the hub; never in config, env of children, or logs (OPC-87). |
 | Job run output, spill bodies over 64 KiB, stderr logs of children (1 MiB cap), digest bodies | Files under `<state>/files/`, 0600 | Large opaque blobs; the store keeps paths and hashes. |
 | Event log for the owner | Rotating JSON-lines file, 10 MiB | Readable with ordinary tools (WS requirement 7). |
-| Profile | Owner's files | The lead edits the profile; the hub only checks, snapshots and reverts it. |
+| Profile | Owner's files | Cataly edits the profile; the hub only checks, snapshots and reverts it. |
 | Transcripts | OMP's session files | Owned by OMP; the hub only reads them. |
 
 ### 7.2 Rules
@@ -463,7 +466,7 @@ relay destinations, or kept locally. Messenger posts never mention anyone and pa
   re-reads it under that lock, and a checkpoint or the owner's `sqlite3` takes it too. So the writer has
   `busy_timeout=5000`; a lock held longer fails the write, and the hub exits (2.2). FULL costs one fsync per
   commit. The owner's wake does not wait for it: decision 15 writes an owner
-  request to the lead while its arrival, delivery and hand-off records commit, and recovery reads the lead's
+  request to Cataly while its arrival, delivery and hand-off records commit, and recovery reads Cataly's
   transcript before any resend (9.3). Weaker durability stays ruled out.
   `journal_size_limit=1048576` trims the reusable WAL to 1 MiB after a checkpoint; it is not a cap
   on an active transaction or a WAL pinned by readers. Automatic checkpointing stays at SQLite's default.
@@ -483,7 +486,7 @@ relay destinations, or kept locally. Messenger posts never mention anyone and pa
 | --- | --- |
 | Meta | `meta` (schema version, min reader, install ID), `bindings` (relay account + owner pairs) |
 | Sessions | `sessions` (handle, role, runtime, cwd, model, state, bound IDs, stop record), `receipts`, `deliveries` (PATCH-01 states), `inbox` (target, sender, text, state, identity), `once_ids` |
-| Lanes | `lanes`, `lane_history`, `lane_runs`, `queued_launches`, `open_dedupe`, `shell_rules`, `shell_grants`, `worktrees` |
+| Work sessions | `lanes`, `lane_history`, `lane_runs`, `queued_launches`, `open_dedupe`, `shell_rules`, `shell_grants`, `worktrees` |
 | Evidence | `reports`, `steps`, `step_receipts`, `evidence_seen`, `published_files`, `file_versions`, `learned_rules` |
 | Owner | `questions`, `grants`, `requests` (request log), `owed_replies`, `consent`, `thread_owner` |
 | Relays | `positions`, `arrival_queue`, `handoffs`, `outbox_parts`, `read_marks`, `thread_journal`, `room_notes`, `recall_rows`, `slack_threads`, `status_posts` |
@@ -492,7 +495,7 @@ relay destinations, or kept locally. Messenger posts never mention anyone and pa
 | Release | `update_state` (last check, announced, silenced) |
 
 `lanes` is indexed by its record's session handle and session ID (schema 15, additive): the shell
-veto, model checks, bridge hellos and a worker's parent lookup read only the lanes they name.
+veto, model checks, bridge hellos and a worker's parent lookup read only the work sessions they name.
 
 ## 8. Control plane
 
@@ -504,10 +507,10 @@ veto, model checks, bridge hellos and a worker's parent lookup read only the lan
   (Tokio's `peer_cred`: `SO_PEERCRED` on Linux, `getpeereid` on macOS) that the connecting UID equals the
   hub's. Other UIDs are closed without a reply (HOST req. 72).
 - **Authority above that.** Same-UID processes are not a security boundary, so authority is assigned, not
-  claimed: a bridge connection gets the role the hub gives its session at hello (lead, lane with key and run,
+  claimed: a bridge connection gets the role assigned by the hub at hello (`lead` or `lane` with key and run,
   none); a CLI connection is the owner, unless its peer PID descends from an OMP child the hub spawned, in which
   case it gets that session's role, which refuses every owner verb. This is the one gate on a session's `cataly`
-  commands: the shell veto does not judge them (section 9.1), so a lane may run read-only verbs.
+  commands: the shell veto does not judge them (section 9.1), so a work session may run read-only verbs.
   It does not claim to stop deliberate escape by code running as the owner.
 - **Protocol.** Newline-delimited JSON, at most 1 MiB per line, 64 connections, 60 s idle close (HOST req. 73-74).
   Request `{v, id, method, params}`; reply `{v, id, ok}` or `{v, id, err: {code, message}}`. Streams
@@ -533,9 +536,9 @@ veto, model checks, bridge hellos and a worker's parent lookup read only the lan
 
 ### 9.1 The owner's word (plan §7)
 
-Two limits remain, and nothing else: the word must really be the owner's, and on its own the lead does
+Two limits remain, and nothing else: the word must really be the owner's, and on its own Cataly does
 nothing dangerous (spend, delete or discard, publish, merge or deploy). When the owner's word names an act,
-the lead does it in that turn without asking again; worries (red CI, unsent work, cost, what a restart
+Cataly does it in that turn without asking again; worries (red CI, unsent work, cost, what a restart
 interrupts) go into the result. A refusal names what was blocked, why, and what to say instead. Nothing sends
 the owner to a terminal except steps that need his own hands: the Discord Developer Portal, pasting a token,
 inviting the bot.
@@ -545,21 +548,21 @@ inviting the bot.
 - A request is admitted only through a relay's owner gate. Text inside it that the owner did not write is
   passed in a separate data field (OPC-08, OPC-11).
 - **The owner's word** is `hub::owner::word`: the op's `message` must name an owner message the relay
-  admitted and handed to the lead with words of his own. A non-owner's message, `[data]`, a replied-to or
-  forwarded message, an attachment alone, a lane's thread message, a tool result, a page or memory is not
+  admitted and handed to Cataly with words of his own. A non-owner's message, `[data]`, a replied-to or
+  forwarded message, an attachment alone, a work session's thread message, a tool result, a page or memory is not
   one. `owner::once` makes an act single-use per owner message where repeating it would spend or disrupt.
   Timeouts, silence and recommendations never authorise (OPC-05, OPC-09, OPC-51).
-- Owner-bound lead ops (`cataly_lead`): `update.install`, `hub.restart`, `lead.restart`, `config.reload`,
+- Owner-bound ops on the `cataly` tool: `update.install`, `hub.restart`, `chat.restart`, `config.reload`,
   `job.enable`/`job.disable`, `pr.follow`/`pr.unfollow`, `work.stop`, `voice.restart`, `voice.reply`,
-  `model.set` (model and fallback), `worker.add`, `omp.reset` (spends a reset only when the owner names it,
-  once), `secret.show` (text unmasked, to the owner alone by Discord direct message), `profile.create`, and
-  `question.choose` on an owner-only question ("you decide").
-- Lane overrides with `message` use the same `word` and `once`: `lane.open` past the session or
-  worker cap, `lane.close` despite unsent work or open checks, and `lane.reopen` of a live lane.
+  `model.set` (model), `worker.add` (with optional `work` capacity), `omp.reset` (spends a reset only
+  when the owner names it, once), and `secret.show` (text unmasked, to the owner alone by Discord
+  direct message).
+- Work session overrides with `message` use the same `word` and `once`: `work.open` past the session or
+  worker cap, `work.close` despite unsent work or open checks, and `work.reopen` of a live work session.
   Worktree preservation, session identity, spending and proven writer-exit boundaries still hold.
-- Lane tools cannot open, close, post to the owner or lift their own limits (OPC-57).
-- The lead's goal tool may not create goals (the lead idles without one, OPC-36); lane goals are set by the
-  hub from the brief and done checks. OMP refusing a lane's goal warns the owner and the lane runs.
+- Work session tools cannot open, close, post to the owner or lift their own limits (OPC-57).
+- Cataly's goal tool may not create goals (Cataly idles without one, OPC-36); work session goals are set by the
+  hub from the request and done checks. If OMP refuses the goal, Cataly warns the owner and the session runs.
 
 The shell veto is an accidental-command guard, not a sandbox. It inspects submitted shell lines for
 recognizable spend commands (rule 0, `hub::shell_rule`: the command word past shell keywords, the
@@ -582,7 +585,7 @@ not establish a hard no-spend guarantee:
   `codexResets.autoRedeemWeekly`, `claudeResets.autoRedeem5h`, `claudeResets.autoRedeemWeekly` and
   `claudeResets.autoRedeemFable`. This stops only OMP's automatic redemption in the configured session.
   An explicit CLI/API request with usable credentials need not consult those settings. The hub runs
-  `omp usage reset` only for the lead's `omp.reset` on the owner's word naming that reset, once per owner
+  `omp usage reset` only for Cataly's `omp.reset` on the owner's word naming that reset, once per owner
   message; the bridge refuses recognizable submitted reset commands from every session as a non-overridable
   shell rule (OJ-13, OJ requirement 38), not as containment of other execution paths.
 - Spend-offer dialogs (built-in phrases plus owner phrases) are answered with cancel within 1 s, never with
@@ -592,7 +595,7 @@ not establish a hard no-spend guarantee:
   request could bill overage.
 - **Fallback is OMP's, not Cataly's.** The overlay sets `retry.modelFallback: true`. Which errors walk a chain
   (`retry.fallbackOn`) and the chains themselves (`retry.fallbackChains`) come from the owner's OMP config,
-  or from Cataly's `[fallback]` config section when the owner sets it there (`cataly setup`, or the lead's
+  or from Cataly's `[fallback]` config section when the owner sets it there (`cataly setup`, or Cataly's
   `model.set` on his word), in which case the overlay carries
   it. Cataly never invents a chain. OMP only falls back along a configured chain, so with none configured,
   "on" changes nothing and health shows that as INFO.
@@ -603,10 +606,10 @@ not establish a hard no-spend guarantee:
   session backstop, not a provider billing firewall.
 - Quota exhausted for good (a turn ends with a usage-limit error in `prompt_result`, meaning the chain is
   exhausted or absent) marks the session quota-blocked: no nudges, reminders or deliveries other than owner
-  requests; the lead is told once (OPC-58, OPC-64). A completed turn ends the block. The lead's block
+  requests; Cataly is told once (OPC-58, OPC-64). A completed turn ends the block. Cataly's block
   is kept in `meta` (`lead_quota_blocked`), so its next session after a sleep, a restart or a hub
   restart starts blocked too.
-- Guidance text for the lead and lanes says: never redeem a reset, buy credits, enable overage or switch
+- Guidance text for Cataly and work sessions says: never redeem a reset, buy credits, enable overage or switch
   account, provider or model yourself; OMP's configured fallback may change the model for you; when it is
   exhausted, stop, save progress and report. This replaces the stricter "no switching" wording in LANE req. 13
   and OPC-63/64.
@@ -636,7 +639,7 @@ path, including remote workers and shared MCP/LSP brokers. This credential isola
   Telegram and Slack uncertain writes are not replayed. A final headless transcript proving
   absence after the process exits permits one replay into that same conversation; a missing
   entry in a live process does not. Tern keeps its existing delivery-ID deduplication.
-- Uncertain outcomes stay visible, but do not fence later messages or prevent lead idle sleep.
+- Uncertain outcomes stay visible, but do not fence later messages or prevent Cataly's idle sleep.
   No manual confirm/release operation changes them. Panel creation is reconciled against the
   bot's own history: edit the found panel, create only on proven absence, and wait on a failed read.
 - A message found in another session's file is "misdelivered": never resent, owner told once.
@@ -649,28 +652,28 @@ path, including remote workers and shared MCP/LSP brokers. This credential isola
   still holds it (its readback counts the queue, which keeps the session busy) or the session is busy (in
   a turn or a dialog), however long that takes; doubt needs a real signal: the 30 s for its entry run once
   the session is idle, from the end of the turn the batch went into (PATCH-01 rule 10), and a process that
-  ended or a session that changed is decided as below. The lead and each lane check an unconfirmed batch
-  every 5 s; a lane only while one is unconfirmed, re-armed by its session's next event. OMP sends a user
+  ended or a session that changed is decided as below. Cataly and each work session check an unconfirmed batch
+  every 5 s; a work session only while one is unconfirmed, re-armed by its session's next event. OMP sends a user
   message's event before it appends the entry, so both also check again 100, 300 and 700 ms after that
-  event. Each inbox takes one flush or delivery at a time, so two never write the same rows; a lane's inbox
+  event. Each inbox takes one flush or delivery at a time, so two never write the same rows; a work session's inbox
   lock is taken after its turn lock, never before.
 - A session that takes no input (held for its model, a dialog open, its goal paused or blocked) gets no batch:
-  nothing is recorded or written for it, and its waiting messages are not polled. The lead's inbox is flushed
+  nothing is recorded or written for it, and its waiting messages are not polled. Cataly's inbox is flushed
   again when the session takes input again (an accepted model, a resumed goal, an answered dialog).
 - A relayed owner message with an uncertain result never holds its room. Its original request
-  and outcome remain recorded, the lead hears once, and later messages continue. The same ID
+  and outcome remain recorded, Cataly hears once, and later messages continue. The same ID
   is never treated as a fresh request. A failed hand-off remains distinct from uncertainty.
   Rooms an earlier version held for an uncertain hand-off lose that hold when the hub starts.
-- **Early wake (decision 15).** An owner request from a relay that goes to the lead alone is written before its
+- **Early wake (decision 15).** An owner request from a relay that goes to Cataly alone is written before its
   records commit, under a delivery marker derived from its request ID; on Discord, whose Gateway never
   replays a message to a new session, a live message is also handed off while its arrival commits (the
   room's position stays below it until then, so a crash leaves it to the catch-up read). A message not read
   live in this hub run (restart, catch-up, a hand-off made again) is looked up in the current and previous
-  lead transcripts before any send: found means delivered; a transcript that cannot be searched makes it in
-  doubt (the lead gets its text once in a notice, never as a request); with no lead running yet it waits.
+  Cataly's transcript before any send: found means delivered; a transcript that cannot be searched makes it in
+  doubt (Cataly gets its text once in a notice, never as a request); if Cataly is not running yet, it waits.
   Written with a record that then fails to commit is in doubt, never resent. Senders that cannot prove a
-  request was not written before (Telegram and Slack redeliver live, `cataly lead send` retries with the same
-  request ID, lane messages, notes) commit first.
+  request was not written before (Telegram and Slack redeliver live, `cataly chat send` retries with the same
+  request ID, work session messages, notes) commit first.
 - Remote approvals (off by default) deny on any doubt: a card that cannot be posted, an unacknowledged press,
   or a run that ended.
 
@@ -681,7 +684,7 @@ path. The values come from the specs; the main ones:
 
 | Call | Bound |
 | --- | --- |
-| `omp --version` / probe / start / rpc response / stdin write | 5 s, 4 KiB / 20 s / 30 s (lanes 180 s) / 15 s / 15 s |
+| `omp --version` / probe / start / rpc response / stdin write | 5 s, 4 KiB / 20 s / 30 s (work sessions 180 s) / 15 s / 15 s |
 | OMP close | 15 s, then TERM, 5 s, KILL |
 | `omp session lease`, `omp usage --json` | 10 s / 15 s, 1 MiB |
 | rpc frame | 1 MiB per line; 64 MiB reassembled on v2 |
@@ -714,7 +717,7 @@ privacy (`pub(crate)` at most) rather than by packages.
 | Crate | Contents | Why it is its own crate |
 | --- | --- | --- |
 | `cataly` (one package, `lib` + `bin` targets) | Modules: `cli`, `hub` (start-up, supervision, socket, dispatcher), `proto` (control and bridge messages), `sys` (paths, modes, atomic writes, locks, peer credentials, host readers, signals, sd_notify, stall detector), `log`, `store`, `omp` (rpc-ui client, launch, overlay, probe, session-file reader, usage and lease parsers), `host` (`Runtime` trait, headless, tern, session actors, deliveries, inboxes), `relay` (trait, pipeline, `http`, `text`, `discord`, `telegram`, `slack`), `jobs` (scheduler, events, routing, job kinds), `lanes` (lifecycle, reports, evidence, done checks, oversight, questions, profile) | The product. The `lib` target exists only so integration tests and the contract suite can call modules directly. |
-| `cataly-voice` (optional dependency behind the `voice` feature) | Discord voice connection, DAVE, Opus, resampling and pacing, realtime model over WebSocket and WebRTC, usage ledger, reply playback queue | (1) **Dependency kept out:** libopus (C), the DAVE/MLS stack and the WebRTC stack compile and link only in voice builds. (2) **Feature gate:** a build without voice contains none of it. (3) **Test seam:** the crate defines a small `VoiceHost` trait (lead delivery with receipt, status read, note post, Gateway voice events in); `cataly` implements it, and voice tests run against a fake host and a fake realtime server. Cargo forbids a dependency cycle, so the narrow trait is enforced by construction. |
+| `cataly-voice` (optional dependency behind the `voice` feature) | Discord voice connection, DAVE, Opus, resampling and pacing, realtime model over WebSocket and WebRTC, usage ledger, reply playback queue | (1) **Dependency kept out:** libopus (C), the DAVE/MLS stack and the WebRTC stack compile and link only in voice builds. (2) **Feature gate:** a build without voice contains none of it. (3) **Test seam:** the crate defines a small `VoiceHost` trait (delivery to Cataly with receipt, status read, note post, Gateway voice events in); `cataly` implements it, and voice tests run against a fake host and a fake realtime server. Cargo forbids a dependency cycle, so the narrow trait is enforced by construction. |
 | `extension/cataly.ts` | The bridge, at most 600 code lines (non-blank, non-comment), with its own tests | Not Rust; OMP loads TypeScript. |
 
 Removed boundaries, and why nothing is lost: `proto`, `sys`, `store`, `omp`, `host`, `relay`, `jobs` and `lanes`
@@ -731,7 +734,7 @@ with the largest share is split out then, along a module line that already exist
 | Session-file reading (incremental, bounded, file identity checks) | `omp::transcript` | delivery confirmation, answer capture, in-doubt search, spend totals, model watch, reopen header checks |
 | HTTP policy (deadlines, caps, retries, 429, outcome classes) | `relay::http` | all relays, voice signalling, GitHub release check, web done checks |
 | Text splitting, table rendering, width and cuts | `relay::text` | all relays, board, CLI output |
-| Delivery into a session (inbox, batching, in doubt, receipts) | `host::inbox` | relay hand-off, job events, oversight, lead-to-lane messages, voice pass-to-lead |
+| Delivery into a session (inbox, batching, in doubt, receipts) | `host::inbox` | relay hand-off, job events, oversight, messages from Cataly to work sessions, voice delivery to Cataly |
 | Transition memory and once-per-change emission | `jobs::memory` | every job kind, host notices, oversight |
 | Bounded subprocess (argv, timeout, cap, TERM then KILL) | `sys::command` | `omp --version`, usage, lease, `gh`, `git`, job commands, done checks |
 | Atomic owner-only file write | `sys::fs` | overlay, spill files, config setup, install |
@@ -809,9 +812,9 @@ OMP version under test, `biome` for lint and format.
 | Store | Migrations forward from every released schema; crash injection between write and commit | `store` module |
 | Fake servers | Discord Gateway + REST (resume, op 7/9, close codes, 429 buckets, nonces), Telegram long poll (409, 429, offsets), Slack Socket Mode and Web API, OpenAI-compatible model with scripted replies, realtime model (WebSocket and WebRTC signalling), GitHub via a fake `gh` | `tests/support/`, loopback only (DISC-OUT-27) |
 | Contract suite | Stock OMP in an isolated agent directory (`PI_CODING_AGENT_DIR`) with the loopback model in `models.yml`: probe; ready and negotiation; prompt, follow-up, steer, abort; `prompt_result` and `session_settled`; dialogs of each method; goals; resume and identity checks; lease; bridge load, hello, inert behaviour in ordinary sessions; delivery confirmation from the session file; PATCH-01 rules through real session changes | `tests/contract`, 30 s per case, 10 min total (PATCH-12) |
-| End to end | Hub + fake relays + stock OMP: request to answer posted; lane open to close; job delivery; restart recovery | `tests/e2e` |
+| End to end | Hub + fake relays + stock OMP: request to answer posted; work session open to close; job delivery; restart recovery | `tests/e2e` |
 | Benchmarks | Section 2.3 measures | `tests/bench`, results kept as CI artefacts |
-| Live voice | Both transports against the real realtime API: connect, one spoken exchange from recorded audio, pass-to-lead with receipt, cap stop | `tests/live_voice`, ignored by default; runs only with the owner's key in the environment and an explicit spending limit the owner approved; never in CI |
+| Live voice | Both transports against the real realtime API: connect, one spoken exchange from recorded audio, delivery to Cataly with receipt, cap stop | `tests/live_voice`, ignored by default; runs only with the owner's key in the environment and an explicit spending limit the owner approved; never in CI |
 
 ### 10.5 CI matrix
 
@@ -831,15 +834,18 @@ lookup of a green `ci` run has `actions: read` alone) except, in `omp-follow.yml
 Kept, in order of necessity (EXT "what must remain"): recognise a Cataly session (launch token or session
 marker entry) and stay inert otherwise, with no handlers beyond `session_start`/`session_switch` until accepted;
 one client connection with hello, heartbeat, reconnect and bounded buffer; forward events and snapshots; two
-tools registered after hello with schemas and descriptions supplied by the hub (`cataly_lead` for the lead,
-`cataly_lane` for lanes; each takes an `op` and typed arguments, so new operations need no bridge release; neither
-is named `cataly`, because OMP also offers a tool as a command of its embedded shell, where that name would hide the
-CLI; the owner's own actions, such as a restart, a config reload, jobs on or off, a followed PR, a
-released room, voice, the model and fallback, a worker or a reset he names, are `cataly_lead` ops bound to his
-message (`hub::owner`: a real owner hand-off to the lead in his own words) that run the same dispatcher method or
-CLI command with the owner's authority; a restart or a reset runs once per owner message, and a hub restart
-is the restart of the service that runs the hub (`systemctl --user restart`, `launchctl kickstart -k`; in place
-with no service), even while lanes work, once the lead's reply is posted);
+tools registered after hello with schemas and descriptions supplied by the hub: `cataly` for Cataly and
+`cataly_work` for work sessions. Each takes an `op` and typed arguments, so new operations need no bridge
+release. Call these tools directly, not through `bash`: inside OMP the tool name can shadow the CLI.
+The hello's `renamed_tools` capability selects those names. Without it, the hub advertises only
+`cataly_lead` or `cataly_lane` for the authenticated role, including after a session switch, so an
+older extension still executes its tool. Version-1 CLI wire method and status-area names stay stable.
+The owner's own actions, such as a restart, a config reload, jobs on or off, a followed PR, voice, the
+model, a worker or a reset he names, are `cataly` ops bound to his message. `hub::owner` requires an
+authenticated hand-off to Cataly in the owner's own words; the op then uses the same dispatcher method
+or CLI command with the owner's authority. A restart or reset runs once per owner message. A hub restart
+restarts the service that runs the hub (`systemctl --user restart`, `launchctl kickstart -k`; in place with
+no service), even while work sessions run, once Cataly's reply is posted;
 fingerprints and background-job completion facts from the live branch; hooks that exist only inside OMP
 (shell veto, subagent-spawn veto, system-prompt append, model barrier, stop gate, tern form interception);
 session marker and resumed-transcript ownership; tern control commands. It holds no records, no credentials,
@@ -899,8 +905,8 @@ rest on the registry's own integrity check, not on the release signature (11.4).
   30 newest releases and takes the highest `v<major>.<minor>.<patch>` that is neither draft nor prerelease and
   carries `SHA256SUMS` and `cataly-<v>.ts`; one that lacks this host's binary or the signature is refused by
   name. `install.sh` makes the same choice. It never downloads or installs by itself (IR-21, IR-22). When
-  the owner asks the lead to update, the lead's `update.install` names his message (plan §7: a real owner
-  hand-off) and starts `cataly update` once its reply is posted and the lead is idle, as a process of its
+  the owner asks Cataly to update, Cataly's `update.install` names his message (plan §7: a real owner
+  hand-off) and starts `cataly update` once its reply is posted and Cataly is idle, as a process of its
   own (a transient user unit under Cataly's systemd service); a second update while one is under way is
   refused, and an update that ends without stopping the hub is reported to the owner.
   A switch-back or attention outcome after the hub stopped is read from the existing `update.log`
@@ -917,7 +923,7 @@ rest on the registry's own integrity check, not on the release signature (11.4).
   remote worker to its own exact release, one at a time in the background, and `cataly update` ends with
   each worker's result (or says they are still running, after a bounded wait). Each worker runs its own
   `cataly update --tag v<hub version> --no-restart`, which verifies the release itself (11.4); the new
-  binary applies only when the worker has no live lane, so no turn is cut. A worker that speaks another
+  binary applies only when the worker has no live work session, so no turn is cut. A worker that speaks another
   protocol, or an npm or Bun install, is named for a manual update; a worker is never updated past the
   hub. This is part of the owner's `cataly update`, not something that installs by itself
   (docs/design/workers.md 2.8).
@@ -977,7 +983,7 @@ rest on the registry's own integrity check, not on the release signature (11.4).
 
 ### 12.1 Decided by the owner
 
-From `docs/decisions.md`. These are no longer assumptions.
+From `docs/decisions.md`. These rows record the original design decisions; see the earlier sections for current public names.
 
 | Decision | Topic | What this design does | Replaces row |
 | --- | --- | --- | --- |
@@ -1017,7 +1023,7 @@ numbers are kept from the first draft so references stay stable; decided rows mo
 | C14 | Session capacity | One `[sessions] cap` (default 8, including the lead); workers keep their own caps | Host memory and disk are measured for alerts, not for startup. |
 | C15 | Owner notes (COORD-34 to 37) vs owner profile (OPC-79) | One profile file with COORD format, checker, snapshots and OPC-79's evidence rule | Two files if the owner wants them separate. |
 | C16 | Request log: lead adds (EVR req. 44) vs hub opens on admission (OPC-80) | Hub opens an entry per admitted request; lead keeps next step and closes | None. |
-| C17 | Thread status: lead-set check-mark prefix (DISC-OUT-12) vs hub-set status words from lane state, no emoji (OPC-25, OPC-03) | Changed in 0.2.11: the hub derives one status from the stored lane state (in progress, needs you, done; done refused while another lane on the thread is open); it is the post's tag in the work-session forum (the watched forum with a status tag) and the ops panel's lanes line, never a title word; nothing is archived, and a word an earlier version put in a title comes off at the next change | Tag names are matched in either language. |
+| C17 | Thread status: lead-set check-mark prefix (DISC-OUT-12) vs hub-set status words from work session state, no emoji (OPC-25, OPC-03) | Changed in 0.2.11: the hub derives one status from the stored work session state (in progress, needs you, done; done refused while another work session on the thread is open); it is the post's tag in the work-session forum (the watched forum with a status tag) and the ops panel's work-session line, never a title word; nothing is archived, and a word an earlier version put in a title comes off at the next change | Tag names are matched in either language. |
 | C18 | Lane board vs ops panel | Lane-only board removed in 0.2.9; the panel retains the shared create/edit and uncertain-create recovery rule | None. |
 | C19 | Extension loading: `-e <path>` (HOST req. 19) vs global link (IR-23, EXT-01) | Global link only; a missing link fails health and start | Passing `-e` with `--no-extensions` would disable the owner's other extensions. |
 | C20 | TELE-15 merges into a "recall spec" that does not exist | Telegram turns feed the earlier-conversation store of DISC-IN-18 | None. |
