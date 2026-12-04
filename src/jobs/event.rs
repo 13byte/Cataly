@@ -344,25 +344,25 @@ const KINDS: [KindRow; 67] = [
     ),
     (
         EventKind::LeadStarted,
-        "lead.started",
+        "chat.started",
         &["session", "model", "how"],
-        "lead started ({how}) on {model}, session {session}",
+        "Cataly started ({how}) on {model}, session {session}",
     ),
     (
         EventKind::LeadNotStarted,
-        "lead.refused",
+        "chat.refused",
         &["reason"],
-        "lead not started: {reason}",
+        "Cataly not started: {reason}",
     ),
     (
         EventKind::LeadSlow,
-        "lead.slow",
+        "chat.slow",
         &["notice", "session"],
         "{notice}",
     ),
     (
         EventKind::LeadHeld,
-        "lead.held",
+        "chat.held",
         &["notice", "reason", "session"],
         "{notice}",
     ),
@@ -464,37 +464,37 @@ const KINDS: [KindRow; 67] = [
     ),
     (
         EventKind::LaneStarted,
-        "lane.started",
+        "work.started",
         &["lane", "detail"],
-        "lane {lane} {detail}",
+        "work session {lane} {detail}",
     ),
     (
         EventKind::WorkSubmitted,
         "work.submitted",
         &["lane", "proof"],
-        "lane {lane} submitted: {proof}",
+        "work session {lane} submitted: {proof}",
     ),
     (
         EventKind::WorkMessage,
         "work.message",
         &["lane", "text", "needs"],
-        "lane {lane}: {text}",
+        "work session {lane}: {text}",
     ),
     (
         EventKind::WorkEnded,
         "work.ended",
         &["lane", "reason"],
-        "lane {lane} ended: {reason}",
+        "work session {lane} ended: {reason}",
     ),
     (
         EventKind::LaneAlert,
-        "lane.alert",
+        "work.alert",
         &["lane", "what", "detail", "notice", "to"],
         "{notice}",
     ),
     (
         EventKind::LaneQueued,
-        "lane.queued",
+        "work.queued",
         &["lane", "detail"],
         "queued launch {lane} {detail}",
     ),
@@ -553,6 +553,19 @@ impl EventKind {
     }
 
     pub(crate) fn from_name(name: &str) -> Option<Self> {
+        let old = match name {
+            "lead.started" => Some(Self::LeadStarted),
+            "lead.refused" => Some(Self::LeadNotStarted),
+            "lead.slow" => Some(Self::LeadSlow),
+            "lead.held" => Some(Self::LeadHeld),
+            "lane.started" => Some(Self::LaneStarted),
+            "lane.alert" => Some(Self::LaneAlert),
+            "lane.queued" => Some(Self::LaneQueued),
+            _ => None,
+        };
+        if old.is_some() {
+            return old;
+        }
         KINDS.iter().find(|r| r.1 == name).map(|r| r.0)
     }
 
@@ -628,12 +641,19 @@ impl Template {
             match part {
                 Part::Text(t) => out.push_str(t),
                 Part::Field(f) => {
-                    out.push_str(
-                        values
-                            .iter()
-                            .find(|(k, _)| k == f)
-                            .map_or("", |(_, v)| v.as_str()),
-                    );
+                    let value = values
+                        .iter()
+                        .find(|(k, _)| k == f)
+                        .map_or("", |(_, v)| v.as_str());
+                    match (*f, value) {
+                        ("role" | "target", "lead") => out.push_str("Cataly"),
+                        ("role", "lane") => out.push_str("work session"),
+                        ("target", target) if target.starts_with("lane:") => {
+                            out.push_str("work session ");
+                            out.push_str(target.trim_start_matches("lane:"));
+                        }
+                        _ => out.push_str(value),
+                    }
                 }
             }
         }
@@ -826,6 +846,19 @@ mod tests {
         names.dedup();
         assert_eq!(names.len(), KINDS.len(), "names are unique");
         assert_eq!(EventKind::from_name("run.nope"), None);
+        for (old, new) in [
+            ("lead.started", "chat.started"),
+            ("lead.refused", "chat.refused"),
+            ("lead.slow", "chat.slow"),
+            ("lead.held", "chat.held"),
+            ("lane.started", "work.started"),
+            ("lane.alert", "work.alert"),
+            ("lane.queued", "work.queued"),
+        ] {
+            let kind = EventKind::from_name(old).unwrap();
+            assert_eq!(kind.name(), new);
+            assert_eq!(EventKind::from_name(new), Some(kind));
+        }
     }
 
     #[test]

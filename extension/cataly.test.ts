@@ -14,7 +14,7 @@ function fakeHub(role: string, sent: any[], connects: { n: number }): Deps["conn
 				sent.push(msg);
 				const reply = (ok: unknown) => queueMicrotask(() => onLine(JSON.stringify({ v: 1, id: msg.id, ok })));
 				if (msg.method === "bridge.hello")
-					reply({ role, key: "k1", guidance: "GUIDE", tools: [{ name: "cataly_lead", description: "d", parameters: { type: "object" } }] });
+					reply({ role, key: "k1", guidance: "GUIDE", tools: [{ name: "cataly", legacy_name: "cataly_lead", description: "d", parameters: { type: "object" } }] });
 				if (msg.method === "bridge.tool") reply({ text: `did ${msg.params.input.op}` });
 				if (msg.method === "bridge.stop") reply({ context: msg.params.answered ? null : "owed" });
 			},
@@ -53,11 +53,11 @@ test("a launched session is accepted, gets its tool and guidance, forwards calls
 	await pi.emit("session_start", {}, ctx);
 	expect(connects.n).toBe(1);
 	expect(sent[0].method).toBe("bridge.hello");
-	expect(sent[0].params).toMatchObject({ ext: 1, token: "tok", session: "s1", agent: "main" });
+	expect(sent[0].params).toMatchObject({ ext: 1, token: "tok", session: "s1", agent: "main", renamed_tools: true });
 	expect(b.token).toBeUndefined();
-	expect(pi.tools.map(t => t.name)).toEqual(["cataly_lead"]);
+	expect(pi.tools.map(t => t.name)).toEqual(["cataly"]);
 	// A direct call only: never mounted as a bash command, and OMP runs it without asking.
-	expect(pi.tools[0]).toMatchObject({ loadMode: "essential", approval: { tier: "write", policy: "allow" } });
+	expect(pi.tools[0]).toMatchObject({ loadMode: "essential", legacyName: "cataly_lead", approval: { tier: "write", policy: "allow" } });
 	const prompt = await pi.emit("before_agent_start", { systemPrompt: ["BASE"] }, ctx);
 	expect(prompt).toEqual({ systemPrompt: ["BASE", "GUIDE"] });
 	expect(await pi.emit("before_agent_start", { systemPrompt: ["BASE", "GUIDE"] }, ctx)).toBeUndefined();
@@ -65,7 +65,7 @@ test("a launched session is accepted, gets its tool and guidance, forwards calls
 	expect(await pi.emit("before_agent_start", { systemPrompt: ["BASE"] }, ctxOf(pi, "sub"))).toBeUndefined();
 	const result = await pi.tools[0].execute("call-1", { op: "requests" }, undefined, undefined, ctx);
 	expect(result.content[0].text).toBe("did requests");
-	expect(sent.find(m => m.method === "bridge.tool").params).toMatchObject({ call: "call-1", tool: "cataly_lead", session: "s1" });
+	expect(sent.find(m => m.method === "bridge.tool").params).toMatchObject({ call: "call-1", tool: "cataly", session: "s1" });
 	expect(await pi.emit("session_stop", {}, ctx)).toEqual({ continue: true, additionalContext: "owed" });
 	await pi.emit("message_end", { message: { role: "assistant", content: [{ type: "text", text: "done" }], stopReason: "stop" } }, ctx);
 	expect(await pi.emit("session_stop", {}, ctx)).toBeUndefined();
@@ -112,7 +112,7 @@ test.each(["close", "timeout"])("an unanswered first hello retries after %s with
 					if (hellos.length <= 2) {
 						if (failure === "close") queueMicrotask(onClose);
 					} else queueMicrotask(() => onLine(JSON.stringify({ id: msg.id, ok: {
-						role: "lead", key: "accepted", guidance: "GUIDE", tools: [{ name: "cataly_lead" }],
+						role: "lead", key: "accepted", guidance: "GUIDE", tools: [{ name: "cataly" }],
 					} })));
 				},
 				close: onClose,
@@ -158,7 +158,7 @@ test.each(["close", "timeout"])("an unanswered first hello retries after %s with
 		expect(b.wired).toBe(true);
 		expect(b.connecting).toBe(false);
 		expect(b.attempt).toBe(0);
-		expect(pi.tools.map(t => t.name)).toEqual(["cataly_lead"]);
+		expect(pi.tools.map(t => t.name)).toEqual(["cataly"]);
 		expect(pi.entries).toHaveLength(1);
 		expect(warnings).toHaveLength(1);
 		expect(deadlines.size).toBe(0);
@@ -208,7 +208,7 @@ test.each(["none", "err", "lost"])("an accepted session's reconnect retries only
 					if (msg.method !== "bridge.hello") return;
 					keys.push(msg.params.key);
 					if (keys.length === 2 && reply === "lost") return queueMicrotask(onClose);
-					const answer = keys.length !== 2 ? { ok: { role: "lane", key: `k${keys.length}`, tools: [{ name: "cataly_lane" }] } }
+					const answer = keys.length !== 2 ? { ok: { role: "lane", key: `k${keys.length}`, tools: [{ name: "cataly_work" }] } }
 						: reply === "none" ? { ok: { role: "none", reason: "not a session of this hub" } }
 						: { err: { code: "bad_request", message: "refused" } };
 					queueMicrotask(() => onLine(JSON.stringify({ id: msg.id, ...answer })));
@@ -263,7 +263,7 @@ test.each(["session_switch", "session_branch", "session_tree"])("a switch replac
 			const msg = JSON.parse(line);
 			if (msg.method !== "bridge.hello" && msg.method !== "bridge.switch") return;
 			const ok = { role, key: "key", guidance: role, shell: role !== "none", pin: role === "lane" ? "fake/primary" : null,
-				tools: role === "none" ? [] : [{ name: `cataly_${role}`, parameters: { type: "object" } }] };
+				tools: role === "none" ? [] : [{ name: role === "lead" ? "cataly" : "cataly_work", parameters: { type: "object" } }] };
 			queueMicrotask(() => onLine(JSON.stringify({ id: msg.id, ok })));
 		},
 		close() { closed += 1; onClose(); },
@@ -277,15 +277,15 @@ test.each(["session_switch", "session_branch", "session_tree"])("a switch replac
 	await pi.emit(event, { reason: "resume" }, ctx);
 	activating.resolve();
 	await b.toolsActive;
-	expect(pi.active()).toEqual(["read", "bash", "cataly_lane"]);
+	expect(pi.active()).toEqual(["read", "bash", "cataly_work"]);
 	expect(b.pin).toBe("fake/primary");
 	await expect(leadTool.execute("old-lead", {}, undefined, undefined, ctx)).rejects.toThrow("not available");
 	role = "lead"; session = "s1";
 	await pi.emit(event, { reason: "resume" }, ctx);
 	await b.toolsActive;
-	expect(pi.active()).toEqual(["read", "bash", "cataly_lead"]);
+	expect(pi.active()).toEqual(["read", "bash", "cataly"]);
 	expect(b.pin).toBeUndefined();
-	expect(pi.tools.filter(t => t.name === "cataly_lead").length).toBe(1);
+	expect(pi.tools.filter(t => t.name === "cataly").length).toBe(1);
 	role = "none"; session = "unrelated";
 	await pi.emit(event, { reason: "resume" }, ctx);
 	await b.toolsActive;
@@ -343,7 +343,7 @@ test.each(["offline", "disconnect"])("a missing switch reply drops authority and
 			write(line) {
 				const msg = JSON.parse(line);
 				if (msg.method === "bridge.hello") queueMicrotask(() => onLine(JSON.stringify({ id: msg.id, ok: {
-					role: "lead", key: "old-key", tools: [{ name: "cataly_lead", parameters: { type: "object" } }],
+					role: "lead", key: "old-key", tools: [{ name: "cataly", parameters: { type: "object" } }],
 				} })));
 				if (msg.method === "bridge.switch") onClose();
 			},
@@ -476,7 +476,7 @@ test("a lane gets its tool, its shell veto fails closed, and the model barrier a
 	const model = { provider: "fake", id: "primary" };
 	const ctx = laneCtx(pi, model, aborts);
 	await pi.emit("session_start", {}, ctx);
-	expect(pi.tools.map(t => t.name)).toEqual(["cataly_lane"]);
+	expect(pi.tools.map(t => t.name)).toEqual(["cataly_work"]);
 	expect(pi.handlers.has("tool_call")).toBe(true);
 	// Shell rules: the hub decides; a denied command is blocked with the hub's reason.
 	expect(await pi.emit("tool_call", { toolName: "bash", toolCallId: "c1", input: { command: "ls" } }, ctx)).toBeUndefined();
@@ -674,14 +674,14 @@ test("a goal entered right after the hello keeps the bridge tool: commands wait 
 		return { ok: true, changed: true };
 	};
 	const first = { n: 1, session: "s1", op: "goal", action: "enter", objective: "Do it" };
-	bridge(pi, { env: { CATALY_LAUNCH: "t" }, connect: ternHub(sent, hub, first, [{ name: "cataly_lane" }]), uid: () => 1 });
+	bridge(pi, { env: { CATALY_LAUNCH: "t" }, connect: ternHub(sent, hub, first, [{ name: "cataly_work" }]), uid: () => 1 });
 	await pi.emit("session_start", {}, ctx);
 	await settle();
 	expect(replies(sent)).toEqual([]);
 	activation.resolve();
 	await settle();
 	expect(replies(sent)).toMatchObject([{ n: 1, goal: { status: "active" } }]);
-	expect(pi.active()).toEqual(["read", "bash", "cataly_lane", "goal"]);
+	expect(pi.active()).toEqual(["read", "bash", "cataly_work", "goal"]);
 });
 
 test("a user session switch is fenced: refused while a command runs, deliveries refused while it changes (check 2)", async () => {
@@ -968,7 +968,7 @@ test("background jobs forward one terminal update and tool calls carry no step e
 	expect(sent.filter(m => m.method === "bridge.tool").at(-1)?.params).not.toHaveProperty("facts");
 });
 
-test("an answer gets the per-op wait the hub serves, so a post after 5 s still reports", async () => {
+test("an answer still gets its per-op wait from a hub that serves the legacy tool name", async () => {
 	const pi = fakePi();
 	let answer: (() => void) | undefined;
 	const connect: Deps["connect"] = async (_path, onLine) => ({

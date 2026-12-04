@@ -1389,7 +1389,7 @@ fn a_lane_thread_goes_on_after_a_hand_off_in_doubt() {
     // are made now.
     let lost = now_id();
     let next = lost + 1;
-    hub.until(WAIT, || in_lane("Lane instructions").then_some(()));
+    hub.until(WAIT, || in_lane("Work session instructions").then_some(()));
     // The lane's OMP takes the message but never writes its entry.
     hub.fixture("omp", "noentry", Some(""));
     fake.say(FakeDiscord::message(source, lost, OWNER, "lost on the way"));
@@ -1419,13 +1419,17 @@ fn a_lane_thread_goes_on_after_a_hand_off_in_doubt() {
     // lanes' alert.
     let named = format!("{source}/{lost}");
     hub.until(WAIT, || {
-        (prompts_with(&hub, &["[in-doubt delivery]", "for lane w-2", &named]) == 1).then_some(())
+        (prompts_with(
+            &hub,
+            &["[in-doubt delivery]", "for work session w-2", &named],
+        ) == 1)
+            .then_some(())
     });
     assert_eq!(prompts_with(&hub, &["[in-doubt delivery]", &named]), 1);
     let alerts = hub
         .events()
         .into_iter()
-        .filter(|e| e["kind"] == "lane.alert" && e.to_string().contains("닿았는지 확실하지 않아"))
+        .filter(|e| e["kind"] == "work.alert" && e.to_string().contains("닿았는지 확실하지 않아"))
         .count();
     assert_eq!(alerts, 0, "{kinds:?}");
     assert!(hub.stop().success());
@@ -1458,7 +1462,8 @@ fn with_lane_threads_to_the_lead_the_lead_takes_a_lane_thread() {
     assert!(
         request.contains(&format!(
             "[discord {source}/{asked}] request from the owner"
-        )) && request.contains("[lane] This room is the thread of lane w-3"),
+        )) && request.contains("[work session] This room is the thread of work session w-3")
+            && request.contains("op work.send of the cataly tool"),
         "{request}"
     );
     // The lead's answer is the reply, in the thread; the owed reply settles.
@@ -1553,7 +1558,7 @@ fn lane_thread_to_lead(fake: &FakeDiscord, source: &str) -> (TestHub, String, u6
     hub.until(WAIT, || {
         std::fs::read_to_string(&file)
             .unwrap_or_default()
-            .contains("Lane instructions")
+            .contains("Work session instructions")
             .then_some(())
     });
     (hub, file, now_id())
@@ -3144,7 +3149,7 @@ fn a_local_approval_is_announced_once_in_the_request_room() {
     assert!(content.contains("Approve this fake write?"), "{content}");
     assert!(content.contains("remote approvals are off"), "{content}");
     assert!(
-        content.contains(r#"`cataly lead answer approval-1 '{"value":"Approve Once"}'`"#),
+        content.contains(r#"`cataly chat answer approval-1 '{"value":"Approve Once"}'`"#),
         "{content}"
     );
     assert_eq!(reference(&notice).as_deref(), Some("800000000000000081"));
@@ -4407,7 +4412,7 @@ fn with_tool_answers_only_the_answer_call_posts() {
     let (mut lead, hello) = LeadBridge::connect(&hub);
     let guidance = hello["guidance"].as_str().unwrap();
     assert!(
-        guidance.contains("unless the request says to answer with `cataly_lead` op `answer`"),
+        guidance.contains("unless the request says to answer with the `cataly` tool's `answer` op"),
         "{guidance}"
     );
     let (said, error) = lead.tool(&json!({
@@ -4443,7 +4448,7 @@ fn with_tool_answers_only_the_answer_call_posts() {
         "text": "x"
     }));
     assert!(
-        error && said.contains("not an owner message handed to the lead"),
+        error && said.contains("not an owner message handed to Cataly"),
         "{said}"
     );
     assert!(hub.stop().success());
@@ -4513,10 +4518,7 @@ fn the_lead_may_answer_a_message_in_doubt() {
         (handoff_state(&hub, source).as_deref() == Some("in_doubt")).then_some(())
     });
     hub.until(WAIT, || {
-        (prompts_with(
-            &hub,
-            &["[in-doubt delivery]", source, "cataly_lead op answer"],
-        ) == 1)
+        (prompts_with(&hub, &["[in-doubt delivery]", source, "cataly op answer"]) == 1)
             .then_some(())
     });
     let (mut lead, _) = LeadBridge::connect(&hub);
@@ -4918,7 +4920,7 @@ fn a_reload_changes_how_the_next_message_is_answered() {
     hub.start();
     ready(&hub);
     let first = ask_tool_lead(&hub, &fake, 800_000_000_000_000_347, "in flight");
-    assert!(!requests(&hub)[0].contains("cataly_lead op answer"));
+    assert!(!requests(&hub)[0].contains("[answer]"));
     hub.tool_answers();
     assert!(hub.cli(&["config", "reload"]).status.success());
     hub.fixture("omp", "release", Some(""));

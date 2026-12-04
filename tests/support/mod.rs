@@ -801,7 +801,7 @@ impl LeadBridge {
         };
         let hello = bridge.call(
             "bridge.hello",
-            &json!({ "ext": 1, "key": key, "session": session, "agent": "main" }),
+            &json!({ "ext": 1, "key": key, "session": session, "agent": "main", "renamed_tools": true }),
         );
         (bridge, hello)
     }

@@ -131,7 +131,7 @@ fn alert_detail(hub: &TestHub, words: &str) -> Option<String> {
     recovery::db(hub)
         .query_row(
             "SELECT json_extract(fields, '$.detail') FROM events \
-             WHERE kind = 'lane.alert' AND text LIKE ?1 ORDER BY id DESC LIMIT 1",
+             WHERE kind = 'work.alert' AND text LIKE ?1 ORDER BY id DESC LIMIT 1",
             [format!("%{words}%")],
             |row| row.get(0),
         )
@@ -469,7 +469,7 @@ fn steer_request_id_rejects_different_text() {
 fn a_message_to_a_lane_in_a_long_turn_is_steered_in_and_confirmed() {
     let (mut hub, work) = lane_hub("");
     start(&mut hub);
-    std::fs::write(data(&hub).join("hold"), "Lane instructions").unwrap();
+    std::fs::write(data(&hub).join("hold"), "Work session instructions").unwrap();
     open(&hub, "ci-speed", &json!({ "cwd": work }));
     let rec = record(&hub, "ci-speed");
     let file = PathBuf::from(rec["session_file"].as_str().unwrap());
@@ -518,11 +518,11 @@ fn a_message_to_a_lane_in_a_long_turn_is_steered_in_and_confirmed() {
     assert!(record(&hub, "ci-speed")["doubt"].is_null());
     assert_eq!(events_of(&hub, "delivery.in_doubt"), [] as [Value; 0]);
     assert!(
-        events_of(&hub, "lane.alert")
+        events_of(&hub, "work.alert")
             .iter()
             .all(|e| !e["text"].as_str().unwrap_or_default().contains("doubt")),
         "{:?}",
-        events_of(&hub, "lane.alert")
+        events_of(&hub, "work.alert")
     );
     std::fs::write(data(&hub).join("release"), "").unwrap();
     hub.stop();
@@ -589,10 +589,13 @@ fn model_mismatch_is_reported_and_the_lane_keeps_working() {
     let check = rec["model_check"].as_str().unwrap_or_default();
     assert!(check.starts_with("model mismatch"), "{rec}");
     let file = std::fs::read_to_string(rec["session_file"].as_str().unwrap()).unwrap();
-    assert!(file.contains("Lane instructions"), "the brief was sent");
+    assert!(
+        file.contains("Work session instructions"),
+        "the brief was sent"
+    );
     assert_eq!(goal(&hub, &rec["session_id"]), "active");
     let alerts = hub.until(WAIT, || {
-        let a = events_of(&hub, "lane.alert");
+        let a = events_of(&hub, "work.alert");
         (!a.is_empty()).then_some(a)
     });
     assert_eq!(alerts.len(), 1, "{alerts:?}");
@@ -627,9 +630,12 @@ fn a_refused_goal_warns_and_the_lane_runs() {
     assert_eq!(rec["state"], "running", "{rec}");
     assert!(goal(&hub, &rec["session_id"]).is_empty(), "no goal was set");
     let file = std::fs::read_to_string(rec["session_file"].as_str().unwrap()).unwrap();
-    assert!(file.contains("Lane instructions"), "the brief was sent");
+    assert!(
+        file.contains("Work session instructions"),
+        "the brief was sent"
+    );
     let alerts = hub.until(WAIT, || {
-        let a = events_of(&hub, "lane.alert");
+        let a = events_of(&hub, "work.alert");
         (!a.is_empty()).then_some(a)
     });
     let text = alerts[0]["text"].as_str().unwrap();
@@ -789,7 +795,7 @@ fn owner_alerts_off_keeps_only_urgent_lane_alerts_in_the_home_room() {
     lane(&hub, "send", &json!({ "key": "u-1", "text": "any news?" })).unwrap();
     // The other two alerts were raised before their `open` returned.
     hub.until(WAIT, || {
-        events_of(&hub, "lane.alert").into_iter().find(|e| {
+        events_of(&hub, "work.alert").into_iter().find(|e| {
             e["text"]
                 .as_str()
                 .unwrap_or_default()
@@ -800,7 +806,7 @@ fn owner_alerts_off_keeps_only_urgent_lane_alerts_in_the_home_room() {
         recovery::db(&hub)
             .query_row(
                 "SELECT COUNT(*) FROM event_deliveries d JOIN events e ON e.id = d.event_id \
-                 WHERE e.kind = 'lane.alert' AND e.text LIKE ?1",
+                 WHERE e.kind = 'work.alert' AND e.text LIKE ?1",
                 [format!("%{what}%")],
                 |row| row.get(0),
             )
@@ -861,7 +867,7 @@ fn reports_need_the_current_run_and_accept_plain_text() {
         refused["text"]
             .as_str()
             .unwrap()
-            .contains("the lane moved on")
+            .contains("the work session moved on")
     );
     // An earlier run: park and reopen; the old connection's run is gone.
     lane(&hub, "stop", &json!({ "key": "r-1", "reason": "later" })).unwrap();
@@ -870,7 +876,7 @@ fn reports_need_the_current_run_and_accept_plain_text() {
         closed["text"]
             .as_str()
             .unwrap()
-            .contains("the lane moved on"),
+            .contains("the work session moved on"),
         "a closed lane"
     );
     lane(&hub, "reopen", &json!({ "key": "r-1" })).unwrap();
@@ -879,7 +885,7 @@ fn reports_need_the_current_run_and_accept_plain_text() {
         earlier["text"]
             .as_str()
             .unwrap()
-            .contains("the lane moved on"),
+            .contains("the work session moved on"),
         "an earlier run"
     );
     hub.stop();
@@ -1135,7 +1141,7 @@ fn waiting_lane_gets_the_answer(config: &str) {
     assert_eq!(goal(&hub, &rec["session_id"]), "active");
     assert_eq!(record(&hub, "w-1")["state"], "running");
     let resumed = || {
-        events_of(&hub, "lane.alert")
+        events_of(&hub, "work.alert")
             .into_iter()
             .filter(|e| e["text"].as_str().unwrap().contains("다시 이어 갑니다"))
             .count()
@@ -1164,7 +1170,7 @@ fn waiting_lane_gets_the_answer(config: &str) {
         "any news?",
     ));
     hub.until(WAIT, || {
-        events_of(&hub, "lane.alert")
+        events_of(&hub, "work.alert")
             .into_iter()
             .find(|e| e["text"].as_str().unwrap().contains("아직 받지 못하고"))
     });
@@ -1260,7 +1266,7 @@ fn model_barrier_tells_a_headless_lane_once(hub: &TestHub, b: &mut Bridge, key: 
         detail.contains("pinned fake/primary; OMP is on fake/other"),
         "{detail}"
     );
-    let told = events_of(hub, "lane.alert")
+    let told = events_of(hub, "work.alert")
         .iter()
         .filter(|e| {
             e["text"]
@@ -1302,11 +1308,13 @@ fn shell_keeps_rule_zero_without_lane_grants() {
     assert_eq!(shell(&mut b, "rm -rf scratch")["allow"], true);
     // The lane's own tool named in bash is refused with a pointer to the direct call (DESIGN 12.2
     // A13); the tool name by path is judged by the rules as usual.
-    let report = "cataly_lane report --kind progress --text 'ready' 2>&1 | head -5";
-    for line in [report.to_string(), format!("ls; {report}")] {
-        let refused = shell(&mut b, &line).to_string();
-        let pointer = "\"allow\":false,\"reason\":\"No command ran: cataly_lane is a tool";
-        assert!(refused.contains(pointer), "{refused}");
+    for tool in ["cataly_work", "cataly_lane"] {
+        let report = format!("{tool} report --kind progress --text 'ready' 2>&1 | head -5");
+        for line in [&report, &format!("ls; {report}")] {
+            let refused = shell(&mut b, line).to_string();
+            let pointer = "\"allow\":false,\"reason\":\"No command ran: cataly_lane is a tool";
+            assert!(refused.contains(pointer), "{refused}");
+        }
     }
     assert_eq!(
         shell(&mut b, "/tmp/cataly_lane report --text 'git push'")["allow"],
@@ -1320,7 +1328,7 @@ fn shell_keeps_rule_zero_without_lane_grants() {
             &json!({"key": "s-1", "rule": 1, "reason": "approved"})
         )
         .unwrap_err()
-        .contains("unknown lane op")
+        .contains("unknown work-session op")
     );
     assert_eq!(
         b.call("bridge.shell", json!({ "tool": "bash", "command": 7 }))["allow"],
@@ -1476,7 +1484,7 @@ fn reports_reach_the_thread_at_once() {
     let updates = || {
         thread_posts(&fake)
             .into_iter()
-            .filter(|p| p.starts_with("Lane update:"))
+            .filter(|p| p.starts_with("Work session update:"))
             .collect::<Vec<_>>()
     };
     let stuck = format!(
@@ -1506,13 +1514,13 @@ fn reports_reach_the_thread_at_once() {
     drop(first_post);
     hub.until(WAIT, || (updates().len() == 4).then_some(()));
     let all = updates();
-    assert_eq!(all[0], "Lane update: halfway");
+    assert_eq!(all[0], "Work session update: halfway");
     assert_eq!(
         all[1],
-        "Lane update: [needs: lead] blocked on ~/notes.txt and [path removed], see https://ci.example/run"
+        "Work session update: [needs: cataly] blocked on ~/notes.txt and [path removed], see https://ci.example/run"
     );
-    assert_eq!(all[2], "Lane update: [needs: owner] which photo?");
-    assert_eq!(all[3], "Lane update: all done");
+    assert_eq!(all[2], "Work session update: [needs: owner] which photo?");
+    assert_eq!(all[3], "Work session update: all done");
     hub.until(WAIT, || {
         let reports = lane(&hub, "reports", &json!({ "key": "t-1" })).unwrap();
         reports
@@ -1588,7 +1596,7 @@ fn a_turn_without_a_report_posts_its_last_words_once() {
     assert!(!all.iter().any(|p| p == "The tests pass."), "{all:?}");
     assert_eq!(
         all.iter()
-            .filter(|p| *p == "Lane update: tests pass")
+            .filter(|p| *p == "Work session update: tests pass")
             .count(),
         1,
         "{all:?}"
@@ -1622,7 +1630,7 @@ fn a_progress_report_held_back_before_an_update_posts_once() {
     let posted = |fake: &FakeDiscord| {
         thread_posts(fake)
             .iter()
-            .filter(|p| *p == "Lane update: held back")
+            .filter(|p| *p == "Work session update: held back")
             .count()
     };
     start(&mut hub);
@@ -1661,7 +1669,7 @@ fn a_report_post_cut_short_by_a_crash_shows_once() {
     let shown = |fake: &FakeDiscord| {
         thread_posts(fake)
             .iter()
-            .filter(|p| *p == "Lane update: mid crash")
+            .filter(|p| *p == "Work session update: mid crash")
             .count()
     };
     hub.until(WAIT, || (shown(&fake) == 1).then_some(()));
@@ -1745,7 +1753,7 @@ fn report_attachments_reach_the_thread() {
     );
     let content = post.body["content"].as_str().unwrap();
     assert!(
-        content.starts_with("Lane update: [needs: owner] which mockup?"),
+        content.starts_with("Work session update: [needs: owner] which mockup?"),
         "{content}"
     );
     assert_eq!(post.body["attachments"][1]["filename"], "a.webp");
@@ -2584,19 +2592,22 @@ fn the_leads_shell_veto_refuses_spend_and_requires_direct_tool_calls() {
     // `lead.rs` checks that), so rule 0 no longer refuses it (it did before 0.2.9).
     assert_eq!(shell(&mut b, "cataly lead send hello")["allow"], true);
     // The lead's own tool named in bash (the owner's line) is refused with a pointer to the direct
-    // call, which is the only form OMP offers (DESIGN 12.2 A13).
-    let own = shell(
-        &mut b,
+    // call, which is the only form OMP offers (DESIGN 12.2 A13). This bridge did not announce the
+    // renamed tools, so the pointer names the tool it registered, for either spelling of the line.
+    for line in [
+        "cataly work.status 2>&1; echo ---; cataly jobs",
         "cataly_lead lane.status 2>&1; echo ---; cataly_lead jobs",
-    );
-    assert_eq!(own["allow"], false);
-    assert!(
-        own["reason"]
-            .as_str()
-            .unwrap()
-            .contains("Call cataly_lead directly as a tool call"),
-        "{own}"
-    );
+    ] {
+        let own = shell(&mut b, line);
+        assert_eq!(own["allow"], false, "{line}: {own}");
+        assert!(
+            own["reason"]
+                .as_str()
+                .unwrap()
+                .contains("Call cataly_lead directly as a tool call"),
+            "{line}: {own}"
+        );
+    }
     assert_eq!(shell(&mut b, "cataly job run nightly")["allow"], true);
     assert_eq!(shell(&mut b, "ls ~/.config")["allow"], true);
     assert_eq!(shell(&mut b, "cataly status")["allow"], true);
@@ -2768,7 +2779,7 @@ fn the_lead_delegates_to_a_lane_in_a_thread_and_a_split_opens_another() {
     lb.lane_tool(
         "r1",
         &a["session_id"],
-        json!({ "op": "report", "needs": "lead", "text": "the login test needs a fixture" }),
+        json!({ "op": "report", "needs": "cataly", "text": "the login test needs a fixture" }),
     );
     let posts = hub.until(WAIT, || {
         let p = hub_posts(&fake, &thread_a);
@@ -2776,7 +2787,7 @@ fn the_lead_delegates_to_a_lane_in_a_thread_and_a_split_opens_another() {
     });
     assert_eq!(
         posts[1]["content"],
-        "Lane update: [needs: lead] the login test needs a fixture"
+        "Work session update: [needs: cataly] the login test needs a fixture"
     );
     // An owner message in the thread reaches the lane, not the lead.
     fake.say(FakeDiscord::message(
@@ -2870,6 +2881,121 @@ fn the_lead_delegates_to_a_lane_in_a_thread_and_a_split_opens_another() {
         );
     }
     drop((b, lb));
+    hub.stop();
+}
+
+/// The first user message in a work session's file, once its start is written.
+fn first_prompt(hub: &TestHub, file: &Value) -> String {
+    hub.until(WAIT, || {
+        std::fs::read_to_string(file.as_str()?)
+            .ok()?
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .find(|e| e["message"]["role"] == "user")
+            .and_then(|e| {
+                e["message"]["content"][0]["text"]
+                    .as_str()
+                    .map(str::to_string)
+            })
+            .filter(|t| t.contains("Work session instructions"))
+    })
+}
+
+/// Cataly writes no request: `work.open` names the owner's message, and the work session starts
+/// from its text as Cataly received it, without Cataly's answer instructions, plus Cataly's one-line
+/// note. Without an owner message to start from, or naming one that is not his, nothing opens.
+#[test]
+fn a_work_session_starts_from_the_owners_own_words() {
+    let fake = FakeDiscord::start();
+    let (mut hub, work) = lane_hub("");
+    let token = hub.private_file("token", "fake-token");
+    fake.channel(CH, 0, None);
+    let config = std::fs::read_to_string(hub.config_path()).unwrap();
+    hub.write_config(&format!(
+        "{config}[lead]\nmodel = \"fake/primary\"\nanswers = \"tool\"\ncwd = \"{}\"\n{}",
+        work.display(),
+        fake.config(&token, OWNER, &[CH])
+    ));
+    start(&mut hub);
+    hub.until(WAIT, || {
+        (hub.json(&["status", "discord", "--json"])["healthy"] == true).then_some(())
+    });
+    let (mut b, meta) = lead_bridge(&hub);
+    let s = meta["session"].clone();
+    let lead_file = hub.json(&["lead", "status", "--json"])["session"]["session_file"].clone();
+    let words = "fix the login bug\nthe form loses the password";
+    std::fs::write(data(&hub).join("hold"), "the form loses the password").unwrap();
+    let asked = 800_000_000_000_000_121u64;
+    fake.say(FakeDiscord::message(CH, asked, OWNER, words));
+    hub.until(WAIT, || {
+        holds(&lead_file, "the form loses the password").then_some(())
+    });
+    assert!(
+        holds(&lead_file, "[answer]"),
+        "the lead is told to answer with its tool"
+    );
+    let open = |key: &str, extra: Value| {
+        let mut input = json!({
+            "op": "work.open", "key": key, "title": "Fix login",
+            "checks": [{ "kind": "command", "argv": ["true"] }], "cwd": work,
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            input[k] = v.clone();
+        }
+        input
+    };
+    let (text, err) = lead_tool(&mut b, &s, "o1", open("no-words", json!({})));
+    assert!(err && text.contains("give origin"), "{text}");
+    let bot = FakeDiscord::message(CH, 800_000_000_000_000_122, support::discord::BOT, "hi");
+    fake.say(bot);
+    let (text, err) = lead_tool(
+        &mut b,
+        &s,
+        "o2",
+        open(
+            "not-his",
+            json!({ "origin": format!("discord:{CH}/800000000000000122") }),
+        ),
+    );
+    assert!(err && text.contains("not an owner message"), "{text}");
+    assert!(record(&hub, "not-his").is_null() && record(&hub, "no-words").is_null());
+    let note = "the form is in src/auth/login.rs";
+    let (text, err) = lead_tool(
+        &mut b,
+        &s,
+        "o3",
+        open(
+            "login-fix",
+            json!({ "origin": format!("[discord {CH}/{asked}]"), "note": note }),
+        ),
+    );
+    assert!(!err && text.contains("started"), "{text}");
+    let rec = record(&hub, "login-fix");
+    // The cited form is stored as the record's origin reference.
+    let stored = stored_record(&hub, "login-fix");
+    assert_eq!(
+        stored["origin"],
+        format!("discord:{CH}/{asked}"),
+        "{stored}"
+    );
+    let start = first_prompt(&hub, &rec["session_file"]);
+    assert!(
+        start.contains(&format!(
+            "[discord {CH}/{asked}] request from the owner (authenticated)"
+        )),
+        "{start}"
+    );
+    assert!(
+        start.contains("> fix the login bug\n> the form loses the password"),
+        "{start}"
+    );
+    assert!(start.contains(&format!("Cataly's note: {note}")), "{start}");
+    assert!(
+        !start.contains("[answer]"),
+        "the lead's answer instructions stay its own: {start}"
+    );
+    std::fs::write(data(&hub).join("release"), "").unwrap();
+    drop(b);
     hub.stop();
 }
 
@@ -3653,7 +3779,7 @@ fn close_shared_worktree(usage: &str) {
         assert!(
             rec["receipt"]
                 .to_string()
-                .contains("kept: in use by lane shared-reader"),
+                .contains("kept: in use by work session shared-reader"),
             "{rec}"
         );
         let after = record(&hub, "shared-reader");

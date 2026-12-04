@@ -324,13 +324,16 @@ pub(crate) fn plan(
             Some(id) => Plan::Refuse(format!(
                 "session_id={id} conflicts with --fresh; remove the pin before requesting a different conversation"
             )),
-            None => Plan::Fresh(LeadStart::Asked, "the owner asked for a fresh lead".into()),
+            None => Plan::Fresh(
+                LeadStart::Asked,
+                "the owner asked for a fresh conversation with Cataly".into(),
+            ),
         };
     }
     let Some(row) = last else {
         return match required {
             Some(id) => Plan::Refuse(format!("required lead session {id} has no proven binding")),
-            None => Plan::Fresh(LeadStart::First, "no earlier lead session".into()),
+            None => Plan::Fresh(LeadStart::First, "no earlier Cataly session".into()),
         };
     };
     let (Some(id), Some(file)) = (&row.session_id, &row.session_file) else {
@@ -865,13 +868,13 @@ impl<R: Runtime> Lead<R> {
             if !fresh && self.launched.load(Ordering::Acquire) != launched {
                 return Err(self
                     .refusal()
-                    .unwrap_or_else(|| "a lead is already running".into()));
+                    .unwrap_or_else(|| "Cataly is already running".into()));
             }
             lock
         };
         self.startup_cancel.send_replace(true);
         if self.current().is_some_and(|session| session.alive()) {
-            return Err("a lead is already running".into());
+            return Err("Cataly is already running".into());
         }
         self.recover().await;
         // A start the hub cannot attempt now (OMP not probed yet, the session cap) is refused
@@ -1535,7 +1538,7 @@ impl<R: Runtime> Lead<R> {
             })
             .await
             .map(|_| ())
-            .map_err(|e| format!("lead restart hold: {e}"))
+            .map_err(|e| format!("Cataly restart hold: {e}"))
     }
 
     /// After the child exited by itself (`exit` is its status), or a restart failed: plans the next
@@ -1619,7 +1622,7 @@ impl<R: Runtime> Lead<R> {
     async fn kept_quota(&self) -> Result<Option<String>, String> {
         let kept = self.env.store.read(|r| r.meta(QUOTA_KEY)).await;
         kept.map(|q| q.filter(|message| !message.is_empty()))
-            .map_err(|e| format!("lead quota block: {e}"))
+            .map_err(|e| format!("Cataly quota block: {e}"))
     }
 
     /// A turn ended with the quota exhausted: the block is kept, the owner is alerted and the lead
@@ -2162,7 +2165,7 @@ impl<R: Runtime> Lead<R> {
     pub(crate) fn live(&self) -> Result<Arc<R::Session>, String> {
         self.current()
             .filter(|s| s.alive())
-            .ok_or_else(|| "no lead session is running".to_string())
+            .ok_or_else(|| "no Cataly session is running".to_string())
     }
 
     pub(crate) async fn interrupt(&self) -> Result<String, String> {
@@ -2183,7 +2186,7 @@ impl<R: Runtime> Lead<R> {
     ) -> Result<super::model::Resolution, String> {
         let session = self.live()?;
         if session.snapshot().handle != handle {
-            return Err("the lead session changed".into());
+            return Err("Cataly session changed".into());
         }
         let target = super::model::ChangeTarget {
             session_id,
@@ -2207,7 +2210,7 @@ impl<R: Runtime> Lead<R> {
         let file = snapshot
             .session_file
             .as_deref()
-            .ok_or("the lead has no bound file")?;
+            .ok_or("Cataly has no bound file")?;
         let canonical = binding_file(Path::new(file), LeadStart::Asked)?;
         self.env
             .store
@@ -2233,14 +2236,14 @@ impl<R: Runtime> Lead<R> {
             .snapshot()
             .session_id
             .clone()
-            .ok_or("the lead is not bound")?;
+            .ok_or("Cataly is not bound")?;
         session.answer(&id, dialog, answer).await
     }
 
     pub(crate) fn events(&self, after: u64) -> Result<super::EventPage, String> {
         Ok(self
             .current()
-            .ok_or("no lead session")?
+            .ok_or("no Cataly session")?
             .events_after(after, super::headless::EVENT_PAGE))
     }
 
@@ -2271,7 +2274,7 @@ impl<R: Runtime> Lead<R> {
         };
         let snapshot = session.snapshot();
         if !force && (snapshot.status == Status::Working || !snapshot.dialogs.is_empty()) {
-            return Err("the lead is working or has a pending dialog; use --force".into());
+            return Err("Cataly is working or has a pending dialog; use --force".into());
         }
         let handle = snapshot.handle.clone();
         self.closing.store(true, Ordering::Release);
@@ -2360,11 +2363,11 @@ mod tests {
         };
         assert_eq!(
             view.startup_lines(31_000, crate::config::Language::Korean),
-            ["마지막 시도 (30초 전): lead를 시작했지만 준비되기 전에 멈췄어요."]
+            ["마지막 시도 (30초 전): Cataly를 시작했지만 준비되기 전에 멈췄어요."]
         );
         assert_eq!(
             view.startup_lines(31_000, crate::config::Language::English),
-            ["last attempt (30 s ago): The lead was started but stopped before it was ready."]
+            ["last attempt (30 s ago): Cataly was started but stopped before it was ready."]
         );
         let json = serde_json::to_value(&view).unwrap();
         assert_eq!(

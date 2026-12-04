@@ -77,7 +77,7 @@ fn lead_restarts_on_its_session_after_omp_exits() {
         events
             .iter()
             .filter(|e| {
-                e["kind"] == "lead.started" && e["text"].as_str().unwrap().contains("resumed")
+                e["kind"] == "chat.started" && e["text"].as_str().unwrap().contains("resumed")
             })
             .count()
     };
@@ -305,9 +305,9 @@ fn a_failed_probe_is_retried_and_the_lead_starts() {
 }
 
 /// Decision 15 writes early only what the caller knows was not written before (a relay message
-/// read live, or one its transcript lacks). A `lead send` with a request ID commits first: the
-/// crash point after an early write never fires, and a retry with the same ID after a crash finds
-/// its receipt, so the lead gets the message once.
+/// read live, or one its transcript lacks). A `chat.send` with a request ID commits first: the
+/// crash point after an early write never fires, and a retry through the old `lead.send` name
+/// after a crash finds the same receipt, so Cataly gets the message once.
 #[test]
 fn request_id_sends_commit_before_the_write() {
     let mut hub = TestHub::new("");
@@ -317,7 +317,7 @@ fn request_id_sends_commit_before_the_write() {
     let work = hub.root.join("work");
     std::fs::create_dir_all(&work).unwrap();
     hub.write_config(&format!(
-        "[omp]\npath = \"{}\"\n[lead]\nmodel = \"fake/primary\"\ncwd = \"{}\"\n",
+        "[omp]\npath = \"{}\"\n[cataly]\nmodel = \"fake/primary\"\ncwd = \"{}\"\n",
         omp.display(),
         work.display()
     ));
@@ -328,18 +328,17 @@ fn request_id_sends_commit_before_the_write() {
     hub.start();
     let lead = live(&hub, &Value::Null);
     let file = std::path::PathBuf::from(lead["session"]["session_file"].as_str().unwrap());
-    let send = |hub: &TestHub| {
-        hub.json(&[
-            "lead",
-            "send",
-            "hello once",
-            "--request-id",
-            "cli-1",
-            "--json",
-        ])
+    let send = |hub: &TestHub, method: &str| {
+        hub.request(
+            &serde_json::json!({
+                "v": 1, "id": 1, "method": method,
+                "params": { "text": "hello once", "request_id": "cli-1" }
+            })
+            .to_string(),
+        )
     };
-    let first = send(&hub);
-    assert!(first["inbox_id"].is_i64(), "{first}");
+    let first = send(&hub, "chat.send");
+    assert!(first["ok"]["inbox_id"].is_i64(), "{first}");
     assert!(
         hub.cli(&["status"]).status.success(),
         "the hub is still up: the write came after the commit"
@@ -348,9 +347,14 @@ fn request_id_sends_commit_before_the_write() {
     hub.env.clear();
     hub.start();
     live(&hub, &lead["session"]["pid"]);
-    let again = send(&hub);
-    assert_eq!(again["inbox_id"], first["inbox_id"], "{again}");
-    std::thread::sleep(Duration::from_secs(1));
+    let again = send(&hub, "lead.send");
+    assert_eq!(again["ok"]["inbox_id"], first["ok"]["inbox_id"], "{again}");
+    hub.until(Duration::from_secs(5), || {
+        let receipt = hub
+            .call("chat.receipt", serde_json::json!({ "request_id": "cli-1" }))
+            .unwrap();
+        (receipt["state"] == "delivered").then_some(())
+    });
     let entries = std::fs::read_to_string(&file)
         .unwrap()
         .matches("hello once")
@@ -604,7 +608,7 @@ fn an_idle_lead_sleeps_stays_asleep_over_a_restart_and_wakes_once_on_its_session
         (Value::from(0), Value::from(0))
     );
     assert!(
-        !hub.events().iter().any(|e| e["kind"] == "lead.refused"),
+        !hub.events().iter().any(|e| e["kind"] == "chat.refused"),
         "the resume was never refused"
     );
     assert!(hub.stop().success());
@@ -786,7 +790,7 @@ fn the_lead_gets_the_proof_and_end_without_a_lane_start_notice() {
     });
     assert_eq!(user_entries(file, "[event work.submitted]"), 1);
     assert_eq!(user_entries(file, "lead-proof-tail"), 1);
-    assert_eq!(user_entries(file, "[event lane.started]"), 0);
+    assert_eq!(user_entries(file, "[event work.started]"), 0);
     assert!(hub.stop().success());
 }
 
@@ -1541,13 +1545,13 @@ fn a_rejected_resume_stays_held_over_restarts_and_the_owner_is_told_once() {
         "보존",
         id.as_str().unwrap(),
         file.as_str().unwrap(),
-        "`cataly lead start`",
+        "`cataly chat start`",
         "업데이트나 허브 재시작만으로는",
     ] {
         assert!(notice.contains(part), "{part}: {v}");
     }
     let notices = w.hub.until(Duration::from_secs(10), || {
-        let n = told(&w.hub, "lead.held");
+        let n = told(&w.hub, "chat.held");
         (!n.is_empty()).then_some(n)
     });
     assert_eq!(notices.len(), 1, "{notices:?}");
@@ -1578,7 +1582,7 @@ fn a_rejected_resume_stays_held_over_restarts_and_the_owner_is_told_once() {
         assert_eq!(again["anchor"]["session_id"], id, "{again}");
         assert_eq!(again["notice"].as_str(), Some(notice.as_str()), "{again}");
         std::thread::sleep(Duration::from_secs(3));
-        assert_eq!(told(&w.hub, "lead.held").len(), 1, "told only once");
+        assert_eq!(told(&w.hub, "chat.held").len(), 1, "told only once");
         assert_eq!(
             w.starts("resume").len(),
             attempts,
@@ -1592,7 +1596,7 @@ fn a_rejected_resume_stays_held_over_restarts_and_the_owner_is_told_once() {
     let back = live(&w.hub, &Value::Null);
     assert_eq!(back["session"]["session_id"], id, "{back}");
     assert_eq!(back["session"]["session_file"], file, "{back}");
-    assert_eq!(told(&w.hub, "lead.held").len(), 1);
+    assert_eq!(told(&w.hub, "chat.held").len(), 1);
     assert!(w.hub.stop().success());
     w.no_orphans();
 }
@@ -1612,9 +1616,9 @@ fn a_slow_resume_tells_the_owner_at_15_s_once() {
     w.hub.until(Duration::from_secs(10), || {
         (!w.starts("resume").is_empty()).then_some(())
     });
-    assert_eq!(told(&w.hub, "lead.slow"), Vec::<Value>::new());
+    assert_eq!(told(&w.hub, "chat.slow"), Vec::<Value>::new());
     let slow = w.hub.until(Duration::from_secs(25), || {
-        let n = told(&w.hub, "lead.slow");
+        let n = told(&w.hub, "chat.slow");
         (!n.is_empty()).then_some(n)
     });
     let at = began.elapsed();
@@ -1625,7 +1629,7 @@ fn a_slow_resume_tells_the_owner_at_15_s_once() {
         "아직 실패가 아닙니다",
         "보존",
         id.as_str().unwrap(),
-        "`cataly lead status`",
+        "`cataly chat status`",
     ] {
         assert!(text.contains(part), "{part}: {text}");
     }
@@ -1641,8 +1645,8 @@ fn a_slow_resume_tells_the_owner_at_15_s_once() {
     let back = live(&w.hub, &Value::Null);
     assert_eq!(back["session"]["session_id"], id, "{back}");
     std::thread::sleep(Duration::from_secs(2));
-    assert_eq!(told(&w.hub, "lead.slow").len(), 1, "once");
-    assert_eq!(told(&w.hub, "lead.held"), Vec::<Value>::new());
+    assert_eq!(told(&w.hub, "chat.slow").len(), 1, "once");
+    assert_eq!(told(&w.hub, "chat.held"), Vec::<Value>::new());
     assert!(w.hub.stop().success());
     w.no_orphans();
 }
@@ -1908,13 +1912,13 @@ fn a_suffixed_model_verifies_and_an_old_bridge_is_reported_unverified_once() {
     let text = notices[0]["text"].as_str().unwrap();
     for part in [
         "`cataly update`",
-        "`cataly lead start`",
-        "`cataly lead status`",
+        "`cataly chat start`",
+        "`cataly chat status`",
     ] {
         assert!(text.contains(part), "{part}: {text}");
     }
     assert!(!text.contains("accept-model"), "{text}");
-    assert_eq!(told(&w.hub, "lead.held"), Vec::<Value>::new());
+    assert_eq!(told(&w.hub, "chat.held"), Vec::<Value>::new());
     assert!(
         w.hub
             .cli(&["lead", "send", "UNVERIFIED-WORKS"])
@@ -1966,7 +1970,7 @@ fn a_lead_whose_bridge_never_connects_is_bound_working_and_told_once() {
         (!n.is_empty()).then_some(n)
     });
     let text = notices[0]["text"].as_str().unwrap();
-    for part in ["`cataly update`", "`cataly lead status`"] {
+    for part in ["`cataly update`", "`cataly chat status`"] {
         assert!(text.contains(part), "{part}: {text}");
     }
     let file = started["session"]["session_file"].clone();
@@ -2063,7 +2067,7 @@ fn a_wake_after_a_lifted_hold_begins_a_fresh_episode_and_delivers() {
     let status = hub.cli(&["lead", "status"]);
     let status = String::from_utf8_lossy(&status.stdout);
     assert!(
-        status.contains("lead     held (The lead's conversation is recorded in more than one"),
+        status.contains("Cataly   held (Cataly's conversation is recorded in more than one"),
         "{status}"
     );
     assert!(
@@ -2269,7 +2273,7 @@ fn a_refusal_fallback_ends_at_the_next_turn() {
     });
     assert_eq!(
         fell["text"],
-        "lead session fell back from fake/primary to fake/backup until its next turn: \
+        "Cataly session fell back from fake/primary to fake/backup until its next turn: \
          Request failed: Refusal (cyber): Cyber safeguards flagged this message."
     );
     assert!(hub.cli(&["lead", "send", "NEXT-TURN"]).status.success());
@@ -2286,7 +2290,10 @@ fn a_refusal_fallback_ends_at_the_next_turn() {
         .filter(|e| e["kind"] == "session.fallback_recovered")
         .collect();
     assert_eq!(restored.len(), 1, "{restored:?}");
-    assert_eq!(restored[0]["text"], "lead session is back on fake/primary");
+    assert_eq!(
+        restored[0]["text"],
+        "Cataly session is back on fake/primary"
+    );
     assert!(hub.stop().success());
 }
 
@@ -2375,7 +2382,7 @@ fn a_rate_limit_fallback_keeps_its_cooldown() {
         fell["text"]
             .as_str()
             .unwrap()
-            .starts_with("lead session fell back from fake/primary to fake/backup until OMP returns under your retry settings: "),
+            .starts_with("Cataly session fell back from fake/primary to fake/backup until OMP returns under your retry settings: "),
         "{fell}"
     );
     assert!(hub.cli(&["lead", "send", "NEXT-TURN"]).status.success());

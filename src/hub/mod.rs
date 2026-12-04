@@ -294,16 +294,18 @@ fn busy_session(language: config::Language, lane: Option<&str>, why: crate::host
     use crate::host::Busy;
     use config::Language;
     match (language, lane, why) {
-        (Language::Korean, None, Busy::Dialog) => "리드가 대화 상자의 답을 기다리는 중".into(),
-        (Language::Korean, None, Busy::Working) => "리드가 작업 중".into(),
+        (Language::Korean, None, Busy::Dialog) => "Cataly가 대화 상자의 답을 기다리는 중".into(),
+        (Language::Korean, None, Busy::Working) => "Cataly가 작업 중".into(),
         (Language::Korean, Some(key), Busy::Dialog) => {
-            format!("레인 {key}이(가) 대화 상자의 답을 기다리는 중")
+            format!("작업 세션 {key}이(가) 대화 상자의 답을 기다리는 중")
         }
-        (Language::Korean, Some(key), Busy::Working) => format!("레인 {key}이(가) 작업 중"),
-        (Language::English, None, Busy::Dialog) => "the lead waits on a dialog".into(),
-        (Language::English, None, Busy::Working) => "the lead is working".into(),
-        (Language::English, Some(key), Busy::Dialog) => format!("lane {key} waits on a dialog"),
-        (Language::English, Some(key), Busy::Working) => format!("lane {key} is working"),
+        (Language::Korean, Some(key), Busy::Working) => format!("작업 세션 {key}이(가) 작업 중"),
+        (Language::English, None, Busy::Dialog) => "Cataly waits on a dialog".into(),
+        (Language::English, None, Busy::Working) => "Cataly is working".into(),
+        (Language::English, Some(key), Busy::Dialog) => {
+            format!("work session {key} waits on a dialog")
+        }
+        (Language::English, Some(key), Busy::Working) => format!("work session {key} is working"),
     }
 }
 

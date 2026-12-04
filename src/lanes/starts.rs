@@ -37,10 +37,10 @@ impl Starts {
     ) -> Result<(Starting<'_>, watch::Receiver<bool>), String> {
         let mut active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
         if self.stopping.load(Ordering::Acquire) {
-            return Err("the hub is stopping; lane startup is held".into());
+            return Err("the hub is stopping; work session startup is held".into());
         }
         if active.contains_key(key) {
-            return Err("another startup still owns this lane".into());
+            return Err("another startup still owns this work session".into());
         }
         let (send, receive) = watch::channel(false);
         active.insert(key.to_string(), (run.to_string(), send));

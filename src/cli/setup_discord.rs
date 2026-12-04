@@ -937,7 +937,7 @@ impl Discord {
         parent: Snowflake,
     ) -> Result<Snowflake, String> {
         let topic = if name == LEAD {
-            "Talk with Cataly's lead here."
+            "Talk with Cataly here."
         } else {
             "Cataly's status panel and alerts."
         };

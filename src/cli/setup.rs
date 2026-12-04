@@ -3,7 +3,7 @@
 //! umask), runs the Discord steps only the owner can take (the bot token, asked without echo; the
 //! invite link, then a wait for the bot to join), and fills in the rest with defaults, asking
 //! nothing: the application's owner as the owner, `#cataly`, `#cataly-ops` and the forum
-//! `#cataly-work` found or created, OMP's default model for the lead, remote approvals on, the home
+//! `#cataly-work` found or created, OMP's default model for Cataly, remote approvals on, the home
 //! backup to `<gh login>/cataly-home`, the health and pressure jobs, and the user service. It shows
 //! one short summary and asks one yes/no before it changes anything; `--yes` answers it in scripts.
 //! A default is applied only where the config says nothing yet, so a second run shows what is set
@@ -45,8 +45,8 @@ const MANAGED: [(&str, &str, &str); 11] = [
     ("telegram", "topic", "--telegram-topic"),
     ("slack", "token_file", "--slack-token-file"),
     ("slack", "owner", "--slack-owner"),
-    ("lead", "model", "--lead-model"),
-    ("lead", "cwd", "--lead-cwd"),
+    ("cataly", "model", "--model"),
+    ("cataly", "cwd", "--cwd"),
 ];
 /// The jobs a first run adds, each named after its kind, with their defaults.
 const JOBS: [&str; 2] = ["health", "pressure"];
@@ -110,7 +110,7 @@ impl Terminal {
     }
 }
 
-/// Why a managed owner, room or lead value is not valid, if it is not.
+/// Why a managed owner, room or Cataly chat value is not valid, if it is not.
 fn invalid(section: &str, key: &str, v: &str) -> Option<&'static str> {
     let int = v.parse::<i64>().ok();
     let ok = match (section, key) {
@@ -118,8 +118,8 @@ fn invalid(section: &str, key: &str, v: &str) -> Option<&'static str> {
         ("telegram", "group") => int.is_some_and(|n| n < 0),
         ("telegram", "topic") => int.is_some_and(|n| n > 0),
         ("slack", "owner") => v.starts_with(['U', 'W']) && crate::config::relays::slack_id(v),
-        ("lead", "model") => model_selector(v),
-        ("lead", "cwd") => Path::new(v).is_absolute(),
+        ("cataly", "model") => model_selector(v),
+        ("cataly", "cwd") => Path::new(v).is_absolute(),
         _ => true,
     };
     (!ok).then_some(match (section, key) {
@@ -127,8 +127,8 @@ fn invalid(section: &str, key: &str, v: &str) -> Option<&'static str> {
         ("telegram", "group") => "expected the group's Telegram chat ID (a negative number)",
         ("telegram", _) => "expected the forum topic's ID (a positive number)",
         ("slack", "owner") => "expected the owner's Slack member ID, such as U0123ABCD",
-        ("lead", "model") => "expected the lead's model as provider/id",
-        ("lead", _) => "expected the lead's working folder as an absolute path",
+        ("cataly", "model") => "expected Cataly's model as provider/id",
+        ("cataly", _) => "expected Cataly's working folder as an absolute path",
         _ => "expected app or member",
     })
 }
@@ -151,8 +151,14 @@ fn sources(paths: &Paths, text: &str, hub: Option<&Status>, digest: &str) -> Vec
     };
     let mut out = Vec::new();
     let config = parsed.unwrap_or(defaults);
+    let cataly_section = file::cataly_section(text).unwrap_or("cataly");
     for (section, key, _) in MANAGED {
-        let from_file = in_file(text, section, key);
+        let actual_section = if section == "cataly" {
+            cataly_section
+        } else {
+            section
+        };
+        let from_file = in_file(text, actual_section, key);
         let (value, note) = value_of(paths, &config, section, key);
         out.push(json!({
             "setting": format!("{section}.{key}"),
@@ -206,24 +212,24 @@ fn value_of(
             (config.omp.path.clone(), Some(note))
         }
         ("telegram" | "slack", _) => relay_value(paths, config, section, key),
-        ("lead", "model") => (
+        ("cataly", "model") => (
             config
                 .lead
                 .as_ref()
                 .map_or_else(|| "-".to_string(), |l| l.model.clone()),
             Some(if config.lead.is_some() {
-                "the standing lead session answers your messages".to_string()
+                "Cataly uses this model to answer your messages".to_string()
             } else {
-                "no lead: messages to Cataly wait until [lead] model is set".to_string()
+                "messages to Cataly wait until [cataly] model is set".to_string()
             }),
         ),
-        ("lead", _) => (
+        ("cataly", _) => (
             config
                 .lead
                 .as_ref()
                 .and_then(|l| l.cwd.as_ref())
                 .map_or_else(|| "-".to_string(), |c| c.display().to_string()),
-            Some("the lead's working folder; default your home folder".to_string()),
+            Some("Cataly's working folder; defaults to your home folder".to_string()),
         ),
         _ => {
             let path = crate::jobs::owner::health::token_path(config, &paths.config_file);
@@ -309,11 +315,12 @@ fn set_value(
     if let Some(why) = invalid(section, key, v.trim()) {
         return Err(Failure::Usage(format!("{flag}: {why}")));
     }
-    if section == "lead" && key == "model" {
-        return file::set_lead_model(text, v.trim(), file::Thinking::Keep)
-            .map_err(|e| Failure::Refused(format!("{flag}: {e}")));
+    match (section, key) {
+        ("cataly", "model") => file::set_lead_model(text, v.trim(), file::Thinking::Keep),
+        ("cataly", "cwd") => file::set_cataly_cwd(text, v.trim()),
+        _ => Ok(set_key(text, section, key, v.trim())),
     }
-    Ok(set_key(text, section, key, v.trim()))
+    .map_err(|e| Failure::Refused(format!("{flag}: {e}")))
 }
 
 /// `on` or `off` from a flag such as `--approvals`.
@@ -544,7 +551,7 @@ fn decide(
         items.push(Item::new(
             "channels",
             format!(
-                "{} for the lead, {} for job notices, {} for work sessions{}",
+                "{} for Cataly, {} for job notices, {} for work sessions{}",
                 shown(discord::LEAD, d.lead),
                 if d.ops_set {
                     shown(discord::OPS, d.ops)
@@ -576,7 +583,7 @@ fn decide(
             if on {
                 "on: OMP's permission requests get buttons; only your presses count"
             } else {
-                "off: permission requests wait for `cataly lead answer`"
+                "off: permission requests wait for `cataly chat answer`"
             },
             change,
         ));
@@ -615,10 +622,10 @@ fn decide(
     })
 }
 
-/// The lead's model: the flag, else the config's, else the one OMP starts with.
+/// Cataly's model: the flag, else the config's, else the one OMP starts with.
 fn lead(planned: &Config, mut text: String, items: &mut Vec<Item>) -> Result<String, Failure> {
     if let Some(l) = &planned.lead {
-        items.push(Item::new("lead", l.model.clone(), false));
+        items.push(Item::new("Cataly", l.model.clone(), false));
         return Ok(text);
     }
     let offered = crate::omp::resolve(&planned.omp.path)
@@ -628,29 +635,33 @@ fn lead(planned: &Config, mut text: String, items: &mut Vec<Item>) -> Result<Str
             text = file::set_lead_model(&text, &model, file::Thinking::Keep)
                 .map_err(Failure::Refused)?;
             items.push(Item::new(
-                "lead",
+                "Cataly",
                 format!("{model} (OMP's default model)"),
                 true,
             ));
         }
         None => items.push(Item::new(
-            "lead",
-            "none: OMP names no default model; messages wait until `cataly setup --lead-model provider/id`",
+            "Cataly",
+            "none: OMP names no default model; messages wait until `cataly setup --model provider/id`",
             false,
         )),
     }
     Ok(text)
 }
 
-/// Browser and computer use (OMP's `eval`, `[lead] eval` and `[lanes] eval`): what setup shows.
+/// Browser and computer use (OMP's `eval`, `[cataly] eval` and `[work] eval`): what setup shows.
 fn eval_item(planned: &Config) -> Item {
     use crate::omp::tools::Eval;
     let lead = planned.lead.as_ref().map_or_default(|l| l.eval);
     let state = match (lead, planned.lanes.eval) {
         (Eval::Ask, Eval::Ask) => "on, each run needs your approval",
-        (Eval::Ask, Eval::Deny) => "on for the lead, off for lanes; each run needs your approval",
-        (Eval::Deny, Eval::Ask) => "on for lanes, off for the lead; each run needs your approval",
-        (Eval::Deny, Eval::Deny) => "off; `eval = \"ask\"` under [lead] or [lanes] turns it on",
+        (Eval::Ask, Eval::Deny) => {
+            "on for Cataly, off for work sessions; each run needs your approval"
+        }
+        (Eval::Deny, Eval::Ask) => {
+            "on for work sessions, off for Cataly; each run needs your approval"
+        }
+        (Eval::Deny, Eval::Deny) => "off; `eval = \"ask\"` under [cataly] or [work] turns it on",
     };
     Item::new("eval", format!("browser/computer use: {state}"), false)
 }
@@ -836,7 +847,7 @@ fn print_summary(paths: &Paths, items: &[Item], creating: bool, pending: bool) {
         out::line("Everything is set; nothing to change.");
     }
     out::line(
-        "Change later with cataly setup --lead-model provider/id, --approvals off, --backup off, \
+        "Change later with cataly setup --model provider/id, --approvals off, --backup off, \
          --service off, --voice on|off, --profile, or by editing the file.",
     );
 }
@@ -994,10 +1005,10 @@ pub(super) fn write_one(
     .map(drop)
 }
 
-/// Persists the lead's configured model with the same validation as `setup --lead-model`.
+/// Persists Cataly's configured model with the same validation as `setup --model`.
 pub(crate) fn set_model(paths: &Paths, model: &str) -> Result<(), String> {
     file::edit(&paths.config_file, NEW_FILE, |text| {
-        set_value(text, ("lead", "model", "--lead-model"), model).map_err(|f| match f {
+        set_value(text, ("cataly", "model", "--model"), model).map_err(|f| match f {
             Failure::Usage(m) | Failure::Refused(m) | Failure::Status(_, m) => m,
             Failure::Client(e) => e.to_string(),
         })

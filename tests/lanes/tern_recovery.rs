@@ -204,7 +204,7 @@ fn terminal_pause_keeps_the_answer_until_stop_and_explicit_reopen() {
             .contains("TERMINAL-ANSWER")
     );
     let alert = hub.until(WAIT, || {
-        events_of(&hub, "lane.alert")
+        events_of(&hub, "work.alert")
             .into_iter()
             .find(|event| event.to_string().contains("아직 받지 못하고"))
     });

@@ -324,7 +324,12 @@ pub(crate) async fn dispatch(hub: &Hub, request: Incoming, caller: Authority) ->
             format!(
                 "{name} is the owner's alone; this caller runs inside a Cataly session ({}) and \
                  cannot act with the owner's authority",
-                caller.name()
+                match caller {
+                    Authority::Owner => "owner",
+                    Authority::Lead => "Cataly",
+                    Authority::Lane(_) => "work session",
+                    Authority::Unplaced => "unplaced",
+                }
             ),
         );
     }
@@ -412,7 +417,7 @@ async fn handle(hub: &Hub, name: &str, raw: Value, caller: &Authority) -> Result
         method::PR_LIST => ok(&PrList {
             prs: hub.jobs.pr_list().await?,
         }),
-        lead if lead.starts_with("lead.") => lead_method(hub, lead, raw).await,
+        chat if chat.starts_with("lead.") => lead_method(hub, chat, raw).await,
         relay
             if relay.starts_with("discord.")
                 || relay.starts_with("telegram.")
@@ -441,7 +446,7 @@ async fn status(hub: &Hub, p: StatusParams, caller: &Authority) -> Result<Value,
     {
         return Err(Failure {
             code: code::BAD_REQUEST,
-            message: "only lanes status takes key, all, dialog, offset or revision".into(),
+            message: "only work status takes key, all, dialog, offset or revision".into(),
         });
     }
     if (p.dialog.is_some() && (p.key.is_none() || p.all))
@@ -450,7 +455,7 @@ async fn status(hub: &Hub, p: StatusParams, caller: &Authority) -> Result<Value,
         return Err(Failure {
             code: code::BAD_REQUEST,
             message:
-                "dialog lookup requires one lane key, without all; continuation requires dialog"
+                "dialog lookup requires one work-session key, without all; continuation requires dialog"
                     .into(),
         });
     }
@@ -461,7 +466,7 @@ async fn status(hub: &Hub, p: StatusParams, caller: &Authority) -> Result<Value,
             if *caller != Authority::Owner {
                 return Err(Failure {
                     code: ErrorClass::Rejected.as_str(),
-                    message: "lanes status is the owner's alone on the control socket".into(),
+                    message: "work status is the owner's alone on the control socket".into(),
                 });
             }
             if let (Some(key), Some(dialog)) = (p.key.as_deref(), p.dialog.as_deref()) {

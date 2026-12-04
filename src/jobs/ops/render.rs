@@ -186,7 +186,7 @@ fn resources_text(r: &crate::worker::link::Resources, lang: Language) -> String 
     )
 }
 
-/// `🛰️ linux-box 🟢 연결됨 · Cataly 0.2.9 · 레인 1/2 · 부하 15% · …`: its name, state, Cataly
+/// `🛰️ linux-box 🟢 연결됨 · Cataly 0.2.9 · 작업 세션 1/2 · 부하 15% · …`: its name, state, Cataly
 /// version (when known), lanes, and its load, memory and disk while it is reachable.
 fn worker_line(w: &WorkerLine, lang: Language) -> String {
     use crate::worker::link::State;
@@ -195,8 +195,8 @@ fn worker_line(w: &WorkerLine, lang: Language) -> String {
         let _ = write!(line, " · Cataly {}", plain(v));
     }
     let _ = match lang {
-        Language::Korean => write!(line, " · 레인 {}/{}", w.lanes, w.view.lanes_max),
-        Language::English => write!(line, " · lanes {}/{}", w.lanes, w.view.lanes_max),
+        Language::Korean => write!(line, " · 작업 세션 {}/{}", w.lanes, w.view.lanes_max),
+        Language::English => write!(line, " · work sessions {}/{}", w.lanes, w.view.lanes_max),
     };
     if let Some(r) = &w.view.resources
         && matches!(w.view.state, State::Online | State::Idle)
@@ -480,7 +480,7 @@ impl Panel {
             .iter()
             .take(REASONS_SHOWN)
             .map(|(_, r)| match r {
-                Reason::Held => t(lang, "리드 보류", "lead held").into(),
+                Reason::Held => t(lang, "Cataly 보류", "Cataly held").into(),
                 Reason::Failing(jobs) => {
                     format!("{} ({})", t(lang, "작업 실패", "job failing"), names(jobs))
                 }
@@ -498,8 +498,8 @@ impl Panel {
                 Reason::Erring(jobs) => {
                     format!("{} ({})", t(lang, "작업 오류", "job error"), names(jobs))
                 }
-                Reason::LeadError => t(lang, "리드 오류", "lead error").into(),
-                Reason::LeadRecovering => t(lang, "리드 복구 중", "lead recovering").into(),
+                Reason::LeadError => t(lang, "Cataly 오류", "Cataly error").into(),
+                Reason::LeadRecovering => t(lang, "Cataly 복구 중", "Cataly recovering").into(),
             })
             .collect();
         if reasons.len() > REASONS_SHOWN {
@@ -644,9 +644,8 @@ pub(crate) fn people_value(p: &People, unanswered: Option<i64>, lang: Language) 
     let needs = ThreadStatus::NeedsYou.word(lang);
     let unanswered = unanswered.map_or_else(|| "?".to_string(), |n| n.to_string());
     format!(
-        "{}: {lead}{model}{fallback}\n{}: {working} {} · {needs} {}\n{} {unanswered}",
-        t(lang, "리드", "Lead"),
-        t(lang, "레인", "Lanes"),
+        "Cataly: {lead}{model}{fallback}\n{}: {working} {} · {needs} {}\n{} {unanswered}",
+        t(lang, "작업 세션", "Work sessions"),
         p.running,
         p.waiting,
         t(lang, "답 안 한 메시지", "Unanswered messages")
@@ -732,7 +731,7 @@ pub(crate) fn panel(p: &Panel, lang: Language, version: &str) -> Value {
     let section = |title: &str, body: String| format!("### {title}\n{body}");
     let mut host = section(t(lang, "🖥️ 서버", "🖥️ Host"), host_value(&p.host, lang));
     let mut people = section(
-        t(lang, "👥 리드와 레인", "👥 Lead and lanes"),
+        t(lang, "👥 Cataly와 작업 세션", "👥 Cataly and work sessions"),
         people_value(&p.people, p.unanswered, lang),
     );
     let mut usage_title = format!("### {}", t(lang, "🔋 사용량", "🔋 Usage"));
@@ -1020,12 +1019,12 @@ pub(crate) fn worker_details(w: &WorkerLine, lang: Language, checking: bool) -> 
     });
     lines.push(format!("OMP: {}", known(v.omp.as_deref())));
     let mut count = match lang {
-        Language::Korean => format!("레인: {}/{}", w.lanes, v.lanes_max),
-        Language::English => format!("Lanes: {}/{}", w.lanes, v.lanes_max),
+        Language::Korean => format!("작업 세션: {}/{}", w.lanes, v.lanes_max),
+        Language::English => format!("Work sessions: {}/{}", w.lanes, v.lanes_max),
     };
     if w.lost > 0 {
         let _ = match lang {
-            Language::Korean => write!(count, " (다시 연결을 기다리는 레인 {})", w.lost),
+            Language::Korean => write!(count, " (다시 연결을 기다리는 작업 세션 {})", w.lost),
             Language::English => write!(count, " ({} waiting for it to reconnect)", w.lost),
         };
     }
@@ -1555,16 +1554,16 @@ pub(crate) mod tests {
             worker_sections(&panel(&p, Language::Korean, "x")),
             [
                 line(
-                    "🛰️ linux-box 🟢 연결됨 · Cataly 0.2.9 · 레인 1/2",
+                    "🛰️ linux-box 🟢 연결됨 · Cataly 0.2.9 · 작업 세션 1/2",
                     "linux-box"
                 ),
-                line("🛰️ mac-mini ⚪ 쉬는 중 · 레인 0/2", "mac-mini"),
+                line("🛰️ mac-mini ⚪ 쉬는 중 · 작업 세션 0/2", "mac-mini"),
                 line(
-                    "🛰️ old-box ⛔ 연결 거부 · Cataly 0.2.9 · 레인 1/2",
+                    "🛰️ old-box ⛔ 연결 거부 · Cataly 0.2.9 · 작업 세션 1/2",
                     "old-box"
                 ),
                 line(
-                    "🛰️ laptop 🟡 다시 연결 중 · Cataly 0.2.9 · 레인 2/2",
+                    "🛰️ laptop 🟡 다시 연결 중 · Cataly 0.2.9 · 작업 세션 2/2",
                     "laptop"
                 ),
             ]
@@ -1572,7 +1571,7 @@ pub(crate) mod tests {
         let en = worker_sections(&panel(&p, Language::English, "x"));
         assert_eq!(
             en[3].0,
-            "🛰️ laptop 🟡 reconnecting · Cataly 0.2.9 · lanes 2/2"
+            "🛰️ laptop 🟡 reconnecting · Cataly 0.2.9 · work sessions 2/2"
         );
         // The button names the worker by its config name, whatever its display name.
         p.people.workers[0].view.display = "Linux Box".into();
@@ -1580,7 +1579,7 @@ pub(crate) mod tests {
         assert_eq!(
             ko[0],
             line(
-                "🛰️ Linux Box 🟢 연결됨 · Cataly 0.2.9 · 레인 1/2",
+                "🛰️ Linux Box 🟢 연결됨 · Cataly 0.2.9 · 작업 세션 1/2",
                 "linux-box"
             )
         );
@@ -1629,15 +1628,15 @@ pub(crate) mod tests {
         assert_eq!(
             lines(Language::Korean),
             [
-                "🛰️ cue ⚪ 쉬는 중 (연결 가능) · Cataly 0.2.9 · 레인 0/2 · 부하 15% · 메모리 여유 60% \
+                "🛰️ cue ⚪ 쉬는 중 (연결 가능) · Cataly 0.2.9 · 작업 세션 0/2 · 부하 15% · 메모리 여유 60% \
                  · 디스크 여유 120 GB",
-                "🛰️ gone 🔴 연결 끊김 · Cataly 0.2.9 · 레인 0/2",
-                "🛰️ new ⚪ 쉬는 중 · Cataly 0.2.9 · 레인 0/2",
+                "🛰️ gone 🔴 연결 끊김 · Cataly 0.2.9 · 작업 세션 0/2",
+                "🛰️ new ⚪ 쉬는 중 · Cataly 0.2.9 · 작업 세션 0/2",
             ]
         );
         assert_eq!(
             lines(Language::English)[0],
-            "🛰️ cue ⚪ idle (reachable) · Cataly 0.2.9 · lanes 0/2 · load 15% · memory free 60% · \
+            "🛰️ cue ⚪ idle (reachable) · Cataly 0.2.9 · work sessions 0/2 · load 15% · memory free 60% · \
              disk free 120 GB"
         );
         let mut later = p.clone();
@@ -1684,7 +1683,7 @@ pub(crate) mod tests {
              프로토콜: 워커 2 · 브리지 1\n\
              OS: linux x86\\_64\n\
              OMP: omp/19.1.1\n\
-             레인: 2/2 (다시 연결을 기다리는 레인 1)\n\
+             작업 세션: 2/2 (다시 연결을 기다리는 작업 세션 1)\n\
              마지막 연결: <t:1795660000:R>\n\
              마지막 확인: 없음\n\
              저장소 1개 · Tailscale 사용"
@@ -1709,7 +1708,7 @@ pub(crate) mod tests {
              Protocols: worker 2 · bridge 1\n\
              OS: linux x86\\_64\n\
              OMP: omp/19.1.1\n\
-             Lanes: 0/2\n\
+             Work sessions: 0/2\n\
              Last seen: never\n\
              Last checked: never\n\
              Repositories: 1 · Tailscale off"
@@ -1736,7 +1735,7 @@ pub(crate) mod tests {
         assert!(ko.contains("\n상태: ⚪ 쉬는 중 (연결 가능)\n"), "{ko}");
         assert!(
             ko.contains(
-                "\n레인: 0/2\n\
+                "\n작업 세션: 0/2\n\
                  부하: `▰▱▱▱▱▱▱▱` 15% · 메모리 여유 60% · 디스크 여유 ? · <t:1795660200:R>\n\
                  마지막 연결: <t:1795660000:R>\n\
                  마지막 확인: <t:1795660200:R>\n"
@@ -1860,8 +1859,8 @@ pub(crate) mod tests {
             "\n## 🟡 살펴볼 것이 있어요\nopenai-codex 한도 97%\n",
             "### 🖥️ 서버\n부하 `▰▰▰▱▱▱▱▱` 40%",
             "세션 3",
-            "### 👥 리드와 레인\n리드: 작업 중 · claude-opus-5-5",
-            "레인: 진행 2 · 확인 필요 1",
+            "### 👥 Cataly와 작업 세션\nCataly: 작업 중 · claude-opus-5-5",
+            "작업 세션: 진행 2 · 확인 필요 1",
             "답 안 한 메시지 2",
             "### 🛠️ 작업\n✅ 모두 정상 (5개)",
             "### 📮 최근\n- 🐙 새 PR me/app#12 · <t:1700000000:R>",
@@ -1898,8 +1897,8 @@ pub(crate) mod tests {
             "-# Cataly status · 🕒 updated ",
             "## 🟡 Worth a look\nopenai-codex limit 97%",
             "### 🖥️ Host",
-            "### 👥 Lead and lanes\nLead: working",
-            "Lanes: In progress 2 · Needs you 1",
+            "### 👥 Cataly and work sessions\nCataly: working",
+            "Work sessions: In progress 2 · Needs you 1",
             "Unanswered messages 2",
             "✅ all fine (5)",
             "🐙 New PR me/app#12",
@@ -1936,8 +1935,8 @@ pub(crate) mod tests {
         asleep.people.lead = LeadState::Asleep;
         asleep.people.model = None;
         for (lang, want) in [
-            (Language::Korean, "리드: 쉬는 중\n"),
-            (Language::English, "Lead: asleep\n"),
+            (Language::Korean, "Cataly: 쉬는 중\n"),
+            (Language::English, "Cataly: asleep\n"),
         ] {
             let body = panel(&asleep, lang, "x");
             assert_eq!(container(&body)["accent_color"], GREEN);
@@ -1971,11 +1970,11 @@ pub(crate) mod tests {
         for (lang, want) in [
             (
                 Language::Korean,
-                "리드: 대기 · claude-opus-5-5 (대체 중: deepseek-v4.1-flash, Refusal (cyber))\n",
+                "Cataly: 대기 · claude-opus-5-5 (대체 중: deepseek-v4.1-flash, Refusal (cyber))\n",
             ),
             (
                 Language::English,
-                "Lead: idle · claude-opus-5-5 (on fallback: deepseek-v4.1-flash, Refusal (cyber))\n",
+                "Cataly: idle · claude-opus-5-5 (on fallback: deepseek-v4.1-flash, Refusal (cyber))\n",
             ),
         ] {
             let text = texts(&panel(&p, lang, "x"));
@@ -1988,7 +1987,7 @@ pub(crate) mod tests {
         });
         let text = texts(&panel(&p, Language::Korean, "x"));
         assert!(
-            text.contains("리드: 대기 · claude-opus-5-5 (대체 중: gpt-6-astra, 한도)\n"),
+            text.contains("Cataly: 대기 · claude-opus-5-5 (대체 중: gpt-6-astra, 한도)\n"),
             "{text}"
         );
     }
@@ -2018,13 +2017,13 @@ pub(crate) mod tests {
         );
         assert!(
             header(&p, Language::Korean).ends_with(
-                "\n## 🔴 확인이 필요해요\n리드 보류 · 작업 실패 (backup) · openai-codex 한도 97% · 작업 오류 (mail)"
+                "\n## 🔴 확인이 필요해요\nCataly 보류 · 작업 실패 (backup) · openai-codex 한도 97% · 작업 오류 (mail)"
             ),
             "{}",
             header(&p, Language::Korean)
         );
         assert!(header(&p, Language::English).ends_with(
-            "\n## 🔴 Needs you\nlead held · job failing (backup) · openai-codex limit 97% · job error (mail)"
+            "\n## 🔴 Needs you\nCataly held · job failing (backup) · openai-codex limit 97% · job error (mail)"
         ));
         // One job with one failure is worth a look, not red.
         let mut p = sample();
@@ -2038,7 +2037,7 @@ pub(crate) mod tests {
         assert_eq!(p.level(), Level::Watch);
         assert!(
             header(&p, Language::English)
-                .ends_with("\n## 🟡 Worth a look\njob error (mail) · lead error")
+                .ends_with("\n## 🟡 Worth a look\njob error (mail) · Cataly error")
         );
     }
 
@@ -2340,11 +2339,11 @@ pub(crate) mod tests {
         many.people.lead = LeadState::Held;
         assert_eq!(
             head(&many, Language::Korean),
-            "🔴 확인이 필요해요: 리드 보류 · 작업 실패 (github) · 작업 오류 (mail)"
+            "🔴 확인이 필요해요: Cataly 보류 · 작업 실패 (github) · 작업 오류 (mail)"
         );
         assert_eq!(
             head(&many, Language::English),
-            "🔴 Needs you: lead held · job failing (github) · job error (mail)"
+            "🔴 Needs you: Cataly held · job failing (github) · job error (mail)"
         );
         let mut jobs = calm();
         jobs.issues = vec![issue("github", 2, false), issue("backup", 0, true)];
@@ -2360,9 +2359,12 @@ pub(crate) mod tests {
         on_hold.people.lead = LeadState::Held;
         assert_eq!(
             head(&on_hold, Language::Korean),
-            "🔴 확인이 필요해요: 리드 보류"
+            "🔴 확인이 필요해요: Cataly 보류"
         );
-        assert_eq!(head(&on_hold, Language::English), "🔴 Needs you: lead held");
+        assert_eq!(
+            head(&on_hold, Language::English),
+            "🔴 Needs you: Cataly held"
+        );
         // Yellow.
         let mut limit = spent_elsewhere();
         for l in limit.limits.iter_mut().flatten() {
@@ -2383,21 +2385,21 @@ pub(crate) mod tests {
         watch.people.lead = LeadState::Error;
         assert_eq!(
             head(&watch, Language::Korean),
-            "🟡 살펴볼 것이 있어요: 작업 오류 (mail) · 리드 오류"
+            "🟡 살펴볼 것이 있어요: 작업 오류 (mail) · Cataly 오류"
         );
         assert_eq!(
             head(&watch, Language::English),
-            "🟡 Worth a look: job error (mail) · lead error"
+            "🟡 Worth a look: job error (mail) · Cataly error"
         );
         let mut restarting = calm();
         restarting.people.lead = LeadState::Recovering;
         assert_eq!(
             head(&restarting, Language::Korean),
-            "🟡 살펴볼 것이 있어요: 리드 복구 중"
+            "🟡 살펴볼 것이 있어요: Cataly 복구 중"
         );
         assert_eq!(
             head(&restarting, Language::English),
-            "🟡 Worth a look: lead recovering"
+            "🟡 Worth a look: Cataly recovering"
         );
     }
 

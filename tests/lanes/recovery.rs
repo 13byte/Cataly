@@ -63,7 +63,7 @@ fn shutdown_during_recovery_leaves_the_episode_resumable() {
     assert_eq!(after["session_id"], before["session_id"]);
     assert_eq!(after["run_id"], before["run_id"]);
     assert!(
-        events_of(&hub, "lane.alert")
+        events_of(&hub, "work.alert")
             .iter()
             .all(|event| !event.to_string().contains("시작이 보류")
                 && !event.to_string().contains("시작을 보류"))
@@ -211,7 +211,7 @@ fn held_recovery_keeps_its_first_reason_without_starting_or_alerting_again() {
     assert_eq!(before["state"], "held");
     assert_eq!(before["live"], false);
     let alerts = hub.until(WAIT, || {
-        let alerts = events_of(&hub, "lane.alert");
+        let alerts = events_of(&hub, "work.alert");
         (!alerts.is_empty()).then_some(alerts)
     });
     hub.stop();
@@ -230,7 +230,7 @@ fn held_recovery_keeps_its_first_reason_without_starting_or_alerting_again() {
         "no new startup attempt"
     );
     assert_eq!(after["pid"], before["pid"]);
-    assert_eq!(events_of(&hub, "lane.alert"), alerts);
+    assert_eq!(events_of(&hub, "work.alert"), alerts);
     hub.stop();
 }
 

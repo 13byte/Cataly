@@ -957,7 +957,12 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
     fn answer_notice(&self, row: &QueueRow, mut text: String) -> String {
         if self.lead.tool_answers() {
             let id = format!("{}/{}", row.room, row.message);
-            let _ = write!(text, "\n{}", transcript::tool_request(R::NAME, &id));
+            let _ = write!(
+                text,
+                "\n{}\n{}",
+                transcript::tool_request(R::NAME, &id),
+                transcript::TOOL_REQUEST_NAME
+            );
         }
         text
     }
@@ -980,7 +985,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
                     // in doubt before the notice and its queue item goes after it, so a stop in
                     // between neither hands it again nor loses the notice (see `hand_off`). The
                     // seen mark shows the owner it was read.
-                    let why = format!("the lead's transcript could not be searched ({e})");
+                    let why = format!("Cataly's transcript could not be searched ({e})");
                     self.store.relay(handed).await.map_err(|e| e.to_string())?;
                     self.mark_seen(&row.room, &row.message);
                     self.store
@@ -1425,7 +1430,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
             // The lead stopped waiting (its call timed out): the outcome is only logged.
             if let Err(Err(why) | Ok(why)) = a.done.send(outcome) {
                 log::info(
-                    "answer outcome not read by the lead",
+                    "answer outcome not read by Cataly",
                     &[("message", &a.message), ("outcome", &why)],
                 );
             }
@@ -1453,7 +1458,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
                 h.target == inbox::LEAD
                     && matches!(h.state.as_str(), "handed" | "delivered" | "in_doubt")
             })
-            .ok_or_else(|| format!("{tag} is not an owner message handed to the lead"))?;
+            .ok_or_else(|| format!("{tag} is not an owner message handed to Cataly"))?;
         // Masked before it is split, stored or compared, as an automatic answer is.
         let masked = secrets::mask(text);
         let text: &str = &masked;
@@ -2371,10 +2376,10 @@ fn answered(parts: &[PartRow], idx: i64) -> bool {
 fn lane_line(owner: Result<String, String>) -> String {
     match owner {
         Ok(key) => format!(
-            "\n[lane] This room is the thread of lane {key}: answer the owner here and pass the \
-             lane its part with cataly_lead op lane.send."
+            "\n[work session] This room is the thread of work session {key}: answer the owner here and pass \
+             its part on with op work.send of the cataly tool (cataly_lead in an older session)."
         ),
-        Err(why) => format!("\n[lane] In this room {why}."),
+        Err(why) => format!("\n[work session] In this room {why}."),
     }
 }
 

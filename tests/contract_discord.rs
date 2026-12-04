@@ -223,7 +223,7 @@ fn model_picker_requires_an_exact_catalog_id_in_stock_omp() {
             .and_then(|m| m["id"].as_str().map(str::to_owned))
     });
     let submit = |selector: &str| {
-        support::panel_models::apply_manual(&fake, OPS, OWNER, &panel_id, "Lead", selector)
+        support::panel_models::apply_manual(&fake, OPS, OWNER, &panel_id, "Cataly", selector)
     };
     let next_request_model = |source: u64, text: &str| {
         fake.say(FakeDiscord::message(CH, source, OWNER, text));

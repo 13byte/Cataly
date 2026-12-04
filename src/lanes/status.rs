@@ -107,7 +107,7 @@ impl<R: Runtime> Lanes<R> {
     pub(crate) fn dialog(&self, key: &str, id: &str) -> Result<String, String> {
         let session = self
             .session(key)
-            .ok_or_else(|| format!("no live session for lane '{key}'"))?;
+            .ok_or_else(|| format!("no live session for work session '{key}'"))?;
         let snapshot = session.snapshot();
         let dialog = snapshot
             .dialogs

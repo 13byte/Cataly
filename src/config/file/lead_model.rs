@@ -1,17 +1,15 @@
-//! The one writer of the lead's model settings (`[lead] model` and `thinking`): setup, the
-//! owner's `model.set` and the ops panel all write through it. It edits using source spans from the
-//! TOML parser, so comments and the file's own spelling of the table stay as they are.
+//! Model, working directory and instructions edits for the effective `[cataly]` table.
+//! Edits keep the table's own spelling, including an existing `[lead]` spelling.
 
 use std::cmp::Reverse;
-use std::ops::Range;
 
 use toml::de::DeTable;
-use toml_parser::Source;
-use toml_parser::lexer::TokenKind;
 
+use super::super::CATALY_SECTION;
+use super::source::{Layout, assignment, document, insert_setting, set_table_setting};
 use super::toml_string;
 
-/// What a lead model edit does to `[lead] thinking`.
+/// What a model edit does to `[cataly] thinking`.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Thinking<'a> {
     /// Leaves it as it is (setup and `model.set` change only the model).
@@ -22,29 +20,66 @@ pub(crate) enum Thinking<'a> {
     Clear,
 }
 
-/// Sets the lead's model and applies `thinking`, leaving unedited source bytes intact. A file with
-/// no `[lead] model` gets one in its `[lead]` table, made when missing.
+/// Resolves the effective spelling for setup's source reporting.
+pub(crate) fn cataly_section(text: &str) -> Result<&'static str, String> {
+    section_name(document(text)?.get_ref())
+}
+
+fn section_name(root: &DeTable<'_>) -> Result<&'static str, String> {
+    CATALY_SECTION
+        .select(|key| root.contains_key(key))
+        .ok_or_else(|| "[cataly] and [lead] cannot be declared together".into())
+}
+
+/// Sets Cataly's model and applies `thinking`, leaving other source bytes intact.
+/// A file without either table gets a new `[cataly]` table.
 pub(crate) fn set_lead_model(
     text: &str,
     model: &str,
     thinking: Thinking<'_>,
 ) -> Result<String, String> {
-    let document = DeTable::parse(text)
-        .map_err(|e| format!("cannot read [lead] model settings ({})", e.message()))?;
-    let Some(lead) = document.get_ref().get("lead").filter(|lead| {
-        lead.get_ref()
-            .as_table()
-            .is_some_and(|t| t.get("model").is_some())
-    }) else {
-        return add_lead_model(text, model, thinking);
+    let parsed = document(text)?;
+    let section = section_name(parsed.get_ref())?;
+    let inserted = match parsed.get_ref().get(section) {
+        Some(lead) => {
+            let settings = lead
+                .get_ref()
+                .as_table()
+                .ok_or_else(|| format!("[{section}] must be a table"))?;
+            if settings.contains_key("model") {
+                None
+            } else {
+                Some(set_table_setting(
+                    text,
+                    settings,
+                    lead.span(),
+                    "model",
+                    &toml_string(model),
+                    "cwd",
+                )?)
+            }
+        }
+        None => Some(super::append_setting(
+            text,
+            section,
+            "model",
+            &toml_string(model),
+        )),
     };
+    let (text, parsed) = match &inserted {
+        Some(added) => (added.as_str(), document(added)?),
+        None => (text, parsed),
+    };
+    let lead = parsed.get_ref().get(section).ok_or_else(|| {
+        format!("cannot save model: [{section}] was not found in the edited file")
+    })?;
     let settings = lead
         .get_ref()
         .as_table()
-        .ok_or("cannot read [lead] model settings ([lead] must be a table)")?;
+        .ok_or_else(|| format!("[{section}] must be a table"))?;
     let (model_key, model_value) = settings
         .get_key_value("model")
-        .ok_or("cannot read [lead] model settings (missing field `model`)")?;
+        .ok_or_else(|| format!("cannot save model in [{section}]"))?;
     let thinking = match thinking {
         Thinking::Keep => settings
             .get("thinking")
@@ -55,7 +90,7 @@ pub(crate) fn set_lead_model(
     let old_model = model_value
         .get_ref()
         .as_str()
-        .ok_or("cannot read [lead] model settings (model must be a string)")?;
+        .ok_or_else(|| format!("[{section}] model must be a string"))?;
     let mut edits = Vec::with_capacity(3);
     if old_model != model {
         edits.push((model_value.span(), toml_string(model)));
@@ -65,7 +100,7 @@ pub(crate) fn set_lead_model(
             let old_level = field
                 .get_ref()
                 .as_str()
-                .ok_or("cannot read [lead] model settings (thinking must be a string)")?;
+                .ok_or_else(|| format!("[{section}] thinking must be a string"))?;
             match thinking {
                 Some(level) if old_level != level => {
                     edits.push((field.span(), toml_string(level)));
@@ -89,7 +124,7 @@ pub(crate) fn set_lead_model(
                 model_key.span().start,
                 model_value.span().end,
                 "thinking",
-                level,
+                &toml_string(level),
             )?);
         }
         (None, None) => {}
@@ -103,143 +138,70 @@ pub(crate) fn set_lead_model(
     Ok(output)
 }
 
-/// Adds `[lead] instructions` without changing any existing source bytes.
+/// Sets the working directory in the effective table, creating `[cataly]` if missing.
+pub(crate) fn set_cataly_cwd(text: &str, cwd: &str) -> Result<String, String> {
+    let document = document(text)?;
+    let section = section_name(document.get_ref())?;
+    match document.get_ref().get(section) {
+        Some(table) => {
+            let settings = table
+                .get_ref()
+                .as_table()
+                .ok_or_else(|| format!("[{section}] must be a table"))?;
+            set_table_setting(
+                text,
+                settings,
+                table.span(),
+                "cwd",
+                &toml_string(cwd),
+                "model",
+            )
+        }
+        None => Ok(super::append_setting(
+            text,
+            section,
+            "cwd",
+            &toml_string(cwd),
+        )),
+    }
+}
+
+/// Adds `[cataly] instructions` without changing any existing source bytes.
 pub(crate) fn add_lead_instructions(text: &str, path: &str) -> Result<String, String> {
-    let document = DeTable::parse(text)
-        .map_err(|e| format!("cannot read [lead] settings ({})", e.message()))?;
+    let document = document(text)?;
+    let section = section_name(document.get_ref())?;
     let lead = document
         .get_ref()
-        .get("lead")
-        .ok_or("cannot add [lead] instructions: [lead] is no longer configured")?;
+        .get(section)
+        .ok_or_else(|| format!("cannot add instructions: [{section}] is no longer configured"))?;
     let settings = lead
         .get_ref()
         .as_table()
-        .ok_or("cannot add [lead] instructions: [lead] must be a table")?;
+        .ok_or_else(|| format!("cannot add instructions: [{section}] must be a table"))?;
     if settings.get("instructions").is_some() {
-        return Err("cannot add [lead] instructions: it was configured meanwhile".into());
+        return Err(format!(
+            "cannot add [{section}] instructions: it was configured meanwhile"
+        ));
     }
     let (model_key, model_value) = settings
         .get_key_value("model")
-        .ok_or("cannot add [lead] instructions: no [lead] model")?;
+        .ok_or_else(|| format!("cannot add instructions: no [{section}] model"))?;
     let (range, contents) = insert_setting(
         text,
         lead.span(),
         model_key.span().start,
         model_value.span().end,
         "instructions",
-        path,
+        &toml_string(path),
     )?;
     let mut output = text.to_owned();
     output.replace_range(range, &contents);
     Ok(output)
 }
 
-fn insert_setting(
-    text: &str,
-    table: Range<usize>,
-    anchor_start: usize,
-    anchor_end: usize,
-    key: &str,
-    value: &str,
-) -> Result<(Range<usize>, String), String> {
-    let site = assignment(text, table, anchor_start, anchor_end)?;
-    let start = site.prefix.start;
-    let prefix = text.get(site.prefix).ok_or("invalid [lead] key span")?;
-    let rendered = toml_string(value);
-    let insertion = match site.layout {
-        Layout::Inline(_) => format!("{prefix}{key} = {rendered}, "),
-        Layout::Line => {
-            let before = text.get(..start).ok_or("invalid [lead] key span")?;
-            let indent = before.rsplit('\n').next().unwrap_or_default();
-            let indent = indent.trim_start_matches('\u{feff}');
-            let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
-            format!("{prefix}{key} = {rendered}{newline}{indent}")
-        }
-    };
-    Ok((start..start, insertion))
-}
-
-/// Adds the model to a `[lead]` table that lacks it, made when the file has none. A lead written
-/// as an inline table or with dotted keys and no model is refused rather than given a second table.
-fn add_lead_model(text: &str, model: &str, thinking: Thinking<'_>) -> Result<String, String> {
-    let added = super::set_key(text, "lead", "model", model);
-    let has_model = DeTable::parse(&added).is_ok_and(|document| {
-        document
-            .get_ref()
-            .get("lead")
-            .and_then(|lead| lead.get_ref().as_table())
-            .is_some_and(|t| t.get("model").is_some())
-    });
-    if !has_model {
-        return Err(
-            "cannot add [lead] model: write the lead's settings under a [lead] table".into(),
-        );
-    }
-    set_lead_model(&added, model, thinking)
-}
-
-struct Assignment {
-    /// Text preceding the leaf key, e.g. the quoted or spaced prefix of a dotted key.
-    prefix: Range<usize>,
-    layout: Layout,
-}
-
-enum Layout {
-    Line,
-    Inline(Option<Range<usize>>),
-}
-
-/// Finds the source around a setting whose key and value spans are already known.
-fn assignment(
-    text: &str,
-    table: Range<usize>,
-    key_start: usize,
-    value_end: usize,
-) -> Result<Assignment, String> {
-    use TokenKind::{Comma, Comment, Newline, Whitespace};
-
-    let invalid_span = "invalid [lead] key span";
-    // An inline table span covers its entries. Standard and dotted table spans
-    // cover the header or the parent key, respectively.
-    if !table.contains(&key_start) {
-        let before = text.get(..key_start).ok_or(invalid_span)?;
-        let line = before.rsplit('\n').next().unwrap_or_default();
-        let prefix = line.trim_start_matches(['\u{feff}', ' ', '\t']);
-        return Ok(Assignment {
-            prefix: key_start - prefix.len()..key_start,
-            layout: Layout::Line,
-        });
-    }
-
-    let table_start = table.start;
-    let inline = text.get(table).ok_or(invalid_span)?;
-    let key_offset = key_start - table_start;
-    let value_end = value_end - table_start;
-    let mut tokens = Source::new(inline)
-        .lex()
-        .filter(|token| !matches!(token.kind(), Whitespace | Comment | Newline));
-    let preceding = tokens
-        .by_ref()
-        .take_while(|token| token.span().start() < key_offset)
-        .last();
-    let comma = match preceding {
-        Some(token) if token.kind() == Comma => Some(token),
-        _ => tokens
-            .find(|token| token.span().start() >= value_end)
-            .filter(|token| token.kind() == Comma),
-    };
-    Ok(Assignment {
-        prefix: key_start..key_start,
-        layout: Layout::Inline(comma.map(|token| {
-            let span = token.span() + table_start;
-            span.start()..span.end()
-        })),
-    })
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{Thinking, add_lead_instructions, set_lead_model};
+    use super::{Thinking, add_lead_instructions, set_cataly_cwd, set_lead_model};
     use crate::config;
 
     #[test]
@@ -306,6 +268,7 @@ mod tests {
     fn keep_changes_the_model_and_leaves_thinking() {
         for text in [
             "[lead] # main\nmodel = \"fake/old\" # picked\nthinking = \"high\"\n",
+            "[\"cataly\"] # main\nmodel = \"fake/old\" # picked\nthinking = \"high\"\n",
             "lead = { model = 'fake/old', thinking = 'high' } # main\n",
         ] {
             let out = set_lead_model(text, "fake/new", Thinking::Keep).unwrap();
@@ -324,6 +287,10 @@ mod tests {
                 "'lead' = { autostart = false, instructions = \"/prompt.md\", 'model' = 'fake/a' } # main\n",
             ),
             (
+                "cataly = { autostart = false, 'model' = 'fake/a' } # main\n",
+                "cataly = { autostart = false, instructions = \"/prompt.md\", 'model' = 'fake/a' } # main\n",
+            ),
+            (
                 "\u{feff}\t'lead' . 'model' = 'fake/a' # main\r\nlead.autostart = false\r\n",
                 "\u{feff}\t'lead' . instructions = \"/prompt.md\"\r\n\t'lead' . 'model' = 'fake/a' # main\r\nlead.autostart = false\r\n",
             ),
@@ -340,29 +307,47 @@ mod tests {
         }
     }
 
-    /// A file with no lead model gets one in its `[lead]` table, made when missing; a lead spelled
-    /// with dotted keys and no model is refused instead of being given a second table.
+    /// A save fills in the existing table or creates the canonical one.
     #[test]
-    fn a_missing_lead_model_is_added_to_the_lead_table() {
-        let out =
-            set_lead_model("[hub]\nlog_level = \"info\"\n", "fake/a", Thinking::Keep).unwrap();
-        assert_eq!(
-            out,
-            "[hub]\nlog_level = \"info\"\n\n[lead]\nmodel = \"fake/a\"\n"
-        );
-        let out = set_lead_model(
-            "[lead] # main\ncwd = \"/w\"\n",
-            "fake/a",
-            Thinking::Set("low"),
-        )
-        .unwrap();
-        assert!(out.starts_with("[lead] # main\n"), "{out}");
-        assert_eq!(out.matches("[lead]").count(), 1, "{out}");
-        let lead = config::parse(&out).unwrap().lead.unwrap();
-        assert_eq!(
-            (lead.model.as_str(), lead.thinking.as_deref()),
-            ("fake/a", Some("low"))
-        );
-        assert!(set_lead_model("lead.cwd = \"/w\"\n", "fake/a", Thinking::Keep).is_err());
+    fn a_missing_model_is_saved_in_the_effective_table() {
+        let dir = crate::sys::fs::tests::scratch("save-model-section");
+        for (i, (text, section)) in [
+            ("[hub]\nlog_level = \"info\"\n", "cataly"),
+            (
+                "[jobs.once]\nkind = 'once'\nat = '2030-01-01T09:00:00Z'\nargv = ['/bin/true']\ncwd = '/'\n\
+                 [jobs.once.templates]\n'run.done' = '''configuration example\n[cataly]\nend of example'''\n",
+                "cataly",
+            ),
+            ("[\"lead\"] # main\r\n", "lead"),
+            ("[lead] # main\ncwd = \"/old\"\n", "lead"),
+            ("lead.cwd = \"/old\"\n", "lead"),
+            ("cataly = {} # main", "cataly"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let path = dir.join(format!("config-{i}.toml"));
+            let saved = config::file::edit(&path, text, |current| {
+                let model = set_lead_model(current, "fake/a", Thinking::Set("low"))?;
+                set_cataly_cwd(&model, "/work")
+            })
+            .unwrap();
+            let lead = config::load(&path).unwrap().lead.unwrap();
+            assert_eq!(lead.model, "fake/a");
+            assert_eq!(lead.thinking.as_deref(), Some("low"));
+            assert_eq!(lead.cwd.as_deref(), Some(std::path::Path::new("/work")));
+            let raw: toml::Table = toml::from_str(&saved).unwrap();
+            assert!(raw.contains_key(section), "{saved}");
+            let original: toml::Table = toml::from_str(text).unwrap();
+            assert_eq!(raw.get("jobs"), original.get("jobs"));
+        }
+    }
+
+    #[test]
+    fn conflicting_chat_sections_cannot_be_saved() {
+        let text = "[cataly]\nmodel = 'fake/cataly'\n[lead]\nmodel = 'fake/lead'\n";
+        assert!(set_lead_model(text, "fake/new", Thinking::Keep).is_err());
+        assert!(set_cataly_cwd(text, "/work").is_err());
+        assert!(add_lead_instructions(text, "/prompt.md").is_err());
     }
 }

@@ -278,7 +278,7 @@ impl Workers {
         if let Some(link) = self.live(name) {
             let lanes = link.lanes.load(std::sync::atomic::Ordering::Acquire);
             if lanes > 0 {
-                return Some(format!("{lanes} lanes run on it"));
+                return Some(format!("{lanes} work sessions run on it"));
             }
             if link.pending.load(std::sync::atomic::Ordering::Acquire) > 0 {
                 return Some("an operation on it is in flight".into());
@@ -286,7 +286,7 @@ impl Workers {
         }
         let rows = match self.store.read(|r| r.lanes(true)).await {
             Ok(rows) => rows,
-            Err(e) => return Some(format!("its lanes cannot be read: {e}")),
+            Err(e) => return Some(format!("its work sessions cannot be read: {e}")),
         };
         let lost = rows
             .iter()
@@ -296,7 +296,7 @@ impl Workers {
             .filter(|rec| rec.worker.as_deref() == Some(name) && rec.lost.is_some())
             .count();
         if lost > 0 {
-            return Some(format!("{lost} lost lanes wait for it"));
+            return Some(format!("{lost} lost work sessions wait for it"));
         }
         match crate::host::lead::ownership::held_on(&self.state_dir, name) {
             Ok(0) => None,

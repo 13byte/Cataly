@@ -1850,7 +1850,9 @@ impl Workers {
         if let Some(link) = self.live(name)
             && link.lanes.load(Ordering::Acquire) > 0
         {
-            return Err(format!("{name} still runs lanes; close or move them first"));
+            return Err(format!(
+                "{name} still runs work sessions; close or move them first"
+            ));
         }
         let hub = enrol::hub_id(&self.config_dir)?;
         let forgot = match self.connect(name).await {
@@ -1864,10 +1866,7 @@ impl Workers {
         let dest = Destination::parse(&format!("{}:{}", settings.destination, settings.port))?;
         remove_files(&self.config_dir, name, &dest, &config)?;
         crate::config::file::edit(config_file, "", |text| {
-            Ok(crate::config::file::remove_section(
-                text,
-                &format!("workers.{name}"),
-            ))
+            crate::config::file::remove_worker_section(text, name)
         })?;
         self.records().remove(name);
         let _ = self

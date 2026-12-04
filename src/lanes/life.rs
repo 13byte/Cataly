@@ -17,7 +17,7 @@ use crate::sys::now_ms;
 /// How often a lane's unconfirmed batch is checked against its session file.
 const CONFIRM_BEAT: Duration = Duration::from_secs(5);
 /// The alert when a held lane starts a turn by itself.
-const HELD_ACTIVE: &str = "a held lane started a turn; it stays held until you continue it";
+const HELD_ACTIVE: &str = "a held work session started a turn; it stays held until you continue it";
 
 /// Goal states that count as stopped for a hold (LANE req. 44).
 const STOPPED: [GoalStatus; 4] = [
@@ -181,7 +181,7 @@ impl<R: Runtime> Lanes<R> {
     ) -> Result<String, String> {
         if rec.state != State::Held {
             return Err(format!(
-                "only a held lane continues; this one is {}",
+                "only a held work session continues; this one is {}",
                 rec.state.name()
             ));
         }
@@ -190,7 +190,7 @@ impl<R: Runtime> Lanes<R> {
         }
         let session = self
             .session(&rec.key)
-            .ok_or("the lane has no live session; reopen it")?;
+            .ok_or("the work session has no live session; reopen it")?;
         let goal = goal_to(&*session, "resume", &GOING).await?;
         rec.state = rec.prev.take().unwrap_or(State::Running);
         rec.held_by = None;
@@ -262,8 +262,8 @@ impl<R: Runtime> Lanes<R> {
                 self.alert(
                     key,
                     "goal resumed",
-                    "the lane had paused its own goal to wait; a message from the owner or the \
-                     lead resumed it and is delivered",
+                    "the work session had paused its own goal to wait; a message from the owner or \
+                     Cataly resumed it and is delivered",
                     false,
                 )
                 .await;
@@ -352,7 +352,10 @@ impl<R: Runtime> Lanes<R> {
             rec.state,
             State::Running | State::Rejected | State::Claimed | State::Held
         ) {
-            return Err(format!("a {} lane cannot be closed", rec.state.name()));
+            return Err(format!(
+                "a {} work session cannot be closed",
+                rec.state.name()
+            ));
         }
         if let Some(word) = owner {
             crate::hub::owner::once(&self.env.store, &word, &format!("lane.close:{key}")).await?;
@@ -378,7 +381,8 @@ impl<R: Runtime> Lanes<R> {
         }
         if !self.ready_to_close(&rec).await {
             return Err(
-                "not closed: messages are undelivered or the lane is busy; try again".into(),
+                "not closed: messages are undelivered or the work session is busy; try again"
+                    .into(),
             );
         }
         self.commit_close(rec, rev, note, super::proof::lines(&results))
@@ -443,7 +447,9 @@ impl<R: Runtime> Lanes<R> {
                 .receipt
                 .push(format!("writer cleanup: {}", stopped.detail));
             if s.alive() {
-                return Err("the lane's process is still running; the close is held".into());
+                return Err(
+                    "the work session's process is still running; the close is held".into(),
+                );
             }
         }
         self.drop_session(&rec.key);

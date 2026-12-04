@@ -114,13 +114,18 @@ fn text_of(e: &EventRecord, executable: &std::path::Path) -> String {
     let mut text = if e.kind == EventKind::HubResumed.name() {
         format!("[event] {}", e.text)
     } else if proof.is_some() {
-        format!("[event {}] lane {} submitted", e.kind, e.subject)
+        format!("[event {}] work session {} submitted", e.kind, e.subject)
     } else {
         format!("[event {}] {}", e.kind, e.text)
     };
     if e.kind == EventKind::WorkMessage.name()
         && let Some(needs) = field(e.fields.as_deref(), "needs")
     {
+        let needs = if needs == "lead" {
+            "Cataly".into()
+        } else {
+            needs
+        };
         let _ = write!(text, "\nNeeds: {needs}");
     }
     let body = proof.as_deref().or(e.body.as_deref());

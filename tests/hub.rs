@@ -116,7 +116,10 @@ fn status_stats_and_usage_errors() {
         text.starts_with("hub ") && text.contains("jobs     1 configured"),
         "{text}"
     );
-    assert!(text.contains("\nlead     no lead configured"), "{text}");
+    assert!(
+        text.contains("\nCataly   no chat model configured"),
+        "{text}"
+    );
     assert!(status["lead"].is_null());
     for _ in 0..5 {
         hub.cli(&["status"]);
@@ -133,6 +136,78 @@ fn status_stats_and_usage_errors() {
         help.status.success() && String::from_utf8_lossy(&help.stdout).contains("config check")
     );
     hub.stop();
+}
+
+#[test]
+fn cli_status_aliases_preserve_json_and_warn_on_stderr() {
+    let mut hub = TestHub::new("");
+    hub.start();
+    for (legacy, canonical) in [
+        (["lead", "status"], ["chat", "status"]),
+        (["status", "lead"], ["status", "chat"]),
+        (["status", "lanes"], ["status", "work"]),
+    ] {
+        let read = |args: &[&str]| {
+            let out = hub.cli(&[args[0], args[1], "--json"]);
+            assert!(out.status.success(), "{out:?}");
+            let json = serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap();
+            (out, json)
+        };
+        // The hub may add a quiet note between two reads (its OMP probe runs meanwhile), so the
+        // old spelling is compared with the new one read just before and just after it unchanged.
+        let old = hub.until(Duration::from_secs(20), || {
+            let (new, before) = read(&canonical);
+            assert!(new.stderr.is_empty(), "{new:?}");
+            let (old, legacy_json) = read(&legacy);
+            let (_, after) = read(&canonical);
+            (before == after).then(|| {
+                assert_eq!(legacy_json, after);
+                old
+            })
+        });
+        let warning = String::from_utf8_lossy(&old.stderr);
+        let replacement = format!("cataly {}", canonical.join(" "));
+        assert!(
+            warning.contains(&replacement)
+                && warning.contains("deprecated")
+                && warning.contains("one version"),
+            "{warning}"
+        );
+    }
+    hub.stop();
+}
+
+#[test]
+fn cli_help_only_advertises_the_canonical_spellings() {
+    let hub = TestHub::new("");
+    for (args, visible, hidden) in [
+        (
+            &["--help"][..],
+            &["chat start", "work answer"][..],
+            &["lead start", "lane answer"][..],
+        ),
+        (
+            &["status", "--help"],
+            &["chat, work [key]"],
+            &["lead, lanes"],
+        ),
+        (
+            &["setup", "--help"],
+            &["--model", "--cwd"],
+            &["--lead-model", "--lead-cwd"],
+        ),
+        (&["worker", "add", "--help"], &["--work"], &["--lanes"]),
+    ] {
+        let output = hub.cli(args);
+        assert!(output.status.success(), "{output:?}");
+        let help = String::from_utf8(output.stdout).unwrap();
+        for &spelling in visible {
+            assert!(help.contains(spelling), "{spelling} missing:\n{help}");
+        }
+        for &spelling in hidden {
+            assert!(!help.contains(spelling), "{spelling} advertised:\n{help}");
+        }
+    }
 }
 
 #[test]
@@ -244,6 +319,7 @@ fn a_real_0_2_6_config_still_passes_config_check() {
         "jobs.pressure.alert_load belongs to a removed feature: it is ignored and can be deleted",
         "jobs.pressure.ready_load belongs to a removed feature: it is ignored and can be deleted",
         "jobs.pressure.max_sessions belongs to a removed feature: it is ignored and can be deleted",
+        "lead is deprecated; use cataly",
     ];
     if !cfg!(feature = "voice") {
         want.push(
@@ -465,12 +541,11 @@ fn fallback_settings_belong_to_omp() {
     assert_eq!(std::fs::read_to_string(hub.config_path()).unwrap(), before);
 }
 
-/// `cataly setup --lead-model --lead-cwd` writes `[lead]` (review 5): a bad value names its flag, and
-/// the applied file passes `config check`.
+/// `cataly setup --model --cwd` writes `[cataly]`; errors name the bad flag and the file validates.
 #[test]
-fn setup_sets_the_lead() {
+fn setup_sets_the_chat_model_and_cwd() {
     let hub = TestHub::new("[hub]\nlog_level = \"info\"\n[telegram]\nowner = 7\n");
-    for bad in [["--lead-model", "opus"], ["--lead-cwd", "work"]] {
+    for bad in [["--model", "opus"], ["--cwd", "work"]] {
         let out = hub.cli(&["setup", bad[0], bad[1]]);
         assert!(!out.status.success(), "{bad:?} refused");
         assert!(
@@ -479,25 +554,21 @@ fn setup_sets_the_lead() {
         );
     }
     let preview = hub.json(&["setup", "--json", "--backup", "off"]);
-    let lead = |report: &serde_json::Value| {
+    let model = |report: &serde_json::Value| {
         report["sources"]
             .as_array()
             .unwrap()
             .iter()
-            .find(|s| s["setting"] == "lead.model")
+            .find(|s| s["setting"] == "cataly.model")
             .unwrap()
             .clone()
     };
-    assert_eq!(lead(&preview)["value"], "-");
-    assert!(
-        lead(&preview)["note"].as_str().unwrap().contains("no lead"),
-        "{preview}"
-    );
+    assert_eq!(model(&preview)["value"], "-");
     let args = [
         "setup",
-        "--lead-model",
+        "--model",
         "anthropic/claude-opus-5-5",
-        "--lead-cwd",
+        "--cwd",
         "/srv/work",
         "--backup",
         "off",
@@ -510,12 +581,14 @@ fn setup_sets_the_lead() {
     apply.extend(["--yes", "--expect", &expect]);
     let applied = hub.json(&apply);
     assert_eq!(applied["applied"], true);
-    assert_eq!(lead(&applied)["value"], "anthropic/claude-opus-5-5");
+    assert_eq!(model(&applied)["value"], "anthropic/claude-opus-5-5");
     let text = std::fs::read_to_string(hub.config_path()).unwrap();
-    assert!(
-        text.contains("[lead]\nmodel = \"anthropic/claude-opus-5-5\"\ncwd = \"/srv/work\"\n"),
-        "{text}"
+    let config: toml::Value = toml::from_str(&text).unwrap();
+    assert_eq!(
+        config["cataly"]["model"].as_str(),
+        Some("anthropic/claude-opus-5-5")
     );
+    assert_eq!(config["cataly"]["cwd"].as_str(), Some("/srv/work"));
     let check = hub.cli(&["config", "check"]);
     assert!(
         check.status.success(),

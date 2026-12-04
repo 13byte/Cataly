@@ -17,6 +17,10 @@ const RESERVED: [&str; 6] = ["lead", "owner", "hub", "cataly", "none", "all"];
 const TITLE_MAX: usize = 200;
 const BRIEF_MAX: usize = 64 * 1024;
 
+/// Legacy keys accepted from older callers; queued launches still write the inline key.
+pub(super) const LEGACY_REQUEST: &str = "brief";
+pub(super) const LEGACY_REQUEST_FILE: &str = "brief_file";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum State {
@@ -232,7 +236,9 @@ impl Record {
 pub(crate) struct OpenInput {
     pub(crate) key: String,
     pub(crate) title: String,
+    #[serde(rename = "request")]
     pub(crate) brief: Option<String>,
+    #[serde(rename = "request_file")]
     pub(crate) brief_file: Option<String>,
     pub(crate) checks: Value,
     pub(crate) thread: Option<String>,
@@ -361,7 +367,7 @@ fn thread(given: Option<&str>) -> Result<Option<String>, String> {
     }
 }
 
-/// Runs every open check without side effects (LANE req. 1-14). The brief file is read here.
+/// Runs every open check without side effects (LANE req. 1-14). The request file is read here.
 pub(crate) fn validate(input: &OpenInput, settings: &LaneSettings) -> Result<Validated, String> {
     if let Some(e) = key_error(&input.key) {
         return Err(e);
@@ -375,16 +381,16 @@ pub(crate) fn validate(input: &OpenInput, settings: &LaneSettings) -> Result<Val
         (None, Some(file)) => {
             let path = Path::new(file);
             if !path.is_absolute() {
-                return Err("brief_file must be an absolute path".into());
+                return Err("request_file must be an absolute path".into());
             }
-            let bytes =
-                std::fs::read(path).map_err(|e| format!("the brief file is not readable: {e}"))?;
-            String::from_utf8(bytes).map_err(|_| "the brief file is not UTF-8".to_string())?
+            let bytes = std::fs::read(path)
+                .map_err(|e| format!("the request file is not readable: {e}"))?;
+            String::from_utf8(bytes).map_err(|_| "the request file is not UTF-8".to_string())?
         }
-        _ => return Err("give exactly one of brief and brief_file".into()),
+        _ => return Err("give exactly one of request and request_file".into()),
     };
     if brief.trim().is_empty() || brief.len() > BRIEF_MAX {
-        return Err("the brief must hold 1 byte to 64 KiB of text".into());
+        return Err("the request must hold 1 byte to 64 KiB of text".into());
     }
     let checks = checks::parse(&input.checks)?;
     if let Some(o) = &input.origin
@@ -398,7 +404,7 @@ pub(crate) fn validate(input: &OpenInput, settings: &LaneSettings) -> Result<Val
         .model
         .clone()
         .or_else(|| settings.model.clone())
-        .ok_or("no model: give one or set [lanes] model")?;
+        .ok_or("no model: give one or set [work] model")?;
     if let Some(e) = model_error(&model) {
         return Err(e);
     }
@@ -411,7 +417,7 @@ pub(crate) fn validate(input: &OpenInput, settings: &LaneSettings) -> Result<Val
         .as_deref()
         .map(PathBuf::from)
         .or_else(|| settings.cwd.clone())
-        .ok_or("no working directory: give cwd or set [lanes] cwd")?;
+        .ok_or("no working directory: give cwd or set [work] cwd")?;
     let cwd = std::fs::canonicalize(&cwd).map_err(|e| {
         format!(
             "the working directory {} does not exist: {e}",
@@ -472,11 +478,11 @@ pub(crate) fn digest(input: &OpenInput) -> String {
     crate::config::sha256_hex(doc.to_string().as_bytes())
 }
 
-/// The lane's kickoff: the owner's brief, then the fixed instruction block (LANE req. 12-13,
+/// The work session's kickoff: the owner's request, then the fixed instruction block (LANE req. 12-13,
 /// OPC-60, OPC-93) and the steps already recorded (EVR req. 33).
 pub(crate) fn kickoff(rec: &Record, steps: &[(String, String)]) -> String {
     let mut text = format!(
-        "[lane {}] {}\n\n{}\n\n",
+        "[work session {}] {}\n\n{}\n\n",
         rec.key,
         rec.title,
         rec.brief.trim()
@@ -484,14 +490,15 @@ pub(crate) fn kickoff(rec: &Record, steps: &[(String, String)]) -> String {
     let checks: Vec<String> = rec.checks.iter().map(Signal::description).collect();
     let _ = write!(
         text,
-        "Lane instructions\n\
-         - You are lane {key}. Thread: {thread}. Done when every check passes: {checks}.\n\
-         - The lead owns the thread's title and finished state; never rename, archive or mark it.\n\
+        "Work session instructions\n\
+         - You are in work session {key}. Thread: {thread}. Done when every check passes: {checks}.\n\
+         - Cataly owns the thread's title and finished state; never rename, archive or mark it.\n\
          - Keep to the recorded directory {cwd}, its repository, branch and acceptance. Report \
-         missing or conflicting facts with needs: lead; never invent them.\n\
-         - Use cataly_lane to report text with optional attachments. Set needs to owner or lead \
-         when you need a reply. Record external effects with step. When the work is complete, \
-         submit it. A failed proof comes back to this session with the item that needs fixing.\n\
+         missing or conflicting facts with needs: cataly; never invent them.\n\
+         - Use the work tool offered here (cataly_work, or cataly_lane in an older session) to \
+         report text with optional attachments. Set needs to owner or cataly when you need a \
+         reply. When the work is complete, submit it. A failed proof comes back to this session \
+         with the item that needs fixing.\n\
          - Never redeem coupons or resets, spend or buy credits, enable overage, or switch account, \
          provider or model yourself. OMP's configured fallback may change the model for you; when \
          it is exhausted, stop, save progress and report.\n\
