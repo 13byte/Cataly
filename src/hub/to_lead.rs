@@ -1,33 +1,28 @@
-//! What reaches the lead without the owner writing (DESIGN 6.1 routing, 12.2 C3, C8): events of the
-//! kinds the lead acts on, delivered through its inbox (urgent wakes, quiet waits); the 60 s
-//! reminder for owner messages still owed; and the unanswered-message watch (OJ-22).
+//! What reaches the lead without the owner writing (DESIGN 6.1 routing, 12.2 C3): events of the
+//! kinds the lead acts on, delivered through its inbox (urgent wakes, quiet waits).
 
 use std::fmt::Write as _;
 use std::sync::Arc;
-use std::time::Duration;
 
-use tokio::sync::{broadcast, watch};
+use tokio::sync::watch;
 
 use super::Hub;
-use crate::host::Status;
 use crate::host::inbox::{HUB_SENDER, Message};
-use crate::jobs::event::{Emit, EventKind, Severity, one_line};
+use crate::jobs::event::{EventKind, field, submitted_proof};
 use crate::log;
 use crate::store::EventRecord;
-use crate::store::lead::{LeadDone, LeadWrite, REMINDERS_MAX};
-use crate::store::relay::OWED_WINDOW_MS;
-use crate::sys::now_ms;
+use crate::store::lead::LeadWrite;
 
 /// Event kinds the lead hears (WS req. 3, A24, OJ req. 7, 52). A held room is told to the lead once
 /// (DESIGN 9.3, COORD-13), besides the reply the relay posts in the room; intake stops are the
 /// owner's to fix and stay with him.
-const TO_LEAD: [EventKind; 25] = [
+const TO_LEAD: [EventKind; 19] = [
     EventKind::ModelFallback,
     EventKind::ModelRestored,
     EventKind::ModelUnexpected,
     EventKind::SpendOffer,
     EventKind::Digest,
-    EventKind::Unanswered,
+    EventKind::HubResumed,
     EventKind::StreamLine,
     EventKind::StreamEnded,
     EventKind::PrFeedback,
@@ -35,29 +30,22 @@ const TO_LEAD: [EventKind; 25] = [
     EventKind::PrMerged,
     EventKind::PrClosed,
     EventKind::RelayHeld,
-    EventKind::LaneStarted,
-    EventKind::LaneReport,
-    EventKind::LaneClaimed,
-    EventKind::LaneClosed,
-    EventKind::LaneLost,
-    EventKind::LaneAlert,
-    EventKind::LaneRecap,
-    EventKind::LaneQueued,
+    EventKind::WorkSubmitted,
+    EventKind::WorkMessage,
+    EventKind::WorkEnded,
     EventKind::WorkerOffline,
     EventKind::WorkerOnline,
-    EventKind::QuestionAnswered,
-    EventKind::NotesRefresh,
+    EventKind::LaneQueued,
 ];
-/// A body over this size goes to a private file (WS req. 5, OJ req. 52).
+/// A longer body is read separately from the store (WS req. 5, OJ req. 52).
 const BODY_INLINE: usize = 64 * 1024;
 const PAGE: u32 = 256;
-/// The first reminder comes 60 s after admission (OPC req. 9); later ones wait four times longer.
-const FIRST_REMINDER_MS: i64 = 60_000;
-/// How often owed replies are checked.
-const OWED_TICK: Duration = Duration::from_secs(15);
 
-fn routed(kind: &str) -> bool {
-    TO_LEAD.iter().any(|k| k.name() == kind)
+/// The lead's kinds, and a lane alert the owner was not told (`[lanes] owner_alerts = false`).
+fn routed(e: &EventRecord) -> bool {
+    TO_LEAD.iter().any(|k| k.name() == e.kind)
+        || (e.kind == EventKind::LaneAlert.name()
+            && field(e.fields.as_deref(), "to").as_deref() == Some("lead"))
 }
 
 /// Whether an event wakes the lead. A held room does not: the owner was told in the room, only he
@@ -67,16 +55,11 @@ fn wakes_lead(e: &EventRecord) -> bool {
     e.urgent && e.kind != EventKind::RelayHeld.name()
 }
 
-/// The inbox identity of an event. Recurring summaries carry one replacing identity per kind and
+/// The inbox identity of an event. The owner-return digest carries one replacing identity per
 /// subject, so an undelivered earlier one is retired instead of piling up while no lead runs; every
 /// other event is once-only by its ID.
 fn identity_of(e: &EventRecord) -> String {
-    const LATEST: [EventKind; 3] = [
-        EventKind::LaneRecap,
-        EventKind::NotesRefresh,
-        EventKind::Digest,
-    ];
-    if LATEST.iter().any(|k| k.name() == e.kind) {
+    if e.kind == EventKind::Digest.name() {
         format!(
             "{}{}:{}",
             crate::store::host::LATEST_PREFIX,
@@ -86,6 +69,25 @@ fn identity_of(e: &EventRecord) -> String {
     } else {
         format!("event:{}", e.id)
     }
+}
+
+/// Establish the first cursor before session recovery can emit events. Existing installations
+/// retain their cursor; a new installation skips only events that predate this startup.
+pub(super) async fn prepare(store: &crate::store::Store) -> Result<(), String> {
+    let (cursor, last) = store
+        .read(|r| Ok((r.meta("lead_cursor")?, r.last_event_id()?)))
+        .await
+        .map_err(|e| e.to_string())?;
+    if cursor.is_none() {
+        store
+            .lead(LeadWrite::Meta {
+                key: "lead_cursor".into(),
+                value: last.to_string(),
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 async fn cursor(hub: &Hub) -> Result<i64, String> {
@@ -105,38 +107,40 @@ async fn cursor(hub: &Hub) -> Result<i64, String> {
     }
 }
 
-/// The text the lead receives for one event. A lane alert's owner words leave out the facts the
-/// lead needs (the reason, times, the session); they follow as its detail.
-fn text_of(hub: &Hub, e: &EventRecord) -> String {
-    let mut text = format!("[event {}] {}", e.kind, e.text);
-    if e.kind == EventKind::LaneAlert.name()
-        && let Some(detail) = crate::jobs::event::field(e.fields.as_deref(), "detail")
-            .filter(|d| !d.trim().is_empty())
+/// The text the lead receives for one event, including the proof rather than just its preview, and
+/// the body of a restart notice (the open 0.2.10 requests it hands over once).
+fn text_of(e: &EventRecord, executable: &std::path::Path) -> String {
+    let proof = submitted_proof(e);
+    let mut text = if e.kind == EventKind::HubResumed.name() {
+        format!("[event] {}", e.text)
+    } else if proof.is_some() {
+        format!("[event {}] work session {} submitted", e.kind, e.subject)
+    } else {
+        format!("[event {}] {}", e.kind, e.text)
+    };
+    if e.kind == EventKind::WorkMessage.name()
+        && let Some(needs) = field(e.fields.as_deref(), "needs")
     {
-        let _ = write!(text, "\nDetail: {detail}");
+        let needs = if needs == "lead" {
+            "Cataly".into()
+        } else {
+            needs
+        };
+        let _ = write!(text, "\nNeeds: {needs}");
     }
-    if let Some(body) = e.body.as_deref().filter(|b| !b.trim().is_empty()) {
+    let body = proof.as_deref().or(e.body.as_deref());
+    if let Some(body) = body.filter(|b| !b.trim().is_empty()) {
         if body.len() <= BODY_INLINE {
             text.push('\n');
             text.push_str(body);
         } else {
-            let dir = hub.paths.files_dir.join("lead");
-            let path = dir.join(format!("event-{}.txt", e.id));
-            let saved = crate::sys::fs::ensure_private_dir(&dir)
-                .and_then(|()| crate::sys::fs::write_atomic(&path, body.as_bytes()));
-            match saved {
-                Ok(()) => {
-                    let _ = write!(
-                        text,
-                        "\n(body of {} bytes in {})",
-                        body.len(),
-                        path.display()
-                    );
-                }
-                Err(e) => {
-                    let _ = write!(text, "\n(body not saved: {e})");
-                }
-            }
+            let executable = executable.display().to_string().replace('\'', "'\\''");
+            let _ = write!(
+                text,
+                "\n(body of {} bytes: run `'{executable}' events --body {}`)",
+                body.len(),
+                e.id
+            );
         }
     } else if let Some(path) = &e.body_path {
         let _ = write!(text, "\n(body in {path})");
@@ -148,6 +152,7 @@ fn text_of(hub: &Hub, e: &EventRecord) -> String {
 pub(crate) async fn route(hub: Arc<Hub>, mut stop: watch::Receiver<bool>) -> Result<(), String> {
     let mut live = hub.jobs.stream().subscribe();
     let mut at = cursor(&hub).await?;
+    let executable = std::env::current_exe().map_err(|e| format!("this binary's path: {e}"))?;
     loop {
         let page = hub
             .store
@@ -155,10 +160,10 @@ pub(crate) async fn route(hub: Arc<Hub>, mut stop: watch::Receiver<bool>) -> Res
             .await
             .map_err(|e| e.to_string())?;
         let moved = page.last().map(|e| e.id);
-        for e in page.iter().filter(|e| routed(&e.kind) && !e.dry) {
+        for e in page.iter().filter(|e| routed(e) && !e.dry) {
             let message = Message {
                 sender: HUB_SENDER.into(),
-                text: text_of(&hub, e),
+                text: text_of(e, &executable),
                 urgent: wakes_lead(e),
                 owner: false,
                 identity: Some(identity_of(e)),
@@ -181,137 +186,64 @@ pub(crate) async fn route(hub: Arc<Hub>, mut stop: watch::Receiver<bool>) -> Res
             continue;
         }
         tokio::select! {
-            got = live.recv() => if let Err(broadcast::error::RecvError::Closed) = got { return Ok(()) },
+            got = live.changed() => if got.is_err() { return Ok(()); },
             _ = stop.changed() => return Ok(()),
         }
     }
 }
 
-/// The 60 s reminder for owed owner messages (OPC req. 9-10, DESIGN 12.2 C8): only to an idle lead
-/// that is not quota-blocked; at 60 s, 4 min and 16 min, sharing the cap of 3 with the stop gate.
-pub(crate) async fn remind(hub: Arc<Hub>, mut stop: watch::Receiver<bool>) -> Result<(), String> {
-    loop {
-        tokio::select! {
-            () = tokio::time::sleep(OWED_TICK) => {}
-            _ = stop.changed() => return Ok(()),
-        }
-        let Some(snap) = hub.lead.snapshot() else {
-            continue;
-        };
-        if snap.status != Status::Idle || snap.quota_blocked.is_some() {
-            continue;
-        }
-        let now = now_ms();
-        let since = now - OWED_WINDOW_MS;
-        let Ok(open) = hub.store.read(move |r| r.owed_open(since)).await else {
-            continue;
-        };
-        for o in open.into_iter().filter(|o| o.reminders < REMINDERS_MAX) {
-            let wait = FIRST_REMINDER_MS << (2 * o.reminders.clamp(0, 2));
-            if now < o.admitted_ms + wait {
-                continue;
-            }
-            let took = hub
-                .store
-                .lead(LeadWrite::Remind {
-                    relay: o.relay.clone(),
-                    room: o.room.clone(),
-                    message: o.message.clone(),
-                })
-                .await;
-            if !matches!(took, Ok(LeadDone::Count(1))) {
-                continue;
-            }
-            let line = super::bridge::owed_line(&o);
-            let how = if hub.lead.tool_answers() {
-                "Answer it with cataly_lead op answer (message: its tag above), or say in one line what happens next the same way."
-            } else {
-                "Answer it, or say in one line what happens next."
-            };
-            let message = Message {
-                sender: HUB_SENDER.into(),
-                text: format!("[reminder] This owner message has no answer yet:\n{line}\n{how}"),
-                urgent: true,
-                owner: false,
-                identity: Some(format!(
-                    "owed:{}:{}:{}:{}",
-                    o.relay,
-                    o.room,
-                    o.message,
-                    o.reminders + 1
-                )),
-                request_id: None,
-            };
-            if let Err(e) = hub.lead.deliver(message).await {
-                log::warn("reminder not delivered", &[("error", &e)]);
-            }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::tests::{event, open_temp};
+
+    #[tokio::test]
+    async fn oversized_submission_proof_points_to_the_stored_event() {
+        let (store, _writer, _dir) = open_temp("lead-event-proof");
+        let mut submission = event("hub", EventKind::WorkSubmitted.name(), &[]);
+        let proof = "submission evidence\n".repeat(4096);
+        submission.fields = Some(serde_json::json!({ "proof": proof }).to_string());
+        let records = store.append_events(vec![submission]).await.unwrap();
+        let record = &records[0];
+
+        let message = text_of(record, std::path::Path::new("/tmp/Cataly's bin/cataly"));
+
+        assert!(message.contains(&format!(
+            "`'/tmp/Cataly'\\''s bin/cataly' events --body {}`",
+            record.id
+        )));
+        assert!(!message.contains("submission evidence"));
+    }
+
+    fn record(kind: EventKind, fields: Option<&str>) -> EventRecord {
+        EventRecord {
+            id: 1,
+            at_ms: 1,
+            job: "lanes".into(),
+            subject: "a-1".into(),
+            kind: kind.name().into(),
+            severity: "warning".into(),
+            text: "a-1: words".into(),
+            body: None,
+            body_path: None,
+            urgent: false,
+            dry: false,
+            fields: fields.map(str::to_string),
         }
     }
-}
 
-/// The unanswered-message watch (OJ req. 53-54): entries older than the alert age are reported
-/// once; entries older than the drop age go silently.
-pub(crate) async fn others(hub: Arc<Hub>, mut stop: watch::Receiver<bool>) -> Result<(), String> {
-    loop {
-        let settings = hub.config().discord.clone();
-        let tick =
-            (settings.others_alert / 4).clamp(Duration::from_secs(1), Duration::from_mins(5));
-        tokio::select! {
-            () = tokio::time::sleep(tick) => {}
-            _ = stop.changed() => return Ok(()),
-        }
-        if settings.others.is_empty() {
-            continue;
-        }
-        let now = now_ms();
-        let drop_before = now - crate::jobs::duration_ms(settings.others_drop);
-        let _ = hub
-            .store
-            .lead(LeadWrite::OthersDrop {
-                before_ms: drop_before,
-            })
-            .await;
-        let before = now - crate::jobs::duration_ms(settings.others_alert);
-        let Ok(due) = hub
-            .store
-            .read(move |r| r.others_due("discord", before))
-            .await
-        else {
-            continue;
-        };
-        for row in due {
-            let minutes = (now - row.at_ms).max(0) / 60_000;
-            let age = if minutes >= 60 {
-                format!("{} h {} min", minutes / 60, minutes % 60)
-            } else {
-                format!("{minutes} min")
-            };
-            let link = match settings.guild {
-                Some(g) => format!(
-                    "https://discord.com/channels/{g}/{}/{}",
-                    row.room, row.message
-                ),
-                None => format!(
-                    "https://discord.com/channels/@me/{}/{}",
-                    row.room, row.message
-                ),
-            };
-            let emit = Emit::new(EventKind::Unanswered, Severity::Attention, true, &row.room)
-                .with("room", &row.room)
-                .with("author", &row.author)
-                .with("age", age)
-                .with("excerpt", one_line(&row.text, 140))
-                .with("link", link);
-            if hub.jobs.hub_event(emit).await.is_ok() {
-                let _ = hub
-                    .store
-                    .lead(LeadWrite::OtherReported {
-                        relay: "discord".into(),
-                        room: row.room,
-                        message: row.message,
-                    })
-                    .await;
-            }
-        }
+    /// A lane alert reaches the lead only when the owner was not told; queued launches always do.
+    #[test]
+    fn the_lead_hears_alerts_the_owner_was_not_told() {
+        assert!(routed(&record(
+            EventKind::LaneAlert,
+            Some(r#"{"to":"lead"}"#)
+        )));
+        assert!(!routed(&record(
+            EventKind::LaneAlert,
+            Some(r#"{"to":"owner"}"#)
+        )));
+        assert!(!routed(&record(EventKind::LaneAlert, None)));
+        assert!(routed(&record(EventKind::LaneQueued, None)));
     }
 }

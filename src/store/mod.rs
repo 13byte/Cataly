@@ -245,6 +245,8 @@ pub(crate) enum Delivery {
     Sent,
     Failed,
     Uncertain,
+    /// The uncertainty is retained, but its one retry decision is finished.
+    UncertainFinal,
 }
 
 impl Delivery {
@@ -253,9 +255,17 @@ impl Delivery {
             Self::Attempting => "attempting",
             Self::Sent => "sent",
             Self::Failed => "failed",
-            Self::Uncertain => "uncertain",
+            Self::Uncertain | Self::UncertainFinal => "uncertain",
         }
     }
+}
+
+pub(crate) struct DeliveryAttempt {
+    pub(crate) event_id: i64,
+    pub(crate) destination: String,
+    pub(crate) uncertain: bool,
+    pub(crate) retry_done: bool,
+    pub(crate) attempted_ms: Option<i64>,
 }
 
 /// What start-up recovery found.
@@ -458,7 +468,7 @@ impl Store {
         Ok(async move { rx.await.map_err(|_| StoreError::WriterGone)? })
     }
 
-    /// One lead-record mutation (request log, questions, unanswered, stream jobs, reminders).
+    /// One lead-record mutation (stream jobs, meta values, once-only owner messages, reminders).
     pub(crate) async fn lead(&self, write: lead::LeadWrite) -> Result<lead::LeadDone, StoreError> {
         self.call(|r| Request::Lead(Box::new(write), r)).await
     }

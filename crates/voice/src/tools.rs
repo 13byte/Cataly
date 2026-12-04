@@ -18,13 +18,13 @@ pub(crate) fn definitions() -> Value {
         {
             "type": "function",
             "name": "read_status",
-            "description": "Read the live state of the lanes and their recent reports. Set \
+            "description": "Read the live state of work sessions and their recent reports. Set \
                 early_update to get a short partial status spoken while other work is pending.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "parts": {"type": "array", "minItems": 1,
-                        "items": {"type": "string", "enum": ["lanes", "reports"]}},
+                        "items": {"type": "string", "enum": ["work", "reports"]}},
                     "early_update": {"type": "boolean"}
                 },
                 "required": ["parts", "early_update"],
@@ -44,8 +44,8 @@ pub(crate) fn definitions() -> Value {
         },
         {
             "type": "function",
-            "name": "pass_to_lead",
-            "description": "Hand a request to the lead agent. The result says whether the lead \
+            "name": "pass_to_cataly",
+            "description": "Hand a request to Cataly. The result says whether Cataly \
                 received it; only 'delivered' means it did.",
             "parameters": {
                 "type": "object",
@@ -118,13 +118,17 @@ impl Call {
         match self {
             Self::Status { .. } => "status read",
             Self::Note(_) => "note",
-            Self::Pass { .. } => "pass to lead",
+            Self::Pass { .. } => "pass to Cataly",
         }
     }
 }
 
 /// Parses a call; the error is the explanatory failure returned to the backend.
-pub(crate) fn parse(name: &str, arguments: &str) -> Result<Call, String> {
+pub(crate) fn parse(
+    name: &str,
+    arguments: &str,
+    mut warn: impl FnMut(&str),
+) -> Result<Call, String> {
     let args: Value =
         serde_json::from_str(arguments).map_err(|_| "arguments are not JSON".to_string())?;
     let Some(obj) = args.as_object() else {
@@ -136,11 +140,16 @@ pub(crate) fn parse(name: &str, arguments: &str) -> Result<Call, String> {
                 return Err("parts must be a list".into());
             };
             let mut parts = Vec::new();
+            if list.iter().any(|part| part == "lanes") {
+                warn(
+                    "voice status part lanes is now work; the old name is supported for one version",
+                );
+            }
             for p in list {
                 let part = match p.as_str() {
-                    Some("lanes") => StatusPart::Lanes,
+                    Some("work" | "lanes") => StatusPart::Lanes,
                     Some("reports") => StatusPart::Reports,
-                    _ => return Err("parts may contain only lanes and reports".into()),
+                    _ => return Err("parts may contain only work and reports".into()),
                 };
                 if !parts.contains(&part) {
                     parts.push(part);
@@ -165,7 +174,12 @@ pub(crate) fn parse(name: &str, arguments: &str) -> Result<Call, String> {
                 .map(Call::Note)
                 .ok_or_else(|| "the note is empty".into())
         }
-        "pass_to_lead" => {
+        "pass_to_cataly" | "pass_to_lead" => {
+            if name == "pass_to_lead" {
+                warn(
+                    "pass_to_lead is now pass_to_cataly; the old name is supported for one version",
+                );
+            }
             let text = obj.get("request").and_then(Value::as_str).unwrap_or("");
             let high_risk = obj
                 .get("high_risk")
@@ -187,6 +201,39 @@ pub(crate) fn cut(text: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parse(name: &str, arguments: &str) -> Result<Call, String> {
+        super::parse(name, arguments, |_| {})
+    }
+
+    #[test]
+    fn old_voice_names_keep_the_same_calls_and_warn_once() {
+        for (old, new, args) in [
+            (
+                "pass_to_lead",
+                "pass_to_cataly",
+                r#"{"request":"check ci"}"#,
+            ),
+            (
+                "read_status",
+                "read_status",
+                r#"{"parts":["work","lanes","lanes"]}"#,
+            ),
+        ] {
+            let mut warnings = Vec::new();
+            let old_call =
+                super::parse(old, args, |warning| warnings.push(warning.to_string())).unwrap();
+            let canonical_args = if new == "read_status" {
+                r#"{"parts":["work"]}"#
+            } else {
+                args
+            };
+            let new_call =
+                super::parse(new, canonical_args, |warning| panic!("{warning}")).unwrap();
+            assert_eq!(old_call, new_call);
+            assert_eq!(warnings.len(), 1);
+        }
+    }
 
     #[test]
     fn status_arguments() {
@@ -226,12 +273,12 @@ mod tests {
             .iter()
             .filter_map(|f| f["name"].as_str())
             .collect();
-        assert_eq!(names, ["read_status", "leave_note", "pass_to_lead"]);
+        assert_eq!(names, ["read_status", "leave_note", "pass_to_cataly"]);
         assert_eq!(
             functions[0]["parameters"],
             json!({"type": "OBJECT", "properties": {
                 "parts": {"type": "ARRAY", "minItems": 1,
-                    "items": {"type": "STRING", "enum": ["lanes", "reports"]}},
+                    "items": {"type": "STRING", "enum": ["work", "reports"]}},
                 "early_update": {"type": "BOOLEAN"}},
                 "required": ["parts", "early_update"]})
         );

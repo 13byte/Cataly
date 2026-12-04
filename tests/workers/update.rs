@@ -80,7 +80,8 @@ fn an_idle_worker_updates_to_the_hubs_release() {
     assert_eq!(workers[0]["version"], HUB);
     assert_eq!(workers[0]["update"]["result"], "updated");
     assert!(
-        stdout(&hub.cli(&["worker", "list"])).contains(&format!("update: updated 0.2.8 → {HUB}"))
+        stdout(&hub.cli(&["status", "workers"]))
+            .contains(&format!("update: updated 0.2.8 → {HUB}"))
     );
 
     let again = hub.cli(&["worker", "update", "box"]);

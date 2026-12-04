@@ -1,8 +1,8 @@
 // Cataly bridge for OMP (DESIGN 3.5, 4.3, 10.6; EXT-01 to EXT-37 kept parts), loaded by every OMP process from the
 // global extension folder. Inert unless the session carries a Cataly launch token or the session marker and the
 // hub accepts it: until then only the session start and switch handlers, no timer, connection or prompt text. An
-// accepted session forwards events, offers the hub's tools, appends its guidance, asks it at stop and keeps
-// tool-result fingerprints; a Tern session also takes commands, fences switches and offers forms. The hub decides.
+// accepted session forwards events, offers the hub's tools, appends its guidance and asks it at stop.
+// A Tern session also takes commands, fences switches and offers forms. The hub decides.
 
 import { lstatSync } from "node:fs";
 import { dirname } from "node:path";
@@ -19,7 +19,7 @@ const MARKER = "cataly";
 const DELIVERY = "cataly-delivery";
 const [CONNECT_MS, HEARTBEAT_MS, SILENT_MS, CHANGE_MS] = [1_000, 15_000, 45_000, 10_000];
 const [TOOL_MS, SHELL_MS, STOP_MS, SHUTDOWN_MS] = [5_000, 2_000, 1_000, 500];
-const [BUFFER_EVENTS, BUFFER_BYTES, LINE_MAX, TEXT_CUT, CALLS_KEPT, IDS_KEPT] = [1_000, 1 << 20, 1 << 20, 2_048, 4_096, 1_024];
+const [BUFFER_EVENTS, BUFFER_BYTES, LINE_MAX, TEXT_CUT, JOBS_KEPT, IDS_KEPT] = [1_000, 1 << 20, 1 << 20, 2_048, 4_096, 1_024];
 const BACKOFF_S = [1, 2, 4, 8, 16, 30];
 const UNSURE = "nothing was recorded or started unless the hub reports otherwise. Retrying is safe.";
 
@@ -93,26 +93,6 @@ function continuing(reason: unknown): boolean {
 	return reason === "new" || reason === "fork" || reason === "session_branch";
 }
 
-/** Drops run timing, job bookkeeping and file locations from result details (EVR req. 13). */
-function stable(value: unknown): unknown {
-	if (Array.isArray(value)) return value.map(stable);
-	if (!value || typeof value !== "object") return value;
-	const out: Json = {};
-	for (const key of Object.keys(value as Json).sort())
-		if (!/^(duration|elapsed|startedAt|endedAt|timestamp|time|jobId|outputPath|artifactPath|path)/i.test(key))
-			out[key] = stable((value as Json)[key]);
-	return out;
-}
-
-/** SHA-256 over the tool name, visible content and structured details (EVR req. 13). */
-export function fingerprint(tool: string, result: Json | undefined): string {
-	const hasher = new Bun.CryptoHasher("sha256");
-	hasher.update(JSON.stringify([tool, stable(result?.content ?? null), stable(result?.details ?? null)]));
-	return hasher.digest("hex");
-}
-
-interface Call { tool: string; cwd: string; starts: number; command?: string; fingerprint?: string; error?: boolean; running?: boolean }
-
 /** Read the live model once so its base identity and route describe the same selection. */
 const currentModel = (ctx: Ctx) => safe(() => ctx.models?.current?.() ?? ctx.model);
 
@@ -150,7 +130,7 @@ export class Bridge {
 	queued = 0; dropped = 0;
 	lastRx = 0; attempt = 0;
 	warned = false; lastAnswer = false; shell = false; fallbackTo = "";
-	calls = new Map<string, Call>(); pin: string | undefined;
+	jobs = new Set<string>(); pin: string | undefined;
 	// Terminal sessions (DESIGN 4.3): change mark, commands applying, order, delivery outcomes, open forms.
 	tern = false;
 	changing = 0; applying = 0;
@@ -162,6 +142,7 @@ export class Bridge {
 	private reportedCapabilities: string | undefined;
 	private helloId: string | undefined; // Private to this bridge, never inherited with the launch token.
 	private registered = new Set<string>();
+	private activeBridgeTools = new Set<string>();
 	private switchTo: Json | undefined;
 	private thinkingStart: string | undefined;
 	private thinkingJournal: { launch?: boolean; saved_auto?: boolean; changed_auto?: boolean } = {};
@@ -184,7 +165,7 @@ export class Bridge {
 			this.ctx = ctx;
 			this.changing = 0;
 			if (switched) {
-				this.calls.clear(); this.fallbackTo = ""; this.lastAnswer = false;
+				this.jobs.clear(); this.fallbackTo = ""; this.lastAnswer = false;
 				this.session = id; this.sessionFile = file;
 				owners.set(String(ctx.agent?.id), id);
 				const change: Json = this.switchTo = { session: id, file, ...transition };
@@ -255,7 +236,7 @@ export class Bridge {
 		const [cwd, agent, mode] = [this.ctx.cwd ?? "", this.ctx.agent?.kind ?? "main", this.ctx.mode ?? ""].map(String);
 		const ids = { version: VERSION, token: this.token, key: this.key, session: this.session, file: this.file(), parent: this.parent,
 			continuation: continuing(this.switchTo?.reason) ? this.switchTo?.reason : undefined };
-		const caps = { model_resolution_version: MODEL_RESOLUTION, model_change_proof: true, hello_id: this.helloId ??= crypto.randomUUID() };
+		const caps = { model_resolution_version: MODEL_RESOLUTION, model_change_proof: true, renamed_tools: true, hello_id: this.helloId ??= crypto.randomUUID() };
 		const hello = { ext: PROTOCOL, ...ids, ...caps, pid: process.pid, cwd, agent, mode, marker: marked(this.ctx), ...this.facts(this.ctx) };
 		let answer = await this.request("bridge.hello", hello, TOOL_MS, true);
 		if (!answer) return void (this.wire?.close(), (this.connecting = false), this.retry());
@@ -284,13 +265,14 @@ export class Bridge {
 
 	apply(answer: Json | undefined): void {
 		if (!answer) return;
+		const previousRole = this.role;
 		this.role = String(answer.role ?? this.role);
 		if (typeof answer.key === "string") this.key = answer.key;
 		if (typeof answer.guidance === "string") this.guidance = answer.guidance;
 		if ("pin" in answer || this.role !== "lane") this.pin = typeof answer.pin === "string" ? answer.pin : undefined;
 		if (answer.shell !== undefined) this.shell = Boolean(answer.shell);
 		if (typeof answer.tern === "boolean") this.tern = answer.tern;
-		if (Array.isArray(answer.tools) || this.role === "none") this.set_tools(answer);
+		if (Array.isArray(answer.tools) || this.role !== previousRole) this.set_tools(answer);
 		if (this.role === "none") {
 			this.switchTo = undefined;
 			[this.key, this.guidance, this.pin, this.shell, this.tern] = [undefined, "", undefined, false, false];
@@ -401,7 +383,7 @@ export class Bridge {
 		const active = new Set(this.pi.getActiveTools());
 		const nonstock = [...new Set(this.pi.getAllTools()
 			.filter(tool => active.has(tool.name) && tool.sourceInfo.source !== "builtin"
-				&& tool.name !== "cataly_lead" && tool.name !== "cataly_lane")
+				&& !this.registered.has(tool.name))
 			.map(tool => tool.name))].sort();
 		const line = this.line("bridge.capabilities", { session: this.session, nonstock });
 		if (line !== this.reportedCapabilities) {
@@ -416,6 +398,7 @@ export class Bridge {
 		const pi = this.pi;
 		const tools = this.role !== "none" && Array.isArray(answer.tools) ? (answer.tools as Json[]) : [];
 		const names = tools.map(def => String(def.name ?? "")).filter(Boolean);
+		this.activeBridgeTools = new Set(names);
 		for (const def of tools.filter(def => def.name)) {
 			const name = String(def.name);
 			if (this.registered.has(name)) continue;
@@ -425,13 +408,14 @@ export class Bridge {
 			const ms = Number(def.timeout_ms) || TOOL_MS, ops = (def.op_timeout_ms ?? {}) as Json;
 			const parameters = (def.parameters ?? { type: "object" }) as ToolDefinition["parameters"];
 			const [label, description] = [String(def.label ?? name), String(def.description ?? "")];
+			const legacyName = typeof def.legacy_name === "string" ? def.legacy_name : undefined;
 			// The hub checks every operation, so OMP need not ask (extension API `approval`; a user deny still wins). An
 			// `essential` tool stays a direct call, never a bash command, where the outer bash approval would ask.
 			const approval = { tier: "write", policy: "allow" } as const;
 			const execute: ToolDefinition["execute"] = (callId, params, _s, _u, ctx) => this.tool(name, Number(ops[String((params as Json)?.op)]) || ms, callId, params as Json, ctx);
-			pi.registerTool({ name, label, description, parameters, approval, loadMode: "essential", execute });
+			pi.registerTool({ name, label, description, parameters, approval, legacyName, loadMode: "essential", execute });
 		}
-		this.toolsActive = this.toolsActive.then(() => safe(() => pi.setActiveTools?.([...(pi.getActiveTools?.() ?? []).filter((n: string) => n !== "cataly_lead" && n !== "cataly_lane"), ...names]))).catch(() => undefined);
+		this.toolsActive = this.toolsActive.then(() => safe(() => pi.setActiveTools?.([...(pi.getActiveTools?.() ?? []).filter(name => !this.registered.has(name)), ...names]))).catch(() => undefined);
 	}
 
 	/** Install handlers once; commands wait for role-tool activation so goal mode cannot drop a pending tool. */
@@ -477,7 +461,7 @@ export class Bridge {
 		await this.consider(ctx, { reason: kind });
 		if (!this.main(ctx)) return;
 		this.changing = 0;
-		this.calls.clear();
+		this.jobs.clear();
 		this.event(kind, { file: this.file(), reason });
 		this.capabilities();
 	}
@@ -639,53 +623,39 @@ export class Bridge {
 		if (!this.main(ctx)) return;
 		const id = String(e.toolCallId ?? "");
 		const tool = String(e.toolName ?? "");
-		const seen = this.calls.get(id);
-		const command = tool === "bash" ? String((e.args as Json | undefined)?.command ?? "").slice(0, TEXT_CUT) : undefined;
-		if (seen) seen.starts += 1;
-		else this.calls.set(id, { tool, cwd: String(ctx.cwd ?? ""), starts: 1, command });
-		if (this.calls.size > CALLS_KEPT) this.calls.delete(this.calls.keys().next().value ?? "");
+		this.jobs.delete(id);
 		this.event("tool_execution_start", { call: id, tool, cwd: ctx.cwd });
 	}
 
 	toolEnd(e: ToolExecutionEndEvent, ctx: Ctx): void {
 		if (!this.main(ctx)) return;
 		const id = String(e.toolCallId ?? "");
-		const call = this.calls.get(id);
 		const result = e.result as Json | undefined;
-		// OMP backgrounds a long call and ends it at once with `details.async.state: "running"`: no result yet (EVR req. 11).
 		const async = (result?.details as Json | undefined)?.async as Json | undefined;
-		const running = async?.state === "running";
-		if (call) [call.error, call.running] = [Boolean(e.isError), running];
-		if (call) call.fingerprint = running ? undefined : fingerprint(call.tool, result);
+		if (async?.state === "running") {
+			this.jobs.add(id);
+			if (this.jobs.size > JOBS_KEPT) this.jobs.delete(this.jobs.values().next().value ?? "");
+		} else this.jobs.delete(id);
 		const [job, state] = [async?.jobId, async?.state];
 		this.event("tool_execution_end", { call: id, tool: e.toolName, error: Boolean(e.isError), job, state });
 	}
 
-	/** A backgrounded call's job settles in a later update for the same call (EXT req. 23): completed gives the final
-	 * result's fingerprint; failed or cancelled marks the call as an error. Earlier frames and other calls change nothing. */
+	/** Forward a background job's terminal update once, without retaining its result. */
 	toolUpdate(e: ToolExecutionUpdateEvent, ctx: Ctx): void {
 		if (!this.main(ctx)) return;
 		const id = String(e.toolCallId ?? "");
-		const call = this.calls.get(id);
 		const result = e.partialResult as Json | undefined;
 		const async = (result?.details as Json | undefined)?.async as Json | undefined;
-		if (!call?.running || !async || async.state === "running") return;
-		[call.running, call.error] = [false, async.state !== "completed"];
-		// Job bookkeeping is not part of the foreground result's evidence identity.
-		const { async: _, ...details } = result?.details as Json;
-		call.fingerprint = call.error ? undefined : fingerprint(call.tool, { ...result, details });
+		if (!this.jobs.has(id) || !async || async.state === "running") return;
+		this.jobs.delete(id);
 		this.event("tool_job_end", { call: id, tool: e.toolName, job: async.jobId, state: async.state });
 	}
 
-	/** Forwards one tool call with its recorded call facts (EXT req. 18, 21-22); the hub judges them. */
+	/** Forward the hub's tool call; the hub owns its validation and effects. */
 	async tool(name: string, ms: number, callId: string, params: Json, ctx: Ctx): Promise<AgentToolResult> {
-		if (!this.main(ctx) || name !== `cataly_${this.role}`) throw new Error(`${name} is not available in this session.`);
-		const facts = Array.isArray(params?.calls) ? params.calls.slice(0, 64).map(raw => {
-			const call = this.calls.get(String(raw));
-			return call ? { call: String(raw), seen: true, ...call, ambiguous: call.starts > 1 } : { call: String(raw), seen: false };
-		}) : undefined;
+		if (!this.main(ctx) || !this.activeBridgeTools.has(name)) throw new Error(`${name} is not available in this session.`);
 		const call = { session: this.session, agent: ctx?.agent?.id, call: callId, tool: name, input: params };
-		const answer = await this.request("bridge.tool", { ...call, facts }, ms);
+		const answer = await this.request("bridge.tool", call, ms);
 		if (!answer) throw new Error(`Cataly did not answer in time: ${UNSURE}`);
 		const text = String(answer.text ?? "");
 		if (answer.error) throw new Error(text);

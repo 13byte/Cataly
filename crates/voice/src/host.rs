@@ -42,7 +42,7 @@ impl Passed {
     pub fn describe(&self) -> String {
         match self {
             Self::Refused(why) => format!("not delivered: {why}"),
-            Self::Received => "delivered: the lead has the request".into(),
+            Self::Received => "delivered: Cataly has the request".into(),
             Self::Unproven => {
                 "sent, receipt unproven: treat it as not delivered and do not repeat it".into()
             }

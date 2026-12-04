@@ -231,9 +231,7 @@ fn the_block_runs_omp_with_the_token_and_without_rpc_flags() {
         "no overlay, no pins: refused"
     );
     let lead = crate::omp::tools::Role::Lead;
-    let fallback = crate::config::session::FallbackSettings::default();
-    crate::omp::launch::write_overlay(&state, &fallback, lead, crate::omp::tools::Eval::Ask)
-        .unwrap();
+    crate::omp::launch::write_overlay(&state, None, lead, crate::omp::tools::Eval::Ask).unwrap();
     let asked = tern.argv(Path::new("/bin/tern"), &s, "tok").unwrap();
     let exe = asked.iter().position(|a| a == "/bin/omp").unwrap();
     assert_eq!(
@@ -241,8 +239,7 @@ fn the_block_runs_omp_with_the_token_and_without_rpc_flags() {
         ["PI_PY=1", "PI_JS=1"],
         "eval = \"ask\""
     );
-    crate::omp::launch::write_overlay(&state, &fallback, lead, crate::omp::tools::Eval::Deny)
-        .unwrap();
+    crate::omp::launch::write_overlay(&state, None, lead, crate::omp::tools::Eval::Deny).unwrap();
     let argv = tern.argv(Path::new("/bin/tern"), &s, "tok").unwrap();
     let head: Vec<&str> = argv.iter().take(5).map(String::as_str).collect();
     assert_eq!(head, ["/bin/tern", "new", "tab", "work", "--json"]);
@@ -352,24 +349,6 @@ async fn deliveries_go_through_the_bridge_and_not_current_keeps_them_pending() {
     assert!(spill.join("delivery-b16b16b1.txt").exists());
 }
 
-/// The bridge's finished tool calls and model turns are the running turn's work, for oversight.
-#[tokio::test]
-async fn a_finished_tool_call_or_model_turn_is_work_of_the_turn() {
-    let (session, _) = bound(|_| json!({ "sent": true })).await;
-    session.port.event(&json!({ "kind": "agent_start" }));
-    assert_eq!(session.snapshot().worked_ms, None);
-    session.port.event(
-        &json!({ "kind": "tool_execution_end", "call": "c1", "tool": "bash", "error": false }),
-    );
-    let first = session
-        .snapshot()
-        .worked_ms
-        .expect("a tool call's end is work");
-    std::thread::sleep(std::time::Duration::from_millis(5));
-    session.port.event(&json!({ "kind": "turn_end" }));
-    assert!(session.snapshot().worked_ms.is_some_and(|at| at > first));
-}
-
 #[tokio::test]
 async fn interrupt_model_goal_and_shutdown_are_bridge_commands() {
     // A create is refused "busy" once (OMP restoring its saved modes), then enters goal mode.
@@ -475,6 +454,27 @@ async fn approvals_block_and_are_never_answered_but_mirrored_forms_are() {
         .port
         .event(&json!({ "kind": "form_closed", "call": "f3", "by": "the terminal" }));
     assert_eq!(session.snapshot().dialogs, Vec::<Dialog>::new());
+}
+
+/// A terminal session's words are masked whole before they are clipped: a private key whose header
+/// lies before the clip never reaches the kept words.
+#[tokio::test]
+async fn a_clipped_terminal_message_never_keeps_a_key_body() {
+    let (session, _) = bound(|_| json!({})).await;
+    let mut events = session.subscribe();
+    let (begin, end, kind) = ("-----BEGIN ", "-----END ", "PRIVATE KEY-----");
+    let text = format!(
+        "here:\n{begin}{kind}\n{}\n{end}{kind}\ndone",
+        "QUJD".repeat(MESSAGE_CUT)
+    );
+    session
+        .port
+        .event(&json!({ "kind": "message_end", "role": "assistant", "text": text }));
+    let (_, said) = events.recv().await.unwrap();
+    let SessionEvent::Message { text, .. } = said else {
+        panic!("{said:?}");
+    };
+    assert_eq!(text, "here:\n[masked]\ndone");
 }
 
 #[tokio::test]
@@ -935,7 +935,7 @@ async fn only_a_confirmed_model_change_moves_the_barrier_pin() {
 fn lead_overlay(state: &Path) {
     crate::omp::launch::write_overlay(
         state,
-        &crate::config::session::FallbackSettings::default(),
+        None,
         crate::omp::tools::Role::Lead,
         crate::omp::tools::Eval::default(),
     )

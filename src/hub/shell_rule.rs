@@ -1,10 +1,10 @@
 //! Shell rule 0 (DESIGN 9.2) and the one shell tokeniser, for every session's shell (the lead's,
 //! each lane's and their subagents'). Rule 0 cannot be granted: no `omp usage reset` and no
 //! `omp config set` of a reset setting, because those spend a saved usage reset and no session
-//! spends on its own. A line that runs the session's own bridge tool by name (`cataly_lead`,
-//! `cataly_lane`), which OMP offers only as a direct call, is refused with a pointer to that call.
-//! The `cataly` CLI is not judged here: the control socket's roles refuse a session's owner verbs
-//! (DESIGN 8). Rule 0 guards against mistakes, not against deliberate escape.
+//! spends on its own. The session's bridge tool is a direct call; mistaken shell invocations get
+//! a pointer to that call. When the tool name is also the `cataly` CLI, only tool operations match.
+//! The control socket's roles still refuse a session's owner verbs (DESIGN 8). Rule 0 guards
+//! against mistakes, not against deliberate escape.
 
 use std::collections::HashMap;
 
@@ -208,15 +208,17 @@ pub(crate) fn rule_zero(command: &str) -> bool {
 
 /// Whether a segment of `command` runs the session's own bridge tool `tool` by name, past leading
 /// assignments. OMP offers that tool only as a direct call (`loadMode: essential`, DESIGN 12.2 A13),
-/// so in the shell the name is no command: the shell veto refuses such a line before OMP would ask
-/// about it and tells the model to call the tool. A path or a runner in front reaches a program on
-/// `PATH` and is judged as usual; the Cataly CLI never matches.
+/// so a mistaken shell invocation is refused before OMP would ask. For the `cataly` tool, match
+/// only namespaced operations and the two unqualified ops, never a valid CLI invocation. A path
+/// or a runner in front reaches a program on `PATH` and is judged as usual.
 pub(crate) fn runs_tool(command: &str, tool: &str) -> bool {
     segments(command).iter().any(|words| {
-        words
-            .iter()
-            .find(|w| assignment(w).is_none())
-            .is_some_and(|w| w == tool)
+        let mut argv = words.iter().skip_while(|w| assignment(w).is_some());
+        argv.next().is_some_and(|w| w == tool)
+            && (tool != crate::omp::tools::LEAD_BRIDGE.name
+                || argv
+                    .next()
+                    .is_some_and(|op| op.contains('.') || matches!(op.as_str(), "jobs" | "answer")))
     })
 }
 
@@ -270,7 +272,7 @@ mod tests {
         // are text: rule 0 refused all of these before 0.2.9.
         for cmd in [
             "cataly status",
-            "cataly slot build -- cargo test",
+            "cataly job run nightly",
             "cataly lane close x",
             "x; cataly lead stop",
             "c=cataly; $c lane close x",
@@ -344,5 +346,25 @@ mod tests {
         ] {
             assert!(!runs_tool(cmd, "cataly_lead"), "{cmd}");
         }
+        for cmd in [
+            "cataly work.status",
+            "cataly chat.restart",
+            "echo before; X=1 cataly lane.open 2>&1 | head",
+            "cataly jobs",
+            "cataly answer",
+        ] {
+            assert!(runs_tool(cmd, "cataly"), "{cmd}");
+        }
+        for cmd in [
+            "cataly chat status",
+            "cataly work interrupt session",
+            "cataly status work session",
+            "cataly lead status",
+            "cataly lane answer session dialog true",
+            "cataly --help",
+        ] {
+            assert!(!runs_tool(cmd, "cataly"), "{cmd}");
+        }
+        assert!(runs_tool("cataly_work report", "cataly_work"));
     }
 }

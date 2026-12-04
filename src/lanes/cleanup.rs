@@ -99,7 +99,7 @@ impl<R: Runtime> Lanes<R> {
         hold_failed(&mut rec, &why);
         rec.receipt.push(format!("startup cleanup: {cleanup:?}"));
         let detail = format!(
-            "{why}; conversation and work retained; correct the cause then reopen the lane"
+            "{why}; conversation and work retained; correct the cause then reopen the work session"
         );
         self.announce_hold(&rec, rev, &detail).await;
         format!("failed: {detail}")

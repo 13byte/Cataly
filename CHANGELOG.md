@@ -4,6 +4,75 @@
 
 ### Upgrade notes
 
+- Your main conversation is Cataly; separate repository conversations are work sessions.
+  Use `cataly chat ...`, `cataly work ...`, and `cataly status chat|work`, with `[cataly]` and
+  `[work]` settings. Setup uses `--model` and `--cwd`; worker capacity uses `work`.
+  Tools use `cataly`, `cataly_work` and `work.*`.
+  The old command, operation, argument and setting names still work with warnings for one version.
+  Older extensions keep their executable tool names until restarted with the new extension.
+  The control protocol stays compatible when updating the CLI without restarting the hub.
+  Rollback checks the previous binary's config parser before switching. When it needs old setting
+  names, Cataly keeps a private copy of the original and changes only those spellings.
+  Existing saved sessions, queued work, database fields and recovery paths are kept.
+  New conversation and work-session events use `chat.*` and `work.*`; old event records stay readable.
+- A work session now starts from your own message. Cataly names it in `work.open` (`origin`, or
+  `thread_from`), and the session gets its text as Cataly received it, plus at most one line of
+  Cataly's (`note`). Cataly no longer writes a request for it; `request` and `request_file` from
+  Cataly still work with a warning for one version, and `cataly work open` still takes the request
+  you type.
+- Status is in the ops panel and `cataly status [area]`; choose `chat`, `work [key]`, a messenger,
+  `voice`, `jobs`, `workers`, or `stats`. Work-session rows share the panel's renderer.
+  `work.status` replaces `lane.list` and `lane.board`. Separate status/list commands are now
+  `cataly status` areas; their 0.2.10 spellings (`lane list`, `discord status`, `job list`,
+  `worker list`, `stats` and the others) still run for this version with one warning on stderr,
+  as do `pr follow`/`unfollow`, `job enable`/`disable` and `voice restart`; ask Cataly instead.
+  Recovery commands, including `chat status`, `chat accept-model`, and work interrupt/answer, remain.
+- Events are stored once in SQLite. Use `cataly events --follow` and `cataly events --body <id>`;
+  long event messages link to that exact body instead of a copied file. Existing event logs stay
+  untouched. Home backups stop tracking `logs/` without deleting local files or old commits.
+- `cataly limits` is replaced by `omp usage`; for this version it runs `omp usage` with a
+  warning. Quota alerts and the panel's usage view remain. `[limits]` is accepted with one
+  warning and ignored.
+- A 0.2.10 `[fallback]` still reaches OMP for this version, written into the overlay as
+  `retry.*` as before; `cataly config check` names the four OMP keys to move it to. Without it,
+  hosted sessions use your OMP `retry.*` settings unchanged. Setup's `--fallback-*` flags and
+  `model.set` fallback arguments are gone; model checks and spending guards remain.
+- A headless Cataly chat or work session no longer stops for its model. When OMP runs another
+  model than the one set, or the model cannot be checked, the session keeps working on what OMP
+  runs, you are told once, and `cataly chat status` or the work session's status shows the check.
+  Terminal (Tern) sessions keep their model hold and `cataly chat accept-model`, unchanged.
+- Rust reconnect and restart paths share one capped backoff implementation, with their existing
+  delays and reset windows preserved.
+- Questions use OMP's `ask` tool and Cataly's existing form cards. The separate question and
+  request ledgers are gone; their old database rows remain. The ops panel shows unanswered messages.
+  On the first updated hub start, the requests a 0.2.10 lead left open go to Cataly once, with its
+  restart notice.
+- A question card goes to the thread your request came from, and its heading follows
+  `[hub] language`. A recommended choice is no longer used on its own: set
+  `[discord] form_default_after` to keep the old timed default (it was 3 minutes).
+- Memory follows your OMP `memory.backend` setting. On the first updated hub start, existing
+  `profile.md` contents are copied once into `[cataly] instructions`; the original and archives stay.
+  If no instructions file was configured, Cataly creates one and records its path automatically.
+  Profile tools and daily refresh are gone; `notes_hour` is accepted with a warning and ignored.
+- Restart resumes the same OMP conversation and records only the resumed-work and unanswered-message
+  counts. Model-written recaps and the onboarding conversation are gone. The digest when you come
+  back after `[discord] away` stays. Stored onboarding consent is preserved.
+- A completed Discord setup posts the ops panel and one fixed greeting in your home channel,
+  in your configured language. It does not ask the model to greet you.
+- Work-session cards and the ops panel now have an owner-only Stop button. Stopping interrupts
+  OMP and keeps the conversation and files; an explicit reopen continues that conversation.
+  The lead uses `work.stop` on the owner's message. The old pause/resume/park/abandon operations
+  and step-receipt tools are gone; existing database records remain readable.
+- Uncertain delivery no longer blocks later messages or idle sleep. A replay is attempted at
+  most once with the original ID only when duplicate prevention or proven absence makes it
+  safe. Telegram, Slack and an unconfirmed write to a live headless OMP session are not replayed.
+  An uncertain ops-panel create is reconciled against the bot's history before another create.
+  Manual delivery confirm/release commands and `lane.board-found` are gone.
+- A new Discord setup enables voice when your private OpenAI key file is ready. Setup shows the
+  call costs before you apply. Without a key you still get text chat, and so you do when the key
+  file is open to others or the bot cannot speak in the voice channel: setup says why voice was
+  not enabled. Existing installations keep their voice settings, and `--voice off` keeps calls off
+  even if a key is present.
 - Cataly is now licensed under the MIT License. Releases up to 0.2.10 stay available under
   AGPL-3.0-only. Contributions are licensed under MIT as well; the contributor licence agreement
   (`CLA.md`) and its pull request check are gone.
@@ -13,6 +82,83 @@
   (where OMP's `browser` and `computer` helpers run), and every eval run waits for your
   approval; nothing runs eval without it. Set `eval = "deny"` under `[lead]` or `[lanes]` to turn
   it off again. The setting takes effect when the hub restarts.
+- The lead now does most work itself, with OMP's subagents for parallel parts. It opens a lane
+  in its own thread only when you want the work in a thread, when it needs another PC, or for long
+  repository work that should outlast a restart. Ask for a thread and you get one as before.
+- The README is now in English and Korean only; the German, Italian, Japanese and Chinese pages
+  are gone.
+- The ops panel shows this computer's load, memory and disk as numbers only; they no longer turn
+  the panel amber or red. You get one alert when the computer is low on free memory or disk and
+  one when it has room again (`host.low`, `host.cleared`, under `[ops] alerts.pressure`), from the
+  `health` job, or from the `pressure` job when no `health` job is enabled. A pressure alert card
+  open when you update closes when the host has room again. The "ready for heavy work" and "busy
+  again" notices and the high-load alert are gone. The `pressure` job's `alert_load`,
+  `ready_load` and `max_sessions`, and its `pressure.alert`, `pressure.clear`, `pressure.ready` and
+  `pressure.busy` templates, are ignored (`cataly config check` names them; delete the lines).
+- New `pressure` defaults: memory is low below 10 % free, disk below 16 GB free; low memory
+  clears at 5 points above that, low disk at 8 GB above. A `min_free_memory` or
+  `min_free_disk_gb` in your file still applies.
+- `cataly slot` is deprecated: for this version `cataly slot <name> -- <command>` warns and runs the
+  command at once, without a slot; it goes in the next version. Run heavy commands directly, or
+  one at a time with `flock <lock file> <command>`. `[coord.slots]` is ignored.
+- `cataly transcribe` is gone; `[transcribe]` is ignored.
+- Slack works only as the app's bot user. `[slack] role` is ignored, and the Slack token file
+  needs `api=xoxb-…` (a member's `api=xoxp-…` token is refused). `cataly setup --slack-role` is
+  gone.
+- The hub no longer reminds lanes or tells you a lane is stalled or stuck. Instead, when a lane's
+  turn ends without a report, what the lane last said in that turn is posted to its thread, once.
+  A turn that made a report posts only the report.
+- A lane posts text and attachments immediately. It names the owner or lead only when it needs
+  a reply. On submission the thread shows each proof result and a masked excerpt; failed proof
+  goes back to the same session. When every item passes there is no waiting period. Only the
+  owner can confirm items that need a human or send them back for more work. A progress report
+  0.2.10 still held back for 20 quiet minutes when you update is posted once when the hub starts
+  again.
+- `[lanes.oversight]` no longer does anything: `enabled`, `first_reminder`, `second_reminder`,
+  `stall`, `busy`, `quiet`, `sweep` and `thread_quiet` are accepted and ignored, and
+  `cataly config check` warns once for each. `objection`, `post_kinds` and `post_raw` are also
+  ignored: a lane's reports and last words always post in its thread, and a 0.2.10 file with
+  `post_kinds = []` or `post_raw = false` gets a warning saying so. Use command proof (30
+  seconds by default, adjustable per item) or owner confirmation rather than the old issue, pull
+  request, file, or web checks; a lane open at the update keeps its stored `file` check (a bare
+  path passes when it exists, one with a hash or field waits for your confirmation).
+- With `owner_alerts = false`, the alerts you are not told go to the lead, and
+  queued launches are told to the lead again. A lane without a thread no longer posts its proof
+  result in your home room; the lead hears it, and only a card you must answer goes there.
+- Low memory or disk still raises an alert, but no longer stops the lead or a work session from
+  starting. `[sessions] cap` limits session starts; workers keep their own caps. `[lanes] max`
+  is ignored.
+- Work sessions use the lead's fixed startup timing: 60 seconds per attempt, one notice at
+  15 seconds, and retries on the same conversation within five minutes after a timeout and
+  confirmed exit. `[lanes] start_budget` is ignored.
+- Cataly no longer sets per-lane time, token or cost ceilings. Use OMP's cost or time limits if
+  you want them. Lane priority, launch previews, close lessons and the pull request policy check
+  are gone. Use a command check if your repository needs a policy check. `cataly config check`
+  warns once about each retired setting (`ceiling_minutes`, `ceiling_tokens`, `ceiling_cost`,
+  `[lanes.identities]`) that is still present.
+- Your home folder now shows as `~` everywhere Cataly masks secrets (replies, posts and logs).
+  Lane thread posts and claim evidence now mask secrets too.
+- Discord and Slack now mark your message ⏳ when Cataly receives it and replace that mark with
+  ✅ once the answer is posted. A Discord message 0.2.10 marked 👀 loses its 👀 too when it is
+  answered. Discord also shows Cataly typing. Telegram marks a received message ✍ instead of 👀
+  and still replaces it with 👌.
+- The lead no longer gets a reminder a minute after your message is still unanswered; the answer
+  posted at the end of its turn, and the reminder when a turn ends without one, stay.
+- Work-session threads no longer carry `[working]`, `[waiting]` or `[done]` in their titles and
+  are never archived. Run `cataly setup` once: it makes the forum `#cataly-work` in the Cataly
+  category, and each new work session opens there as a post tagged 진행, 확인 필요 or 끝남. Without
+  the forum, a work session's thread opens on your message as before, and the ops panel's lanes
+  line shows where it stands. An older thread loses its status word the next time its status
+  changes.
+- Messages from other people are no longer reported to the lead after a while.
+  `[discord] others`, `others_alert` and `others_drop` are ignored; `cataly config check` warns
+  about them and they can be deleted.
+- A rollback to 0.2.10 needs no config change: `#cataly-work` stays in `channels`, and 0.2.10
+  treats it like any watched forum, reading your messages in its posts. It puts its status words
+  back in front of a work-session thread's title at its next status change and archives one that
+  finishes. One exception: the channel picker leaves `[discord] others` as it is, and 0.2.10
+  refuses a file whose `others` names a channel missing from `channels`. If you stopped watching
+  such a channel, delete the `others` line before you roll back.
 
 ### Models
 
@@ -60,27 +206,8 @@
   you. A report, kickoff or recovery result that could not be posted in the thread is still told
   in your home room.
 - Lane alerts read as one or two plain sentences in your `[hub] language`, like the hub's other
-  notices: for example `lane-alerts: 41분째 보고도 작업 변화도 없습니다. 마지막 보고(3분 전): …`
-  instead of `lane lane-alerts stall: no new evidence for 41 min (since 2026-12-01T08:51:59Z);
-  reminders sent 0; …`. A quoted report is cut at a sentence or a word, with "…". Times,
-  counters, the session and the reasons stay out of your copy; the lead still gets them.
-- A lane busy working is no longer called stalled or stuck. Besides a report with new evidence, a
-  new commit or a changed file in the lane's worktrees now starts a new progress round, for the
-  stall alert and for the stuck alert alike: a lane editing files in one long turn is not stuck;
-  one whose turn runs past `[lanes.oversight] busy` while nothing changes for `quiet` still is.
-  The lane's own turns also hold off the stall alert: a running turn up to `busy`, else its last
-  turn. Turns that only answer the hub's reminders do not count, so a lane that stays idle is
-  still reported stalled after `stall` (40 minutes by default).
-- A lane working in one long turn is no longer called stuck while the turn still works. Each tool
-  call or model turn OMP finishes in it, and each report the lane makes in it (also a progress
-  report with no new evidence), now counts as the turn's work: the stuck alert comes only when the
-  turn has run past `[lanes.oversight] busy` and shows none of them, no report with new evidence
-  and no file or commit change for `quiet`. Before, a lane that deployed, ran tests or waited on a
-  service for twenty minutes, reporting progress as it went, was called stuck at `busy` when its
-  work left no file change in its worktrees (or it had none, like a lane in a home folder). The
-  stall alert is unchanged: a lane that keeps working without new evidence is still reported
-  stalled after `busy` plus `stall`. A turn that shows no work at all, such as one hanging in a
-  single tool call, is still called stuck as before.
+  notices: for example `lane-alerts: 확인 창의 답을 기다리고 있습니다.` Times, counters, the
+  session and the reasons stay out of your copy; the lead still gets them.
 - A question the lead records with no room or thread now goes to its request's room, or to the
   lane it names (`source: "lane:<key>"`): that lane's thread, else the room it started from. In a
   lead turn that lane events woke, OMP's questions and approval requests go to that lane's thread
@@ -90,36 +217,30 @@
 - After Claude refuses one message, the lead (or a lane) goes back to your configured model for
   its next turn. Before, OMP's fallback for a refusal stuck for good, so the lead stayed on the
   fallback model for a day although Claude was fine. A fallback because the model hit its usage or
-  rate limit still waits for the limit's cooldown, as before. The fallback notice now says which
-  of the two it is (`until its next turn` or `until the limit's cooldown ends`), the hub tells you
+  rate limit follows your OMP retry settings. The fallback notice distinguishes
+  a return at the next turn from OMP-controlled recovery, the hub tells you
   when the configured model is back, and while a fallback lasts the panel and `cataly lead status`
   name your configured model first: `리드: 대기 · claude-opus-5-5 (대체 중: deepseek-v4.1-flash,
   Refusal (cyber))`.
 
-### Workers on the ops panel
+### Discord
 
-- A worker no lane keeps connected is checked every 10 minutes (`[workers.<name>] check`, jittered,
-  one at a time): the hub connects, reads its Cataly, protocol, OS and OMP versions and its load,
-  free memory and disk, and closes the connection again. A lane's connection is never checked over
-  a second one. The panel shows such a worker as "쉬는 중 (연결 가능)" with its figures, its details
-  show when it was last checked, and pressing its details button checks it at once.
-- A worker whose connection ends while nothing runs on it stays idle instead of turning offline; a
-  worker is offline only when its connection or check failed, or its connection dropped under a lane.
-
-### Setup
-
-- `cataly setup` now creates `#cataly` and `#cataly-ops` inside a `Cataly` category (#278). The
-  category is made once and found by its name on every later run. Channels that already exist stay
-  where they are: setup moves nothing, and makes no category when there is no channel to create.
-- The npm packages name [cataly.dev](https://cataly.dev/) as their homepage, and every README links
-  to it.
+- Typing shows while the lead works on your message, renewed every 8 seconds, and stops when the
+  turn ends, when the lead's session fails or stops, and after 30 minutes of one turn.
+- Work sessions open in the work-session forum: the first watched forum that carries a status tag
+  (`#cataly-work`, made by `cataly setup`). A work session opened from your message becomes a
+  post there, starting with a link to your message; its status is the post's tag (진행 / 확인 필요
+  / 끝남, or In progress / Needs you / Done), found by name in either language, and tags you added
+  yourself stay.
+- The ops panel's lanes line uses the same words as the tags (`레인: 진행 2 · 확인 필요 1`), taken
+  from the stored work-session state.
 
 ### Voice
 
 - Discord voice can run on Google's Gemini Live API (`[voice] provider = "gemini"`, default
   `"openai"`), set up with `cataly setup --voice on --voice-provider gemini`: `gemini-4-live`, the
   voice `Kore`, and `gemini-3.5-flash-lite` for the session summary, on a Gemini API key in
-  `secrets/voice-key`. The speech model calls `read_status`, `leave_note`, `pass_to_lead` and
+  `secrets/voice-key`. The speech model calls `read_status`, `leave_note`, `pass_to_cataly` and
   Google Search itself; there is no backend model. Gemini's token usage counts toward the
   spending cap at `live_prices` (audio and text apart, every turn's report added up, as Gemini
   bills), and each search query at `search_price`. A connection Gemini ends after about ten
@@ -133,6 +254,62 @@
   through the gateway's `/v1/responses` when GPT-Live announces a delegation, with the same tools
   and caps, then hands the answer back for GPT-Live to say. Set `api_base` to the gateway and put
   its key in the key file.
+
+### Workers on the ops panel
+
+- A worker no lane keeps connected is checked every 10 minutes (`[workers.<name>] check`, jittered,
+  one at a time): the hub connects, reads its Cataly, protocol, OS and OMP versions and its load,
+  free memory and disk, and closes the connection again. A lane's connection is never checked over
+  a second one. The panel shows such a worker as "쉬는 중 (연결 가능)" with its figures, its details
+  show when it was last checked, and pressing its details button checks it at once.
+- A worker whose connection ends while nothing runs on it stays idle instead of turning offline; a
+  worker is offline only when its connection or check failed, or its connection dropped under a lane.
+
+### Setup
+
+- `cataly setup` now creates `#cataly`, `#cataly-ops` and the forum `#cataly-work` inside a
+  `Cataly` category (#278). The category is made once and found by its name on every later run.
+  Channels that already exist stay where they are: setup moves nothing, and makes no category when
+  there is no channel to create. When Discord refuses the forum, setup says so and carries on.
+- A work session opens in `#cataly-work` only when that forum shows it to exactly who sees the
+  message it started from: the same server and the same channel permission overwrites. From a
+  channel whose permission overwrites differ from the forum's (a private channel, say), a DM, or
+  when the forum is gone or lacks one of its three status tags, the thread opens beside the
+  message. When only the forum is missing, setup makes it beside your home channel, so a server
+  with two categories named like Cataly's still sets up.
+- The npm packages name [cataly.dev](https://cataly.dev/) as their homepage, and every README links
+  to it.
+
+### Prompts and front page
+
+- The lead's and lanes' guidance is shorter. Rules the hub already enforces (who may speak to
+  you, pausing, look-only lanes, saved resets) and rules OMP already follows are gone from it; the
+  spending and quota rule is one line. A lane's guidance is now only how to use its tool, eval
+  approvals, and the owner's-word and quota rules. Messenger setup is explained by `cataly setup`
+  and `docs/config.md` only.
+- The README and its diagrams are written anew: what Cataly gives you, how it fits together, and
+  what it does not do.
+
+### Removed
+
+- Named slots: `cataly slot`, its queue, the `lane.slots` op and `[coord.slots]` (accepted and
+  ignored with a warning).
+- `cataly transcribe` and `[transcribe]` (accepted and ignored with a warning).
+- The Slack member role and `--slack-role`; `[slack] role` is accepted and ignored with a warning.
+- The pressure job's load alert, ready and busy notices and session maximum: `pressure.alert`,
+  `pressure.clear`, `pressure.ready` and `pressure.busy` are no longer emitted, and their templates,
+  `alert_load`, `ready_load` and `max_sessions` are accepted and ignored with a warning. A low host
+  is told as `host.low` and `host.cleared` by the `health` job's `host` check, or by the pressure
+  job when no `health` job is enabled.
+- Any key under `[coord.planner]` other than `notes_hour` and `queue_expiry` is accepted and
+  ignored with a warning, whatever its name.
+- Per-lane ceilings (`ceiling_minutes`, `ceiling_tokens`, `ceiling_cost`), the `lane.ceiling` op,
+  lane priority, launch previews, close lessons, `[lanes.identities]` and the `pr_policy`
+  completion check. Retired settings are accepted and ignored with a warning; a lane record keeps
+  the old fields for one version. A launch 0.2.10 queued with a `pr_policy` check is held as
+  refused with the reason, and the lead is told once to queue it again with a command check.
+- The memory and disk hold on session starts and `[lanes] max`; `[sessions] cap` is the one start
+  limit. `[lanes] start_budget` is ignored; lanes use the lead's start timing.
 
 ## 0.2.10 (2026-11-30)
 
@@ -1156,6 +1333,10 @@ The first public release. Releases now come from `github.com/vntrevx/Cataly`, fo
 - Everything from 0.1.x carries over: one-command `cataly setup`, the lead and lanes resuming
   across updates and restarts, the `#cataly-ops` status panel and alerts, watch jobs, Discord,
   Telegram and Slack rooms, and Discord voice.
+
+The 0.1.x entries below were internal builds of this product and were never published. The npm
+packages `cataly@0.1.3` and `cataly@0.1.4` (2026-11-21) are the earlier, separate product, not
+these versions.
 
 ## 0.1.5 (2026-11-26)
 

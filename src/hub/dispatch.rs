@@ -11,8 +11,8 @@ use serde_json::Value;
 use super::Hub;
 use crate::jobs::JobsError;
 use crate::proto::{
-    self, Events, EventsParams, Incoming, JobList, JobParams, LimitAccount, LimitWindow, Limits,
-    LimitsParams, Mutation, PrList, Response, TargetParams, code, method,
+    self, EventBodyParams, Events, EventsParams, Incoming, JobList, JobParams, Mutation, PrList,
+    Response, StatusArea, StatusParams, TargetParams, TextPage, WorkerList, code, method,
 };
 use crate::sys::ErrorClass;
 
@@ -57,14 +57,9 @@ struct Method {
     mutating: bool,
 }
 
-const METHODS: [Method; 46] = [
+const METHODS: &[Method] = &[
     Method {
         name: method::STATUS,
-        needs: Needs::Any,
-        mutating: false,
-    },
-    Method {
-        name: method::STATS,
         needs: Needs::Any,
         mutating: false,
     },
@@ -74,7 +69,7 @@ const METHODS: [Method; 46] = [
         mutating: false,
     },
     Method {
-        name: method::JOB_LIST,
+        name: method::EVENTS_BODY,
         needs: Needs::Any,
         mutating: false,
     },
@@ -104,11 +99,6 @@ const METHODS: [Method; 46] = [
         mutating: false,
     },
     Method {
-        name: method::LIMITS,
-        needs: Needs::Any,
-        mutating: false,
-    },
-    Method {
         name: method::PR_FOLLOW,
         needs: Needs::Owner,
         mutating: true,
@@ -133,11 +123,6 @@ const METHODS: [Method; 46] = [
         needs: Needs::Owner,
         mutating: true,
     },
-    Method {
-        name: method::LEAD_STATUS,
-        needs: Needs::Any,
-        mutating: false,
-    },
     // Its `request_id` is the receipt key with its own digest rule (HOST req. 57), not the
     // dispatcher's reply dedupe.
     Method {
@@ -154,16 +139,6 @@ const METHODS: [Method; 46] = [
         name: method::LEAD_INBOX,
         needs: Needs::Owner,
         mutating: false,
-    },
-    Method {
-        name: method::LEAD_CONFIRM,
-        needs: Needs::Owner,
-        mutating: true,
-    },
-    Method {
-        name: method::LEAD_RELEASE,
-        needs: Needs::Owner,
-        mutating: true,
     },
     Method {
         name: method::LEAD_INTERRUPT,
@@ -191,42 +166,12 @@ const METHODS: [Method; 46] = [
         mutating: false,
     },
     Method {
-        name: method::DISCORD_STATUS,
-        needs: Needs::Any,
-        mutating: false,
-    },
-    Method {
-        name: method::DISCORD_RELEASE,
-        needs: Needs::Owner,
-        mutating: true,
-    },
-    Method {
         name: method::DISCORD_RESET,
         needs: Needs::Owner,
         mutating: true,
     },
     Method {
-        name: method::TELEGRAM_STATUS,
-        needs: Needs::Any,
-        mutating: false,
-    },
-    Method {
-        name: method::TELEGRAM_RELEASE,
-        needs: Needs::Owner,
-        mutating: true,
-    },
-    Method {
         name: method::TELEGRAM_RESET,
-        needs: Needs::Owner,
-        mutating: true,
-    },
-    Method {
-        name: method::SLACK_STATUS,
-        needs: Needs::Any,
-        mutating: false,
-    },
-    Method {
-        name: method::SLACK_RELEASE,
         needs: Needs::Owner,
         mutating: true,
     },
@@ -239,11 +184,6 @@ const METHODS: [Method; 46] = [
         name: method::SLACK_UPLOAD,
         needs: Needs::Owner,
         mutating: true,
-    },
-    Method {
-        name: method::VOICE_STATUS,
-        needs: Needs::Any,
-        mutating: false,
     },
     // The hold is lifted only by the owner (VOICE req. 83).
     Method {
@@ -271,11 +211,6 @@ const METHODS: [Method; 46] = [
     },
     Method {
         name: method::WHOAMI,
-        needs: Needs::Any,
-        mutating: false,
-    },
-    Method {
-        name: method::WORKER_LIST,
         needs: Needs::Any,
         mutating: false,
     },
@@ -389,7 +324,12 @@ pub(crate) async fn dispatch(hub: &Hub, request: Incoming, caller: Authority) ->
             format!(
                 "{name} is the owner's alone; this caller runs inside a Cataly session ({}) and \
                  cannot act with the owner's authority",
-                caller.name()
+                match caller {
+                    Authority::Owner => "owner",
+                    Authority::Lead => "Cataly",
+                    Authority::Lane(_) => "work session",
+                    Authority::Unplaced => "unplaced",
+                }
             ),
         );
     }
@@ -417,7 +357,7 @@ pub(crate) async fn dispatch(hub: &Hub, request: Incoming, caller: Authority) ->
         earlier.id = id;
         return earlier;
     }
-    let reply = match handle(hub, spec.name, raw).await {
+    let reply = match handle(hub, spec.name, raw, &caller).await {
         Ok(value) => Response::ok(id, value),
         Err(f) => Response::err(id, f.code, f.message),
     };
@@ -427,19 +367,16 @@ pub(crate) async fn dispatch(hub: &Hub, request: Incoming, caller: Authority) ->
     reply
 }
 
-async fn handle(hub: &Hub, name: &str, raw: Value) -> Result<Value, Failure> {
+async fn handle(hub: &Hub, name: &str, raw: Value, caller: &Authority) -> Result<Value, Failure> {
     match name {
-        method::STATUS => ok(&hub.status().await?),
+        method::STATUS => status(hub, params(raw)?, caller).await,
         method::LANE => hub
             .lanes
             .call(crate::lanes::Caller::Owner, &raw)
             .await
             .map_err(refused),
-        method::STATS => ok(&hub.stats().await),
         method::EVENTS_SINCE => events_since(&hub.store, params(raw)?).await,
-        method::JOB_LIST => ok(&JobList {
-            jobs: hub.jobs.list().await?,
-        }),
+        method::EVENTS_BODY => ok(&event_body(&hub.store, params(raw)?).await?),
         method::JOB_RUN => {
             let p: JobParams = params(raw)?;
             ok(&Events {
@@ -463,13 +400,10 @@ async fn handle(hub: &Hub, name: &str, raw: Value) -> Result<Value, Failure> {
                 code: code::REFUSED,
                 message,
             })?;
+            hub.setup_completion().await;
             ok(&proto::Reloaded { jobs })
         }
         method::HEALTH => health(hub).await,
-        method::LIMITS => {
-            let p: LimitsParams = params(raw)?;
-            ok(&limits(hub, p.refresh).await?)
-        }
         method::PR_FOLLOW | method::PR_UNFOLLOW => {
             let p: TargetParams = params(raw)?;
             let target = p.target.unwrap_or_default();
@@ -483,7 +417,7 @@ async fn handle(hub: &Hub, name: &str, raw: Value) -> Result<Value, Failure> {
         method::PR_LIST => ok(&PrList {
             prs: hub.jobs.pr_list().await?,
         }),
-        lead if lead.starts_with("lead.") => lead_method(hub, lead, raw).await,
+        chat if chat.starts_with("lead.") => lead_method(hub, chat, raw).await,
         relay
             if relay.starts_with("discord.")
                 || relay.starts_with("telegram.")
@@ -503,6 +437,58 @@ async fn handle(hub: &Hub, name: &str, raw: Value) -> Result<Value, Failure> {
             code: code::UNKNOWN_METHOD,
             message: format!("unknown method '{name}'"),
         }),
+    }
+}
+
+async fn status(hub: &Hub, p: StatusParams, caller: &Authority) -> Result<Value, Failure> {
+    if (p.key.is_some() || p.all || p.dialog.is_some() || p.offset != 0 || p.revision.is_some())
+        && p.area != StatusArea::Lanes
+    {
+        return Err(Failure {
+            code: code::BAD_REQUEST,
+            message: "only work status takes key, all, dialog, offset or revision".into(),
+        });
+    }
+    if (p.dialog.is_some() && (p.key.is_none() || p.all))
+        || (p.dialog.is_none() && (p.offset != 0 || p.revision.is_some()))
+    {
+        return Err(Failure {
+            code: code::BAD_REQUEST,
+            message:
+                "dialog lookup requires one work-session key, without all; continuation requires dialog"
+                    .into(),
+        });
+    }
+    match p.area {
+        StatusArea::Hub => ok(&hub.status(p.summary).await?),
+        StatusArea::Lead => lead_status(hub).await,
+        StatusArea::Lanes => {
+            if *caller != Authority::Owner {
+                return Err(Failure {
+                    code: ErrorClass::Rejected.as_str(),
+                    message: "work status is the owner's alone on the control socket".into(),
+                });
+            }
+            if let (Some(key), Some(dialog)) = (p.key.as_deref(), p.dialog.as_deref()) {
+                let body = hub.lanes.dialog(key, dialog).map_err(refused)?;
+                return ok(&text_page(&body, p.offset, p.revision.as_deref())?);
+            }
+            hub.lanes
+                .status(p.key.as_deref(), p.all)
+                .await
+                .map_err(refused)
+        }
+        StatusArea::Discord => relay_status(hub, "discord", &hub.discord).await,
+        StatusArea::Telegram => relay_status(hub, "telegram", &hub.telegram).await,
+        StatusArea::Slack => relay_status(hub, "slack", &hub.slack).await,
+        StatusArea::Voice => voice_method(hub, method::VOICE_STATUS, Value::Null).await,
+        StatusArea::Workers => ok(&WorkerList {
+            workers: hub.workers.list(),
+        }),
+        StatusArea::Jobs => ok(&JobList {
+            jobs: hub.jobs.list().await?,
+        }),
+        StatusArea::Stats => ok(&hub.stats().await),
     }
 }
 
@@ -565,12 +551,57 @@ async fn events_since(store: &crate::store::Store, p: EventsParams) -> Result<Va
     ok(&Events { events, more })
 }
 
-/// `worker.list`, `worker.doctor` (one worker, or all), `worker.remove` and `worker.update` (one
-/// worker, or all).
+/// Six JSON bytes per source byte in the worst case (an escaped ASCII control character).
+const BODY_PAGE: usize = EVENTS_BYTES / 6;
+
+async fn event_body(store: &crate::store::Store, p: EventBodyParams) -> Result<TextPage, Failure> {
+    let event = store
+        .read(move |r| r.event(p.id))
+        .await?
+        .ok_or_else(|| Failure {
+            code: code::NOT_FOUND,
+            message: format!("no event with ID {}", p.id),
+        })?;
+    let body = crate::jobs::event::submitted_proof(&event)
+        .or(event.body)
+        .ok_or_else(|| Failure {
+            code: code::NOT_FOUND,
+            message: format!("event {} has no stored body", p.id),
+        })?;
+    text_page(&body, p.offset, p.revision.as_deref())
+}
+
+fn text_page(body: &str, offset: usize, expected: Option<&str>) -> Result<TextPage, Failure> {
+    if offset != 0 && expected.is_none() {
+        return Err(Failure {
+            code: code::BAD_REQUEST,
+            message: "a text continuation requires its first page's revision".into(),
+        });
+    }
+    let revision =
+        crate::sys::hex(ring::digest::digest(&ring::digest::SHA256, body.as_bytes()).as_ref());
+    if expected.is_some_and(|expected| expected != revision) {
+        return Err(Failure {
+            code: code::REFUSED,
+            message: "text changed during the read; start again".into(),
+        });
+    }
+    let remaining = body.get(offset..).ok_or_else(|| Failure {
+        code: code::BAD_REQUEST,
+        message: format!("text offset {offset} is not at a boundary in the body"),
+    })?;
+    let end = remaining.floor_char_boundary(BODY_PAGE);
+    Ok(TextPage {
+        text: remaining[..end].to_string(),
+        revision,
+        next: (end < remaining.len()).then_some(offset + end),
+    })
+}
+
+/// `worker.doctor`, `worker.remove` and `worker.update`.
 async fn worker_method(hub: &Hub, name: &str, raw: Value) -> Result<Value, Failure> {
     let worker = raw.get("name").and_then(Value::as_str).map(str::to_string);
     match name {
-        method::WORKER_LIST => ok(&serde_json::json!({ "workers": hub.workers.list() })),
         method::WORKER_DOCTOR => {
             let names: Vec<String> = match worker {
                 Some(n) => vec![n],
@@ -646,6 +677,24 @@ fn refused(message: String) -> Failure {
     Failure { code, message }
 }
 
+async fn lead_status(hub: &Hub) -> Result<Value, Failure> {
+    let view = hub.lead.view().await;
+    let mut value = ok(&view)?;
+    let bridge = view
+        .session
+        .as_ref()
+        .map_or_default(|s| hub.links.view(&s.handle));
+    if let Value::Object(map) = &mut value {
+        map.insert("bridge".into(), ok(&bridge)?);
+        let reports = view
+            .session
+            .as_ref()
+            .map_or_else(Vec::new, |s| hub.links.tool_reports(Some(&s.handle)));
+        map.insert("tools".into(), ok(&reports)?);
+    }
+    Ok(value)
+}
+
 /// The `lead.*` methods (COORD-01, COORD-13, COORD-18, HOST-14, HOST-17, HOST-18).
 async fn lead_method(hub: &Hub, name: &str, raw: Value) -> Result<Value, Failure> {
     let p: proto::LeadParams = params(raw)?;
@@ -654,29 +703,6 @@ async fn lead_method(hub: &Hub, name: &str, raw: Value) -> Result<Value, Failure
     match name {
         method::LEAD_START => ok(&lead.start(p.fresh).await.map_err(refused)?),
         method::LEAD_STOP => ok(&lead.stop(p.force).await.map_err(refused)?),
-        method::LEAD_STATUS => {
-            let view = lead.view().await;
-            let mut value = serde_json::to_value(&view).map_err(|e| refused(e.to_string()))?;
-            let bridge = view
-                .session
-                .as_ref()
-                .map_or_default(|s| hub.links.view(&s.handle));
-            if let Value::Object(map) = &mut value {
-                map.insert(
-                    "bridge".into(),
-                    serde_json::to_value(bridge).unwrap_or(Value::Null),
-                );
-                let reports = view
-                    .session
-                    .as_ref()
-                    .map_or_else(Vec::new, |s| hub.links.tool_reports(Some(&s.handle)));
-                map.insert(
-                    "tools".into(),
-                    serde_json::to_value(reports).map_err(|e| refused(e.to_string()))?,
-                );
-            }
-            Ok(value)
-        }
         method::LEAD_SEND => {
             let request = crate::host::inbox::Message {
                 sender: "owner".into(),
@@ -699,13 +725,6 @@ async fn lead_method(hub: &Hub, name: &str, raw: Value) -> Result<Value, Failure
             }
         }
         method::LEAD_INBOX => ok(&lead.inbox().await.map_err(refused)?),
-        method::LEAD_CONFIRM | method::LEAD_RELEASE => {
-            let index = p.index.unwrap_or(0);
-            lead.settle(index, name == method::LEAD_CONFIRM)
-                .await
-                .map_err(refused)?;
-            done()
-        }
         method::LEAD_INTERRUPT => ok(&lead.interrupt().await.map_err(refused)?),
         method::LEAD_MODEL => ok(&lead
             .set_model(p.model.as_deref().unwrap_or_default())
@@ -730,102 +749,87 @@ async fn lead_method(hub: &Hub, name: &str, raw: Value) -> Result<Value, Failure
     }
 }
 
-/// The `<relay>.*` methods: intake status (DISC-IN req. 60, MSG req. 15), releasing a held room, the
-/// reset of intake state bound to another account or owner (DISC-IN req. 3), and `slack.upload`.
+/// The relay reset of intake state bound to another account or owner, and `slack.upload`.
 async fn relay_method(hub: &Hub, name: &str, raw: Value) -> Result<Value, Failure> {
-    use crate::store::relay::{OWED_WINDOW_MS, RelayWrite};
-    let p: proto::DiscordParams = params(raw)?;
-    let (relay, verb) = name.split_once('.').unwrap_or((name, ""));
-    let shared = match relay {
-        "discord" => &hub.discord,
-        "telegram" => &hub.telegram,
-        _ => &hub.slack,
+    use crate::store::relay::RelayWrite;
+    let p = params(raw)?;
+    let (relay, shared) = match name {
+        method::DISCORD_RESET => ("discord", &hub.discord),
+        method::TELEGRAM_RESET => ("telegram", &hub.telegram),
+        method::SLACK_RESET => ("slack", &hub.slack),
+        method::SLACK_UPLOAD => return slack_upload(hub, p).await,
+        _ => {
+            return Err(Failure {
+                code: code::UNKNOWN_METHOD,
+                message: format!("unknown method '{name}'"),
+            });
+        }
     };
     let store_failure = |e: crate::store::StoreError| Failure {
         code: code::INTERNAL,
         message: e.to_string(),
     };
-    let relay_name = relay.to_string();
-    match verb {
-        "status" => {
-            let since = crate::sys::now_ms() - OWED_WINDOW_MS;
-            let r = relay_name.clone();
-            let (counts, positions, owed) = hub
-                .store
-                .read(move |s| {
-                    Ok((
-                        s.relay_counts(&r, since)?,
-                        s.positions(&r)?,
-                        s.owed(&r, since)?,
-                    ))
-                })
-                .await
-                .map_err(store_failure)?;
-            let held: Vec<Value> = positions
-                .iter()
-                .filter_map(|p| {
-                    p.held
-                        .as_ref()
-                        .map(|why| serde_json::json!({"room": p.room, "reason": why}))
-                })
-                .collect();
-            let rooms: Vec<Value> = positions
-                .iter()
-                .map(|p| serde_json::json!({"room": p.room, "position": p.position.to_string(), "parent": p.parent}))
-                .collect();
-            let open: Vec<_> = owed
-                .into_iter()
-                .filter(|o| o.settled_ms.is_none())
-                .collect();
-            let health = shared.health();
-            let healthy = health.state == "connected" && health.caught_up && counts.queued == 0;
-            let lag = shared
-                .receive_lag
-                .summary()
-                .map(proto::LatencySummary::from);
-            ok(&serde_json::json!({
-                "health": health,
-                "healthy": healthy,
-                "counts": counts,
-                "held": held,
-                "rooms": rooms,
-                "owed": open,
-                "receive_lag": lag,
-            }))
-        }
-        "release" => {
-            let room = p
-                .room
-                .filter(|r| !r.is_empty() && r.len() <= 128)
-                .ok_or(Failure {
-                    code: code::BAD_REQUEST,
-                    message: "name the room".into(),
-                })?;
-            hub.store
-                .relay(RelayWrite::Hold {
-                    relay: relay_name,
-                    room,
-                    reason: None,
-                })
-                .await
-                .map_err(store_failure)?;
-            shared.kick.notify_one();
-            Ok(Value::Object(serde_json::Map::new()))
-        }
-        "reset" => {
-            hub.store
-                .relay(RelayWrite::Reset { relay: relay_name })
-                .await
-                .map_err(store_failure)?;
-            shared.kick.notify_one();
-            Ok(Value::Object(serde_json::Map::new()))
-        }
-        "upload" if relay == "slack" => slack_upload(hub, p).await,
-        _ => Err(Failure {
-            code: code::UNKNOWN_METHOD,
-            message: format!("unknown method '{name}'"),
-        }),
-    }
+    hub.store
+        .relay(RelayWrite::Reset {
+            relay: relay.into(),
+        })
+        .await
+        .map_err(store_failure)?;
+    shared.kick.notify_one();
+    Ok(Value::Object(serde_json::Map::new()))
+}
+
+async fn relay_status(
+    hub: &Hub,
+    relay: &'static str,
+    shared: &crate::relay::intake::Shared,
+) -> Result<Value, Failure> {
+    let since = crate::sys::now_ms() - crate::store::relay::OWED_WINDOW_MS;
+    let (counts, positions, owed) = hub
+        .store
+        .read(move |s| {
+            Ok((
+                s.relay_counts(relay, since)?,
+                s.positions(relay)?,
+                s.owed(relay, since)?,
+            ))
+        })
+        .await
+        .map_err(|e| Failure {
+            code: code::INTERNAL,
+            message: e.to_string(),
+        })?;
+    let held: Vec<Value> = positions
+        .iter()
+        .filter_map(|p| {
+            p.held
+                .as_ref()
+                .map(|why| serde_json::json!({"room": p.room, "reason": why}))
+        })
+        .collect();
+    let rooms: Vec<Value> = positions
+        .iter()
+        .map(|p| serde_json::json!({"room": p.room, "position": p.position.to_string(), "parent": p.parent}))
+        .collect();
+    let open: Vec<_> = owed
+        .into_iter()
+        .filter(|o| o.settled_ms.is_none())
+        .collect();
+    let health = shared.health();
+    let healthy = health.state == "connected" && health.caught_up && counts.queued == 0;
+    let lag = shared
+        .receive_lag
+        .summary()
+        .map(proto::LatencySummary::from);
+    ok(&serde_json::json!({
+        "health": health,
+        "healthy": healthy,
+        "counts": counts,
+        "held": held,
+        "rooms": rooms,
+        "owed": open,
+        "receive_lag": lag,
+    }))
 }
 
 /// `slack.upload`: one file into a conversation (SLACK req. 47); its file ID.
@@ -914,88 +918,6 @@ async fn health(hub: &Hub) -> Result<Value, Failure> {
         checks,
         ignored,
         warn,
-    })
-}
-
-/// The account-limits view (WS req. 37-39): off unless enabled; never retries or changes anything.
-async fn limits(hub: &Hub, refresh: bool) -> Result<Limits, Failure> {
-    let settings = hub.config().limits.clone();
-    if !settings.enabled {
-        return Err(Failure {
-            code: code::REFUSED,
-            message: "the account-limits view is off; set [limits] enabled = true".into(),
-        });
-    }
-    let omp = hub.jobs.ctx().omp.clone();
-    let read = omp
-        .usage
-        .read(omp.path().as_deref(), settings.cache, refresh)
-        .await;
-    let mut accounts: Vec<LimitAccount> = Vec::new();
-    let now = crate::sys::now_ms();
-    let (mut without_usage, mut disabled, mut fetched_ms) = (0, 0, None);
-    let mut stale = read.stale;
-    if let Some(snapshot) = &read.snapshot {
-        fetched_ms = Some(snapshot.fetched_ms);
-        let age = now - snapshot.fetched_ms;
-        stale |= age < 0 || age > crate::jobs::duration_ms(settings.cache);
-        without_usage = snapshot.usage.accounts_without_data;
-        disabled = snapshot.usage.disabled_credentials;
-        for l in &snapshot.usage.limits {
-            let window = LimitWindow {
-                id: l.id.clone(),
-                label: l.label.clone(),
-                used_percent: l.used_percent,
-                reset_ms: l.reset_ms,
-                headroom_percent: settings
-                    .warn_percent
-                    .zip(l.used_percent)
-                    .map(|(w, u)| f64::from(w) - u),
-            };
-            match accounts
-                .iter_mut()
-                .find(|a| a.provider == l.provider && a.account == l.account)
-            {
-                Some(a) => a.windows.push(window),
-                None => accounts.push(LimitAccount {
-                    provider: l.provider.clone(),
-                    account: l.account,
-                    windows: vec![window],
-                    notes: Vec::new(),
-                }),
-            }
-        }
-    }
-    let hour = 3_600_000;
-    for a in &mut accounts {
-        let lengths: Vec<i64> = snapshot_windows(read.snapshot.as_ref(), a);
-        if !lengths.contains(&(5 * hour)) {
-            a.notes.push("no five-hour window reported".into());
-        }
-        if !lengths.contains(&(7 * 24 * hour)) {
-            a.notes.push("no weekly window reported".into());
-        }
-    }
-    Ok(Limits {
-        accounts,
-        stale,
-        fetched_ms,
-        error: read.error,
-        warn_percent: settings.warn_percent,
-        without_usage,
-        disabled,
-    })
-}
-
-/// Window lengths of one account's limits.
-fn snapshot_windows(snapshot: Option<&crate::omp::usage::Snapshot>, a: &LimitAccount) -> Vec<i64> {
-    snapshot.map_or_else(Vec::new, |s| {
-        s.usage
-            .limits
-            .iter()
-            .filter(|l| l.provider == a.provider && l.account == a.account)
-            .filter_map(|l| l.window_ms)
-            .collect()
     })
 }
 
@@ -1141,5 +1063,110 @@ mod tests {
     #[tokio::test]
     async fn events_since_pages_escaped_bodies_below_line_limit() {
         assert_event_pages("events-escaped", &"\0".repeat(60 * 1024)).await;
+    }
+
+    #[tokio::test]
+    async fn event_body_does_not_substitute_a_newer_record_for_a_pruned_id() {
+        let (store, writer, dir) = open_temp("event-body-exact");
+        let mut older = event("old", "run.done", &[]);
+        older.body = Some("older body".into());
+        let mut newer = event("new", "run.done", &[]);
+        newer.body = Some("newer body".into());
+        let records = store.append_events(vec![older, newer]).await.unwrap();
+        let id = records[0].id;
+        rusqlite::Connection::open(dir.join("cataly.db"))
+            .unwrap()
+            .execute("DELETE FROM events WHERE id = ?1", [id])
+            .unwrap();
+
+        let missing = event_body(
+            &store,
+            EventBodyParams {
+                id,
+                offset: 0,
+                revision: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(missing.code, code::NOT_FOUND);
+        assert!(missing.message.contains(&id.to_string()));
+        let found = event_body(
+            &store,
+            EventBodyParams {
+                id: records[1].id,
+                offset: 0,
+                revision: None,
+            },
+        )
+        .await
+        .unwrap_or_else(|f| panic!("{}", f.message));
+        assert_eq!(found.text, "newer body");
+        assert_eq!(found.next, None);
+        drop(store);
+        writer.join().unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn event_body_pages_submitted_proof_without_cutting_utf8_or_exceeding_the_frame() {
+        let (store, writer, _dir) = open_temp("event-body-pages");
+        let proof = format!("{}한글\n最後", "\0".repeat(BODY_PAGE - 1));
+        let mut submitted = event(
+            "work",
+            crate::jobs::event::EventKind::WorkSubmitted.name(),
+            &[],
+        );
+        submitted.fields = Some(serde_json::json!({ "proof": proof }).to_string());
+        submitted.body = Some("not the submitted proof".into());
+        let records = store.append_events(vec![submitted]).await.unwrap();
+        let id = records[0].id;
+
+        let mut offset = 0;
+        let mut received = String::new();
+        let mut revision = None;
+        loop {
+            let page = event_body(
+                &store,
+                EventBodyParams {
+                    id,
+                    offset,
+                    revision,
+                },
+            )
+            .await
+            .unwrap_or_else(|f| panic!("{}", f.message));
+            let line = Response::ok(u64::MAX, serde_json::to_value(page).unwrap()).to_line();
+            assert!(line.len() <= proto::MAX_LINE);
+            let response: Response = serde_json::from_str(&line).unwrap();
+            let page: TextPage = serde_json::from_value(response.ok.unwrap()).unwrap();
+            received.push_str(&page.text);
+            revision = Some(page.revision);
+            let Some(next) = page.next else {
+                break;
+            };
+            assert_eq!(next, received.len());
+            assert!(next > offset && proof.is_char_boundary(next));
+            offset = next;
+        }
+        assert!(offset > 0, "the proof must cross a frame boundary");
+        assert_eq!(received, proof);
+        drop(store);
+        writer.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn text_continuation_rejects_a_replaced_prompt_even_at_a_valid_offset() {
+        let original = "a".repeat(BODY_PAGE + 7);
+        let first = text_page(&original, 0, None).unwrap_or_else(|f| panic!("{}", f.message));
+        let offset = first.next.unwrap();
+        let missing = text_page(&original, offset, None).unwrap_err();
+        assert_eq!(missing.code, code::BAD_REQUEST);
+        let changed = "b".repeat(original.len());
+        let replaced = text_page(&changed, offset, Some(&first.revision)).unwrap_err();
+        assert_eq!(replaced.code, code::REFUSED);
+        let rest = text_page(&original, offset, Some(&first.revision))
+            .unwrap_or_else(|f| panic!("{}", f.message));
+        assert_eq!(format!("{}{}", first.text, rest.text), original);
+        assert_eq!(rest.next, None);
     }
 }

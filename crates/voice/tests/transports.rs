@@ -395,12 +395,12 @@ async fn pass_outcomes(t: Transport) -> Vec<String> {
         // The first call is answered before the later ones arrive and the response completes.
         call_gap_ms: 300,
         tools: vec![
-            ("pass_to_lead".into(), args("check the build")),
+            ("pass_to_cataly".into(), args("check the build")),
             ("pass_to_lead".into(), args("rerun the tests")),
-            ("pass_to_lead".into(), args("deploy `prod` $now")),
+            ("pass_to_cataly".into(), args("deploy `prod` $now")),
             (
                 "read_status".into(),
-                r#"{"parts":["lanes"],"early_update":false}"#.into(),
+                r#"{"parts":["work"],"early_update":false}"#.into(),
             ),
         ],
         ..Script::default()
@@ -548,10 +548,10 @@ async fn delegation_then_reply(t: Transport) {
         tools: vec![
             (
                 "read_status".into(),
-                r#"{"parts":["lanes"],"early_update":true}"#.into(),
+                r#"{"parts":["work"],"early_update":true}"#.into(),
             ),
             (
-                "pass_to_lead".into(),
+                "pass_to_cataly".into(),
                 r#"{"request":"check the build","high_risk":false}"#.into(),
             ),
         ],

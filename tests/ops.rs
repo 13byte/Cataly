@@ -150,7 +150,7 @@ fn the_panel_is_one_pinned_message_with_owner_only_buttons() {
     let message = pinned(&fake);
     fake.wait_connections(1, WAIT);
     hub.until(WAIT, || {
-        (hub.json(&["discord", "status", "--json"])["healthy"] == true).then_some(())
+        (hub.json(&["status", "discord", "--json"])["healthy"] == true).then_some(())
     });
     // Someone else's press gets the ephemeral refusal and changes nothing.
     let refused = press(&fake, OTHER, &message, "ops:mute");
@@ -271,18 +271,19 @@ fn model_hub(fake: &FakeDiscord) -> TestHub {
         (hub.json(&["lead", "status", "--json"])["phase"] == "live").then_some(())
     });
     let params = json!({
+        "op": "open",
         "key": LANE, "title": "Model controls", "brief": "Do the work.",
         "checks": [{"kind": "command", "argv": ["true"]}]
     });
-    hub.json(&["lane", "open", "--json", "--params", &params.to_string()]);
+    hub.call("lane", params).unwrap();
     hub
 }
 
 fn live_model_panel(hub: &TestHub, fake: &FakeDiscord) -> String {
     hub.until(WAIT, || {
         let lead = hub.json(&["lead", "status", "--json"]);
-        let lanes = hub.json(&["lane", "list", "--json"]);
-        let discord = hub.json(&["discord", "status", "--json"]);
+        let lanes = hub.json(&["status", "lanes", "--json"]);
+        let discord = hub.json(&["status", "discord", "--json"]);
         (lead["phase"] == "live"
             && discord["healthy"] == true
             && lanes.as_array().unwrap().iter().any(|lane| {
@@ -368,8 +369,11 @@ fn models_picker_changes_only_the_lead_and_persists_the_selection() {
     let panel = live_model_panel(&hub, &fake);
     let models = ModelPanel::new(&fake, OPS, OWNER);
     let targets = models.targets(&panel);
-    let lead = target_binding(&targets, "Lead");
-    assert_ne!(lead, target_binding(&targets, &format!("Lane {LANE}")));
+    let lead = target_binding(&targets, "Cataly");
+    assert_ne!(
+        lead,
+        target_binding(&targets, &format!("Work session {LANE}"))
+    );
     let original_lead = lead_session(&hub);
     let original_lane = stored_lane(&hub);
 
@@ -462,7 +466,7 @@ fn models_modal_pins_the_lane_and_refuses_a_pre_restart_submission() {
     let fake = FakeDiscord::start();
     let mut hub = model_hub(&fake);
     let panel = live_model_panel(&hub, &fake);
-    let label = format!("Lane {LANE}");
+    let label = format!("Work session {LANE}");
     let models = ModelPanel::new(&fake, OPS, OWNER);
     let original_lane = stored_lane(&hub);
     let original_lead = lead_session(&hub);
@@ -546,7 +550,7 @@ fn models_apply_marks_a_lost_acknowledgement_without_mutating() {
     let panel = live_model_panel(&hub, &fake);
     let models = ModelPanel::new(&fake, OPS, OWNER);
     let menu = models.targets(&panel);
-    let binding = target_binding(&menu, "Lead");
+    let binding = target_binding(&menu, "Cataly");
     let picker = models.choices(&menu, binding);
     let data = models.manual_model(&picker, binding, LITERAL);
     let config = std::fs::read_to_string(hub.config_path()).unwrap();
@@ -576,7 +580,7 @@ fn models_apply_refuses_an_owner_revoked_during_acknowledgement() {
     let panel = live_model_panel(&hub, &fake);
     let models = ModelPanel::new(&fake, OPS, OWNER);
     let menu = models.targets(&panel);
-    let binding = target_binding(&menu, "Lead");
+    let binding = target_binding(&menu, "Cataly");
     let picker = models.choices(&menu, binding);
     let data = models.manual_model(&picker, binding, LITERAL);
     let before = lead_session(&hub);
@@ -626,7 +630,7 @@ fn models_accept_numeric_ops_channels_outside_the_configured_guild() {
     hub.start();
     let dm_panel = panel_message(&fake, &dm);
     hub.until(WAIT, || {
-        (hub.json(&["discord", "status", "--json"])["healthy"] == true).then_some(())
+        (hub.json(&["status", "discord", "--json"])["healthy"] == true).then_some(())
     });
     let models_button = json!({"component_type": 2, "custom_id": "ops:model"});
     let in_dm = || {
@@ -663,7 +667,7 @@ fn models_distinguish_named_ops_channel_lookup_failure_from_a_wrong_guild() {
     hub.start();
     let panel = panel_message(&fake, OPS);
     hub.until(WAIT, || {
-        (hub.json(&["discord", "status", "--json"])["healthy"] == true).then_some(())
+        (hub.json(&["status", "discord", "--json"])["healthy"] == true).then_some(())
     });
 
     let lookup = format!("/guilds/{GUILD}/channels");
@@ -708,8 +712,8 @@ fn models_overlapping_target_choices_keep_their_own_private_messages() {
     let panel = live_model_panel(&hub, &fake);
     let models = ModelPanel::new(&fake, OPS, OWNER);
     let menu = models.targets(&panel);
-    let lead = target_binding(&menu, "Lead");
-    let lane = target_binding(&menu, &format!("Lane {LANE}"));
+    let lead = target_binding(&menu, "Cataly");
+    let lane = target_binding(&menu, &format!("Work session {LANE}"));
 
     let token = "choose-lead-slow";
     let path = original_path(token);
@@ -742,7 +746,7 @@ fn models_apply_retries_the_same_private_result_after_discords_delay() {
     let panel = live_model_panel(&hub, &fake);
     let models = ModelPanel::new(&fake, OPS, OWNER);
     let menu = models.targets(&panel);
-    let binding = target_binding(&menu, "Lead");
+    let binding = target_binding(&menu, "Cataly");
     let picker = models.choices(&menu, binding);
     let data = models.manual_model(&picker, binding, LITERAL);
 
@@ -841,6 +845,139 @@ fn the_embed_panel_of_an_older_hub_is_deleted() {
     assert_eq!(panels, 1, "the V2 panel is kept, not posted again");
 }
 
+#[test]
+fn a_panel_created_before_a_crash_is_found_and_edited_without_a_duplicate() {
+    let fake = FakeDiscord::start();
+    let mut hub = hub(&fake, "en");
+    let acknowledgement = fake.hold_create(OPS);
+    hub.start();
+    panel(&fake);
+    let message = panel_message(&fake, OPS);
+    hub.crash();
+    drop(acknowledgement);
+    let history = format!("/channels/{OPS}/messages");
+    fake.fail_reads(&history, 503);
+    hub.start();
+    fake.wait(WAIT, |f| f.calls("GET", &history).pop());
+    assert_eq!(
+        fake.bot_messages(OPS).len(),
+        1,
+        "failed history is not absence"
+    );
+    fake.allow_reads(&history);
+    fake.press(OWNER, OPS, &message, "ops:refresh");
+    fake.wait(WAIT, |f| {
+        f.calls("PATCH", &format!("{history}/{message}")).pop()
+    });
+    assert_eq!(pinned(&fake), message);
+    assert_eq!(
+        fake.creates().iter().filter(|c| c.path == history).count(),
+        1,
+        "recovery edits the original panel"
+    );
+    assert!(hub.stop().success());
+}
+
+#[test]
+fn stopping_from_the_work_list_keeps_the_conversation_and_rejects_old_buttons() {
+    let fake = FakeDiscord::start();
+    let mut hub = model_hub(&fake);
+    let panel = live_model_panel(&hub, &fake);
+    let before = stored_lane(&hub);
+    let stop = format!("ops:stop:{}:{LANE}", before["run_id"].as_str().unwrap());
+    let list = callback(&fake, || fake.press(OWNER, OPS, &panel, "ops:work:0"));
+    assert_eq!(list.body["type"], 5);
+    let token = list.path.rsplit('/').nth(1).unwrap();
+    let page = fake.wait(WAIT, |f| {
+        f.original(token).filter(|v| v.to_string().contains(&stop))
+    });
+    assert_private(&page);
+    let button = &page["components"][0]["components"][0]["accessory"];
+    assert_eq!(button["custom_id"], stop);
+    assert_eq!(button["label"], "Stop");
+    let message = page["id"].as_str().unwrap();
+    let refused = press(&fake, OTHER, message, &stop);
+    assert!(
+        refused["data"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Only Master")
+    );
+    assert_ne!(stored_lane(&hub)["state"], "closed");
+    fake.script_callbacks(&[403]);
+    callback(&fake, || fake.press(OWNER, OPS, message, &stop));
+    assert_ne!(
+        stored_lane(&hub)["state"],
+        "closed",
+        "failed acknowledgement cannot stop"
+    );
+    let accepted = callback(&fake, || fake.press(OWNER, OPS, message, &stop));
+    assert_eq!(accepted.body["type"], 5);
+    hub.until(WAIT, || {
+        (stored_lane(&hub)["state"] == "closed").then_some(())
+    });
+    let stopped = stored_lane(&hub);
+    assert_eq!(stopped["session_file"], before["session_file"]);
+    assert!(std::path::Path::new(before["session_file"].as_str().unwrap()).exists());
+    hub.call("lane", json!({"op": "reopen", "key": LANE}))
+        .unwrap();
+    let reopened = stored_lane(&hub);
+    assert_eq!(reopened["session_file"], before["session_file"]);
+    assert_ne!(reopened["run_id"], before["run_id"]);
+    let stale = callback(&fake, || fake.press(OWNER, OPS, message, &stop));
+    let token = stale.path.rsplit('/').nth(1).unwrap();
+    let result = fake.wait(WAIT, |f| {
+        f.original(token).filter(|v| {
+            v["content"]
+                .as_str()
+                .is_some_and(|s| s.contains("earlier run"))
+        })
+    });
+    assert_private(&result);
+    assert_ne!(stored_lane(&hub)["state"], "closed");
+    assert!(hub.stop().success());
+}
+
+#[test]
+fn a_stop_press_rechecks_the_owner_after_its_acknowledgement() {
+    let fake = FakeDiscord::start();
+    let mut hub = model_hub(&fake);
+    let panel = live_model_panel(&hub, &fake);
+    let before = stored_lane(&hub);
+    let stop = format!("ops:stop:{}:{LANE}", before["run_id"].as_str().unwrap());
+    let id = "730000000000000081";
+    let token = "stop-revoked-owner";
+    let acknowledgement = fake.hold("POST", &format!("/interactions/{id}/{token}/callback"));
+    let answer = model_interaction(
+        &fake,
+        (id, token),
+        3,
+        &json!({"id": panel}),
+        &json!({"component_type": 2, "custom_id": stop}),
+    );
+    assert_eq!(answer.body["type"], 5);
+    let config = std::fs::read_to_string(hub.config_path()).unwrap();
+    let changed = config.replace(
+        &format!("owner = \"{OWNER}\""),
+        &format!("owner = \"{OTHER}\""),
+    );
+    assert_ne!(changed, config);
+    hub.write_config(&changed);
+    assert!(hub.cli(&["config", "reload"]).status.success());
+    drop(acknowledgement);
+    let result = fake.wait(WAIT, |f| {
+        f.original(token).filter(|v| {
+            v["content"]
+                .as_str()
+                .is_some_and(|s| s.contains("Only Master"))
+        })
+    });
+    assert_private(&result);
+    assert_eq!(stored_lane(&hub)["run_id"], before["run_id"]);
+    assert_ne!(stored_lane(&hub)["state"], "closed");
+    assert!(hub.stop().success());
+}
+
 /// The first panel already shows the lead, the lanes and every worker when the hub wires them only
 /// once the panel task waits for them, as on a loaded host.
 #[test]
@@ -864,7 +1001,7 @@ fn the_first_panel_shows_the_people_the_hub_wires_late() {
     assert!(
         texts
             .iter()
-            .any(|t| t.starts_with("### 👥 Lead and lanes\nLead: ")),
+            .any(|t| t.starts_with("### 👥 Cataly and work sessions\nCataly: ")),
         "{texts:?}"
     );
     assert!(hub.stop().success());
@@ -897,7 +1034,7 @@ fn worker_details_answer_the_owner_only() {
         .unwrap();
     fake.wait_connections(1, WAIT);
     hub.until(WAIT, || {
-        (hub.json(&["discord", "status", "--json"])["healthy"] == true).then_some(())
+        (hub.json(&["status", "discord", "--json"])["healthy"] == true).then_some(())
     });
     let pick = |user: &str, values: &[&str]| {
         let before = answers(&fake).len();
@@ -940,7 +1077,7 @@ fn worker_details_answer_the_owner_only() {
         .iter()
         .map(|o| o["value"].as_str().unwrap())
         .collect();
-    assert_eq!(values, ["w5", "w6"]);
+    assert_eq!(values, ["w1", "w2", "w3", "w4", "w5", "w6"]);
     assert_eq!(heading(&pick(OWNER, &["w6"])), "## 🛰️ w6");
     // The owner's press checked w1: the fake `ssh` was asked to reach it.
     hub.until(WAIT, || {
@@ -984,7 +1121,7 @@ fn the_panel_names_the_lead_fallback_and_why() {
             .success()
     );
     // The panel is checked every 30 s and edited at most once a minute.
-    let want = "리드: 대기 · primary (대체 중: backup, Refusal (cyber))\\n";
+    let want = "Cataly: 대기 · primary (대체 중: backup, Refusal (cyber))\\n";
     fake.wait(Duration::from_secs(120), |f| {
         f.seen().into_iter().find(|s| {
             s.path.starts_with(&format!("/channels/{OPS}/messages"))
