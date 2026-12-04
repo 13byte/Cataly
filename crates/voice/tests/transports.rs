@@ -628,10 +628,10 @@ async fn client_delegation(t: Transport) {
         tools: vec![
             (
                 "read_status".into(),
-                r#"{"parts":["lanes"],"early_update":false}"#.into(),
+                r#"{"parts":["work"],"early_update":false}"#.into(),
             ),
             (
-                "pass_to_lead".into(),
+                "pass_to_cataly".into(),
                 r#"{"request":"check the build","high_risk":false}"#.into(),
             ),
         ],
@@ -744,7 +744,7 @@ async fn a_backend_answer_after_the_session_ended_is_still_recorded() {
         reply_ms: 300,
         tools: vec![(
             "read_status".into(),
-            r#"{"parts":["lanes"],"early_update":false}"#.into(),
+            r#"{"parts":["work"],"early_update":false}"#.into(),
         )],
         backend_gate: Some(Arc::clone(&gate)),
         ..Script::default()

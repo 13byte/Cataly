@@ -206,7 +206,7 @@ mod tests {
         let answer = json!({"output": [
             {"type": "reasoning", "id": "rs_1", "summary": []},
             {"type": "web_search_call", "id": "ws_1", "status": "completed"},
-            {"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "pass_to_lead",
+            {"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "pass_to_cataly",
                 "arguments": "{\"request\":\"x\",\"high_risk\":false}"},
             {"type": "message", "content": [{"type": "output_text", "text": "Done."}]},
         ]});
@@ -215,14 +215,14 @@ mod tests {
             calls,
             [(
                 "call_1".to_string(),
-                "pass_to_lead".to_string(),
+                "pass_to_cataly".to_string(),
                 "{\"request\":\"x\",\"high_risk\":false}".to_string()
             )]
         );
         assert_eq!(
             items,
             [
-                json!({"type": "function_call", "call_id": "call_1", "name": "pass_to_lead",
+                json!({"type": "function_call", "call_id": "call_1", "name": "pass_to_cataly",
                 "arguments": "{\"request\":\"x\",\"high_risk\":false}"})
             ]
         );
