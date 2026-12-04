@@ -87,7 +87,8 @@ agy-run task --add-dir "$PWD/drafts" -- \
 ## What agy-run sets on every run
 
 - Session-only settings: shell commands run only inside agy's terminal sandbox
-  (`toolPermission: "proceed-in-sandbox"`, `enableTerminalSandbox: true`); a task may use the web
+  (`toolPermission: "proceed-in-sandbox"`, `enableTerminalSandbox: true`,
+  `agentMode: "accept-edits"`, so nothing outside the sandbox is approved); a task may use the web
   (`read_url(*)`); `useG1Credits: false` (never spend AI credits); `allowNonWorkspaceAccess:
   false`; deny rules for `git push`, `gh`, `glab`, `ssh`, `scp`, `sudo`, `npm publish`,
   `cargo publish` and `docker push`; no writes to `--add-dir` folders.

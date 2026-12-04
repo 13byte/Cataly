@@ -34,7 +34,7 @@ fallback.
   Gemini 4 Carbon and Gemini 4 Neon, the defaults here, need a paid Google AI Pro plan, Google AI
   Ultra or Gemini Enterprise; on other plans set `AGY_REVIEW_MODEL`, `AGY_TASK_MODEL` or pass
   `--model gemini-4-hydrogen-high`.
-- `bash`, `git` (2.25 or newer) and `jq`. `timeout` (or `gtimeout`) is used when present.
+- `bash`, `git` (2.35 or newer) and `jq`. `timeout` (or `gtimeout`) is used when present.
 - On Linux, `bwrap` (bubblewrap); see "Sandbox" below.
 
 ## Install
@@ -87,17 +87,21 @@ time, tool steps, tokens, quota left and the run folder.
 - **Settings for that session only** (`--settings`, never saved):
   `toolPermission: "proceed-in-sandbox"` with `enableTerminalSandbox: true`, so every shell
   command runs in agy's terminal sandbox and any command that would need to leave it is refused
-  (headless mode cannot ask you); `useG1Credits: false`, so it never spends AI credits;
+  (headless mode cannot ask you); `agentMode: "accept-edits"`, because `auto` (agy's default
+  where the sandbox works) would approve some commands outside the sandbox by itself;
+  `useG1Credits: false`, so it never spends AI credits;
   `allowNonWorkspaceAccess: false`; deny rules for publishing and remote commands (`git push`,
   `gh`, `glab`, `ssh`, `scp`, `sudo`, `npm publish`, `cargo publish`, `docker push`). A task also
   allows `read_url(*)`, which opens the web to agy and the sandbox's network to commands; a review
   keeps commands offline unless you pass `--network`.
-- **Review in a copy.** `review` clones the repository into the run folder with the same
-  branches and tags, at the commit given or at HEAD plus your staged, unstaged and untracked
-  changes and the files of checked-out submodules. It denies agy's file-write tools and deletes
-  the copy afterwards. Builds and tests run in the copy.
+- **Review in a copy.** `review` makes a self-contained clone in the run folder with the same
+  branches and tags: at the commit given (without submodule contents), or at HEAD plus your
+  staged, unstaged and untracked changes and the files of checked-out submodules. It denies agy's
+  file-write tools and deletes the clone afterwards. Builds and tests run in the clone; tools that
+  write caches elsewhere in your home (cargo's registry, for one) fail there, while npm, bun and
+  XDG caches go to `/tmp`.
 - **Quota first.** It reads `agy usage` and does not start when the model group's 5-hour or
-  weekly quota is below 5% (`--min-quota`).
+  weekly quota is below 5% (`--min-quota`); it then prints its first and last lines and exits 3.
 - **Run folder.** The prompt, the settings, every step agy took (`stream.ndjson`), agy's log, its
   stderr and the result, readable only by you.
 
@@ -114,7 +118,8 @@ agy's sandbox works again, and the bubblewrap layer adds its own limits: the fil
 read-only except the run folder, the task folder and `~/.gemini`; `/tmp` is private; `~/.config`,
 `~/.cache`, `~/.local/state`, `$XDG_RUNTIME_DIR`, OMP's folders, credential folders and the
 reviewed checkout are hidden; the environment is cleared except `PATH`, `HOME`, the user,
-locale and terminal. The last output line says `sandbox=on` when agy's sandbox ran.
+locale and terminal. The last output line says `sandbox=on` when agy's sandbox could run
+(`sandbox=?` where agy-run cannot tell, for example on macOS).
 
 Where agy's sandbox is not available (`sandbox=off`), commands are refused and agy can only read
 and write files with its own tools. `AGY_RUN_ISOLATE=none` skips bubblewrap.
