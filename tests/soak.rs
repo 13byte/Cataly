@@ -65,7 +65,7 @@ fn sample(hub: &TestHub, iteration: usize) -> Sample {
         .unwrap()
         .count() as u64;
     // A hub built before `tasks` was reported reads 0.
-    let tasks = hub.json(&["stats", "--json"])["tasks"]
+    let tasks = hub.json(&["status", "stats", "--json"])["tasks"]
         .as_u64()
         .unwrap_or(0);
     Sample {
@@ -212,7 +212,7 @@ fn soak_hub(fake: &FakeDiscord) -> TestHub {
 
 fn ready(hub: &TestHub) {
     hub.until(WAIT, || {
-        let s = hub.json(&["discord", "status", "--json"]);
+        let s = hub.json(&["status", "discord", "--json"]);
         let lead = hub.json(&["lead", "status", "--json"]);
         (s["healthy"] == true && lead["phase"] == "live").then_some(())
     });
@@ -250,14 +250,9 @@ fn new_card(fake: &FakeDiscord, seen: &mut HashSet<String>) -> (String, String) 
     (id, button)
 }
 
-fn lane(hub: &TestHub, op: &str, params: &Value) -> Value {
-    let out = hub.cli(&["lane", op, "--json", "--params", &params.to_string()]);
-    assert!(out.status.success(), "lane {op}: {out:?}");
-    serde_json::from_slice(&out.stdout).unwrap()
-}
-
 fn record(hub: &TestHub, key: &str) -> Value {
-    lane(hub, "list", &json!({ "all": true }))
+    hub.call("lane", json!({ "op": "status", "key": key }))
+        .unwrap()
         .as_array()
         .unwrap()
         .iter()
@@ -297,7 +292,7 @@ fn closed_lanes_leave_no_per_lane_state() {
     for n in 0..3 {
         lane_cycle(&hub, &format!("c-{n}"));
     }
-    let retained = hub.json(&["stats", "--json"])["retained"].clone();
+    let retained = hub.json(&["status", "stats", "--json"])["retained"].clone();
     assert_eq!(retained["lane_spend"], 0, "{retained}");
     assert!(retained["lane_turns"].as_u64().unwrap() <= 1, "{retained}");
     assert!(
@@ -319,12 +314,13 @@ fn bridge_key(hub: &TestHub, session: &str) -> String {
 
 /// A lane opened, its bridge connected and disconnected, the lane closed.
 fn lane_cycle(hub: &TestHub, key: &str) {
-    let opened = lane(
-        hub,
-        "open",
-        &json!({ "key": key, "title": format!("Soak {key}"), "brief": "Do the work.",
-                 "checks": [{ "kind": "command", "argv": ["true"] }] }),
-    );
+    let opened = hub
+        .call(
+            "lane",
+            json!({ "op": "open", "key": key, "title": format!("Soak {key}"), "brief": "Do the work.",
+                     "checks": [{ "kind": "command", "argv": ["true"] }] }),
+        )
+        .unwrap();
     assert_eq!(opened["outcome"], "started", "{opened}");
     let session = record(hub, key)["session_id"].as_str().unwrap().to_string();
     let stream = UnixStream::connect(hub.socket()).unwrap();
@@ -338,7 +334,9 @@ fn lane_cycle(hub: &TestHub, key: &str) {
     BufReader::new(&stream).read_line(&mut answer).unwrap();
     assert!(answer.contains("\"ok\""), "{answer}");
     drop(stream);
-    let closed = lane(hub, "close", &json!({ "key": key, "note": "done" }));
+    let closed = hub
+        .call("lane", json!({ "op": "close", "key": key, "note": "done" }))
+        .unwrap();
     assert!(!closed.is_null());
     hub.until(WAIT, || {
         (record(hub, key)["state"] == "closed").then_some(())
@@ -394,7 +392,7 @@ fn hub_soak() {
             // A requested reconnect (op 7, resumed) or an invalid session (op 9, identified
             // again), each with its catch-up read; the next message goes after that.
             let catch_ups = || {
-                hub.json(&["stats", "--json"])["discord_catch_up_latency"]["count"]
+                hub.json(&["status", "stats", "--json"])["discord_catch_up_latency"]["count"]
                     .as_u64()
                     .unwrap_or(0)
             };
@@ -446,7 +444,7 @@ fn hub_soak() {
     report("hub_soak", &samples);
     println!(
         "SOAK hub_soak: retained {}",
-        hub.json(&["stats", "--json"])["retained"]
+        hub.json(&["status", "stats", "--json"])["retained"]
     );
     assert_counts_level(&samples);
     assert!(hub.stop().success());

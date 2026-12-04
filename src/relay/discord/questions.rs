@@ -30,11 +30,11 @@ use crate::store::relay::{QueueRow, RelayWrite};
 use crate::sys::secrets;
 
 mod approval;
-pub(crate) mod ledger;
 mod models;
 mod panel;
 mod proof;
 mod typed;
+mod work;
 /// The longest excerpt of a waiting dialog in its local notice.
 const NOTICE_DETAIL: usize = 300;
 /// The question summary may be at most this long (DISC-OUT req. 63).
@@ -257,6 +257,7 @@ fn card_of(
         }
         text
     };
+    let words = typed::words(language);
     match dialog.kind {
         DialogKind::Ask => {
             let [q] = dialog.questions.as_deref()? else {
@@ -265,7 +266,7 @@ fn card_of(
             if q.options.is_empty() || q.options.len() > BUTTONS_MAX {
                 return None;
             }
-            let text = format!("**Question from the lead**\n{}", neutral(&q.text));
+            let text = format!("**{}**\n{}", words.ask_head, neutral(&q.text));
             Some((
                 Kind::Ask {
                     question: q.id.clone(),
@@ -286,7 +287,7 @@ fn card_of(
                 .collect();
             let editable = form.editable();
             let [field] = editable[..] else {
-                return fields_card(&form, hidden);
+                return fields_card(&form, hidden, language);
             };
             let selected: Vec<usize> = field
                 .choices
@@ -296,7 +297,7 @@ fn card_of(
                 .map(|(i, _)| i)
                 .collect();
             let multi = field.kind == FieldKind::Many;
-            let mut text = format!("**Question from the lead**\n{}", neutral(&form.text));
+            let mut text = format!("**{}**\n{}", words.ask_head, neutral(&form.text));
             if !field.label.is_empty() && !form.text.contains(&field.label) {
                 text.push('\n');
                 text.push_str(&neutral(&field.label));
@@ -320,18 +321,12 @@ fn card_of(
         }
         DialogKind::Select => {
             let options = dialog.options.clone()?;
-            (!options.is_empty() && options.len() <= BUTTONS_MAX).then(|| {
-                (
-                    Kind::Select,
-                    lines("Choice asked by the lead"),
-                    options,
-                    None,
-                )
-            })
+            (!options.is_empty() && options.len() <= BUTTONS_MAX)
+                .then(|| (Kind::Select, lines(words.select_head), options, None))
         }
         DialogKind::Confirm => Some((
             Kind::Confirm,
-            lines("Confirmation asked by the lead"),
+            lines(words.confirm_head),
             vec!["Yes".into(), "No".into()],
             None,
         )),
@@ -348,9 +343,9 @@ fn card_of(
 fn local_notice(dialog: &Dialog, remote_approvals: bool) -> String {
     let approval = dialog.kind == DialogKind::Approval;
     let what = if approval {
-        "a permission request from the lead"
+        "a permission request from Cataly"
     } else {
-        "a question from the lead"
+        "a question from Cataly"
     };
     let why = if dialog.secret {
         "it asks for a secret"
@@ -381,7 +376,7 @@ fn local_notice(dialog: &Dialog, remote_approvals: bool) -> String {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':'));
     if !plain_id {
-        text.push_str("`cataly lead status` shows its ID, `cataly lead answer` answers it.");
+        text.push_str("`cataly chat status` shows its ID, `cataly chat answer` answers it.");
     } else if approval {
         let has = |o: &str| dialog.options.iter().flatten().any(|x| x == o);
         let approve = if has("Approve Once") {
@@ -391,12 +386,12 @@ fn local_notice(dialog: &Dialog, remote_approvals: bool) -> String {
         };
         let _ = write!(
             text,
-            "`cataly lead answer {id} '{{\"value\":\"{approve}\"}}'` or `cataly lead answer {id} '{{\"value\":\"Deny\"}}'`."
+            "`cataly chat answer {id} '{{\"value\":\"{approve}\"}}'` or `cataly chat answer {id} '{{\"value\":\"Deny\"}}'`."
         );
     } else {
         let _ = write!(
             text,
-            "`cataly lead answer {id} '<answer as JSON>'`; `cataly lead status` shows what it asks."
+            "`cataly chat answer {id} '<answer as JSON>'`; `cataly chat status` shows what it asks."
         );
     }
     text
@@ -407,12 +402,14 @@ fn local_notice(dialog: &Dialog, remote_approvals: bool) -> String {
 fn fields_card(
     form: &Form,
     hidden: serde_json::Map<String, Value>,
+    language: Language,
 ) -> Option<(Kind, String, Vec<String>, Option<usize>)> {
     let fields: Vec<Field> = form.editable().into_iter().cloned().collect();
     if fields.is_empty() {
         return None;
     }
-    let mut text = format!("**Question from the lead**\n{}", neutral(&form.text));
+    let head = typed::words(language).ask_head;
+    let mut text = format!("**{head}**\n{}", neutral(&form.text));
     for f in &fields {
         let kind = match f.kind {
             FieldKind::One => "one choice",
@@ -506,7 +503,7 @@ fn asks_card(
     if questions.is_empty() {
         return None;
     }
-    let mut text = String::from("**Questions from the lead**");
+    let mut text = format!("**{}**", typed::words(language).asks_head);
     for q in questions {
         let _ = write!(text, "\n- {}: {}", neutral(&q.id), neutral(&q.text));
         if !q.options.is_empty() {
@@ -665,15 +662,6 @@ fn choice_lines(choices: &[String], recommended: Option<usize>, mark: &str) -> S
         })
         .collect::<Vec<_>>()
         .join("\n")
-}
-
-fn duration_words(d: Duration) -> String {
-    let s = d.as_secs();
-    if s >= 60 && s.is_multiple_of(60) {
-        format!("{} minute(s)", s / 60)
-    } else {
-        format!("{s} s")
-    }
 }
 
 /// Best-effort closing transport shared by dialogs and recorded questions.
@@ -872,9 +860,10 @@ impl<T: Runtime> Intake<T> {
         }
     }
 
-    /// An approval answers the request that started the run; a question goes to the home channel.
-    /// A run no owner request started takes both to the room of the lane events that woke it
-    /// ([`rooms::of_run`]); with none known, a question still goes home and an approval nowhere.
+    /// An approval answers the request that started the run, and a question goes to that
+    /// request's room (the thread it came from). A run no owner request started takes both to the
+    /// room of the lane events that woke it ([`rooms::of_run`]); with none known, a question goes
+    /// to the home channel and an approval nowhere.
     async fn route(&self, approval: bool) -> Option<(Snowflake, Option<Snowflake>)> {
         let open = self
             .store
@@ -884,7 +873,12 @@ impl<T: Runtime> Intake<T> {
         let home = || self.settings().home().map(|c| (c, None));
         if let Some(h) = open.into_iter().rev().find(|h| h.answer == "waiting") {
             if !approval {
-                return home();
+                // The room the answer goes to: the thread started from the request, if any.
+                let room = match self.pipeline.answer_room(&h.room, &h.message).await {
+                    Ok(Some(thread)) => thread,
+                    Ok(None) | Err(_) => h.room.clone(),
+                };
+                return Snowflake::parse(&room).map(|c| (c, None)).or_else(home);
             }
             return Some((Snowflake::parse(&h.room)?, Snowflake::parse(&h.message)));
         }
@@ -919,13 +913,8 @@ impl<T: Runtime> Intake<T> {
                 let _ = write!(body, "\n{}", words.hint);
             }
         }
-        if let Some(r) = recommended {
-            let _ = write!(
-                body,
-                "\nWithout an answer in {}, choice {} (recommended) is used.",
-                duration_words(self.settings().form_default_after),
-                r + 1
-            );
+        if let (Some(r), Some(after)) = (recommended, self.settings().form_default_after) {
+            let _ = write!(body, "\n{}", words.default_line(after, r + 1));
         }
         body
     }
@@ -960,7 +949,7 @@ impl<T: Runtime> Intake<T> {
         } else {
             // A placeholder first, so the question's ID is known before any answer (DISC-OUT req. 66).
             let placeholder = json!({
-                "content": "A question from the lead follows.",
+                "content": typed::words(self.language).follows,
                 // Dialog IDs may repeat across sessions; the random stamp keeps each question its own.
                 "nonce": nonce(&format!("question:{}:{}:{stamp}", self.bot, dialog.id), 0),
             });
@@ -1162,7 +1151,8 @@ impl<T: Runtime> Intake<T> {
     async fn post_parts(&self, dialog: &str, channel: Snowflake, stamp: &str, pages: Vec<Value>) {
         for (n, rows) in pages.into_iter().enumerate() {
             let seed = format!("question:{}:{dialog}:{stamp}:{}", self.bot, n + 1);
-            let part = json!({"content": format!("Part {} of the question above.", n + 2),
+            let part = typed::words(self.language).part(n + 2);
+            let part = json!({"content": part,
                 "nonce": nonce(&seed, 0), "components": rows});
             match self.rest.create(channel, part).await {
                 Ok(v) => {
@@ -1191,17 +1181,21 @@ impl<T: Runtime> Intake<T> {
         }
     }
 
-    /// Starts a posted card's recommended-answer timer; it ends with the card or with intake.
+    /// Starts a posted card's recommended-answer timer when the owner set `form_default_after`;
+    /// it ends with the card or with intake.
     fn arm_recommended(self: &Arc<Self>, dialog: &str, index: usize) {
+        let Some(quiet) = self.settings().form_default_after else {
+            return;
+        };
         let me = Arc::clone(self);
         let id = dialog.to_string();
-        let timer = tokio::spawn(async move { me.recommended_after(&id, index).await });
+        let timer = tokio::spawn(async move { me.recommended_after(&id, index, quiet).await });
         self.cards.timer(dialog, timer);
     }
 
-    /// The single recommended choice after the quiet time, submitted explicitly (DESIGN 12.2 C11).
-    async fn recommended_after(&self, dialog: &str, index: usize) {
-        let quiet = self.settings().form_default_after;
+    /// The single recommended choice after the quiet time the owner set, submitted explicitly
+    /// (DESIGN 12.2 C11).
+    async fn recommended_after(&self, dialog: &str, index: usize, quiet: Duration) {
         tokio::time::sleep(quiet).await;
         let Some(card) = self.cards.take(dialog) else {
             return;
@@ -1220,11 +1214,7 @@ impl<T: Runtime> Intake<T> {
         };
         let label = card.choices.get(index).cloned().unwrap_or_default();
         let status = match self.lead.answer(dialog, &answer).await {
-            Ok(()) => format!(
-                "No answer within {}: the recommended choice \"{}\" was used.",
-                duration_words(self.settings().form_default_after),
-                neutral(&label)
-            ),
+            Ok(()) => typed::words(self.language).default_used(quiet, &neutral(&label)),
             Err(e) => format!("Closed: {}", neutral(&e)),
         };
         {
@@ -1269,6 +1259,15 @@ impl<T: Runtime> Intake<T> {
         if press.custom_id == models::OPEN || press.custom_id.starts_with("ops:model:") {
             return self.model_press(press, lang).await;
         }
+        if press
+            .custom_id
+            .starts_with(crate::jobs::ops::render::work::STOP)
+            || press
+                .custom_id
+                .starts_with(crate::jobs::ops::render::work::LIST)
+        {
+            return self.work_press(press, lang).await;
+        }
         let body = if press.custom_id == crate::jobs::ops::render::WATCHED {
             self.jobs.watch_channels(&press.values).await
         } else {
@@ -1290,15 +1289,12 @@ impl<T: Runtime> Intake<T> {
 
     /// A button press (DISC-OUT req. 69, 82): the owner's press on an open card answers it; anyone
     /// else's gets an ephemeral refusal; presses while one is being taken are ignored. Presses on
-    /// the ops panel go to the panel, presses on a question the lead recorded to [`ledger`].
+    /// the ops panel go to the panel.
     pub(super) async fn press(self: Arc<Self>, press: Press) {
         if press.custom_id.starts_with("ops:") {
             return self.ops_press(&press).await;
         }
         let Some(card) = self.cards.by_message(press.message) else {
-            if self.ledger_press(&press).await {
-                return;
-            }
             return self.refuse(&press, "This question is closed.").await;
         };
         if !press.by_owner(self.application, self.owner) || press.channel != card.channel {
@@ -2115,7 +2111,7 @@ mod tests {
         assert!(text.contains("@\u{200b}everyone \\*now\\*"), "{text}");
         assert!(text.contains("(remote approvals are off)"), "{text}");
         assert!(
-            text.contains(r#"`cataly lead answer a-1 '{"value":"Approve Once"}'`"#),
+            text.contains(r#"`cataly chat answer a-1 '{"value":"Approve Once"}'`"#),
             "{text}"
         );
         assert!(text.contains(r#"'{"value":"Deny"}'"#), "{text}");

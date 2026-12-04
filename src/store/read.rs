@@ -2,7 +2,7 @@
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
-use super::{EventRecord, JobRow, RunRecord};
+use super::{DeliveryAttempt, EventRecord, JobRow, RunRecord};
 
 pub(crate) const JOB_COLUMNS: &str =
     "name, kind, trigger, held, consumed, needs_ack, next_due_ms, skipped, created_ms";
@@ -127,14 +127,23 @@ impl Reads {
             .optional()
     }
 
-    /// Deliveries not yet attempted, oldest first.
-    pub(crate) fn waiting_deliveries(&self, limit: u32) -> rusqlite::Result<Vec<(i64, String)>> {
+    /// New destinations and uncertain destinations whose one retry decision is still open.
+    pub(crate) fn waiting_deliveries(&self, limit: u32) -> rusqlite::Result<Vec<DeliveryAttempt>> {
         let mut stmt = self.0.prepare_cached(
-            "SELECT event_id, destination FROM event_deliveries WHERE state = 'waiting' \
+            "SELECT event_id, destination, state = 'uncertain', retry_done, attempted_ms \
+             FROM event_deliveries WHERE state = 'waiting' OR (state = 'uncertain' AND retry_done = 0) \
              ORDER BY event_id LIMIT ?1",
         )?;
-        stmt.query_map([limit], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect()
+        stmt.query_map([limit], |r| {
+            Ok(DeliveryAttempt {
+                event_id: r.get(0)?,
+                destination: r.get(1)?,
+                uncertain: r.get(2)?,
+                retry_done: r.get(3)?,
+                attempted_ms: r.get(4)?,
+            })
+        })?
+        .collect()
     }
 
     /// Delivery states of one event: (destination, state, detail).

@@ -29,6 +29,7 @@ use crate::relay::text::{self, Checks, DISCORD_LIMIT};
 use crate::relay::{Facts, Inbound, PartOutcome, Relay};
 use crate::store::Store;
 use crate::store::relay::{Arrived, QueueRow, RelayDone, RelayWrite};
+use crate::sys::backoff::Backoff;
 use crate::sys::now_ms;
 
 /// The relay's store key.
@@ -48,8 +49,7 @@ const TYPING_EVERY: Duration = Duration::from_secs(8);
 /// Typing shows for one turn at most as long as an owner message counts as owed (DISC-OUT req. 34).
 const TYPING_MAX: Duration = Duration::from_mins(30);
 /// Catch-up retry backoff (DISC-IN req. 34).
-const CATCH_UP_FIRST: Duration = Duration::from_secs(2);
-const CATCH_UP_MAX: Duration = Duration::from_secs(30);
+const CATCH_UP_BACKOFF: Backoff = Backoff::new(Duration::from_secs(2), Duration::from_secs(30));
 /// The REST client for a config.
 pub(crate) type RestFor = Arc<dyn Fn(&Config) -> Result<Arc<Rest>, String> + Send + Sync>;
 
@@ -435,7 +435,7 @@ pub(crate) struct Intake<T: Runtime> {
     started_ms: i64,
     /// When the current connection was established, for the catch-up latency.
     established: Mutex<Option<Instant>>,
-    catch_up_backoff: Mutex<(Duration, Option<Instant>)>,
+    catch_up_backoff: Mutex<(Backoff, Option<Instant>)>,
     turn_running: AtomicBool,
     /// A turn ended (no continuation) since the last turn start.
     turn_ended: AtomicBool,
@@ -575,7 +575,7 @@ impl<T: Runtime> Intake<T> {
             wake: Notify::new(),
             started_ms: now_ms(),
             established: Mutex::new(None),
-            catch_up_backoff: Mutex::new((CATCH_UP_FIRST, None)),
+            catch_up_backoff: Mutex::new((CATCH_UP_BACKOFF, None)),
             turn_running: AtomicBool::new(false),
             turn_ended: AtomicBool::new(false),
             typed: Mutex::new(None),
@@ -590,9 +590,6 @@ impl<T: Runtime> Intake<T> {
 
     async fn recover(self: &Arc<Self>) -> Result<(), Stop> {
         self.close_left_open().await;
-        if !self.shared.presses_recovered.swap(true, Ordering::SeqCst) {
-            self.tell_untold_presses().await;
-        }
         self.baseline_listed().await?;
         // A queue left from before is drained after a full catch-up read (DISC-IN req. 28).
         let waiting = self
@@ -1101,7 +1098,7 @@ impl<T: Runtime> Intake<T> {
                 *self
                     .catch_up_backoff
                     .lock()
-                    .unwrap_or_else(PoisonError::into_inner) = (CATCH_UP_FIRST, None);
+                    .unwrap_or_else(PoisonError::into_inner) = (CATCH_UP_BACKOFF, None);
                 if let Some(at) = self
                     .established
                     .lock()
@@ -1128,8 +1125,8 @@ impl<T: Runtime> Intake<T> {
             .catch_up_backoff
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let wait = backoff.0;
-        *backoff = ((wait * 2).min(CATCH_UP_MAX), Some(Instant::now() + wait));
+        let wait = backoff.0.next_delay();
+        backoff.1 = Some(Instant::now() + wait);
         drop(backoff);
         log::info(
             "catch-up read retried later",
@@ -1485,7 +1482,6 @@ impl<T: Runtime> Intake<T> {
             self.pipeline.taken(row).await?;
             return Ok(Step::Done);
         }
-        let inbound = self.ledger_answer(row, inbound).await;
         let previous = self
             .store
             .read(|r| r.meta("owner_last_ms"))
@@ -1575,7 +1571,7 @@ impl<T: Runtime> Handler for Arc<Intake<T>> {
         *self
             .catch_up_backoff
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) = (CATCH_UP_FIRST, None);
+            .unwrap_or_else(PoisonError::into_inner) = (CATCH_UP_BACKOFF, None);
         self.shared.set(|h| {
             h.state = "connected".into();
             h.connected_ms = Some(now_ms());

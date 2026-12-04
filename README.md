@@ -65,11 +65,11 @@
 
 1. **You write in Discord.** Your home room is `#cataly` after setup. The Cataly
    hub, one process on your machine, takes only your messages as requests.
-2. **Your OMP does the work.** One long-running OMP session answers you. It does
-   most work itself, with OMP's own subagents for parallel parts. Work that you want
-   in its own thread, that needs another PC, or that should outlast a restart gets
-   a separate OMP session with its own thread, and its own worktree when its edits
-   need one.
+2. **Your OMP does the work.** Cataly answers through one long-running OMP session.
+   It does most work itself, with OMP's own subagents for parallel parts. When you
+   want a separate thread, need another PC, or want work to outlast a restart,
+   Cataly opens a work session with its own thread, and its own worktree when its
+   edits need one.
 3. **The result comes back.** Answers, files and screenshots arrive in the room or
    the thread. Running sessions resume after restarts and updates; one you paused
    stays paused until you continue it.
@@ -100,8 +100,9 @@
 **Cataly 0.2.0 is a new product**
 
 Releases before v0.2.0 in this repository and `cataly` npm versions before 0.2.0
-are an earlier, separate product. Nothing is carried over from them: updating the
-npm package replaces the old command with `cataly`. Run `cataly setup` to start fresh.
+are an earlier, separate product. Updating from them carries no settings or data
+over: the npm package replaces the old command with `cataly`. Run `cataly setup` to
+start fresh.
 
 </td></tr></table>
 
@@ -152,7 +153,7 @@ limits of 30 minutes and 3 USD. Without a key, text chat still works. Use
 
 | Command | What it does |
 | --- | --- |
-| `cataly status` | The hub and its sessions at a glance. |
+| `cataly status [area]` | The hub at a glance; choose `chat`, `work`, a messenger, `voice`, `jobs`, `workers`, or `stats` for detail. |
 | `cataly health` | What still needs fixing, and how. |
 | `cataly update` | Stops the hub in order (a working session is never cut off), installs the new version, starts it again and resumes the sessions that were running (one you paused stays paused). If the new version does not answer, it goes back. |
 | `cataly rollback` | Steps back to the previous version (`install.sh` installs). |
@@ -160,6 +161,8 @@ limits of 30 minutes and 3 USD. Without a key, text chat still works. Use
 
 When a new release is out, the hub tells you once in your home room. An npm or
 Bun install updates through the package manager it came from.
+
+Upgrading to 0.2.11? The [old names still work with a warning for this release](docs/config.md#names-in-0211).
 
 <table width="100%"><tr><td>
 
@@ -176,9 +179,9 @@ One hub and one bot can use other machines as workers over SSH (optionally over 
 On the hub run `cataly worker add user@host`; it prints a `cataly worker init` line to run on the
 other machine, which allows the hub's key only for Cataly's worker mode and prints the machine's
 host-key fingerprint. Then `cataly worker add user@host --host-key SHA256:…` pins it and checks the
-connection; `cataly worker list` and `cataly worker doctor` show its state. Sessions there run tools
-with that user's rights, so a dedicated OS user is recommended. Ask for work "on linux-box" (or
-name a platform only that machine has) and Cataly starts it there: the worker uses its own clone
+connection; `cataly status workers` and `cataly worker doctor` show its state. Work sessions there
+run tools with that user's rights, so a dedicated OS user is recommended. Ask for work "on linux-box"
+(or name a platform only that machine has) and Cataly starts it there: the worker uses its own clone
 of the repository at a pushed commit, so uncommitted edits on the hub stay behind, and the thread's
 first line says so. If the worker is offline the work waits and starts once it is reachable; if
 the connection drops, it resumes on the same session when the worker is back.

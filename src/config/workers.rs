@@ -1,10 +1,10 @@
-//! `[workers.<name>]` (docs/design/workers.md 4.3): the machines that run lanes for this hub over SSH.
+//! `[workers.<name>]` (docs/design/workers.md 4.3): the machines that run work sessions over SSH.
 //! `cataly worker add` writes a section; `cataly worker remove` takes it out.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use super::{ConfigError, Section};
+use super::{ConfigError, Section, WORK_CAPACITY};
 use crate::worker::enrol::{Destination, name_ok};
 
 /// How often an idle worker gets its light check (`check`), by default and at the most often.
@@ -74,6 +74,7 @@ pub(super) fn parse(
     errors: &mut Vec<ConfigError>,
     root: &mut Section<'_>,
     out: &mut BTreeMap<String, WorkerSettings>,
+    warnings: &mut Vec<String>,
 ) {
     let Some(mut all) = root.table(errors, "workers") else {
         return;
@@ -131,7 +132,8 @@ pub(super) fn parse(
             }
         }
         let lanes = s
-            .integer(errors, "lanes", 1, i64::from(crate::worker::LANES_MAX))
+            .aliased_key(errors, warnings, WORK_CAPACITY)
+            .and_then(|key| s.integer(errors, key, 1, i64::from(crate::worker::LANES_MAX)))
             .and_then(|n| u32::try_from(n).ok())
             .unwrap_or(1);
         let check = s

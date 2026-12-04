@@ -94,8 +94,6 @@ struct Inner {
     /// Each numbered query belongs to the exact connection that received it.
     asked: HashMap<u64, PendingQuery>,
     next: u64,
-    /// A lead hello has been accepted in this hub run.
-    lead_greeted: bool,
     /// Reports belong to connections, so subagents cannot replace their parent's inventory.
     capabilities: HashMap<String, (String, ToolCapabilities)>,
 }
@@ -175,15 +173,6 @@ impl Links {
     /// The bridge sent a request after its welcome, so the launch token is no longer needed.
     pub(crate) fn confirm(&self, token: &str) {
         self.lock().tokens.remove(token);
-    }
-
-    /// Whether an accepted lead hello begins the lead's context, so the recap goes in front of it
-    /// (EVR req. 48, OPC req. 57): its conversation is new, or it is the lead's first hello since
-    /// the hub started. Any later hello of a resumed or woken conversation is a new connection to
-    /// a context that already has its recap.
-    pub(crate) fn lead_begins(&self, fresh: bool) -> bool {
-        let first = !std::mem::replace(&mut self.lock().lead_greeted, true);
-        fresh || first
     }
 
     /// Registers the control port of a terminal session under its handle.
@@ -647,20 +636,6 @@ mod tests {
             Some(("lane".into(), Some(Role::Lane)))
         );
         assert_eq!(links.by_key("latest"), Some(("lane".into(), Role::Lane)));
-    }
-
-    /// A hello is a connection, not a new conversation: only a new conversation, or the lead's
-    /// first hello since the hub started, begins the lead's context.
-    #[test]
-    fn only_a_new_conversation_or_the_first_lead_hello_of_a_run_begins_the_lead() {
-        let links = Links::default();
-        assert!(
-            links.lead_begins(false),
-            "the first hello since the hub started"
-        );
-        assert!(!links.lead_begins(false), "a resumed or woken conversation");
-        assert!(links.lead_begins(true), "a new conversation");
-        assert!(!links.lead_begins(false));
     }
 
     /// Every session start brings a new handle; ended sessions' links do not pile up, and a

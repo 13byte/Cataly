@@ -116,6 +116,9 @@ pub(crate) struct View {
     /// While held: the text the owner was told, in his language.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) notice: Option<String>,
+    /// What the model check at binding found, while the lead keeps working (O11).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) model_check: Option<String>,
     /// The target, startup and recovery evidence as `cataly lead status` prints it.
     pub(crate) startup: Vec<String>,
 }
@@ -321,13 +324,16 @@ pub(crate) fn plan(
             Some(id) => Plan::Refuse(format!(
                 "session_id={id} conflicts with --fresh; remove the pin before requesting a different conversation"
             )),
-            None => Plan::Fresh(LeadStart::Asked, "the owner asked for a fresh lead".into()),
+            None => Plan::Fresh(
+                LeadStart::Asked,
+                "the owner asked for a fresh conversation with Cataly".into(),
+            ),
         };
     }
     let Some(row) = last else {
         return match required {
             Some(id) => Plan::Refuse(format!("required lead session {id} has no proven binding")),
-            None => Plan::Fresh(LeadStart::First, "no earlier lead session".into()),
+            None => Plan::Fresh(LeadStart::First, "no earlier Cataly session".into()),
         };
     };
     let (Some(id), Some(file)) = (&row.session_id, &row.session_file) else {
@@ -484,9 +490,8 @@ impl Restarts {
             return None;
         }
         let doublings = u32::try_from(self.recent.len()).unwrap_or(u32::MAX);
-        let delay = RESTART_FIRST
-            .saturating_mul(2u32.saturating_pow(doublings))
-            .min(RESTART_MAX);
+        let delay =
+            crate::sys::backoff::Backoff::new(RESTART_FIRST, RESTART_MAX).delay_at(doublings);
         self.recent.push_back(now);
         self.due = Some((now + delay, session));
         Some((delay, self.recent.len()))
@@ -863,15 +868,18 @@ impl<R: Runtime> Lead<R> {
             if !fresh && self.launched.load(Ordering::Acquire) != launched {
                 return Err(self
                     .refusal()
-                    .unwrap_or_else(|| "a lead is already running".into()));
+                    .unwrap_or_else(|| "Cataly is already running".into()));
             }
             lock
         };
         self.startup_cancel.send_replace(true);
         if self.current().is_some_and(|session| session.alive()) {
-            return Err("a lead is already running".into());
+            return Err("Cataly is already running".into());
         }
         self.recover().await;
+        // A start the hub cannot attempt now (OMP not probed yet, the session cap) is refused
+        // before anything is recorded: it is no failed start, so nothing is held for it.
+        self.admission(&Arc::clone(&self.env.config.borrow()))?;
         if fresh
             && self
                 .env
@@ -1225,18 +1233,7 @@ impl<R: Runtime> Lead<R> {
                     },
                 ),
         );
-        match &started.held {
-            // An unverified model is told once, not on every start (HOST req. 27).
-            Some(reason) if super::model::unverified(reason) => self
-                .notices
-                .send(notice::Notice::Unverified(reason.clone())),
-            Some(reason) => self.emit(
-                Emit::new(EventKind::SessionFenced, Severity::Warning, true, "lead")
-                    .with("role", "lead")
-                    .with("reason", reason),
-            ),
-            None => {}
-        }
+        self.tell_model(started.held.as_deref(), &*session);
         if let Some(note) = note {
             let _ = self
                 .mailbox
@@ -1252,6 +1249,43 @@ impl<R: Runtime> Lead<R> {
         }
         self.wake.notify_one();
         Ok(())
+    }
+
+    /// What the owner hears about the model at a bind. A held (terminal) session: an unverified
+    /// model is told once, not on every start (HOST req. 27), any other hold as a fence. A headless
+    /// lead keeps working on the model OMP runs: its check is told, never held on (O11).
+    fn tell_model(&self, held: Option<&str>, session: &R::Session) {
+        match held {
+            Some(reason) if super::model::unverified(reason) => {
+                self.notices.send(notice::Notice::Unverified {
+                    reason: reason.to_owned(),
+                    held: true,
+                });
+            }
+            Some(reason) => self.emit(
+                Emit::new(EventKind::SessionFenced, Severity::Warning, true, "lead")
+                    .with("role", "lead")
+                    .with("reason", reason),
+            ),
+            None => match session.model_check() {
+                Some(reason) if super::model::unverified(&reason) => {
+                    self.notices.send(notice::Notice::Unverified {
+                        reason,
+                        held: false,
+                    });
+                }
+                Some(_) => {
+                    let snapshot = session.snapshot();
+                    self.emit(
+                        Emit::new(EventKind::ModelUnexpected, Severity::Warning, true, "lead")
+                            .with("role", "lead")
+                            .with("model", snapshot.model.as_deref().unwrap_or("unknown"))
+                            .with("requested", &snapshot.requested_model),
+                    );
+                }
+                None => {}
+            },
+        }
     }
 
     /// A start that did not bind: the record says why, and the owner hears it unless the start was
@@ -1504,7 +1538,7 @@ impl<R: Runtime> Lead<R> {
             })
             .await
             .map(|_| ())
-            .map_err(|e| format!("lead restart hold: {e}"))
+            .map_err(|e| format!("Cataly restart hold: {e}"))
     }
 
     /// After the child exited by itself (`exit` is its status), or a restart failed: plans the next
@@ -1552,7 +1586,7 @@ impl<R: Runtime> Lead<R> {
         }
         let path = crate::omp::launch::write_overlay(
             &self.env.state_dir,
-            &config.fallback,
+            config.fallback.as_ref(),
             crate::omp::tools::Role::Lead,
             config.lead.as_ref().map_or_default(|l| l.eval),
         )
@@ -1588,7 +1622,7 @@ impl<R: Runtime> Lead<R> {
     async fn kept_quota(&self) -> Result<Option<String>, String> {
         let kept = self.env.store.read(|r| r.meta(QUOTA_KEY)).await;
         kept.map(|q| q.filter(|message| !message.is_empty()))
-            .map_err(|e| format!("lead quota block: {e}"))
+            .map_err(|e| format!("Cataly quota block: {e}"))
     }
 
     /// A turn ended with the quota exhausted: the block is kept, the owner is alerted and the lead
@@ -1731,7 +1765,7 @@ impl<R: Runtime> Lead<R> {
                     .with(
                         "until",
                         if limit {
-                            "until the limit's cooldown ends"
+                            "until OMP returns under your retry settings"
                         } else {
                             "until its next turn"
                         },
@@ -2109,6 +2143,7 @@ impl<R: Runtime> Lead<R> {
             attempt: self.attempt().clone(),
             recovering,
             notice,
+            model_check: self.current().and_then(|s| s.model_check()),
             startup: Vec::new(),
         };
         view.startup = view.startup_lines(now_ms(), language);
@@ -2126,18 +2161,11 @@ impl<R: Runtime> Lead<R> {
             .collect())
     }
 
-    pub(crate) async fn settle(&self, index: usize, confirm: bool) -> Result<(), String> {
-        self.mailbox.settle(index, confirm).await?;
-        self.touch();
-        self.wake.notify_one();
-        Ok(())
-    }
-
     /// The running lead process, if there is one.
     pub(crate) fn live(&self) -> Result<Arc<R::Session>, String> {
         self.current()
             .filter(|s| s.alive())
-            .ok_or_else(|| "no lead session is running".to_string())
+            .ok_or_else(|| "no Cataly session is running".to_string())
     }
 
     pub(crate) async fn interrupt(&self) -> Result<String, String> {
@@ -2158,7 +2186,7 @@ impl<R: Runtime> Lead<R> {
     ) -> Result<super::model::Resolution, String> {
         let session = self.live()?;
         if session.snapshot().handle != handle {
-            return Err("the lead session changed".into());
+            return Err("Cataly session changed".into());
         }
         let target = super::model::ChangeTarget {
             session_id,
@@ -2182,7 +2210,7 @@ impl<R: Runtime> Lead<R> {
         let file = snapshot
             .session_file
             .as_deref()
-            .ok_or("the lead has no bound file")?;
+            .ok_or("Cataly has no bound file")?;
         let canonical = binding_file(Path::new(file), LeadStart::Asked)?;
         self.env
             .store
@@ -2208,14 +2236,14 @@ impl<R: Runtime> Lead<R> {
             .snapshot()
             .session_id
             .clone()
-            .ok_or("the lead is not bound")?;
+            .ok_or("Cataly is not bound")?;
         session.answer(&id, dialog, answer).await
     }
 
     pub(crate) fn events(&self, after: u64) -> Result<super::EventPage, String> {
         Ok(self
             .current()
-            .ok_or("no lead session")?
+            .ok_or("no Cataly session")?
             .events_after(after, super::headless::EVENT_PAGE))
     }
 
@@ -2246,7 +2274,7 @@ impl<R: Runtime> Lead<R> {
         };
         let snapshot = session.snapshot();
         if !force && (snapshot.status == Status::Working || !snapshot.dialogs.is_empty()) {
-            return Err("the lead is working or has a pending dialog; use --force".into());
+            return Err("Cataly is working or has a pending dialog; use --force".into());
         }
         let handle = snapshot.handle.clone();
         self.closing.store(true, Ordering::Release);
@@ -2329,16 +2357,17 @@ mod tests {
                 lease: None,
             },
             recovering: false,
+            model_check: None,
             notice: None,
             startup: Vec::new(),
         };
         assert_eq!(
             view.startup_lines(31_000, crate::config::Language::Korean),
-            ["마지막 시도 (30초 전): lead를 시작했지만 준비되기 전에 멈췄어요."]
+            ["마지막 시도 (30초 전): Cataly를 시작했지만 준비되기 전에 멈췄어요."]
         );
         assert_eq!(
             view.startup_lines(31_000, crate::config::Language::English),
-            ["last attempt (30 s ago): The lead was started but stopped before it was ready."]
+            ["last attempt (30 s ago): Cataly was started but stopped before it was ready."]
         );
         let json = serde_json::to_value(&view).unwrap();
         assert_eq!(
@@ -2486,34 +2515,29 @@ mod tests {
         assert_eq!(unknown.state.as_deref(), Some("held"), "{unknown:?}");
     }
 
-    /// #409: the snapshots of a lead that takes no input (held for its model, or with its goal
-    /// paused) wake no flush, however many come; the one that shows it taking input again does,
-    /// and so does each later readback of it idle.
+    /// #409: the snapshots of a lead that takes no input (its goal paused) wake no flush, however
+    /// many come; the one that shows it taking input again does, and so does each later readback
+    /// of it idle. A headless lead with an unverified model takes input from the start (O11).
     #[tokio::test]
     async fn only_a_lead_that_takes_input_wakes_a_flush() {
         use crate::host::testing::{Fake, spec};
-        for stop in ["held", "paused"] {
-            let fake = Fake::start();
-            fake.set(|s| match stop {
-                "held" => s.resolution_version = None,
-                _ => s.goal = Some("paused"),
-            });
-            let (session, _) = fake.bind(spec("h1", None)).await.unwrap();
-            let mut taking = session.snapshot().takes_input();
-            assert!(!taking, "{stop}");
-            for _ in 0..3 {
-                session.refresh().await.unwrap();
-                assert!(!opens(&mut taking, &session.snapshot()), "{stop}");
-            }
-            if stop == "held" {
-                session.accept_model().unwrap();
-            } else {
-                fake.set(|s| s.goal = Some("active"));
-                session.refresh().await.unwrap();
-            }
-            assert!(opens(&mut taking, &session.snapshot()), "{stop}");
+        let fake = Fake::start();
+        fake.set(|s| s.resolution_version = None);
+        let (session, _) = fake.bind(spec("h1", None)).await.unwrap();
+        assert!(session.snapshot().takes_input());
+        let fake = Fake::start();
+        fake.set(|s| s.goal = Some("paused"));
+        let (session, _) = fake.bind(spec("h1", None)).await.unwrap();
+        let mut taking = session.snapshot().takes_input();
+        assert!(!taking);
+        for _ in 0..3 {
             session.refresh().await.unwrap();
-            assert!(opens(&mut taking, &session.snapshot()), "{stop} idle");
+            assert!(!opens(&mut taking, &session.snapshot()));
         }
+        fake.set(|s| s.goal = Some("active"));
+        session.refresh().await.unwrap();
+        assert!(opens(&mut taking, &session.snapshot()));
+        session.refresh().await.unwrap();
+        assert!(opens(&mut taking, &session.snapshot()), "idle");
     }
 }

@@ -12,6 +12,7 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 
 use crate::log;
+use crate::sys::backoff::Backoff;
 
 /// Exit status asked for when a task keeps failing.
 pub(crate) const EXIT_RESTARTS: u8 = 70;
@@ -99,7 +100,7 @@ where
     let policy = inner.policy;
     let mut shutdown = inner.shutdown.clone();
     let mut recent: VecDeque<Instant> = VecDeque::new();
-    let mut backoff = policy.first_backoff;
+    let mut backoff = Backoff::new(policy.first_backoff, policy.max_backoff);
     loop {
         let started = Instant::now();
         let ended = tokio::spawn(factory()).await;
@@ -131,15 +132,13 @@ where
             let _ = inner.exit.send(Some(EXIT_RESTARTS));
             return;
         }
-        if started.elapsed() >= policy.max_backoff {
-            backoff = policy.first_backoff;
-        }
+        backoff.reset_after(started.elapsed(), policy.max_backoff);
+        let wait = backoff.next_delay();
         inner.restarts.fetch_add(1, Ordering::Relaxed);
         tokio::select! {
-            () = tokio::time::sleep(backoff) => {}
+            () = tokio::time::sleep(wait) => {}
             _ = shutdown.changed() => return,
         }
-        backoff = (backoff * 2).min(policy.max_backoff);
     }
 }
 

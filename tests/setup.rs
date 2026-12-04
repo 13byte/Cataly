@@ -30,6 +30,7 @@ const WORK: &str = "500000000000000013";
 const TAGS: [&str; 3] = ["진행", "확인 필요", "끝남"];
 const MODEL: &str = "anthropic/claude-opus-5-5";
 const RUN: Duration = Duration::from_secs(60);
+const COMPONENTS_V2: u64 = 1 << 15;
 
 fn mode(path: &Path) -> u32 {
     std::fs::metadata(path).unwrap().permissions().mode() & 0o777
@@ -202,7 +203,7 @@ fn first_run_at_a_terminal_then_a_second_run_changes_nothing() {
         format!("owner = \"{APP_OWNER}\""),
         "remote_approvals = true".to_string(),
         "[destinations.cataly-ops]\nkind = \"discord\"".to_string(),
-        format!("[lead]\nmodel = \"{MODEL}\""),
+        format!("[cataly]\nmodel = \"{MODEL}\""),
         "[jobs.health]\nkind = \"health\"\ndestinations = [\"cataly-ops\"]".to_string(),
         "[jobs.home]\nkind = \"backup\"".to_string(),
         format!("path = \"{}\"", hub.root.join("bin/omp").display()),
@@ -507,7 +508,7 @@ fn a_script_sets_up_with_yes_and_flags() {
         token.to_str().unwrap(),
         "--owner",
         owner,
-        "--lead-model",
+        "--model",
         "openai-codex/gpt-5",
         "--approvals",
         "off",
@@ -573,6 +574,56 @@ fn a_script_sets_up_with_yes_and_flags() {
             .all(|i| i["change"] == false),
         "{again}"
     );
+}
+
+#[test]
+fn legacy_setup_flags_update_the_existing_chat_section() {
+    let hub = TestHub::new(
+        "# keep this\n[lead] # existing chat settings\nmodel = \"fake/old\"\ncwd = \"/srv/old\"\n\
+         [telegram]\nowner = 7\n",
+    );
+    let (ok, report, stderr) = json_run(
+        &hub,
+        &[
+            "--yes",
+            "--lead-model",
+            "fake/new",
+            "--lead-cwd",
+            "/srv/new",
+            "--service",
+            "off",
+            "--backup",
+            "off",
+        ],
+    );
+    assert!(ok, "{stderr}\n{report}");
+    assert_eq!(report["applied"], true);
+    for (legacy, canonical) in [("--lead-model", "--model"), ("--lead-cwd", "--cwd")] {
+        assert!(
+            stderr.lines().any(|line| {
+                line.contains(legacy) && line.contains(canonical) && line.contains("deprecated")
+            }),
+            "{stderr}"
+        );
+    }
+    let sources = report["sources"].as_array().unwrap();
+    for (setting, value) in [("cataly.model", "fake/new"), ("cataly.cwd", "/srv/new")] {
+        assert!(
+            sources.iter().any(|s| {
+                s["setting"] == setting
+                    && s["value"] == value
+                    && s["source"].as_str().unwrap().starts_with("this file")
+            }),
+            "{sources:?}"
+        );
+    }
+    let text = read(&hub.config_path());
+    assert!(
+        text.contains("# keep this\n[lead] # existing chat settings"),
+        "{text}"
+    );
+    assert!(!text.contains("[cataly]"), "{text}");
+    assert!(hub.cli(&["config", "check"]).status.success());
 }
 
 #[test]
@@ -1078,4 +1129,177 @@ fn a_refused_forum_is_noted_and_setup_goes_on() {
     assert!(!text.contains("home ="), "{text}");
     let check = hub.cli(&["config", "check"]);
     assert!(check.status.success(), "{check:?}");
+}
+
+#[test]
+fn setup_posts_one_greeting_and_panel_when_the_hub_starts_later() {
+    let (mut hub, fake, flags) = scripted();
+    with_channels(&hub, &fake, &[LEAD, WORK], OPS);
+    let config = read(&hub.config_path()).replace(&format!("home = \"{LEAD}\"\n"), "");
+    hub.write_config(&format!("{config}\n[update]\ncheck = false\n"));
+    fake.named(LEAD, "cataly", 0, GUILD);
+    fake.named(OPS, "cataly-ops", 0, GUILD);
+    fake.forum(WORK, "cataly-work", &TAGS);
+
+    let (ok, _, stderr) = run_with(&hub, &flags, &[]);
+    assert!(ok, "{stderr}");
+    assert!(fake.creates().is_empty(), "setup itself sends no messages");
+
+    let held = fake.hold_create(LEAD);
+    hub.start();
+    assert_greeting(&fake, LEAD, "설정 완료, 여기에 말하면 됩니다");
+    fake.wait(Duration::from_secs(10), |f| {
+        f.bot_messages(OPS)
+            .iter()
+            .any(|message| message["flags"] == COMPONENTS_V2)
+            .then_some(())
+    });
+
+    hub.crash();
+    drop(held);
+    let config = read(&hub.config_path())
+        .replace(&format!("home = \"{LEAD}\""), &format!("home = \"{WORK}\""));
+    hub.write_config(&config);
+    hub.start();
+    hub.until(Duration::from_secs(10), || {
+        let connection = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
+        let sent: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM event_deliveries d JOIN events e ON e.id = d.event_id \
+             WHERE e.kind = 'setup.completed' AND d.state = 'sent'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        (sent == 1).then_some(())
+    });
+    assert!(
+        fake.bot_messages(WORK).is_empty(),
+        "a safe replay stays at the approved home"
+    );
+    let (ok, _, stderr) = run_with(&hub, &flags, &["--log-level", "debug"]);
+    assert!(ok, "{stderr}");
+    assert_eq!(
+        hub.event_kinds()
+            .iter()
+            .filter(|kind| kind.as_str() == "setup.completed")
+            .count(),
+        1,
+        "restarting and applying setup again do not queue another greeting"
+    );
+    assert_eq!(fake.bot_messages(LEAD).len(), 1);
+    assert!(hub.stop().success());
+}
+
+#[test]
+fn confirmed_setup_greets_the_configured_home_of_a_running_hub_without_a_config_edit() {
+    let (mut hub, fake) = sandbox(false);
+    hub.fixture("omp", "rpc", Some(""));
+    let token = hub.private_file("discord-token", TOKEN);
+    let home = "500000000000000031";
+    with_channels(&hub, &fake, &[home, LEAD, WORK], OPS);
+    fake.named(home, "my-home", 0, GUILD);
+    fake.named(LEAD, "cataly", 0, GUILD);
+    fake.named(OPS, "cataly-ops", 0, GUILD);
+    fake.forum(WORK, "cataly-work", &["In progress", "Needs you", "Done"]);
+    let config = read(&hub.config_path()).replace(
+        "[discord]\n",
+        &format!(
+            "[discord]\ntoken_file = \"{}\"\nprofile = false\nremote_approvals = true\n",
+            token.display(),
+        ),
+    );
+    hub.write_config(&format!(
+        "{config}\n[hub]\nlanguage = \"en\"\n[update]\ncheck = false\n\
+         [cataly]\nmodel = \"{MODEL}\"\n[setup]\nservice = false\nbackup = false\n\
+         [jobs.health]\nkind = \"health\"\ndestinations = [\"cataly-ops\"]\n"
+    ));
+    let before = read(&hub.config_path());
+    let flags = script(&token);
+    hub.start();
+    hub.until(Duration::from_secs(20), || {
+        let lead = hub.json(&["chat", "status", "--json"]);
+        (lead["phase"] == "live").then_some(())
+    });
+
+    let (ok, preview, stderr) = run_with(&hub, &flags, &[]);
+    assert!(ok, "{stderr}");
+    assert_eq!(preview["applied"], false);
+    let reloaded = hub.cli(&["config", "reload"]);
+    assert!(reloaded.status.success(), "{reloaded:?}");
+    assert!(
+        !hub.event_kinds()
+            .iter()
+            .any(|kind| kind == "setup.completed")
+    );
+
+    let (ok, done, stderr) = run_with(&hub, &flags, &["--yes"]);
+    assert!(ok, "{stderr}");
+    assert_eq!(done["applied"], true);
+    assert_eq!(read(&hub.config_path()), before);
+    assert_greeting(&fake, home, "Setup complete. You can talk to me here.");
+    assert!(
+        fake.bot_messages(LEAD).is_empty(),
+        "home beats the channel name"
+    );
+    assert!(hub.stop().success());
+    assert_eq!(read(&hub.root.join("bin/omp-data/prompts")), "");
+}
+
+#[test]
+fn failed_setup_does_not_greet_on_the_next_hub_start() {
+    let (mut hub, fake) = sandbox(true);
+    let token = hub.private_file("discord-token", TOKEN);
+    fake.join(GUILD, "home");
+    fake.named(LEAD, "cataly", 0, GUILD);
+    fake.named(OPS, "cataly-ops", 0, GUILD);
+    let config = read(&hub.config_path());
+    hub.write_config(&format!("{config}\n[update]\ncheck = false\n"));
+    let manager = if cfg!(target_os = "macos") {
+        "launchctl"
+    } else {
+        "systemctl"
+    };
+    std::fs::write(
+        hub.root.join("bin").join(manager),
+        "#!/bin/sh\necho 'service refused in the fixture' >&2\nexit 42\n",
+    )
+    .unwrap();
+
+    let (ok, _, stderr) = json_run(
+        &hub,
+        &[
+            "--yes",
+            "--discord-token-file",
+            token.to_str().unwrap(),
+            "--backup",
+            "off",
+            "--service",
+            "on",
+        ],
+    );
+    assert!(
+        !ok && stderr.contains("service refused in the fixture"),
+        "{stderr}"
+    );
+
+    hub.start();
+    let reloaded = hub.cli(&["config", "reload"]);
+    assert!(reloaded.status.success(), "{reloaded:?}");
+    assert!(
+        !hub.event_kinds()
+            .iter()
+            .any(|kind| kind == "setup.completed")
+    );
+    assert_eq!(fake.bot_messages(LEAD), [] as [Value; 0]);
+    assert!(hub.stop().success());
+}
+
+fn assert_greeting(fake: &FakeDiscord, channel: &str, wording: &str) {
+    let messages = fake.wait(Duration::from_secs(10), |f| {
+        let messages = f.bot_messages(channel);
+        (!messages.is_empty()).then_some(messages)
+    });
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    assert_eq!(messages[0]["content"], wording);
 }

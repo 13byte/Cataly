@@ -35,12 +35,7 @@ pub(super) async fn tick(t: &mut Tick<'_>, q: &Quota) -> Result<(), String> {
     // deadline bounds this wait.
     t.ctx.omp.first_probe().await;
     let omp = t.ctx.omp.path();
-    let read = t
-        .ctx
-        .omp
-        .usage
-        .read(omp.as_deref(), t.ctx.config().limits.cache, true)
-        .await;
+    let read = t.ctx.omp.usage.read(omp.as_deref(), true).await;
     match (read.error, read.snapshot) {
         (None, Some(snapshot)) => {
             for l in snapshot

@@ -1,5 +1,6 @@
 //! Durable recovery decisions, including the pre-supervisor lane-record upgrade boundary.
 
+use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -14,6 +15,11 @@ use crate::host::{Control, Runtime};
 use crate::jobs::event::{Emit, EventKind, Severity};
 use crate::log;
 
+/// `meta` key set once the open 0.2.10 requests went to Cataly.
+const REQUESTS_HANDED_OVER: &str = "requests_handed_over";
+/// Characters of a handed-over request's notes.
+const REQUEST_NOTES: usize = 300;
+
 impl<R: Runtime> Lanes<R> {
     pub(super) async fn admit_restart(
         &self,
@@ -27,7 +33,7 @@ impl<R: Runtime> Lanes<R> {
                 rec.pending_reopen.as_ref().is_some_and(|p| p.owner),
             )
             .await?;
-        self.tern_spend(config, rec).await?;
+        self.tern_spend(rec).await?;
         Ok(exe)
     }
 
@@ -120,7 +126,7 @@ impl<R: Runtime> Lanes<R> {
 
     /// Hub start (LANE req. 70; decision 9): finish recorded intents, bring every lane that was
     /// running back on its exact file once the lease is free, resume goals that were active, leave
-    /// held lanes held, then give the owner one recap.
+    /// held lanes held, then report the resumed-session and unanswered-message counts.
     pub(crate) async fn recover(self: &Arc<Self>) {
         let rows = match self.env.store.read(|r| r.lanes(true)).await {
             Ok(rows) => rows,
@@ -129,19 +135,10 @@ impl<R: Runtime> Lanes<R> {
                 return;
             }
         };
-        let mut lines = Vec::new();
         for row in rows {
-            let line = self.recover_one(&row.key).await;
-            lines.push(format!("{}: {line}", row.key));
+            self.recover_one(&row.key).await;
             let (this, key) = (Arc::clone(self), row.key.clone());
             tokio::spawn(async move { this.unposted_progress(&key).await });
-        }
-        if !lines.is_empty() {
-            self.emit(
-                Emit::new(EventKind::LaneRecap, Severity::Info, true, "lanes")
-                    .for_owner()
-                    .with("detail", lines.join("; ")),
-            );
         }
         let mut resumed: Vec<String> = self
             .live_map()
@@ -150,9 +147,97 @@ impl<R: Runtime> Lanes<R> {
             .map(|(key, _)| key.clone())
             .collect();
         resumed.sort();
+        match self
+            .env
+            .store
+            .read(crate::store::Reads::owed_reply_count)
+            .await
+        {
+            Ok(owed) => {
+                let count = resumed.len();
+                let notice = match self.cfg().hub.language {
+                    crate::config::Language::Korean => {
+                        format!("재시작: 작업 세션 {count}개 재개, 답할 메시지 {owed}개")
+                    }
+                    crate::config::Language::English => {
+                        format!(
+                            "Restarted: {count} work sessions resumed, {owed} messages awaiting replies"
+                        )
+                    }
+                };
+                let handover = self.open_requests_once().await;
+                let mut emit = Emit::new(EventKind::HubResumed, Severity::Info, false, "hub")
+                    .with("resumed", count)
+                    .with("owed", owed)
+                    .with("notice", notice);
+                emit.body.clone_from(&handover);
+                self.emit(emit);
+                if handover.is_some() {
+                    self.mark_requests_handed_over().await;
+                }
+            }
+            Err(error) => log::warn("restart counts unavailable", &[("error", &error)]),
+        }
         let _ = self.resumed.set(resumed);
         self.nudge.notify_one();
         self.prune_attempts().await;
+    }
+
+    /// The requests a 0.2.10 lead left open, once: nothing reads the request log since 0.2.11, so
+    /// the first restart after the update gives Cataly the list with its restart notice.
+    async fn open_requests_once(&self) -> Option<String> {
+        let read = self
+            .env
+            .store
+            .read(|r| {
+                Ok(match r.meta(REQUESTS_HANDED_OVER)? {
+                    Some(_) => Vec::new(),
+                    None => r.open_requests()?,
+                })
+            })
+            .await;
+        let open = match read {
+            Ok(open) if !open.is_empty() => open,
+            Ok(_) => return None,
+            Err(error) => {
+                log::warn("open requests not read", &[("error", &error)]);
+                return None;
+            }
+        };
+        let mut body = format!(
+            "Open requests from before the update ({}), from the old request log that nothing \
+             reads any more. Carry on the ones the owner still wants and tell him which you dropped:",
+            open.len()
+        );
+        for r in open {
+            let _ = write!(body, "\n#{} {} (from {}", r.id, r.title, r.source);
+            if let Some(thread) = r.thread {
+                let _ = write!(body, ", thread {thread}");
+            }
+            body.push(')');
+            if let Some(next) = r.next.filter(|n| !n.trim().is_empty()) {
+                let _ = write!(body, " next: {next}");
+            }
+            let notes = r.notes.trim();
+            if !notes.is_empty() {
+                let _ = write!(
+                    body,
+                    " notes: {}",
+                    super::evidence::cut(notes, REQUEST_NOTES)
+                );
+            }
+        }
+        Some(body)
+    }
+
+    async fn mark_requests_handed_over(&self) {
+        let write = crate::store::lead::LeadWrite::Meta {
+            key: REQUESTS_HANDED_OVER.into(),
+            value: crate::sys::now_ms().to_string(),
+        };
+        if let Err(error) = self.env.store.lead(write).await {
+            log::warn("open requests not marked handed over", &[("error", &error)]);
+        }
     }
 
     pub(super) async fn recover_one(self: &Arc<Self>, key: &str) -> String {

@@ -56,7 +56,7 @@ fn hub(fake: &FakeDiscord, channels: &[&str], discord_extra: &str) -> TestHub {
 /// Waits until intake is connected and caught up and the lead is live; returns the panel's ID.
 fn ready(hub: &TestHub, fake: &FakeDiscord) -> String {
     hub.until(WAIT, || {
-        let s = hub.json(&["discord", "status", "--json"]);
+        let s = hub.json(&["status", "discord", "--json"]);
         let lead = hub.json(&["lead", "status", "--json"]);
         (s["healthy"] == true && lead["phase"] == "live").then_some(())
     });
@@ -202,7 +202,7 @@ fn owner_adds_a_channel_then_drops_one() {
     assert!(replies_to(&fake, CH, dropped).is_empty());
     // Only the two answered messages went through: the dropped channel's never entered the queue.
     hub.until(WAIT, || {
-        let s = hub.json(&["discord", "status", "--json"]);
+        let s = hub.json(&["status", "discord", "--json"]);
         (s["counts"]["queued"] == 0 && s["counts"]["owed_settled"] == 2).then_some(())
     });
     assert_eq!(fake.connections().len(), 1, "one Gateway connection");
@@ -356,7 +356,7 @@ fn an_unreadable_channel_drops_out_alone() {
     hub.until(WAIT, || (notices(NEW) == 1).then_some(()));
     assert_eq!(notices(THIRD), 1);
     let s = hub.until(WAIT, || {
-        let s = hub.json(&["discord", "status", "--json"]);
+        let s = hub.json(&["status", "discord", "--json"]);
         (s["healthy"] == true).then_some(s)
     });
     assert!(s["health"]["reason"].is_null(), "{s}");
@@ -367,7 +367,7 @@ fn an_unreadable_channel_drops_out_alone() {
     answered(&fake, CH, rest);
     let unread = fresh(402);
     fake.say(FakeDiscord::message(NEW, unread, OWNER, "not read"));
-    let connected = |hub: &TestHub| hub.json(&["discord", "status", "--json"])["health"].clone();
+    let connected = |hub: &TestHub| hub.json(&["status", "discord", "--json"])["health"].clone();
     let before = connected(&hub)["connected_ms"].clone();
     fake.gw(Gw::Op7);
     fake.wait_connections(3, WAIT);

@@ -4,8 +4,8 @@ use serde_json::{Value, json};
 
 use super::super::Upload;
 use super::{
-    Card, Intake, Kind, Language, NAME, Press, Runtime, Snowflake, State, buttons, ledger, neutral,
-    nonce,
+    Card, DISCORD_LIMIT, Intake, Kind, Language, NAME, Press, Runtime, Snowflake, State, buttons,
+    neutral, nonce,
 };
 use crate::lanes::{ProofCard, ProofReceipt, ProofRender};
 use crate::log;
@@ -22,6 +22,35 @@ struct View {
     attachment: Option<String>,
     choices: Vec<String>,
     render: ProofRender,
+    stop: Option<Value>,
+}
+
+/// Keep the proof footer visible when a result exceeds one Discord message.
+fn closed(body: &str, status: &str) -> String {
+    const CUT: &str = "…";
+    let tail = format!("\n\n{status}");
+    let full = body.encode_utf16().count() + tail.encode_utf16().count();
+    if full <= DISCORD_LIMIT {
+        return format!("{body}{tail}");
+    }
+    let room =
+        DISCORD_LIMIT.saturating_sub(tail.encode_utf16().count() + CUT.encode_utf16().count());
+    let mut used = 0;
+    let head: String = body
+        .chars()
+        .take_while(|c| {
+            used += c.len_utf16();
+            used <= room
+        })
+        .collect();
+    // A cut right after an escaping backslash would escape the mark instead.
+    let escaping = head.chars().rev().take_while(|c| *c == '\\').count() % 2 == 1;
+    let head = if escaping {
+        head.strip_suffix('\\').unwrap_or(&head)
+    } else {
+        &head
+    };
+    format!("{head}{CUT}{tail}")
 }
 
 impl View {
@@ -66,7 +95,7 @@ impl View {
         let attachment = (body.encode_utf16().count() + 2 + tail.encode_utf16().count()
             > super::DISCORD_LIMIT)
             .then(|| proof.body.clone());
-        let body = ledger::closed(&body, &tail);
+        let body = closed(&body, &tail);
         let choices = if render == ProofRender::Review {
             vec![finish.into(), again.into()]
         } else {
@@ -80,11 +109,17 @@ impl View {
             attachment,
             choices,
             render,
+            stop: (interactive && (proof.actionable || proof.closing))
+                .then(|| crate::jobs::ops::render::work::stop(&proof.key, &proof.run, language)),
         }
     }
 
     fn payload(&self) -> Value {
-        json!({"content": self.body, "attachments": [], "components": buttons(&self.stamp, &self.choices, None, false, "")})
+        let mut components = buttons(&self.stamp, &self.choices, None, false, "");
+        if let (Value::Array(rows), Some(stop)) = (&mut components, &self.stop) {
+            rows.push(json!({"type": 1, "components": [stop]}));
+        }
+        json!({"content": self.body, "attachments": [], "components": components})
     }
 
     fn upload(&self) -> Option<Upload<'_>> {
@@ -290,30 +325,7 @@ impl<T: Runtime> Intake<T> {
             }
         }
         if page.is_empty() {
-            // Discord can return no messages rather than an HTTP error when history is forbidden.
-            // A thread inherits Read Message History from its parent; DMs have no guild permissions.
-            let room = self
-                .rest
-                .channel(channel)
-                .await
-                .map_err(|e| e.to_string())?;
-            let readable = match room.get("type").and_then(Value::as_u64) {
-                Some(1 | 3) => None,
-                Some(10..=12) => Some(
-                    room.get("parent_id")
-                        .and_then(Value::as_str)
-                        .and_then(Snowflake::parse)
-                        .ok_or("proof thread has no parent")?,
-                ),
-                Some(_) => Some(channel),
-                None => return Err("unrecognized proof channel".into()),
-            };
-            if let Some(parent) = readable {
-                self.rest
-                    .readable(parent)
-                    .await
-                    .map_err(|e| e.to_string())?;
-            }
+            self.rest.history_readable(channel).await?;
         }
         if page.len() < usize::from(PAGE) {
             return Ok(Search::Absent);
@@ -378,5 +390,24 @@ impl<T: Runtime> Intake<T> {
             }
         }
         self.lanes.approvals.notify_one();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_long_proof_keeps_its_footer_without_escaping_the_cut_mark() {
+        let status = "Proof result";
+        assert_eq!(closed("short", status), format!("short\n\n{status}"));
+        let cut = closed(&"😀".repeat(1200), status);
+        assert!(cut.encode_utf16().count() <= DISCORD_LIMIT);
+        assert!(cut.ends_with(&format!("…\n\n{status}")));
+        let escaped = closed(
+            &format!("{}\\*{}", "a".repeat(1986), "b".repeat(10)),
+            "Withdrawn.",
+        );
+        assert!(!escaped.contains("\\…"), "{escaped}");
     }
 }

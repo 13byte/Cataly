@@ -82,6 +82,10 @@ fn said(key: &str, what: &str) -> Said {
             "지정한 모델과 다른 모델이 잡혀 이번 턴을 멈췄습니다.",
             "This turn is on hold: OMP is on another model than the one set.",
         ),
+        "model check" => (
+            "OMP가 지정한 모델과 다른 모델로 시작했거나 모델을 확인하지 못했습니다. 작업은 계속합니다.",
+            "OMP runs it on another model than the one set, or the model could not be checked; it keeps working.",
+        ),
         "goal not set" => (
             "OMP가 목표를 받지 않아 목표 없이 진행합니다.",
             "OMP did not take its goal; it goes on without one.",
@@ -107,8 +111,8 @@ fn said(key: &str, what: &str) -> Said {
             "It waits for an answer to a dialog.",
         ),
         "messages undelivered" => (
-            "주인님이나 lead의 메시지를 아직 받지 못하고 있습니다.",
-            "Messages from you or the lead wait undelivered.",
+            "주인님이나 Cataly의 메시지를 아직 받지 못하고 있습니다.",
+            "Messages from you or Cataly wait undelivered.",
         ),
         "delivery in doubt" => (
             "보낸 메시지가 닿았는지 확실하지 않아 다시 보내지 않았습니다.",

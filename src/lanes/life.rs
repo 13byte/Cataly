@@ -1,11 +1,8 @@
-//! Lane lifecycle after the start (LANE req. 43-70; decision 9): hold and continue with goal
-//! readback, park and abandon, the crash-safe close in recorded steps, reopen on the exact
-//! session file, death of a lane's process, and the hub-start pass that
-//! brings running lanes back from their session files.
+//! Work-session lifecycle: stop while preserving the conversation, crash-safe completion,
+//! reopening the exact session file, and detecting a process exit.
 
-use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use super::Lanes;
 use super::record::{Intent, Record, State, Watch};
@@ -17,14 +14,10 @@ use crate::store::host::InboxRow;
 use crate::store::lanes::Revision;
 use crate::sys::now_ms;
 
-/// A tern hold waits this long in all for the running turn to end and the goal pause to land.
-const TURN_END_WAIT: Duration = Duration::from_secs(15);
-/// How soon a tern hold asks again after OMP refused the pause "busy".
-const PAUSE_RETRY: Duration = Duration::from_millis(200);
 /// How often a lane's unconfirmed batch is checked against its session file.
 const CONFIRM_BEAT: Duration = Duration::from_secs(5);
 /// The alert when a held lane starts a turn by itself.
-const HELD_ACTIVE: &str = "a held lane started a turn; it stays held until you continue it";
+const HELD_ACTIVE: &str = "a held work session started a turn; it stays held until you continue it";
 
 /// Goal states that count as stopped for a hold (LANE req. 44).
 const STOPPED: [GoalStatus; 4] = [
@@ -40,6 +33,10 @@ const GOING: [GoalStatus; 4] = [
     GoalStatus::Complete,
     GoalStatus::Dropped,
 ];
+/// How long a goal change is retried while OMP refuses it but the goal still reads back in the
+/// state the change acts on: a session resumed a moment ago restores its goal after it connects.
+const GOAL_SETTLE: Duration = Duration::from_secs(10);
+const GOAL_SETTLE_STEP: Duration = Duration::from_millis(200);
 
 /// Whether the session is idle after a turn-end event. Every such event makes the snapshot stale
 /// and queues a readback, and only that readback can show the session idle; it emits no event of
@@ -127,20 +124,41 @@ impl Spoken {
 }
 
 /// Runs a goal operation; when OMP refuses it (no goal, already in that state), the readback
-/// decides. `Ok` only when the goal reads back in one of `ok`.
+/// decides. `Ok` only when the goal reads back in one of `ok`. A refusal that the readback
+/// contradicts (a pause refused while the goal reads active, a resume refused while it reads
+/// paused) is retried for [`GOAL_SETTLE`]: OMP restores a resumed session's goal after the
+/// session connects, and refuses the change until then.
 pub(super) async fn goal_to<S: Control>(
     session: &S,
     op: &str,
     ok: &[GoalStatus],
 ) -> Result<GoalStatus, String> {
-    let goal = match session.goal(op, None).await {
-        Ok(g) => g,
-        Err(_) => session.goal("get", None).await?,
+    let from = match op {
+        "pause" => Some(GoalStatus::Active),
+        "resume" => Some(GoalStatus::Paused),
+        _ => None,
     };
-    if ok.contains(&goal.status) {
-        Ok(goal.status)
-    } else {
-        Err(format!("the goal reads back {:?}", goal.status).to_lowercase())
+    let until = tokio::time::Instant::now() + GOAL_SETTLE;
+    loop {
+        let (goal, refused) = match session.goal(op, None).await {
+            Ok(g) => (g, None),
+            Err(why) => (session.goal("get", None).await?, Some(why)),
+        };
+        if ok.contains(&goal.status) {
+            return Ok(goal.status);
+        }
+        let status = format!("{:?}", goal.status).to_lowercase();
+        match refused {
+            Some(_) if Some(goal.status) == from && tokio::time::Instant::now() < until => {
+                tokio::time::sleep(GOAL_SETTLE_STEP).await;
+            }
+            Some(why) => {
+                return Err(format!(
+                    "the goal reads back {status} ({op} refused: {why})"
+                ));
+            }
+            None => return Err(format!("the goal reads back {status}")),
+        }
     }
 }
 
@@ -155,107 +173,7 @@ pub(super) fn answers(row: &InboxRow) -> bool {
     row.state == "pending" && is_answer(&row.sender, row.urgent, row.owner, row.identity.as_deref())
 }
 
-/// A tern hold (LANE req. 44 in a terminal session). OMP refuses a goal change while a turn runs
-/// there, so the turn is interrupted first and the pause follows once the session reads idle; a
-/// goal continuation that starts another turn in between is interrupted
-/// again. Everything is bounded by [`TURN_END_WAIT`]; `Ok` only when the goal reads back stopped.
-async fn pause_after_turn<S: Control>(session: &S) -> Result<GoalStatus, String> {
-    let until = Instant::now() + TURN_END_WAIT;
-    loop {
-        if session.snapshot().status == Status::Working {
-            session
-                .interrupt()
-                .await
-                .map_err(|e| format!("the running turn was not interrupted: {e}"))?;
-            let mut states = session.states();
-            let left = until.saturating_duration_since(Instant::now());
-            let ended = tokio::time::timeout(
-                left,
-                states.wait_for(|s| s.status != Status::Working || s.stop.is_some()),
-            )
-            .await;
-            if !matches!(ended, Ok(Ok(_))) {
-                return Err(format!(
-                    "the interrupted turn did not end within {} s",
-                    TURN_END_WAIT.as_secs()
-                ));
-            }
-        }
-        match session.goal("pause", None).await {
-            Err(e) if e.starts_with("busy") && Instant::now() < until => {
-                tokio::time::sleep(PAUSE_RETRY).await;
-            }
-            Err(e) => {
-                let goal = session.goal("get", None).await?;
-                return if STOPPED.contains(&goal.status) {
-                    Ok(goal.status)
-                } else {
-                    Err(format!("the goal was not paused ({e})"))
-                };
-            }
-            Ok(goal) if STOPPED.contains(&goal.status) => return Ok(goal.status),
-            Ok(goal) => {
-                return Err(format!("the goal reads back {:?}", goal.status).to_lowercase());
-            }
-        }
-    }
-}
-
 impl<R: Runtime> Lanes<R> {
-    /// Hold (LANE req. 43-46): goal paused and confirmed first, then the record, then the turn is
-    /// interrupted. A tern lane's turn ends before the pause ([`pause_after_turn`]); when a step
-    /// fails the record is left as it was and the caller is told "not held".
-    pub(super) async fn pause(&self, key: &str, by: &str, reason: &str) -> Result<String, String> {
-        let _turn = self.turn(key).await?;
-        let (rec, rev) = self.load(key).await?;
-        self.pause_locked(rec, rev, by, reason).await
-    }
-
-    async fn pause_locked(
-        &self,
-        mut rec: Record,
-        rev: Revision,
-        by: &str,
-        reason: &str,
-    ) -> Result<String, String> {
-        match rec.state {
-            State::Held => return Ok("already held".into()),
-            State::Running | State::Rejected => {}
-            other => return Err(format!("a {} lane cannot be held", other.name())),
-        }
-        if rec.intent.is_some() {
-            return Err("a close is in progress".into());
-        }
-        let session = self
-            .session(&rec.key)
-            .ok_or("not held: the lane has no live session")?;
-        let paused = if rec.runtime == crate::config::session::RuntimeKind::Tern {
-            pause_after_turn(&*session).await
-        } else {
-            goal_to(&*session, "pause", &STOPPED).await
-        };
-        paused.map_err(|e| format!("not held: {e}"))?;
-        rec.prev = Some(rec.state);
-        rec.state = State::Held;
-        rec.held_by = Some(by.to_string());
-        rec.hold_reason = Some(reason.to_string());
-        rec.watch.active_noticed = false;
-        self.save(&rec, Some(rev), Some(format!("held by {by}: {reason}")))
-            .await?;
-        if session.snapshot().status == Status::Working {
-            let _ = session.interrupt().await;
-        }
-        self.status_word(&rec).await;
-        Ok("held; goal paused".into())
-    }
-
-    /// Continue (LANE req. 45): goal resumed and confirmed, state restored, quiet clock restarted.
-    pub(super) async fn resume(&self, key: &str) -> Result<String, String> {
-        let _turn = self.turn(key).await?;
-        let (rec, rev) = self.load(key).await?;
-        self.resume_locked(rec, rev).await
-    }
-
     pub(super) async fn resume_locked(
         &self,
         mut rec: Record,
@@ -263,7 +181,7 @@ impl<R: Runtime> Lanes<R> {
     ) -> Result<String, String> {
         if rec.state != State::Held {
             return Err(format!(
-                "only a held lane continues; this one is {}",
+                "only a held work session continues; this one is {}",
                 rec.state.name()
             ));
         }
@@ -272,7 +190,7 @@ impl<R: Runtime> Lanes<R> {
         }
         let session = self
             .session(&rec.key)
-            .ok_or("the lane has no live session; reopen it")?;
+            .ok_or("the work session has no live session; reopen it")?;
         let goal = goal_to(&*session, "resume", &GOING).await?;
         rec.state = rec.prev.take().unwrap_or(State::Running);
         rec.held_by = None;
@@ -334,7 +252,6 @@ impl<R: Runtime> Lanes<R> {
         if !matches!(rec.state, State::Running | State::Rejected | State::Claimed)
             || rec.intent.is_some()
             || rec.pending_reopen.is_some()
-            || rec.doubt.is_some()
             || rec.runtime != crate::config::session::RuntimeKind::Headless
             || !paused()
         {
@@ -345,8 +262,8 @@ impl<R: Runtime> Lanes<R> {
                 self.alert(
                     key,
                     "goal resumed",
-                    "the lane had paused its own goal to wait; a message from the owner or the \
-                     lead resumed it and is delivered",
+                    "the work session had paused its own goal to wait; a message from the owner or \
+                     Cataly resumed it and is delivered",
                     false,
                 )
                 .await;
@@ -360,78 +277,49 @@ impl<R: Runtime> Lanes<R> {
         }
     }
 
-    /// Park or abandon (LANE req. 48-52).
-    pub(super) async fn park(
+    /// Stops one run while retaining its conversation and worktrees for an explicit reopen.
+    /// A card identifies its run so an old button cannot stop a later run with the same key.
+    pub(crate) async fn stop(
         &self,
         key: &str,
-        op: &str,
+        run: Option<&str>,
         reason: &str,
-        condition: Option<&str>,
     ) -> Result<String, String> {
-        let outcome = if op == "park" { "parked" } else { "abandoned" };
-        self.starts.cancel(key);
+        let (before, _) = self.load(key).await?;
+        if run.is_some_and(|run| run != before.run_id) {
+            return Err("this button belongs to an earlier run".into());
+        }
+        self.starts.cancel(key, Some(&before.run_id));
         self.starts.wait(Some(key)).await;
         let _turn = self.turn(key).await?;
-        let (mut rec, mut rev) = self.load(key).await?;
+        let (mut rec, rev) = self.load(key).await?;
+        if rec.run_id != before.run_id {
+            return Err("the requested run has already been reopened".into());
+        }
+        if rec.state == State::Closed {
+            return Ok("already stopped".into());
+        }
         if let Some(intent) = &rec.intent {
-            if intent.outcome != outcome {
-                return Err(format!(
-                    "the recorded intent is {}; a different outcome is refused",
-                    intent.outcome
-                ));
+            if intent.outcome != "parked" {
+                return Err("completion is already in progress".into());
             }
             return self.finish_close(rec, rev).await;
         }
-        match rec.state {
-            State::Running | State::Rejected | State::Held => {}
-            State::Claimed => return Err("a submission is awaiting proof or confirmation".into()),
-            other => return Err(format!("a {} lane cannot be {outcome}", other.name())),
-        }
-        let pending = self.undelivered(key).await;
-        if pending > 0 {
-            return Err(format!(
-                "{pending} accepted message(s) for the lane are undelivered; wait"
-            ));
-        }
-        if outcome == "parked" {
-            let (Some(id), Some(file)) = (rec.session_id.clone(), rec.session_file.clone()) else {
-                return Err("park needs a recorded session".into());
-            };
-            let root = self.session_root(&rec);
-            let verified = crate::omp::transcript::verify(
-                PathBuf::from(file),
-                root,
-                id,
-                crate::omp::transcript::Folder::Exactly(PathBuf::from(&rec.cwd)),
-            )
-            .await;
-            if !matches!(verified, Ok(Some(_))) {
-                return Err(
-                    "the saved session file does not resolve to the recorded session and directory"
-                        .into(),
-                );
-            }
-        }
-        if rec.state != State::Held && self.session(key).is_some() {
-            self.pause_locked(rec, rev, "lead", reason).await?;
-            (rec, rev) = self.load(key).await?;
-        }
         rec.intent = Some(Intent {
-            outcome: outcome.into(),
-            note: reason.to_string(),
-            condition: Some(condition.unwrap_or("explicit instruction").to_string()),
+            outcome: "parked".into(),
+            note: reason.into(),
+            condition: Some("explicit reopen".into()),
             checks: Vec::new(),
             step: "intent".into(),
             receipt: vec![format!("reason: {reason}"), "worktrees kept".into()],
             quiescence: crate::host::startup::Cleanup::Unknown,
             lesson: None,
         });
-        if rec.state != State::Held {
-            rec.prev = Some(rec.state);
-            rec.state = State::Held;
-        }
-        rev = self
-            .save(&rec, Some(rev), Some(format!("{op} intent: {reason}")))
+        rec.prev = Some(rec.state);
+        rec.state = State::Held;
+        rec.pending_reopen = None;
+        let rev = self
+            .save(&rec, Some(rev), Some(format!("stop requested: {reason}")))
             .await?;
         self.finish_close(rec, rev).await
     }
@@ -453,7 +341,7 @@ impl<R: Runtime> Lanes<R> {
         note: &str,
         owner: Option<crate::hub::owner::Word>,
     ) -> Result<String, String> {
-        self.starts.cancel(key);
+        self.starts.cancel(key, None);
         self.starts.wait(Some(key)).await;
         let _turn = self.turn(key).await?;
         let (rec, rev) = self.load(key).await?;
@@ -464,7 +352,10 @@ impl<R: Runtime> Lanes<R> {
             rec.state,
             State::Running | State::Rejected | State::Claimed | State::Held
         ) {
-            return Err(format!("a {} lane cannot be closed", rec.state.name()));
+            return Err(format!(
+                "a {} work session cannot be closed",
+                rec.state.name()
+            ));
         }
         if let Some(word) = owner {
             crate::hub::owner::once(&self.env.store, &word, &format!("lane.close:{key}")).await?;
@@ -490,7 +381,8 @@ impl<R: Runtime> Lanes<R> {
         }
         if !self.ready_to_close(&rec).await {
             return Err(
-                "not closed: messages are undelivered or the lane is busy; try again".into(),
+                "not closed: messages are undelivered or the work session is busy; try again"
+                    .into(),
             );
         }
         self.commit_close(rec, rev, note, super::proof::lines(&results))
@@ -530,6 +422,43 @@ impl<R: Runtime> Lanes<R> {
         self.finish_close(rec, rev).await
     }
 
+    /// Stops the writer before the close journal can advance to file preservation.
+    async fn end_writer(&self, rec: &mut Record, intent: &mut Intent) -> Result<(), String> {
+        let live = self.session(&rec.key);
+        intent.quiescence = rec.startup_cleanup.unwrap_or_default();
+        if let Some(s) = &live {
+            if intent.outcome == "parked" {
+                // Interrupt may report an already-idle turn. Writer cleanup below,
+                // not the abort acknowledgement, establishes that this run stopped.
+                intent.receipt.push(match s.interrupt().await {
+                    Ok(detail) => detail,
+                    Err(error) => format!("interrupt not confirmed: {error}"),
+                });
+            }
+            if let Some(snap) = s.snapshot().goal.as_ref()
+                && snap.status == GoalStatus::Active
+            {
+                let _ = goal_to(&**s, "pause", &STOPPED).await;
+            }
+            let stopped = super::supervisor::stop(&**s).await;
+            intent.quiescence = stopped.cleanup;
+            rec.startup_cleanup = Some(stopped.cleanup);
+            intent
+                .receipt
+                .push(format!("writer cleanup: {}", stopped.detail));
+            if s.alive() {
+                return Err(
+                    "the work session's process is still running; the close is held".into(),
+                );
+            }
+        }
+        self.drop_session(&rec.key);
+        intent
+            .receipt
+            .push(format!("session was live: {}", live.is_some()));
+        Ok(())
+    }
+
     /// The close steps after the intent, each recorded; a crash resumes from the step reached
     /// (LANE req. 51, 58-62).
     pub(super) async fn finish_close(
@@ -541,28 +470,7 @@ impl<R: Runtime> Lanes<R> {
             return Err("no recorded intent".into());
         };
         if intent.step == "intent" {
-            let live = self.session(&rec.key);
-            intent.quiescence = rec.startup_cleanup.unwrap_or_default();
-            if let Some(s) = &live {
-                if let Some(snap) = s.snapshot().goal.as_ref()
-                    && snap.status == GoalStatus::Active
-                {
-                    let _ = goal_to(&**s, "pause", &STOPPED).await;
-                }
-                let stopped = super::supervisor::stop(&**s).await;
-                intent.quiescence = stopped.cleanup;
-                rec.startup_cleanup = Some(stopped.cleanup);
-                intent
-                    .receipt
-                    .push(format!("writer cleanup: {}", stopped.detail));
-                if s.alive() {
-                    return Err("the lane's process is still running; the close is held".into());
-                }
-            }
-            self.drop_session(&rec.key);
-            intent
-                .receipt
-                .push(format!("session was live: {}", live.is_some()));
+            self.end_writer(&mut rec, &mut intent).await?;
             intent.step = "gone".into();
             rec.intent = Some(intent.clone());
             rev = self.save(&rec, Some(rev), None).await?;
@@ -596,11 +504,13 @@ impl<R: Runtime> Lanes<R> {
             rec.intent = Some(intent.clone());
             rev = self.save(&rec, Some(rev), None).await?;
         }
-        // Quiet notes belong to this run; a reopen starts empty.
-        match self.mailbox(&rec.key).retire().await {
-            Ok(0) => {}
-            Ok(n) => intent.receipt.push(format!("{n} unsent note(s) retired")),
-            Err(e) => return Err(format!("unsent notes not retired: {e}")),
+        // Completed work retires its quiet notes; stopped work keeps accepted input for reopen.
+        if intent.outcome != "parked" {
+            match self.mailbox(&rec.key).retire().await {
+                Ok(0) => {}
+                Ok(n) => intent.receipt.push(format!("{n} unsent note(s) retired")),
+                Err(e) => return Err(format!("unsent notes not retired: {e}")),
+            }
         }
         rec.state = State::Closed;
         rec.outcome = Some(intent.outcome.clone());
@@ -885,5 +795,53 @@ mod tests {
         spoken.follow(&said("assistant", "next"));
         let next = spoken.follow(&ended(400)).unwrap();
         assert_eq!((next.after, next.until), (300, 400));
+    }
+
+    /// The goal changes `op` the session asked OMP for (a readback is no change).
+    fn changes(fake: &crate::host::testing::Fake, op: &str) -> usize {
+        fake.seen("goal")
+            .iter()
+            .filter(|command| command["op"] == op)
+            .count()
+    }
+
+    /// OMP refuses a goal change until it has restored a resumed session's goal, while the
+    /// readback already shows the goal in the state the change acts on: the change is tried again
+    /// until it takes.
+    #[tokio::test]
+    async fn a_goal_refusal_the_readback_contradicts_is_retried() {
+        use crate::host::testing::{Fake, spec};
+        let fake = Fake::start();
+        fake.set(|s| {
+            s.goal = Some("paused");
+            s.goal_refusals = 2;
+        });
+        let (session, _) = fake.bind(spec("h1", None)).await.unwrap();
+        assert_eq!(
+            goal_to(&*session, "resume", &GOING).await,
+            Ok(GoalStatus::Active)
+        );
+        assert_eq!(changes(&fake, "resume"), 3);
+    }
+
+    /// A refusal the readback does not contradict is final, and the error says why OMP refused.
+    #[tokio::test]
+    async fn a_goal_refusal_the_readback_agrees_with_is_final_and_named() {
+        use crate::host::testing::{Fake, spec};
+        let fake = Fake::start();
+        fake.set(|s| {
+            s.goal = Some("paused");
+            s.goal_refusals = 1;
+        });
+        let (session, _) = fake.bind(spec("h1", None)).await.unwrap();
+        // A pause acts on an active goal; this one reads paused, so nothing is retried.
+        let refused = goal_to(&*session, "pause", &[GoalStatus::Active])
+            .await
+            .unwrap_err();
+        assert_eq!(
+            refused,
+            "the goal reads back paused (pause refused: There is no paused goal to resume.)"
+        );
+        assert_eq!(changes(&fake, "pause"), 1);
     }
 }

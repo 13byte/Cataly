@@ -24,7 +24,7 @@ pub(crate) enum Class {
     Hidden,
 }
 
-/// The owner's eval setting for a role (`[lead] eval`, `[lanes] eval`). `Ask`, the default, offers
+/// The owner's eval setting for a role (`[cataly] eval`, `[work] eval`). `Ask`, the default, offers
 /// eval with every call held for the owner's approval (`tools.approval.eval: prompt`); `Deny` hides
 /// and denies it. No value runs eval unasked. Look-only lanes always deny, and generic subagents
 /// inherit their lane's overlay, where OMP refuses a prompt that a headless subagent cannot answer.
@@ -90,8 +90,8 @@ pub(crate) struct Tool {
 
 /// Cataly's essential tools are approved by the bridge, never by the stock O/H renderer.
 pub(crate) const LEAD_BRIDGE: Tool = Tool {
-    name: "cataly_lead",
-    reason: "essential lead bridge; hub authorizes each operation",
+    name: "cataly",
+    reason: "essential Cataly bridge; hub authorizes each operation",
     offered_in: &[Role::Lead],
     hiding: Hiding::NoSwitch,
     unavailable_helpers: &[],
@@ -99,13 +99,17 @@ pub(crate) const LEAD_BRIDGE: Tool = Tool {
 };
 
 pub(crate) const LANE_BRIDGE: Tool = Tool {
-    name: "cataly_lane",
-    reason: "essential lane bridge; absent from generic subagents",
+    name: "cataly_work",
+    reason: "essential work-session bridge; absent from generic subagents",
     offered_in: &[Role::Lane, Role::LookOnly],
     hiding: Hiding::NoSwitch,
     unavailable_helpers: &[],
     inspection: false,
 };
+
+/// Previous public names: also retain any OMP approvals set for them.
+pub(crate) const LEAD_BRIDGE_LEGACY: &str = "cataly_lead";
+pub(crate) const LANE_BRIDGE_LEGACY: &str = "cataly_lane";
 
 impl Tool {
     pub(crate) fn class(&self, role: Role) -> Class {

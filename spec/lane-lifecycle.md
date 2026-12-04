@@ -1,6 +1,6 @@
 # Lane lifecycle: behaviour spec
 
-Behaviour spec used to write Cataly 0.2; see docs/provenance.md.
+Behaviour spec written for Cataly 0.2.0 and edited up to 0.2.10; for what changed in 0.2.11, see `CHANGELOG.md`. Origin: `docs/provenance.md`.
 
 ## Purpose
 
@@ -436,3 +436,9 @@ and operation. Without that word the original guards hold.
 5. Add per-lane memory limits through systemd scopes on Linux?
 6. For lanes migrated without a worktree list, may close fall back to the key-prefix guess, or keep all worktrees?
 7. Is the 5-minute automatic close after an unopposed claim still wanted, or should the lead always confirm?
+
+## Naming correspondence in 0.2.11
+
+A lane is now a **work session**, and the lead is **Cataly**. Configure work sessions under `[work]`. Current ops include `work.open`, `work.send`, `work.status`, `work.stop`, `work.close`, and `work.reopen`. Supply task context with `request` or `request_file`.
+
+See the [0.2.11 naming guide](../docs/config.md#names-in-0211) for current names and compatibility.
