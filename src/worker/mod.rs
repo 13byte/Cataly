@@ -8,6 +8,7 @@
 //! - [`link`]: the hub side: the `ssh` child, the channel-0 client, and the hub's worker table.
 //! - [`attempt`]: the attempt token of each remote OMP start, its record on the worker, its exit
 //!   acknowledgement and its reconciliation after a reconnect.
+//! - [`workspace`]: allocation and verification of a worker-owned lane directory.
 //! - [`enrol`]: keys, the `authorized_keys` line, host-key pins and `tailscale ip`.
 
 pub(crate) mod attempt;
@@ -15,11 +16,31 @@ pub(crate) mod enrol;
 pub(crate) mod link;
 pub(crate) mod mux;
 pub(crate) mod serve;
+mod workspace;
 
 #[cfg(test)]
 mod attempt_tests;
 
 use serde::{Deserialize, Serialize};
+
+pub(crate) use workspace::{EXEC_ARG as WORKSPACE_EXEC_ARG, run_child as run_workspace_child};
+
+/// Proof of a worker-owned lane workspace allocation.
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct WorkspaceIdentity {
+    /// The lane's key on the worker.
+    pub(crate) key: String,
+    /// The token in both the allocation receipt and the work directory's attribute.
+    pub(crate) token: String,
+}
+
+impl std::fmt::Debug for WorkspaceIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkspaceIdentity")
+            .field("key", &self.key)
+            .finish_non_exhaustive()
+    }
+}
 
 /// Worker protocol major (design 2.2, 2.8): fields are only added within a major. 2: `spawn`
 /// requires an attempt token, a spawned channel ends with an `exit` frame, and `attempts`
@@ -45,6 +66,7 @@ pub(crate) mod method {
     pub(crate) const READ: &str = "read";
     pub(crate) const STAT: &str = "stat";
     pub(crate) const WRITE: &str = "write";
+    pub(crate) const WORKSPACE: &str = "workspace";
     pub(crate) const FORGET: &str = "forget";
     /// A delivery marker in a session file, searched by the same parser on the worker: the hub
     /// confirms every delivery this way, and moving an 8 MiB tail each time would not be light.
@@ -147,6 +169,8 @@ pub(crate) struct Hello {
     pub(crate) arch: String,
     /// `<state>/worker/<hub id>` on the worker.
     pub(crate) root: String,
+    /// The worker supports creating and verifying empty lane workspaces.
+    pub(crate) empty_workspace: bool,
     /// `omp --version`'s first line, or why it failed.
     pub(crate) omp: Probed,
     /// `git --version`'s first line, or why it failed.

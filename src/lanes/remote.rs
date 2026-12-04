@@ -1,10 +1,8 @@
-//! Lanes on workers (docs/design/workers.md 2.4, 2.6, 2.7): admission on a worker, the worker's own
-//! clone of the repository with a worktree per lane, checks routed to where their facts are, the
-//! session lease read on the worker, and the automatic reattach of lanes a dropped connection lost.
+//! Lanes on workers (docs/design/workers.md 2.4, 2.6, 2.7): admission on a worker, Git preparation,
+//! checks routed to where their facts are, the worker's session lease and automatic reattach.
 //!
-//! The repository on a worker is always Cataly's own clone under its root, matched by the hub
-//! checkout's Git origin, never a folder of the worker's user. The lane starts at a commit that is on
-//! that origin; uncommitted edits of the hub checkout are not carried.
+//! In Git mode, the worker uses Cataly's own clone under its root, matched by the hub checkout's
+//! Git origin. The lane starts at a commit on that origin; uncommitted edits stay on the hub.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -15,11 +13,10 @@ use serde_json::{Value, json};
 use super::Lanes;
 use super::checks::{CLEAN_ENV, Outcome, Site};
 use super::git::git;
-use super::record::{Record, State, Validated};
+use super::record::{Checkout, Record, State, Validated};
 use crate::config::Config;
 use crate::host::{Control as _, Runtime};
 use crate::jobs::event::{Emit, EventKind, Severity};
-use crate::params as p;
 use crate::sys::command::{KILL_GRACE, Output, Spec};
 use crate::worker::Place;
 use crate::worker::link::Link;
@@ -83,7 +80,8 @@ impl<R: Runtime> Lanes<R> {
         &self,
         open: &super::record::OpenInput,
         v: &Validated,
-        input: &mut Value,
+        input: &Value,
+        digest: &str,
         thread_from: Option<&str>,
         kickoff: Option<&str>,
     ) -> Result<Option<Value>, String> {
@@ -93,12 +91,22 @@ impl<R: Runtime> Lanes<R> {
         let Err(why) = self.worker_up(worker).await else {
             return Ok(None);
         };
-        if let Some(source) = thread_from {
-            let thread = self.thread_for(&v.key, &v.title, source).await?;
-            p::THREAD.set(input, json!(thread));
+        if open.workspace.is_some()
+            && crate::worker::link::registry().is_some_and(|workers| {
+                workers.list().into_iter().any(|view| {
+                    view.name == *worker
+                        && matches!(
+                            view.state,
+                            crate::worker::link::State::Incompatible
+                                | crate::worker::link::State::Refused
+                        )
+                })
+            })
+        {
+            return Err(why);
         }
-        let kickoff = kickoff.map(str::to_string);
-        self.queue(open, v, input.clone(), kickoff).await?;
+        self.queue(open, v, input.clone(), thread_from, kickoff, digest)
+            .await?;
         Ok(Some(json!({
             "key": v.key,
             "outcome": format!("queued: {why}; it starts once {worker} is reachable"),
@@ -162,23 +170,31 @@ impl<R: Runtime> Lanes<R> {
 
     /// The worker's clone of the hub checkout's origin, fetched, and a worktree at the requested
     /// commit on the lane's branch (design 2.6).
-    pub(super) async fn prepare(&self, v: &Validated, worker: &str) -> Result<Prepared, String> {
+    pub(super) async fn prepare_checkout(
+        &self,
+        checkout: &Checkout,
+        key: &str,
+        worker: &str,
+    ) -> Result<Prepared, String> {
         let here = Place::Local;
-        let local = |args: &'static [&'static str]| git(&here, &v.cwd, args, LOCAL);
+        let local = |args: &'static [&'static str]| git(&here, &checkout.cwd, args, LOCAL);
         let (ok, url) = local(&["remote", "get-url", "origin"]).await?;
         let url = url.trim().to_string();
         if !ok || url.is_empty() {
             return Err(format!(
                 "{} has no Git origin; a lane on {worker} starts from a pushed commit",
-                v.cwd.display()
+                checkout.cwd.display()
             ));
         }
         let origin = crate::config::workers::normalise_origin(&url)
             .ok_or_else(|| format!("the origin {url} cannot be matched on a worker"))?;
-        let base = v.worktree.as_ref().map_or("HEAD", |w| w.base.as_str());
+        let base = checkout
+            .worktree
+            .as_ref()
+            .map_or("HEAD", |w| w.base.as_str());
         let (ok, commit) = git(
             &here,
-            &v.cwd,
+            &checkout.cwd,
             &[
                 "rev-parse",
                 "--verify",
@@ -190,13 +206,16 @@ impl<R: Runtime> Lanes<R> {
         .await?;
         let commit = commit.trim().to_string();
         if !ok || commit.is_empty() {
-            return Err(format!("{base} names no commit in {}", v.cwd.display()));
+            return Err(format!(
+                "{base} names no commit in {}",
+                checkout.cwd.display()
+            ));
         }
         let (_, status) = local(&["status", "--porcelain"]).await?;
         let link = self.worker_up(worker).await?;
         let root = PathBuf::from(&link.hello.root);
         let clone = root.join("repos").join(format!("{origin}.git"));
-        let lane = root.join("lanes").join(&v.key);
+        let lane = root.join("lanes").join(key);
         let there = Place::Worker(worker.to_string());
         let run = |argv: Vec<String>, cwd: PathBuf, limit: Duration| {
             let there = there.clone();
@@ -259,10 +278,10 @@ impl<R: Runtime> Lanes<R> {
         if stat(&link, &lane).await?.0 {
             return Err(format!("{} exists on {worker}", lane.display()));
         }
-        let branch = v
+        let branch = checkout
             .worktree
             .as_ref()
-            .map_or_else(|| format!("cataly/{}", v.key), |w| w.branch.clone());
+            .map_or_else(|| format!("cataly/{key}"), |w| w.branch.clone());
         let argv = [
             "git",
             "worktree",
@@ -339,6 +358,12 @@ impl<R: Runtime> Lanes<R> {
                 place: &place,
                 cwd: &cwd,
                 hub_dir: &self.env.state_dir,
+                workspace: rec.empty_workspace.as_ref().map(|token| {
+                    crate::worker::WorkspaceIdentity {
+                        key: rec.key.clone(),
+                        token: token.clone(),
+                    }
+                }),
             },
         };
         super::checks::run_all(&rec.checks, &site, &identities).await

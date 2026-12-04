@@ -255,14 +255,10 @@ impl Headless {
         let result = self
             .bind_remote(spec, worker, token, deadline, cancel, &mut owner)
             .await;
-        if let (Err(error), Some(owner)) = (&result, owner) {
-            let cleanup = match error {
-                StartError::Startup { cleanup, .. } => *cleanup,
-                StartError::Refused(_) => Cleanup::NotSpawned,
-            };
-            owner.finished(cleanup).map_err(StartError::Refused)?;
+        match (result, owner) {
+            (Err(error), Some(owner)) => Err(record_remote_failure(error, &owner)),
+            (result, _) => result,
         }
-        result
     }
 
     async fn bind_remote(
@@ -310,7 +306,7 @@ impl Headless {
         let spawned = tokio::select! {
             biased;
             () = super::startup::cancelled(&mut cancel) => Err(unanswered(StartupOutcome::Cancelled)),
-            result = tokio::time::timeout_at(deadline, link.spawn(&argv, &cwd, &env, &spec.handle, spec.expected_id.as_deref())) =>
+            result = tokio::time::timeout_at(deadline, link.spawn(&argv, &cwd, &env, &spec.handle, spec.expected_id.as_deref(), spec.workspace.as_ref())) =>
                 result.map_err(|_| unanswered(StartupOutcome::Timeout))?
                     .map_err(|error| spawn_failed(worker, error)),
         }?;
@@ -360,6 +356,11 @@ impl Headless {
         let link = crate::worker::link::connect(worker)
             .await
             .map_err(refused)?;
+        if let Some(identity) = &spec.workspace {
+            link.verify_workspace(identity, &spec.cwd)
+                .await
+                .map_err(refused)?;
+        }
         let root = PathBuf::from(&link.hello.root);
         // The overlay and instructions go to the worker root's `settings`, under the same names.
         let there = |local: &Path| {
@@ -454,6 +455,24 @@ fn spawn_failed(worker: &str, error: crate::worker::link::SpawnError) -> StartEr
             detail: format!("{worker}: {why}; only the attempt token can tell whether OMP runs"),
         },
     }
+}
+
+/// A journal write failure must never change what the worker proved about the attempt.
+fn record_remote_failure(
+    mut error: StartError,
+    owner: &super::lead::ownership::Ownership,
+) -> StartError {
+    let (cleanup, detail) = match &mut error {
+        StartError::Startup {
+            cleanup, detail, ..
+        } => (*cleanup, detail),
+        StartError::Refused(detail) => (Cleanup::NotSpawned, detail),
+    };
+    if let Err(why) = owner.finished(cleanup) {
+        detail.push_str("; startup journal not saved: ");
+        detail.push_str(&why);
+    }
+    error
 }
 
 /// Per-session settings that are not part of the start spec.
@@ -2228,6 +2247,31 @@ mod tests {
         );
     }
 
+    #[test]
+    fn failed_remote_journal_write_cannot_prove_the_writer_never_spawned() {
+        let root = crate::sys::fs::tests::scratch("remote-journal");
+        let owner = super::super::lead::ownership::Ownership::prepare(&root, "attempt").unwrap();
+        let journal = root.join("startup/attempt.json");
+        std::fs::remove_file(&journal).unwrap();
+        std::fs::create_dir(&journal).unwrap();
+        let unanswered = crate::worker::link::SpawnError::Unanswered("connection ended".into());
+        let error = record_remote_failure(spawn_failed("box", unanswered), &owner);
+        assert!(
+            matches!(
+                &error,
+                StartError::Startup {
+                    cleanup: Cleanup::Unknown,
+                    ..
+                }
+            ),
+            "{error}"
+        );
+        assert!(
+            error.to_string().contains("startup journal not saved"),
+            "{error}"
+        );
+    }
+
     /// A remote session's OMP counts as ended only by the worker's acknowledgement of its reap; a
     /// disconnect before it stays unknown, and is not taken for a timeout needing KILL.
     #[tokio::test]
@@ -2237,7 +2281,10 @@ mod tests {
         let cwd = root.display().to_string();
         let (link, _serving) = crate::worker::link::tests::served(&root);
         let argv = ["omp".into(), "-c".into(), "exec cat >/dev/null".into()];
-        let spawned = link.spawn(&argv, &cwd, &[], "r1", None).await.unwrap();
+        let spawned = link
+            .spawn(&argv, &cwd, &[], "r1", None, None)
+            .await
+            .unwrap();
         // The stream's end is the end of the OMP's input, as `end` closes it.
         drop(spawned.stream);
         let mut acknowledged = Remote {
@@ -2260,7 +2307,10 @@ mod tests {
             Cleanup::WorkerReaped
         );
         let argv = ["omp".into(), "-c".into(), "exec sleep 30".into()];
-        let spawned = link.spawn(&argv, &cwd, &[], "r2", None).await.unwrap();
+        let spawned = link
+            .spawn(&argv, &cwd, &[], "r2", None, None)
+            .await
+            .unwrap();
         let mut dropped = Remote {
             worker: "box".into(),
             channel: spawned.channel,

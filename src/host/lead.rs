@@ -388,6 +388,7 @@ fn lead_spec(
         max_cost: None,
         look_only: false,
         worker: None,
+        workspace: None,
         quota_blocked,
     }
 }

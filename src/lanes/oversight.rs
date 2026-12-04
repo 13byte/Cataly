@@ -51,7 +51,7 @@ pub(crate) struct Facts<'a> {
     /// report; 0 when it showed none.
     pub(crate) worked_ms: i64,
     pub(crate) last_kind: Option<&'a str>,
-    /// The work sample is complete (only asked when the other stuck conditions hold).
+    /// The work sample can certify a stuck turn. False when sampling is unavailable or incomplete.
     pub(crate) sample_complete: bool,
 }
 
@@ -538,11 +538,12 @@ impl<R: Runtime> Lanes<R> {
             working_since,
             worked_ms: turn_work(working_since, snap.worked_ms, last.as_ref()),
             last_kind: last.as_ref().map(|r| r.kind.as_str()),
-            sample_complete: true,
+            // Git sampling can confirm a provisional stuck verdict. Empty workspaces have no sample.
+            sample_complete: rec.empty_workspace.is_none(),
         };
         let mut due = decide(&watch, &facts, o);
         // Before a stall or stuck alert, the work is looked at now, however recently it was.
-        if (due.stall || due.stuck) && watch.sampled_ms != now {
+        if facts.sample_complete && (due.stall || due.stuck) && watch.sampled_ms != now {
             watch.sampled_ms = 0;
             watch = self.work_moved(rec, watch, o, progress, now).await;
             due = decide(&watch, &facts, o);
@@ -580,6 +581,9 @@ impl<R: Runtime> Lanes<R> {
         progress: i64,
         now: i64,
     ) -> Watch {
+        if rec.empty_workspace.is_some() {
+            return watch;
+        }
         let half = ms(o.stall.min(o.quiet)) / 2;
         let every = ms(o.sweep.min(Duration::from_mins(1)));
         let due = watch.sampled_ms == 0
@@ -654,8 +658,7 @@ impl<R: Runtime> Lanes<R> {
         self.keep(&rec.key, |r| r.watch.stuck = true).await;
     }
 
-    /// The stall alert: nothing moved since `since`, not a report, a commit, a changed file or a
-    /// turn of the lane's own.
+    /// The stall alert: no new evidence, turn or observed work since `since`.
     async fn stall(
         &self,
         rec: &Record,
@@ -672,6 +675,7 @@ impl<R: Runtime> Lanes<R> {
             watch.reminders,
             last.as_ref().map(|(text, ago)| (text.as_str(), *ago)),
             rec.session_id.as_deref().unwrap_or("unknown"),
+            rec.empty_workspace.is_none(),
         );
         let alert = super::alerts::Alert {
             said: Some(said),
@@ -967,6 +971,12 @@ mod tests {
             ..busy
         };
         assert!(!decide(&w, &incomplete, &o()).stuck);
+        let past_stall = Facts {
+            now: 60_000,
+            ..incomplete
+        };
+        let due = decide(&Watch::default(), &past_stall, &o());
+        assert!(due.stall && !due.stuck);
         let early = Facts {
             working_since: Some(10_000),
             ..busy

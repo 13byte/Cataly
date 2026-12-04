@@ -84,19 +84,7 @@ impl<R: Runtime> Lanes<R> {
         self.starts.wait(Some(key)).await;
         let _turn = self.turn(key).await?;
         let (mut rec, mut rev) = self.load(key).await?;
-        let parked_held =
-            rec.state == State::Held && rec.intent.as_ref().is_some_and(|i| i.outcome == "parked");
-        if rec.intent.is_some() && !parked_held {
-            return Err("finish the recorded close before reopening".into());
-        }
-        if rec.state != State::Closed
-            && !parked_held
-            && rec.lost.is_none()
-            && rec.pending_reopen.is_none()
-            && owner.is_none()
-        {
-            return Err("only a closed, lost or parked lane is reopened".into());
-        }
+        reopen_allowed(&rec, owner.is_some())?;
         let worktree_use = self.worktree_use.read().await;
         let (id, file) = self.reopen_source(&rec, note).await?;
         if self.session(key).is_some() && owner.is_none() {
@@ -107,7 +95,7 @@ impl<R: Runtime> Lanes<R> {
         let exe = self
             .admission(
                 &config,
-                std::path::Path::new(&rec.cwd),
+                Some(std::path::Path::new(&rec.cwd)),
                 rec.worker.as_deref(),
                 authorized,
             )
@@ -300,4 +288,23 @@ impl<R: Runtime> Lanes<R> {
                 result.map_err(|_| "300 s reopen episode exhausted; intent and accepted note retained".to_string())?,
         }
     }
+}
+
+fn reopen_allowed(rec: &super::record::Record, owner: bool) -> Result<(), String> {
+    // An empty workspace's recorded park must settle through close before reopening.
+    let legacy_parked_held = rec.empty_workspace.is_none()
+        && rec.state == State::Held
+        && rec.intent.as_ref().is_some_and(|i| i.outcome == "parked");
+    if rec.intent.is_some() && !legacy_parked_held {
+        return Err("finish the recorded close before reopening".into());
+    }
+    if rec.state != State::Closed
+        && !legacy_parked_held
+        && rec.lost.is_none()
+        && rec.pending_reopen.is_none()
+        && !owner
+    {
+        return Err("only a closed, lost or parked lane is reopened".into());
+    }
+    Ok(())
 }

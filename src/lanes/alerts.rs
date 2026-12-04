@@ -202,31 +202,44 @@ pub(super) fn stall(
     reminders: u8,
     last: Option<(&str, i64)>,
     session: &str,
+    sample_worktrees: bool,
 ) -> (Said, String) {
     let last_said = last.map(|(text, ago)| (excerpt(text, EXCERPT), ago));
+    let (korean, english, work, scope) = if sample_worktrees {
+        (
+            "보고도 작업 변화도 없습니다",
+            "No report and no work",
+            ", no file or commit change in its worktrees",
+            "",
+        )
+    } else {
+        (
+            "새 작업 증거를 확인하지 못했습니다",
+            "No new evidence",
+            "",
+            "; workspace file activity is unknown",
+        )
+    };
     let said = Said {
         korean: match &last_said {
-            Some((text, ago)) => format!(
-                "{key}: {minutes}분째 보고도 작업 변화도 없습니다. 마지막 보고({ago}분 전): {text}"
-            ),
-            None => {
-                format!("{key}: {minutes}분째 보고도 작업 변화도 없습니다. 아직 보고가 없습니다.")
+            Some((text, ago)) => {
+                format!("{key}: {minutes}분째 {korean}. 마지막 보고({ago}분 전): {text}")
             }
+            None => format!("{key}: {minutes}분째 {korean}. 아직 보고가 없습니다."),
         },
         english: match &last_said {
-            Some((text, ago)) => format!(
-                "{key}: No report and no work for {minutes} minutes. Last report ({ago} min ago): \
-                 {text}"
-            ),
-            None => {
-                format!("{key}: No report and no work for {minutes} minutes, and no report yet.")
+            Some((text, ago)) => {
+                format!(
+                    "{key}: {english} for {minutes} minutes. Last report ({ago} min ago): {text}"
+                )
             }
+            None => format!("{key}: {english} for {minutes} minutes, and no report yet."),
         },
     };
     let detail = format!(
-        "no report with new evidence, no file or commit change in its worktrees and no turn of its \
-         own for {minutes} min (since {since}); reminders sent {reminders}; last report {}; session \
-         {session}. Next: check it, re-brief it, or close it.",
+        "no report with new evidence{work} and no turn of its own for {minutes} min (since \
+         {since}){scope}; reminders sent {reminders}; last report {}; session {session}. Next: \
+         check it, re-brief it, or close it.",
         last_said.as_ref().map_or("none", |(text, _)| text.as_str())
     );
     (said, detail)
@@ -292,6 +305,10 @@ impl<R: Runtime> Lanes<R> {
         let Ok((rec, _)) = self.load(key).await else {
             return false;
         };
+        // Startup notices belong in the home room until a fresh workspace has a session.
+        if rec.empty_kickoff_pending || rec.unbound_empty_open() {
+            return false;
+        }
         let Some(room) = rec.room() else {
             return false;
         };
@@ -547,6 +564,7 @@ mod tests {
             0,
             Some((report, 3)),
             "01a230cd",
+            true,
         );
         let alert = Alert {
             said: Some(said),

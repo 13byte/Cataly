@@ -15,6 +15,7 @@ const NOTES_MAX: usize = 16 * 1024;
 /// The `once_ids` target of owner messages spent on owner-bound ops; no lane key or inbox
 /// target starts with `#`.
 const OWNER_ONCE: &str = "#owner";
+const OWNER_USED: &str = "that owner message was already used for this, or is older than 30 days";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct RequestRow {
@@ -131,16 +132,26 @@ pub(crate) enum LeadWrite {
     },
     /// Spends one owner message on one owner-bound op (plan §7): `Done` the first time, refused
     /// after that or when the message is older than once-only identities are remembered.
-    OwnerOnce {
-        identity: String,
-        admitted_ms: i64,
-    },
+    OwnerOnce(OwnerAdmission),
     /// Takes one reminder of an open owed reply, if any are left.
     Remind {
         relay: String,
         room: String,
         message: String,
     },
+}
+
+/// One owner's message applied to one specific operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OwnerAdmission {
+    pub(crate) identity: String,
+    pub(crate) admitted_ms: i64,
+}
+
+impl OwnerAdmission {
+    fn fresh(&self, now: i64) -> bool {
+        self.admitted_ms >= now - super::host::ONCE_KEEP_MS
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -257,10 +268,7 @@ pub(crate) fn write(tx: &Transaction<'_>, w: &LeadWrite, now: i64) -> rusqlite::
              ON CONFLICT (key) DO UPDATE SET value = excluded.value",
             params![key, value],
         )?),
-        LeadWrite::OwnerOnce {
-            identity,
-            admitted_ms,
-        } => spend_once(tx, identity, *admitted_ms, now)?,
+        LeadWrite::OwnerOnce(owner) => spend_once(tx, owner, now)?,
         LeadWrite::Remind {
             relay,
             room,
@@ -274,24 +282,34 @@ pub(crate) fn write(tx: &Transaction<'_>, w: &LeadWrite, now: i64) -> rusqlite::
 }
 
 /// [`LeadWrite::OwnerOnce`]: remembered with the once-only identities, for as long as they are.
-fn spend_once(
+pub(super) fn spend_once(
     tx: &Transaction<'_>,
-    identity: &str,
-    admitted_ms: i64,
+    owner: &OwnerAdmission,
     now: i64,
 ) -> rusqlite::Result<LeadDone> {
-    let spent = admitted_ms >= now - super::host::ONCE_KEEP_MS
+    let spent = owner.fresh(now)
         && tx.execute(
             "INSERT OR IGNORE INTO once_ids (target, identity, at_ms) VALUES (?1, ?2, ?3)",
-            params![OWNER_ONCE, identity, now],
+            params![OWNER_ONCE, owner.identity, now],
         )? == 1;
     Ok(if spent {
         LeadDone::Done
     } else {
-        LeadDone::Refused(
-            "that owner message was already used for this, or is older than 30 days".into(),
-        )
+        LeadDone::Refused(OWNER_USED.into())
     })
+}
+
+impl super::Reads {
+    pub(crate) fn owner_admission_refusal(
+        &self,
+        owner: &OwnerAdmission,
+        now: i64,
+    ) -> rusqlite::Result<Option<&'static str>> {
+        Ok(
+            (!owner.fresh(now) || self.identity_known(OWNER_ONCE, &owner.identity)?)
+                .then_some(OWNER_USED),
+        )
+    }
 }
 
 fn question_ask(tx: &Transaction<'_>, q: &QuestionRow, now: i64) -> rusqlite::Result<LeadDone> {

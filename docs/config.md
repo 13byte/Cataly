@@ -516,7 +516,7 @@ Defaults for lanes (worker sessions the lead opens) and the rules they run under
 | Key | Type | Default | Allowed | What it does |
 |---|---|---|---|---|
 | `model` | string | OMP's default | `provider/id` | Model of new lanes. |
-| `cwd` | string | none | absolute path | Default working folder of new lanes. |
+| `cwd` | string | none | absolute path | Default working folder of new lanes. `workspace: "empty"` uses a fresh worker directory. |
 | `max` | integer | `20` | 0–1000; `0` = no limit | Live lanes at most. |
 | `start_budget` | duration | `"180s"` | 10s–30m | How long a lane may take to start. |
 | `objection` | duration | `"5m"` | 1s–24h | Window in which you can object to a proposed lane. |
@@ -867,11 +867,35 @@ the hub ID `<config>/hub-id`. On the worker: `<config>/worker.toml` (`omp` path 
 by `worker init`) and the root `<state>/worker/<hub id>/`. Worker states are kept in the store as
 coordination documents of kind `worker` (no schema migration).
 
-Lanes on a worker: `lane.open` takes `worker = <name>` (the lead sets it only from evidence). The
-worker keeps one bare clone per Git origin under `<root>/repos/` and a worktree per lane under
-`<root>/lanes/<key>`, at a commit that must be on the origin; the session file stays under
-`<root>/sessions/`. A remote lane counts toward `[lanes] max` and the worker's `lanes`, not toward
-`[sessions] cap`; it runs headless only. `repos` is placement evidence, not an allow-list.
+`lane.open` takes `worker = <name>` (the lead sets it only from evidence). When `workspace` is
+omitted, a worker lane uses a Git worktree under `<root>/lanes/<key>`. The worker keeps one bare
+clone per origin under `<root>/repos/`, and the lane's commit must be on the origin. `repos` is
+placement evidence, not an allow-list.
+
+For work without a checkout, pass `"workspace": "empty"` and an explicit `worker` name. Omit both
+`cwd` and `worktree`. Cataly ignores `[lanes] cwd` for this open and starts OMP in
+`<root>/lanes/<key>/work` on the worker. The directory and its files are kept when the lane is
+completed, parked or abandoned. Reopening uses that directory and resumes the exact OMP session.
+With a model set in `[lanes]`, you can open one from the CLI to check disk usage.
+
+```sh
+cataly lane open --params '{
+  "key": "disk-usage",
+  "title": "Check disk usage",
+  "brief": "Report disk usage on linux-box.",
+  "worker": "linux-box",
+  "workspace": "empty",
+  "checks": [{ "kind": "command", "argv": ["df", "-h", "."] }]
+}'
+```
+
+Both workspace modes use the normal worker connection, OMP setup and admission checks. Remote
+lanes are headless and count toward `[lanes] max` and the worker's `lanes`. `[sessions] cap` covers
+local sessions. Remote session files are under `<root>/sessions/`. `command` runs in the lane
+directory on the worker, and `file` reads relative to it. In an empty workspace, `file` checks read
+regular files inside the workspace and reject symlink components. `pr_merged`, `issue_closed`, `web`
+and `pr_policy` run on the hub. Run `cataly worker update <name>` from the hub if the worker
+reports that it lacks empty workspace support.
 
 ```toml
 [workers.linux-box]

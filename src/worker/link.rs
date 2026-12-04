@@ -712,28 +712,134 @@ impl Link {
         env: &[(&str, &str)],
         timeout: Duration,
     ) -> Result<Finished, String> {
-        let env: HashMap<&str, &str> = env.iter().copied().collect();
-        let params = json!({
-            "argv": argv,
-            "cwd": cwd,
-            "env": env,
-            "timeout_ms": u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
-        });
+        self.exec_at(argv, cwd, env, timeout, None).await
+    }
+
+    pub(crate) async fn verify_workspace(
+        &self,
+        identity: &super::WorkspaceIdentity,
+        cwd: &Path,
+    ) -> Result<(), String> {
+        if !self.hello.empty_workspace {
+            return Err("worker does not support empty workspaces".into());
+        }
         let reply = self
-            .call(method::EXEC, params, timeout + Duration::from_secs(15))
+            .call(
+                method::WORKSPACE,
+                json!({ "key": identity.key, "token": identity.token, "create": false }),
+                Duration::from_secs(12),
+            )
+            .await?;
+        match reply.get("cwd").and_then(Value::as_str).map(Path::new) {
+            Some(path) if path.as_os_str() == cwd.as_os_str() => Ok(()),
+            _ => Err("the recorded worker workspace path changed".into()),
+        }
+    }
+
+    /// Runs a bounded command with its cwd bound to the verified worker workspace.
+    pub(crate) async fn exec_in_workspace(
+        &self,
+        spec: &command::Spec<'_>,
+        identity: &super::WorkspaceIdentity,
+    ) -> Result<Finished, String> {
+        let cwd = spec
+            .cwd
+            .and_then(Path::to_str)
+            .ok_or("a worker workspace command needs its UTF-8 cwd")?;
+        let finished = self
+            .exec_at(spec.argv, Some(cwd), spec.env, spec.timeout, Some(identity))
+            .await?;
+        if !finished.success() && !finished.timed_out {
+            let stderr = String::from_utf8_lossy(&finished.stderr);
+            if let Some(error) = stderr
+                .trim()
+                .strip_prefix("cataly: ")
+                .and_then(|text| text.strip_prefix(super::workspace::EXEC_ERROR_PREFIX))
+            {
+                return Err(error.into());
+            }
+        }
+        Ok(finished)
+    }
+
+    async fn exec_at(
+        &self,
+        argv: &[String],
+        cwd: Option<&str>,
+        env: &[(&str, &str)],
+        timeout: Duration,
+        workspace: Option<&super::WorkspaceIdentity>,
+    ) -> Result<Finished, String> {
+        let env: HashMap<&str, &str> = env.iter().copied().collect();
+        let mut params = serde_json::Map::from_iter([
+            ("argv".into(), json!(argv)),
+            ("cwd".into(), json!(cwd)),
+            ("env".into(), json!(env)),
+            (
+                "timeout_ms".into(),
+                json!(u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX)),
+            ),
+        ]);
+        if let Some(identity) = workspace {
+            if !self.hello.empty_workspace {
+                return Err("worker does not support empty workspaces".into());
+            }
+            params.insert("workspace".into(), json!(identity));
+        }
+        let reply = self
+            .call(
+                method::EXEC,
+                Value::Object(params),
+                timeout + Duration::from_secs(15),
+            )
             .await?;
         finished_of(&reply)
     }
 
     /// A file under the worker root, at most `max` bytes.
     pub(crate) async fn read(&self, path: &str, max: u64) -> Result<Vec<u8>, String> {
+        self.read_at(path, max, None).await
+    }
+
+    /// A complete regular file inside the verified workspace, up to the worker's file cap.
+    pub(crate) async fn read_in_workspace(
+        &self,
+        path: &str,
+        cwd: &Path,
+        identity: &super::WorkspaceIdentity,
+    ) -> Result<Vec<u8>, String> {
+        let cwd = cwd
+            .to_str()
+            .ok_or("a worker workspace read needs its UTF-8 cwd")?;
+        self.read_at(path, super::FILE_MAX, Some((cwd, identity)))
+            .await
+    }
+
+    async fn read_at(
+        &self,
+        path: &str,
+        max: u64,
+        workspace: Option<(&str, &super::WorkspaceIdentity)>,
+    ) -> Result<Vec<u8>, String> {
+        let mut params =
+            serde_json::Map::from_iter([("path".into(), json!(path)), ("max".into(), json!(max))]);
+        if let Some((cwd, identity)) = workspace {
+            if !self.hello.empty_workspace {
+                return Err("worker does not support empty workspaces".into());
+            }
+            params.insert("cwd".into(), json!(cwd));
+            params.insert("workspace".into(), json!(identity));
+        }
         let reply = self
-            .call(
-                method::READ,
-                json!({ "path": path, "max": max }),
-                Duration::from_secs(30),
-            )
+            .call(method::READ, Value::Object(params), Duration::from_secs(30))
             .await?;
+        if workspace.is_some() {
+            match reply.get("truncated").and_then(Value::as_bool) {
+                Some(false) => {}
+                Some(true) => return Err("file exceeds the worker read limit".into()),
+                None => return Err("worker workspace read answer without truncation status".into()),
+            }
+        }
         reply
             .get("data")
             .and_then(Value::as_str)
@@ -764,6 +870,7 @@ impl Link {
         env: &[(String, String)],
         attempt: &str,
         session: Option<&str>,
+        workspace: Option<&super::WorkspaceIdentity>,
     ) -> Result<Spawned, SpawnError> {
         let _waiting = WaitingSpawn::new(self, attempt)?;
         let env: HashMap<&str, &str> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
@@ -776,6 +883,7 @@ impl Link {
                     "env": env,
                     "attempt": attempt,
                     "session": session,
+                    "workspace": workspace,
                 }),
                 Duration::from_secs(30),
             )
@@ -2310,7 +2418,7 @@ pub(crate) mod tests {
                 exit,
             });
             {
-                let spawning = link.spawn(&argv, "/", &[], "cancelled", None);
+                let spawning = link.spawn(&argv, "/", &[], "cancelled", None, None);
                 tokio::pin!(spawning);
                 assert!(spawning.as_mut().poll(&mut cx).is_pending());
                 assert_eq!(link.pending.load(Ordering::Acquire), 1);
@@ -2426,6 +2534,7 @@ pub(crate) mod tests {
                 &[],
                 "a1",
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -2436,17 +2545,17 @@ pub(crate) mod tests {
         assert_eq!(normal.exit.attempt(), "a1");
         assert_eq!(normal.exit.wait().await, reaped(Reaped::Code(0)));
         assert_eq!(normal.exit.wait().await, reaped(Reaped::Code(0)));
-        let reused = link.spawn(&sh("true"), &cwd, &[], "a1", None).await;
+        let reused = link.spawn(&sh("true"), &cwd, &[], "a1", None, None).await;
         assert!(
             matches!(&reused, Err(SpawnError::Refused(e)) if e.contains("already recorded")),
             "{:?}",
             reused.err()
         );
-        let tokenless = link.spawn(&sh("true"), &cwd, &[], "", None).await;
+        let tokenless = link.spawn(&sh("true"), &cwd, &[], "", None, None).await;
         assert!(matches!(tokenless, Err(SpawnError::Refused(_))));
 
         let mut killed = link
-            .spawn(&sh("exec sleep 30"), &cwd, &[], "a2", None)
+            .spawn(&sh("exec sleep 30"), &cwd, &[], "a2", None, None)
             .await
             .unwrap();
         link.signal(killed.channel, "KILL").await.unwrap();
@@ -2455,7 +2564,7 @@ pub(crate) mod tests {
         // `cat` keeps its output open: the worker ends a child whose output ended, so a child that
         // closed it (`>/dev/null`) would be reaped and acknowledged before the drop.
         let mut dropped = link
-            .spawn(&sh("exec cat"), &cwd, &[], "a3", None)
+            .spawn(&sh("exec cat"), &cwd, &[], "a3", None, None)
             .await
             .unwrap();
         let live = link.attempts(&["a3"]).await.unwrap();

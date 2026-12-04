@@ -39,6 +39,13 @@
 - Each launch now reads its `PI_PY`/`PI_JS` pins from the overlay file it names, so the pins always
   match that overlay, also on Tern and workers.
 
+### Workers
+
+- Open a lane without a Git checkout with `workspace: "empty"` and a named `worker`. Omit `cwd`
+  and `worktree`. The lane uses the worker's OMP setup and usual done checks. Its working directory
+  at `<worker root>/lanes/<key>/work` is kept after close, and reopening resumes the same session
+  there. With `workspace` omitted, worker lanes still use a worktree at a pushed commit.
+
 ### Fixes
 
 - `cataly setup --lead-model`, the owner's `model.set` and the ops panel's Models now change

@@ -63,8 +63,8 @@ the checks that close it.
    Cataly's hub runs on your machine and passes your messages, with reply
    context, to the lead.
 2. **The lead takes it.** The lead is one long-running OMP session. It answers
-   small requests itself, or opens a **lane**: another OMP session in its own
-   worktree, with a brief and **done checks** such as "the PR is merged" or
+   small requests itself, or opens a **lane** with its own OMP session,
+   working directory, brief and **done checks** such as "the PR is merged" or
    "this command succeeds". Each lane gets its own thread.
 3. **The lane works and reports.** Lanes run in parallel and keep their sessions
    across restarts and updates, so work picks up where it was.
@@ -172,10 +172,15 @@ other machine, which allows the hub's key only for Cataly's worker mode and prin
 host-key fingerprint. Then `cataly worker add user@host --host-key SHA256:…` pins it and checks the
 connection; `cataly worker list` and `cataly worker doctor` show its state. Lanes there run tools
 with that user's rights, so a dedicated OS user is recommended. Ask for a lane "on linux-box" (or
-name a platform only that machine has) and the lead opens it there: the worker uses its own clone
-of the repository at a pushed commit, so uncommitted edits on the hub stay behind, and the thread's
-first line says so. If the worker is offline the lane waits and starts once it is reachable; if
-the connection drops, the lane resumes on the same session when the worker is back.
+name a platform only that machine has) and the lead opens it there. For repository work, the worker
+uses its own clone at a pushed commit, so uncommitted edits on the hub stay behind, and the thread's
+first line says so. If the worker is offline the lane waits and starts once it is reachable. If the
+connection drops, the lane resumes on the same session when the worker is back.
+
+For a task such as checking disk usage, the lead can open an empty workspace on the named worker
+with `workspace: "empty"`. It uses the worker's OMP setup and the usual done checks. Cataly keeps the
+working directory after close, and reopening uses the same session and files.
+[Worker configuration and CLI example](docs/config.md#workersname).
 
 ## Help
 

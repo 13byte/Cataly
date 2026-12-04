@@ -181,10 +181,15 @@ Fingerabdruck des Host-Schlüssels. Danach pinnt `cataly worker add user@host --
 ihn und prüft die Verbindung; `cataly worker list` und `cataly worker doctor` zeigen den Zustand.
 Lanes dort laufen mit den Rechten dieses Benutzers, daher wird ein eigener OS-Benutzer empfohlen.
 Bitte um eine Lane „auf linux-box“ (oder nenne eine Plattform, die nur dieser Rechner hat), und die
-Lead öffnet sie dort: Der Worker nutzt einen eigenen Klon des Repositorys auf einem gepushten
-Commit, nicht committete Änderungen auf dem Hub bleiben zurück, und die erste Zeile im Thread sagt
-das. Ist der Worker offline, wartet die Lane und startet, sobald er erreichbar ist; reißt die
+Lead öffnet sie dort. Für Repository-Arbeit nutzt der Worker einen eigenen Klon auf einem gepushten
+Commit. Nicht committete Änderungen auf dem Hub bleiben zurück, wie die erste Zeile im Thread
+erklärt. Ist der Worker offline, wartet die Lane und startet, sobald er erreichbar ist. Bricht die
 Verbindung ab, läuft die Lane auf derselben Sitzung weiter, wenn der Worker zurück ist.
+
+Für Aufgaben wie die Prüfung des freien Speicherplatzes kann die Lead mit `workspace: "empty"`
+einen leeren Arbeitsordner auf dem gewählten Worker öffnen. Ordner und Dateien bleiben nach dem
+Schließen erhalten, und beim Wiederöffnen läuft dieselbe Sitzung weiter.
+[Worker-Konfiguration und CLI-Beispiel](docs/config.md#workersname).
 
 ## Hilfe
 

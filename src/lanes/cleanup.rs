@@ -67,7 +67,8 @@ impl<R: Runtime> Lanes<R> {
             Ownership::FreshAttempt => {
                 rec.startup_cleanup = Some(cleanup);
                 // A bound attempt may already have background writers. It is not unused.
-                if rec.session_id.is_none() && cleanup.confirmed() {
+                if rec.empty_workspace.is_none() && rec.session_id.is_none() && cleanup.confirmed()
+                {
                     rec.intent = Some(Intent {
                         outcome: "fresh-rollback".into(),
                         note: why.clone(),
@@ -98,9 +99,13 @@ impl<R: Runtime> Lanes<R> {
         }
         hold_failed(&mut rec, &why);
         rec.receipt.push(format!("startup cleanup: {cleanup:?}"));
-        let detail = format!(
-            "{why}; conversation and work retained; correct the cause then reopen the lane"
-        );
+        let next = if rec.retryable_empty_open() {
+            "retry the original open (lane start if queued); retry requires proof OMP never spawned"
+        } else {
+            "reopen the lane"
+        };
+        let detail =
+            format!("{why}; conversation and work retained; correct the cause then {next}");
         self.announce_hold(&rec, rev, &detail).await;
         format!("failed: {detail}")
     }

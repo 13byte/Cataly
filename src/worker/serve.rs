@@ -21,7 +21,9 @@ use tokio::sync::{Notify, mpsc};
 
 use super::attempt::{self, AttemptState, Attempts, Report};
 use super::mux::{Mux, Timing};
-use super::{FILE_MAX, Hello, LINE_MAX, MARKER, PROTOCOL, Probed, method};
+use super::{
+    FILE_MAX, Hello, LINE_MAX, MARKER, PROTOCOL, Probed, WorkspaceIdentity, method, workspace,
+};
 use crate::host::lead::Lease;
 use crate::proto::{self, Line, Response, code};
 use crate::sys::command::{self, KILL_GRACE, Output, Spec};
@@ -122,18 +124,25 @@ pub(crate) fn run(hub: &str, paths: &Paths) -> u8 {
         Err(e) => return refuse(&e),
     };
     let root = root(paths, hub);
-    let attempts = Attempts::new(&root);
     for dir in [
         &paths.state_dir,
         &paths.state_dir.join("worker"),
         &root,
         &root.join("logs"),
-        attempts.dir(),
         &paths.runtime_dir,
     ] {
         if let Err(e) = crate::sys::fs::ensure_private_dir(dir) {
             return refuse(&e.to_string());
         }
+    }
+    // Give OMP canonical session paths from the first launch, as exact reopen requires.
+    let root = match root.canonicalize() {
+        Ok(root) => root,
+        Err(e) => return refuse(&format!("worker root: {e}")),
+    };
+    let attempts = Attempts::new(&root);
+    if let Err(e) = crate::sys::fs::ensure_private_dir(attempts.dir()) {
+        return refuse(&e.to_string());
     }
     crate::log::set_level(crate::log::Level::Warn);
     let runtime = match tokio::runtime::Builder::new_multi_thread()
@@ -283,6 +292,13 @@ where
     W: tokio::io::AsyncWrite + Unpin + Send + 'static,
     S: Future<Output = ()>,
 {
+    let image = workspace::Image::capture();
+    if let Some(error) = image.capture_error() {
+        crate::log::warn(
+            "worker workspace executable unavailable",
+            &[("error", &error)],
+        );
+    }
     let _lock = match take_lock(&worker.root.join("serve.lock")).await {
         Ok(lock) => lock,
         Err(e) => {
@@ -334,10 +350,11 @@ where
                 continue;
             }
         };
-        let (worker, mux, tx) = (Arc::clone(&worker), mux.clone(), tx.clone());
+        let (worker, image, mux, tx) =
+            (Arc::clone(&worker), image.clone(), mux.clone(), tx.clone());
         tokio::spawn(async move {
             let id = request.id;
-            let reply = match handle(&worker, &mux, &request.method, request.params).await {
+            let reply = match handle(&worker, &image, &mux, &request.method, request.params).await {
                 Ok(value) => Response::ok(id, value),
                 Err(message) => Response::err(id, code::REFUSED, message),
             };
@@ -420,6 +437,7 @@ struct ExecParams {
     argv: Vec<String>,
     cwd: Option<String>,
     env: HashMap<String, String>,
+    workspace: Option<WorkspaceIdentity>,
     timeout_ms: u64,
     cap: u64,
 }
@@ -430,6 +448,7 @@ struct SpawnParams {
     argv: Vec<String>,
     cwd: Option<String>,
     env: HashMap<String, String>,
+    workspace: Option<WorkspaceIdentity>,
     /// The hub's attempt token (protocol 2), recorded before the process exists.
     attempt: String,
     /// The OMP session the start is to bind, for the lease check once it ended.
@@ -448,6 +467,8 @@ struct FileParams {
     path: String,
     data: Option<String>,
     max: Option<u64>,
+    cwd: Option<String>,
+    workspace: Option<WorkspaceIdentity>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -464,17 +485,28 @@ fn parse<T: serde::de::DeserializeOwned + Default>(params: Value) -> Result<T, S
     serde_json::from_value(params).map_err(|e| format!("bad parameters: {e}"))
 }
 
+async fn blocking_file(
+    timeout_error: &str,
+    operation: impl FnOnce() -> Result<Value, String> + Send + 'static,
+) -> Result<Value, String> {
+    tokio::time::timeout(FILE_TIMEOUT, tokio::task::spawn_blocking(operation))
+        .await
+        .map_err(|_| timeout_error.to_string())?
+        .map_err(|e| e.to_string())?
+}
+
 async fn handle(
     worker: &Arc<Worker>,
+    image: &workspace::Image,
     mux: &Mux,
     name: &str,
     params: Value,
 ) -> Result<Value, String> {
     match name {
-        method::HELLO => Ok(serde_json::to_value(hello(worker).await).unwrap_or_default()),
+        method::HELLO => Ok(serde_json::to_value(hello(worker, image).await).unwrap_or_default()),
         method::STATUS => status(worker).await,
-        method::EXEC => exec(worker, parse(params)?).await,
-        method::SPAWN => spawn(worker, mux, parse(params)?).await,
+        method::EXEC => exec(worker, image, parse(params)?).await,
+        method::SPAWN => spawn(worker, image, mux, parse(params)?).await,
         method::SIGNAL => signal(worker, &parse(params)?),
         method::ATTEMPTS => attempts(worker, parse(params)?).await,
         method::FORGET_ATTEMPTS => {
@@ -493,24 +525,46 @@ async fn handle(
         method::READ | method::STAT | method::WRITE => {
             let p: FileParams = parse(params)?;
             let (worker, name) = (Arc::clone(worker), name.to_string());
-            tokio::time::timeout(
-                FILE_TIMEOUT,
-                tokio::task::spawn_blocking(move || file(&worker, &name, &p)),
-            )
+            blocking_file("the file operation took longer than 10 s", move || {
+                file(&worker, &name, &p)
+            })
             .await
-            .map_err(|_| "the file operation took longer than 10 s".to_string())?
-            .map_err(|e| e.to_string())?
+        }
+        method::WORKSPACE => {
+            let worker = Arc::clone(worker);
+            blocking_file("the workspace operation took longer than 10 s", move || {
+                if params.get("identity_only") == Some(&Value::Bool(true)) {
+                    let root_id = workspace::root_id(&worker.root)
+                        .map_err(|e| format!("worker workspace root identity: {e}"))?;
+                    return Ok(json!({ "root_id": root_id }));
+                }
+                let p: workspace::Params =
+                    serde_json::from_value(params).map_err(|e| format!("bad parameters: {e}"))?;
+                let root_id = if p.create {
+                    Some(
+                        p.root_id
+                            .as_deref()
+                            .ok_or("workspace allocation needs the worker root identity")?,
+                    )
+                } else {
+                    None
+                };
+                let directory = workspace::resolve(&worker.root, &p.identity, root_id)?;
+                let cwd = directory
+                    .cwd
+                    .to_str()
+                    .ok_or("worker workspace path is not UTF-8")?;
+                Ok(json!({ "cwd": cwd }))
+            })
+            .await
         }
         method::FORGET => forget(&worker.hub),
         method::FIND | method::VERIFY => {
             let (worker, name) = (Arc::clone(worker), name.to_string());
-            tokio::time::timeout(
-                FILE_TIMEOUT,
-                tokio::task::spawn_blocking(move || transcript(&worker, &name, &params)),
-            )
+            blocking_file("the session file check took longer than 10 s", move || {
+                transcript(&worker, &name, &params)
+            })
             .await
-            .map_err(|_| "the session file check took longer than 10 s".to_string())?
-            .map_err(|e| e.to_string())?
         }
         other => Err(format!("unknown worker method {other}")),
     }
@@ -549,11 +603,11 @@ async fn version_of(argv: Vec<String>, worker: &Worker) -> Probed {
     }
 }
 
-async fn hello(worker: &Worker) -> Hello {
+async fn hello(worker: &Worker, image: &workspace::Image) -> Hello {
     let omp = version_of(worker.program(&["omp".into(), "--version".into()]), worker);
     let git = version_of(vec!["git".into(), "--version".into()], worker);
     let (omp, git) = tokio::join!(omp, git);
-    // An older Cataly names neither its command nor its environment.
+    // The simulated older build reports only the capabilities it had.
     let (protocol, version, current) = match older() {
         Some((protocol, version)) => (protocol, version, false),
         None => (PROTOCOL, env!("CARGO_PKG_VERSION").to_string(), true),
@@ -565,6 +619,7 @@ async fn hello(worker: &Worker) -> Hello {
         os: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
         root: worker.root.display().to_string(),
+        empty_workspace: current && image.capture_error().is_none(),
         omp,
         git,
         bridge_link: crate::omp::extension::check().err(),
@@ -617,18 +672,22 @@ async fn status(worker: &Worker) -> Result<Value, String> {
     }))
 }
 
-async fn exec(worker: &Worker, p: ExecParams) -> Result<Value, String> {
+async fn exec(worker: &Worker, image: &workspace::Image, p: ExecParams) -> Result<Value, String> {
     if p.argv.is_empty() {
         return Err("exec needs a program".into());
     }
-    let argv = worker.program(&p.argv);
-    let cwd = match &p.cwd {
-        Some(c) if Path::new(c).is_absolute() => PathBuf::from(c),
-        Some(c) => worker.root.join(c),
-        None => worker.root.clone(),
-    };
-    let env = worker.env(&p.env);
-    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let mut child = ChildCommand::new(worker, &p.argv, &p.env);
+    if let Some(identity) = &p.workspace {
+        child = child
+            .in_workspace(worker, image, p.cwd.as_deref(), identity)
+            .await?;
+    } else {
+        child.cwd = Some(match &p.cwd {
+            Some(c) => worker.root.join(c),
+            None => worker.root.clone(),
+        });
+    }
+    let env = child.env_refs();
     let timeout = Duration::from_millis(p.timeout_ms).clamp(Duration::from_secs(1), EXEC_MAX);
     let cap = if p.cap == 0 {
         EXEC_CAP
@@ -636,8 +695,8 @@ async fn exec(worker: &Worker, p: ExecParams) -> Result<Value, String> {
         p.cap.min(EXEC_CAP)
     };
     let done = command::run(&Spec {
-        argv: &argv,
-        cwd: Some(&cwd),
+        argv: &child.argv,
+        cwd: child.cwd.as_deref(),
         env: &env,
         timeout,
         kill_grace: KILL_GRACE,
@@ -649,42 +708,111 @@ async fn exec(worker: &Worker, p: ExecParams) -> Result<Value, String> {
     Ok(super::link::exec_reply(&done))
 }
 
+struct ChildCommand {
+    argv: Vec<String>,
+    cwd: Option<PathBuf>,
+    env: Vec<(String, String)>,
+}
+
+impl ChildCommand {
+    fn new(worker: &Worker, argv: &[String], env: &HashMap<String, String>) -> Self {
+        Self {
+            argv: worker.program(argv),
+            cwd: None,
+            env: worker.env(env),
+        }
+    }
+
+    fn env_refs(&self) -> Vec<(&str, &str)> {
+        self.env
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect()
+    }
+
+    async fn for_omp(
+        worker: &Worker,
+        image: &workspace::Image,
+        p: &SpawnParams,
+        logs: &Path,
+    ) -> Result<(Self, Option<workspace::LaunchFailure>), String> {
+        let mut command = Self::new(worker, &p.argv, &p.env);
+        if let Some(identity) = &p.workspace {
+            command = command
+                .in_workspace(worker, image, p.cwd.as_deref(), identity)
+                .await?;
+            let proof = workspace::LaunchFailure::new(logs)?;
+            command.env.push(proof.env());
+            return Ok((command, Some(proof)));
+        }
+        command.cwd = Some(match &p.cwd {
+            Some(c) => worker.confine(c)?,
+            None => worker.root.clone(),
+        });
+        Ok((command, None))
+    }
+
+    async fn in_workspace(
+        mut self,
+        worker: &Worker,
+        image: &workspace::Image,
+        cwd: Option<&str>,
+        identity: &WorkspaceIdentity,
+    ) -> Result<Self, String> {
+        let launch = workspace::Launch {
+            root: worker.root.clone(),
+            cwd: cwd
+                .ok_or("workspace command needs its working directory")?
+                .into(),
+            identity: identity.clone(),
+        };
+        let payload = launch.encode()?;
+        let exe = image.program(&worker.root).await?;
+        self.argv
+            .splice(..0, [exe, workspace::EXEC_ARG.into(), "--".into()]);
+        // Keep the hub's environment inert until the child has verified the workspace.
+        for (key, _) in &mut self.env {
+            key.insert_str(0, workspace::CHILD_ENV_PREFIX);
+        }
+        self.env.push((workspace::EXEC_ENV.into(), payload));
+        Ok(self)
+    }
+}
+
 /// Starts the worker's own OMP for one attempt on a new channel: its stdout flows to the hub, the
 /// hub's bytes to its stdin. The attempt is recorded before the process exists; the hub's end of
 /// input, the end of the child's output, the stream's end or a stop closes it by the HOST-20 rule,
 /// and then its recorded end goes to the hub as the channel's one `exit` frame.
-async fn spawn(worker: &Arc<Worker>, mux: &Mux, p: SpawnParams) -> Result<Value, String> {
+async fn spawn(
+    worker: &Arc<Worker>,
+    image: &workspace::Image,
+    mux: &Mux,
+    p: SpawnParams,
+) -> Result<Value, String> {
     if p.argv.first().map(String::as_str) != Some("omp") {
         return Err("spawn runs only omp".into());
     }
+    let logs = worker.root.join("logs");
+    let (command, launch_failure) = ChildCommand::for_omp(worker, image, &p, &logs).await?;
     if worker.children().len() >= CHILDREN_MAX {
         return Err(format!(
             "{CHILDREN_MAX} OMP children already run for this hub"
         ));
     }
-    let argv = worker.program(&p.argv);
-    let cwd = match &p.cwd {
-        Some(c) => worker.confine(c)?,
-        None => worker.root.clone(),
-    };
-    let env = worker.env(&p.env);
-    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let env = command.env_refs();
     // A refusal before this line started nothing; after it, every failure answers with the state
     // it recorded, so the hub knows whether a process existed.
     let mut record = worker.attempts.begin(&p.attempt, p.session.as_deref())?;
-    let stderr = worker
-        .root
-        .join("logs")
-        .join(format!("omp-{}.err", p.attempt));
-    let mut child = match command::attach(&argv, Some(&cwd), &env, Some(&stderr), STDERR_CAP) {
+    let stderr = logs.join(format!("omp-{}.err", p.attempt));
+    let mut child = match command::attach(
+        &command.argv,
+        command.cwd.as_deref(),
+        &env,
+        Some(&stderr),
+        STDERR_CAP,
+    ) {
         Ok(child) => child,
-        Err(e) => {
-            let never = AttemptState::Reaped {
-                exit: attempt::Reaped::NotSpawned,
-                lease: Lease::Unknown,
-            };
-            return Ok(failed(&mut record, &never, &e.to_string()));
-        }
+        Err(e) => return Ok(failed(&mut record, not_spawned(), &e.to_string())),
     };
     let pid = child.pid();
     let pipes = match record.spawned(pid).await {
@@ -705,8 +833,8 @@ async fn spawn(worker: &Arc<Worker>, mux: &Mux, p: SpawnParams) -> Result<Value,
         Ok(opened) => opened,
         Err(e) => {
             let (exit, _) = child.close(Duration::ZERO, KILL_GRACE).await;
-            let closed = AttemptState::closed(exit, Lease::Unknown);
-            return Ok(failed(&mut record, &closed, &e));
+            let state = closed_attempt(exit, launch_failure, None).await;
+            return Ok(failed(&mut record, state, &e));
         }
     };
     let stop = Arc::new(Notify::new());
@@ -742,7 +870,12 @@ async fn spawn(worker: &Arc<Worker>, mux: &Mux, p: SpawnParams) -> Result<Value,
         if !output_ended {
             let _ = tokio::time::timeout(Duration::from_secs(2), output).await;
         }
-        acknowledge(&worker2, &mux2, channel, &mut record, exit).await;
+        let lease = record
+            .session()
+            .filter(|_| !mux2.is_closed())
+            .map(|session| (worker2.as_ref(), session));
+        let state = closed_attempt(exit, launch_failure, lease).await;
+        acknowledge(&mux2, channel, &mut record, state).await;
         worker2.children().remove(&channel);
     });
     Ok(json!({
@@ -753,23 +886,39 @@ async fn spawn(worker: &Arc<Worker>, mux: &Mux, p: SpawnParams) -> Result<Value,
     }))
 }
 
-/// Records how the attempt's OMP ended, then acknowledges it as the channel's last frame. The lease
-/// is asked only while the hub can still hear the answer; on a closed stream the record alone
-/// answers `attempts` later.
-async fn acknowledge(
-    worker: &Worker,
-    mux: &Mux,
-    channel: u32,
-    record: &mut attempt::Attempt,
+fn not_spawned() -> AttemptState {
+    AttemptState::Reaped {
+        exit: attempt::Reaped::NotSpawned,
+        lease: Lease::Unknown,
+    }
+}
+
+/// In workspace mode the worker initially attaches to the verifier, which execs OMP under the
+/// same PID. Only the verifier's private receipt, read after a reap, proves OMP never started.
+async fn closed_attempt(
     exit: command::Exit,
-) {
-    let lease = if mux.is_closed() {
-        Lease::Unknown
-    } else {
-        lease_of(worker, record.session()).await
+    failure: Option<workspace::LaunchFailure>,
+    lease: Option<(&Worker, &str)>,
+) -> AttemptState {
+    if exit != command::Exit::Unknown
+        && failure
+            .as_ref()
+            .is_some_and(workspace::LaunchFailure::confirmed)
+    {
+        return not_spawned();
+    }
+    let lease = match lease {
+        Some((worker, session)) => lease_of(worker, session).await,
+        None => Lease::Unknown,
     };
-    let state = AttemptState::closed(exit, lease);
-    record_end(record, &state);
+    AttemptState::closed(exit, lease)
+}
+
+/// Records how the attempt's OMP ended, then acknowledges it as the channel's last frame. The lease
+/// is checked by the caller while the hub can still hear the answer; the durable record answers
+/// `attempts` after a reconnect.
+async fn acknowledge(mux: &Mux, channel: u32, record: &mut attempt::Attempt, state: AttemptState) {
+    let state = record_end(record, state);
     let report = Report {
         attempt: record.token().to_string(),
         state,
@@ -781,28 +930,40 @@ async fn acknowledge(
 
 /// The `spawn` answer of an attempt that failed after it was recorded: the reason, and the state
 /// the worker recorded for it (never started, or how the started process ended).
-fn failed(record: &mut attempt::Attempt, state: &AttemptState, why: &str) -> Value {
-    record_end(record, state);
+fn failed(record: &mut attempt::Attempt, state: AttemptState, why: &str) -> Value {
+    let state = record_end(record, state);
     json!({ "attempt": record.token(), "failed": why, "state": state })
 }
 
-/// Records the attempt's end; a record that cannot be written is logged, and `attempts` then
-/// answers from the process identity alone.
-fn record_end(record: &mut attempt::Attempt, state: &AttemptState) {
-    if let Err(e) = record.ended(state) {
+/// Records the attempt's end before replying. Retrying a launch requires durable proof.
+fn record_end(record: &mut attempt::Attempt, state: AttemptState) -> AttemptState {
+    let allows_retry = matches!(
+        state,
+        AttemptState::Reaped {
+            exit: attempt::Reaped::NotSpawned,
+            ..
+        }
+    );
+    if let Err(e) = record.ended(&state) {
         crate::log::warn(
             "attempt end not recorded",
             &[("attempt", &record.token()), ("error", &e)],
         );
+        if allows_retry {
+            return AttemptState::Unknown {
+                reason: "the worker could not record that OMP never started".into(),
+            };
+        }
     }
+    #[cfg(debug_assertions)]
+    if allows_retry {
+        crate::sys::fault::point("worker_after_workspace_not_spawned");
+    }
+    state
 }
 
-/// OMP's lease answer for `session` on this worker, `unknown` when none is named or OMP cannot say
-/// within [`LEASE_BOUND`].
-async fn lease_of(worker: &Worker, session: Option<&str>) -> Lease {
-    let Some(id) = session else {
-        return Lease::Unknown;
-    };
+/// OMP's lease answer for `id` on this worker, `unknown` when OMP cannot say within [`LEASE_BOUND`].
+async fn lease_of(worker: &Worker, id: &str) -> Lease {
     let argv = worker.program(&[
         "omp".into(),
         "session".into(),
@@ -883,9 +1044,12 @@ fn signal(worker: &Worker, p: &SignalParams) -> Result<Value, String> {
 
 /// `read`, `stat` and `write` under the root.
 fn file(worker: &Worker, name: &str, p: &FileParams) -> Result<Value, String> {
+    if name == method::READ {
+        return read_file(worker, p);
+    }
     let path = worker.confine(&p.path)?;
-    match name {
-        method::STAT => Ok(match std::fs::metadata(&path) {
+    if name == method::STAT {
+        return Ok(match std::fs::metadata(&path) {
             Ok(m) => json!({
                 "exists": true,
                 "kind": if m.is_dir() { "dir" } else if m.is_file() { "file" } else { "other" },
@@ -894,36 +1058,61 @@ fn file(worker: &Worker, name: &str, p: &FileParams) -> Result<Value, String> {
                 "real": std::fs::canonicalize(&path).ok().map(|r| r.display().to_string()),
             }),
             Err(_) => json!({ "exists": false, "path": path.display().to_string() }),
-        }),
-        method::READ => {
-            use std::io::Read as _;
-            let max = p.max.unwrap_or(FILE_MAX).min(FILE_MAX);
-            let file =
-                std::fs::File::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-            let size = file.metadata().map_or(0, |m| m.len());
-            let mut bytes = Vec::new();
-            file.take(max)
-                .read_to_end(&mut bytes)
-                .map_err(|e| format!("{}: {e}", path.display()))?;
-            Ok(json!({
-                "data": crate::sys::base64::encode(&bytes),
-                "size": size,
-                "truncated": size > max,
-            }))
-        }
-        _ => {
-            let data = p.data.as_deref().ok_or("write needs data")?;
-            let bytes = crate::sys::base64::decode(data).ok_or("data is not base64")?;
-            if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > FILE_MAX {
-                return Err("larger than 8 MiB".into());
-            }
-            if let Some(dir) = path.parent() {
-                std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-            }
-            crate::sys::fs::write_atomic(&path, &bytes).map_err(|e| e.to_string())?;
-            Ok(json!({ "size": bytes.len() }))
-        }
+        });
     }
+    let data = p.data.as_deref().ok_or("write needs data")?;
+    let bytes = crate::sys::base64::decode(data).ok_or("data is not base64")?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > FILE_MAX {
+        return Err("larger than 8 MiB".into());
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    crate::sys::fs::write_atomic(&path, &bytes).map_err(|e| e.to_string())?;
+    Ok(json!({ "size": bytes.len() }))
+}
+
+fn read_file(worker: &Worker, p: &FileParams) -> Result<Value, String> {
+    use std::io::Read as _;
+
+    let (file, size, path) = if let Some(identity) = &p.workspace {
+        let cwd = p
+            .cwd
+            .as_deref()
+            .ok_or("workspace read needs its working directory")?;
+        let directory = workspace::open_verified(&worker.root, identity, Path::new(cwd))?;
+        let path = PathBuf::from(&p.path);
+        let (file, size) = directory
+            .open_file(&path)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        (file, size, path)
+    } else {
+        let path = worker.confine(&p.path)?;
+        let file = std::fs::File::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let size = file.metadata().map_or(0, |m| m.len());
+        (file, size, path)
+    };
+    let max = p.max.unwrap_or(FILE_MAX).min(FILE_MAX);
+    let mut bytes = Vec::new();
+    // Workspace evidence must reach EOF. Detect data beyond the cap even if the file grew.
+    let read_limit = if p.workspace.is_some() { max + 1 } else { max };
+    file.take(read_limit)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let truncated = if p.workspace.is_some() {
+        let truncated = u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max;
+        if truncated {
+            bytes.pop();
+        }
+        truncated
+    } else {
+        size > max
+    };
+    Ok(json!({
+        "data": crate::sys::base64::encode(&bytes),
+        "size": size,
+        "truncated": truncated,
+    }))
 }
 
 /// `~/.ssh/authorized_keys`.

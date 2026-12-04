@@ -43,7 +43,10 @@ impl<R: Runtime> Lanes<R> {
     pub(super) async fn remove_worktree(&self, rec: &Record, path: &str) -> Result<(), String> {
         let _worktree_use = self.worktree_use.write().await;
         let (saved, _) = self.load(&rec.key).await?;
-        if saved.run_id != rec.run_id || !saved.worktrees.iter().any(|p| p == path) {
+        if saved.empty_workspace.is_some()
+            || saved.run_id != rec.run_id
+            || !saved.worktrees.iter().any(|p| p == path)
+        {
             return Err("worktree ownership changed".into());
         }
         let intent = saved

@@ -56,6 +56,13 @@ impl<R: Runtime> Lanes<R> {
             max_cost: rec.ceilings.cost,
             look_only: rec.look_only,
             worker: rec.worker.clone(),
+            workspace: rec
+                .empty_workspace
+                .as_ref()
+                .map(|token| crate::worker::WorkspaceIdentity {
+                    key: rec.key.clone(),
+                    token: token.clone(),
+                }),
             quota_blocked: None,
         })
     }

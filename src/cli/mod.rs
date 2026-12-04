@@ -13,6 +13,7 @@ mod slot;
 mod transcribe;
 mod worker;
 
+use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::path::Path;
 use std::process::ExitCode;
@@ -58,7 +59,20 @@ const RUN_TIMEOUT: Duration = Duration::from_mins(24 * 60 + 2);
 
 /// Entry point of the binary.
 pub(crate) fn main() -> ExitCode {
-    let words: Vec<String> = std::env::args().skip(1).collect();
+    let mut args = std::env::args_os().skip(1);
+    let first = args.next();
+    if first.as_deref() == Some(OsStr::new(crate::worker::WORKSPACE_EXEC_ARG)) {
+        let error = crate::worker::run_workspace_child(args);
+        return ExitCode::from(fail(exit::FAILED, &error));
+    }
+    let Ok(words) = first
+        .into_iter()
+        .chain(args)
+        .map(OsString::into_string)
+        .collect::<Result<Vec<_>, _>>()
+    else {
+        return ExitCode::from(fail(exit::USAGE, "command arguments must be UTF-8"));
+    };
     // `slot` keeps its command's words verbatim after `--`, so it parses its own line.
     // `transcribe` takes one path or URL and runs locally against the owner's command.
     if words.first().map(String::as_str) == Some("transcribe") {

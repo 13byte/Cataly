@@ -185,6 +185,15 @@ pub(crate) struct Record {
     /// Its `cwd` and `worktrees` are then paths on that worker.
     #[serde(default)]
     pub(crate) worker: Option<String>,
+    /// Ownership token for an explicitly empty worker workspace. Older records use a checkout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) empty_workspace: Option<String>,
+    /// The first empty-workspace save consumed the owner's original admission.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) empty_owner_admitted: bool,
+    /// A requested first message still owns the opening of the new thread.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) empty_kickoff_pending: bool,
 }
 
 pub(crate) const fn default_priority() -> u8 {
@@ -194,6 +203,26 @@ pub(crate) const fn default_priority() -> u8 {
 impl Record {
     pub(crate) fn open(&self) -> bool {
         self.state != State::Closed
+    }
+
+    pub(super) fn unbound_empty_open(&self) -> bool {
+        self.empty_workspace.is_some()
+            && matches!(self.state, State::Starting | State::Held)
+            && self.intent.is_none()
+            && self.pending_reopen.is_none()
+            && self.session_id.is_none()
+            && self.session_file.is_none()
+    }
+
+    pub(super) fn retryable_empty_open(&self) -> bool {
+        self.unbound_empty_open()
+            && matches!(
+                self.startup_cleanup,
+                Some(
+                    crate::host::startup::Cleanup::NotSpawned
+                        | crate::host::startup::Cleanup::Unknown
+                )
+            )
     }
 
     /// Where the lane's per-machine work runs: here, or on its worker.
@@ -255,6 +284,24 @@ pub(crate) struct OpenInput {
     pub(crate) expires_hours: Option<f64>,
     /// A configured worker to run the lane on (docs/design/workers.md 2.6).
     pub(crate) worker: Option<String>,
+    pub(crate) workspace: Option<WorkspaceMode>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum WorkspaceMode {
+    Empty,
+}
+
+pub(super) fn check_workspace_fields(input: &OpenInput, value: &Value) -> Result<(), String> {
+    use crate::params as p;
+
+    if input.workspace.is_some()
+        && (p::CWD.raw(value).is_some() || p::WORKTREE.raw(value).is_some())
+    {
+        return Err("workspace empty cannot be combined with cwd or worktree".into());
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -265,6 +312,13 @@ pub(crate) struct Worktree {
     pub(crate) base: String,
 }
 
+/// The local checkout or hub source checkout of an ordinary lane.
+#[derive(Debug, Clone)]
+pub(crate) struct Checkout {
+    pub(crate) cwd: PathBuf,
+    pub(crate) worktree: Option<Worktree>,
+}
+
 /// An open that passed every check: the parts the record is built from.
 #[derive(Debug, Clone)]
 pub(crate) struct Validated {
@@ -273,13 +327,13 @@ pub(crate) struct Validated {
     pub(crate) brief: String,
     pub(crate) checks: Vec<Signal>,
     pub(crate) thread: Option<String>,
-    pub(crate) cwd: PathBuf,
+    /// Absent only for an explicitly empty worker workspace.
+    pub(crate) checkout: Option<Checkout>,
     pub(crate) model: String,
     pub(crate) thinking: Option<String>,
     pub(crate) origin: Option<String>,
     pub(crate) look_only: bool,
     pub(crate) ceilings: Ceilings,
-    pub(crate) worktree: Option<Worktree>,
     pub(crate) priority: u8,
     pub(crate) warnings: Vec<String>,
     pub(crate) worker: Option<String>,
@@ -465,6 +519,44 @@ pub(crate) fn validate(input: &OpenInput, settings: &LaneSettings) -> Result<Val
         _ => (model, None),
     };
     let ceilings = ceilings(input.ceilings.as_ref(), &settings.ceilings)?;
+    let worker = named(input.worker.as_deref());
+    let checkout = match input.workspace {
+        Some(WorkspaceMode::Empty) => {
+            if worker.is_none() {
+                return Err("workspace empty requires a named worker".into());
+            }
+            if input.cwd.is_some() || input.worktree.is_some() {
+                return Err("workspace empty cannot be combined with cwd or worktree".into());
+            }
+            None
+        }
+        None => Some(checkout(input, settings)?),
+    };
+    let thread = thread(input.thread.as_deref())?;
+    let mut warnings = Vec::new();
+    if thread.is_none() {
+        warnings.push("no thread: reports stay with the lead".into());
+    }
+    Ok(Validated {
+        key: input.key.clone(),
+        title: title.to_string(),
+        brief,
+        checks,
+        thread,
+        checkout,
+        model,
+        thinking,
+        origin: input.origin.clone(),
+        look_only: input.look_only,
+        ceilings,
+        priority,
+        warnings,
+        worker,
+        owner_word: None,
+    })
+}
+
+fn checkout(input: &OpenInput, settings: &LaneSettings) -> Result<Checkout, String> {
     let cwd = input
         .cwd
         .as_deref()
@@ -480,7 +572,6 @@ pub(crate) fn validate(input: &OpenInput, settings: &LaneSettings) -> Result<Val
     if !cwd.is_dir() {
         return Err(format!("{} is not a directory", cwd.display()));
     }
-    let thread = thread(input.thread.as_deref())?;
     if let Some(w) = &input.worktree
         && (!Path::new(&w.path).is_absolute()
             || w.branch.trim().is_empty()
@@ -488,37 +579,31 @@ pub(crate) fn validate(input: &OpenInput, settings: &LaneSettings) -> Result<Val
     {
         return Err("worktree needs an absolute path, a branch and a base".into());
     }
-    let mut warnings = Vec::new();
-    if thread.is_none() {
-        warnings.push("no thread: reports stay with the lead".into());
-    }
-    Ok(Validated {
-        key: input.key.clone(),
-        title: title.to_string(),
-        brief,
-        checks,
-        thread,
+    Ok(Checkout {
         cwd,
-        model,
-        thinking,
-        origin: input.origin.clone(),
-        look_only: input.look_only,
-        ceilings,
         worktree: input.worktree.clone(),
-        priority,
-        warnings,
-        worker: named(input.worker.as_deref()),
-        owner_word: None,
     })
 }
 
-/// A digest of the inputs for request-ID dedupe (LANE req. 10); the brief is only hashed.
-pub(crate) fn digest(input: &OpenInput) -> String {
+/// Empty-workspace retries bind the resolved brief, thread creation, kickoff and owner message.
+/// Ordinary opens retain their request-ID digest (LANE req. 10).
+pub(super) fn open_digest(
+    input: &OpenInput,
+    valid: &Validated,
+    thread_from: Option<&str>,
+    kickoff: Option<&str>,
+    owner: Option<&str>,
+) -> String {
+    let (brief, brief_file) = if input.workspace.is_some() {
+        (Some(valid.brief.as_str()), None)
+    } else {
+        (input.brief.as_deref(), input.brief_file.as_deref())
+    };
     let mut doc = serde_json::json!([
         input.key,
         input.title,
-        input.brief,
-        input.brief_file,
+        brief,
+        brief_file,
         input.checks,
         input.thread,
         input.cwd,
@@ -531,8 +616,20 @@ pub(crate) fn digest(input: &OpenInput) -> String {
         [], // Preserve pre-0.2.9 request digests for opens without predecessors.
     ]);
     // Added last and only when set, so digests of earlier local opens stay the same.
-    if let (Some(worker), Some(list)) = (&input.worker, doc.as_array_mut()) {
-        list.push(serde_json::json!(worker));
+    if let Some(list) = doc.as_array_mut() {
+        if let Some(worker) = &input.worker {
+            list.push(serde_json::json!(worker));
+        }
+        if let Some(workspace) = input.workspace {
+            list.push(serde_json::json!([
+                workspace,
+                thread_from,
+                kickoff,
+                owner,
+                input.request_id,
+                input.expires_hours
+            ]));
+        }
     }
     crate::config::sha256_hex(doc.to_string().as_bytes())
 }
@@ -568,7 +665,7 @@ pub(crate) fn kickoff(rec: &Record, steps: &[(String, String)]) -> String {
         "Lane instructions\n\
          - You are lane {key}. Thread: {thread}. Done when every check passes: {checks}.\n\
          - The lead owns the thread's title and finished state; never rename, archive or mark it.\n\
-         - Keep to the recorded directory {cwd}, its repository, branch and acceptance. Ask the lead \
+         - Keep to the recorded directory {cwd} and the scope in the brief. Ask the lead \
          (report kind waiting) about missing or conflicting facts; never invent them.\n\
          - Report with the cataly_lane tool: op report (kind progress, stuck, waiting, stopped or \
          finished; text; optional summary; files and calls as evidence), op step after each external \
@@ -661,6 +758,9 @@ mod tests {
         i.ceilings = Some(json!({ "cost": "off", "minutes": 30 }));
         let v = validate(&i, &settings).unwrap();
         assert_eq!((v.ceilings.cost, v.ceilings.minutes), (None, Some(30.0)));
-        assert_ne!(digest(&input()), digest(&i));
+        assert_ne!(
+            open_digest(&input(), &v, None, None, None),
+            open_digest(&i, &v, None, None, None)
+        );
     }
 }

@@ -80,6 +80,13 @@ impl Word {
     pub(crate) fn tag(&self) -> String {
         format!("{}:{}/{}", self.relay, self.room, self.message)
     }
+
+    pub(crate) fn admission(&self, operation: &str) -> crate::store::lead::OwnerAdmission {
+        crate::store::lead::OwnerAdmission {
+            identity: format!("{operation}:{}", self.tag()),
+            admitted_ms: self.admitted_ms,
+        }
+    }
 }
 
 /// `discord:<room>/<message>` or the envelope's `[discord <room>/<message>]`; also how the lead's
@@ -96,10 +103,18 @@ pub(crate) fn cited(text: &str) -> Option<(&str, &str, &str)> {
         .then_some((relay, room, message))
 }
 
+/// Parses the citation without looking up its relay message.
+pub(crate) fn citation(input: &Value) -> Result<(&str, &str, &str), String> {
+    p::MESSAGE
+        .text(input)
+        .and_then(cited)
+        .ok_or_else(|| CITE.into())
+}
+
 /// The owner's word the op's `message` names, or why there is none.
 pub(crate) async fn word(store: &Store, input: &Value) -> Result<Word, String> {
     let named = p::MESSAGE.text(input).ok_or(CITE)?;
-    let (relay, room, message) = cited(named).ok_or(CITE)?;
+    let (relay, room, message) = citation(input)?;
     let (relay, room, message) = (relay.to_string(), room.to_string(), message.to_string());
     let found = {
         let (relay, room, message) = (relay.clone(), room.clone(), message.clone());
@@ -130,13 +145,23 @@ pub(crate) async fn word(store: &Store, input: &Value) -> Result<Word, String> {
 
 /// Spends `word` on `what` once: the same owner message never runs it a second time.
 pub(crate) async fn once(store: &Store, word: &Word, what: &str) -> Result<(), String> {
-    let spend = LeadWrite::OwnerOnce {
-        identity: format!("{what}:{}", word.tag()),
-        admitted_ms: word.admitted_ms,
-    };
+    let spend = LeadWrite::OwnerOnce(word.admission(what));
     match store.lead(spend).await.map_err(|e| e.to_string())? {
         LeadDone::Refused(why) => Err(format!("{what}: {why}; it runs once per owner message")),
         _ => Ok(()),
+    }
+}
+
+/// Refuse an unusable owner message before preparing a lane's external resources.
+pub(crate) async fn preflight(store: &Store, word: &Word, what: &str) -> Result<(), String> {
+    let admission = word.admission(what);
+    let refusal = store
+        .read(move |r| r.owner_admission_refusal(&admission, crate::sys::now_ms()))
+        .await
+        .map_err(|e| e.to_string())?;
+    match refusal {
+        Some(why) => Err(format!("{what}: {why}; it runs once per owner message")),
+        None => Ok(()),
     }
 }
 

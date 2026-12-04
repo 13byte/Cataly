@@ -483,15 +483,21 @@ impl<R: Runtime> Lanes<R> {
     /// messages. `Ok(lines)` to close; `Err(Some(reasons))` objects; `Err(None)` postpones.
     async fn close_checks(&self, rec: &Record) -> Result<Vec<String>, Option<Vec<String>>> {
         let mut reasons = Vec::new();
-        let dirs: Vec<PathBuf> = if rec.worktrees.is_empty() {
-            vec![PathBuf::from(&rec.cwd)]
+        if rec.empty_workspace.is_some() {
+            self.verify_empty_workspace(rec)
+                .await
+                .map_err(|why| Some(vec![why]))?;
         } else {
-            rec.worktrees.iter().map(PathBuf::from).collect()
-        };
-        let place = rec.place();
-        for dir in dirs {
-            if let Some(why) = git::unsent(&place, &dir).await {
-                reasons.push(format!("unsent work: {why}"));
+            let dirs: Vec<PathBuf> = if rec.worktrees.is_empty() {
+                vec![PathBuf::from(&rec.cwd)]
+            } else {
+                rec.worktrees.iter().map(PathBuf::from).collect()
+            };
+            let place = rec.place();
+            for dir in dirs {
+                if let Some(why) = git::unsent(&place, &dir).await {
+                    reasons.push(format!("unsent work: {why}"));
+                }
             }
         }
         let results = self.read_checks(rec).await;
@@ -641,9 +647,51 @@ impl<R: Runtime> Lanes<R> {
         let rev = self
             .save(&rec, Some(rev), Some(format!("close intent: {note}")))
             .await?;
-        #[cfg(debug_assertions)]
-        crate::sys::fault::point("lane_after_close_intent");
         self.finish_close(rec, rev).await
+    }
+
+    async fn stop_writer_for_close(
+        &self,
+        rec: &mut Record,
+        intent: &mut Intent,
+    ) -> Result<(), String> {
+        let live = self.session(&rec.key);
+        intent.quiescence = rec.startup_cleanup.unwrap_or_default();
+        if let Some(s) = &live {
+            if let Some(snap) = s.snapshot().goal.as_ref()
+                && snap.status == GoalStatus::Active
+            {
+                let _ = goal_to(&**s, "pause", &STOPPED).await;
+            }
+            let stopped = super::supervisor::stop(&**s).await;
+            intent.quiescence = stopped.cleanup;
+            rec.startup_cleanup = Some(stopped.cleanup);
+            intent
+                .receipt
+                .push(format!("writer cleanup: {}", stopped.detail));
+            if s.alive() {
+                return Err("the lane's process is still running; the close is held".into());
+            }
+        }
+        self.drop_session(&rec.key);
+        if rec.empty_workspace.is_some() && !intent.quiescence.confirmed() {
+            match self.previous_exit(rec).await {
+                Ok(Some(cleanup)) if cleanup.confirmed() => {
+                    intent.quiescence = cleanup;
+                    rec.startup_cleanup = Some(cleanup);
+                }
+                evidence => {
+                    let why = evidence.err().unwrap_or_else(|| "no exit proof".into());
+                    return Err(format!(
+                        "the writer's exit is unconfirmed; close held and workspace retained: {why}"
+                    ));
+                }
+            }
+        }
+        intent
+            .receipt
+            .push(format!("session was live: {}", live.is_some()));
+        Ok(())
     }
 
     /// The close steps after the intent, each recorded; a crash resumes from the step reached
@@ -657,28 +705,15 @@ impl<R: Runtime> Lanes<R> {
             return Err("no recorded intent".into());
         };
         if intent.step == "intent" {
-            let live = self.session(&rec.key);
-            intent.quiescence = rec.startup_cleanup.unwrap_or_default();
-            if let Some(s) = &live {
-                if let Some(snap) = s.snapshot().goal.as_ref()
-                    && snap.status == GoalStatus::Active
-                {
-                    let _ = goal_to(&**s, "pause", &STOPPED).await;
+            #[cfg(debug_assertions)]
+            crate::sys::fault::point("lane_after_close_intent");
+            if let Err(why) = self.stop_writer_for_close(&mut rec, &mut intent).await {
+                if rec.empty_workspace.is_some() {
+                    rec.intent = Some(intent);
+                    self.save(&rec, Some(rev), Some(why.clone())).await?;
                 }
-                let stopped = super::supervisor::stop(&**s).await;
-                intent.quiescence = stopped.cleanup;
-                rec.startup_cleanup = Some(stopped.cleanup);
-                intent
-                    .receipt
-                    .push(format!("writer cleanup: {}", stopped.detail));
-                if s.alive() {
-                    return Err("the lane's process is still running; the close is held".into());
-                }
+                return Err(why);
             }
-            self.drop_session(&rec.key);
-            intent
-                .receipt
-                .push(format!("session was live: {}", live.is_some()));
             intent.step = "gone".into();
             rec.intent = Some(intent.clone());
             rev = self.save(&rec, Some(rev), None).await?;
@@ -699,7 +734,11 @@ impl<R: Runtime> Lanes<R> {
             rev = self.save(&rec, Some(rev), None).await?;
         }
         if intent.step == "hook" {
-            if intent.outcome == "completed" {
+            if rec.empty_workspace.is_some() {
+                intent
+                    .receipt
+                    .push(format!("empty workspace {} kept", rec.cwd));
+            } else if intent.outcome == "completed" {
                 for w in &rec.worktrees {
                     intent
                         .receipt

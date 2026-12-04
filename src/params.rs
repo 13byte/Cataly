@@ -438,6 +438,8 @@ params! {
     WORKTREE: "worktree", Type::Object(WORKTREE_FIELDS), "a worktree the lane works in", [Lead], false;
     /// A worker.
     WORKER: "worker", Type::Text, "a configured worker from lane.workers, only on evidence", [Lead], false;
+    /// An empty workspace on a named worker.
+    WORKSPACE: "workspace", Type::Choice(&["empty"]), "empty starts in a worker directory without a Git checkout. Give worker and omit cwd and worktree.", [Lead], false;
     /// The lane's priority.
     PRIORITY: "priority", Type::Int, "1 runs first, 9 last (default 5)", [Lead], false;
     /// How long a queued launch waits.

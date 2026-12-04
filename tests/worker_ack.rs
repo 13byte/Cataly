@@ -319,6 +319,11 @@ impl Stream {
                 &json!({ "argv": ["omp", "--mode", mode], "attempt": attempt, "session": session }),
             )
             .unwrap();
+        let channel = self.spawn_channel(&reply, attempt);
+        (channel, reply["pid"].as_u64().unwrap().to_string())
+    }
+
+    fn spawn_channel(&mut self, reply: &Value, attempt: &str) -> u32 {
         assert_eq!(reply["attempt"], attempt, "{reply}");
         let channel = u32::try_from(reply["channel"].as_u64().unwrap()).unwrap();
         let open = self.take("open frame", |f| f.channel == channel && f.kind == OPEN);
@@ -327,7 +332,7 @@ impl Stream {
             (header["kind"].as_str(), header["attempt"].as_str()),
             (Some("spawn"), Some(attempt))
         );
-        (channel, reply["pid"].as_u64().unwrap().to_string())
+        channel
     }
 
     /// Waits for the rpc-ui ready frame of the OMP on `channel`.
@@ -391,6 +396,220 @@ impl Drop for Stream {
         let _ = self.ssh.kill();
         let _ = self.ssh.wait();
     }
+}
+
+#[test]
+fn workspace_exec_passes_large_arguments_and_caller_environment() {
+    let e = Enrolled::new();
+    let mut s = Stream::connect(&e);
+    let root = s
+        .call("workspace", &json!({ "identity_only": true }))
+        .unwrap();
+    let key = "large-arguments";
+    let token = "0123456789abcdef0123456789abcdef";
+    let workspace = s
+        .call(
+            "workspace",
+            &json!({ "key": key, "token": token, "create": true, "root_id": root["root_id"] }),
+        )
+        .unwrap();
+
+    // A Linux kernel with 4 KiB pages allows 128 KiB per argv or env entry. Each argument
+    // fits, but the pair cannot pass through one env entry. The fixed script uses only builtins.
+    let bytes = 70 * 1024;
+    let script = r#"
+        case "$1" in *[!a]*) exit 1;; esac
+        case "$2" in *[!b]*) exit 1;; esac
+        test "$#" = 4 && test "${#1}" = "$ARG_LEN" && test "${#2}" = "$ARG_LEN" &&
+        test -z "$3" && test "$4" = -- && test "$PWD" = "$EXPECTED_CWD" &&
+        test "$PATH" = /caller-path &&
+        test "$CATALY_WORKER_WORKSPACE_EXEC" = controller-value &&
+        test "$CATALY_WORKER_WORKSPACE_ENV_PATH" = prefix-value &&
+        test -z "${CATALY_WORKER_WORKSPACE_ENV_ARG_LEN+x}"
+    "#;
+    let reply = s
+        .call(
+            "exec",
+            &json!({
+                "argv": ["/bin/sh", "-c", script, "check", "a".repeat(bytes), "b".repeat(bytes), "", "--"],
+                "env": {
+                    "ARG_LEN": bytes.to_string(),
+                    "EXPECTED_CWD": workspace["cwd"],
+                    "PATH": "/caller-path",
+                    "CATALY_WORKER_WORKSPACE_EXEC": "controller-value",
+                    "CATALY_WORKER_WORKSPACE_ENV_PATH": "prefix-value"
+                },
+                "cwd": workspace["cwd"],
+                "workspace": { "key": key, "token": token },
+                "timeout_ms": 5000
+            }),
+        )
+        .unwrap();
+    assert_eq!(reply["exit"], json!({ "code": 0 }), "{reply}");
+}
+
+#[test]
+fn workspace_allocation_refuses_a_replacement_worker_root() {
+    let e = Enrolled::new();
+    let query = json!({ "identity_only": true });
+    let mut s = Stream::connect(&e);
+    let saved = s.call("workspace", &query).unwrap();
+    s.hang_up();
+
+    let mut s = Stream::connect(&e);
+    assert_eq!(s.call("workspace", &query).unwrap(), saved);
+    s.hang_up();
+
+    let root = e.root();
+    std::fs::rename(&root, root.with_file_name("original")).unwrap();
+    let mut s = Stream::connect(&e);
+    let refusal = s
+        .call(
+            "workspace",
+            &json!({
+                "key": "bound-root", "token": "0123456789abcdef0123456789abcdef",
+                "create": true, "root_id": saved["root_id"]
+            }),
+        )
+        .unwrap_err();
+    assert!(refusal.contains("root identity changed"), "{refusal}");
+    assert!(!root.join("lanes").exists());
+    assert_ne!(s.call("workspace", &query).unwrap(), saved);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn workspace_launches_keep_the_live_worker_image_after_an_install_switch() {
+    let e = Enrolled::new();
+    let bin = e.worker.join("bin");
+    let image = bin.join("cataly-original");
+    std::fs::copy(BIN, &image).unwrap();
+    let alias = bin.join("cataly-current");
+    std::os::unix::fs::symlink(&image, &alias).unwrap();
+    let auth = e.worker.join("home/.ssh/authorized_keys");
+    let keys = std::fs::read_to_string(&auth).unwrap();
+    std::fs::write(&auth, keys.replace(BIN, alias.to_str().unwrap())).unwrap();
+    let mut s = Stream::connect(&e);
+    assert_eq!(
+        s.call("hello", &json!({})).unwrap()["empty_workspace"],
+        true
+    );
+    let original_pid = e.serve_pid();
+    let switched = bin.join("cataly-next");
+    std::os::unix::fs::symlink("/usr/bin/false", &switched).unwrap();
+    std::fs::rename(switched, alias).unwrap();
+    std::fs::remove_file(image).unwrap();
+
+    let root = s
+        .call("workspace", &json!({ "identity_only": true }))
+        .unwrap();
+    let key = "live-image";
+    let token = "0123456789abcdef0123456789abcdef";
+    let placed = s
+        .call(
+            "workspace",
+            &json!({ "key": key, "token": token, "create": true, "root_id": root["root_id"] }),
+        )
+        .unwrap();
+    let identity = json!({ "key": key, "token": token });
+    let checked = s
+        .call(
+            "exec",
+            &json!({ "argv": ["/usr/bin/true"], "cwd": placed["cwd"], "workspace": identity }),
+        )
+        .unwrap();
+    assert_eq!(checked["exit"], json!({ "code": 0 }), "{checked}");
+    let started = s.call("spawn", &json!({ "argv": ["omp", "--mode", "rpc-ui"], "attempt": "live-image", "cwd": placed["cwd"], "workspace": identity })).unwrap();
+    let channel = s.spawn_channel(&started, "live-image");
+    s.ready(channel);
+    assert_eq!(e.serve_pid(), original_pid);
+    s.send(channel, EOF, &[]);
+    assert_eq!(s.exit_of(channel)["state"], "reaped");
+    s.hang_up();
+}
+
+#[test]
+fn workspace_verifier_failures_recover_as_not_spawned_and_omp_exits_keep_their_code() {
+    let e = Enrolled::new();
+    let mut s = Stream::connect(&e);
+    let root = s
+        .call("workspace", &json!({ "identity_only": true }))
+        .unwrap();
+    let key = "launch-proof";
+    let token = "0123456789abcdef0123456789abcdef";
+    let workspace = s
+        .call(
+            "workspace",
+            &json!({ "key": key, "token": token, "create": true, "root_id": root["root_id"] }),
+        )
+        .unwrap();
+    let spawn = |attempt: &str, cwd: &Value| {
+        json!({
+            "argv": ["omp", "--mode", "rpc-ui"], "attempt": attempt,
+            "cwd": cwd, "workspace": { "key": key, "token": token }
+        })
+    };
+    let not_spawned = json!({ "state": "reaped", "exit": "not_spawned", "lease": "unknown" });
+    let assert_not_spawned = |s: &mut Stream, attempt: &str, cwd: &Value| {
+        let reply = s.call("spawn", &spawn(attempt, cwd)).unwrap();
+        assert_eq!(reply["attempt"], attempt, "{reply}");
+        let state = if reply.get("failed").is_some() {
+            reply["state"].clone()
+        } else {
+            let channel = s.spawn_channel(&reply, attempt);
+            let mut report = s.exit_of(channel);
+            assert_eq!(
+                report.as_object_mut().unwrap().remove("attempt"),
+                Some(json!(attempt))
+            );
+            report
+        };
+        assert_eq!(state, not_spawned, "{attempt}");
+    };
+
+    // Worker init recorded the absolute executable path. The verifier still starts when that
+    // path disappears, then fails its exec after verifying the allocated cwd.
+    let omp = e.worker.join("bin/omp");
+    std::fs::remove_file(&omp).unwrap();
+    assert_not_spawned(&mut s, "missing-omp", &workspace["cwd"]);
+
+    std::fs::write(
+        &omp,
+        r#"#!/bin/sh
+[ "$#" -eq 2 ] && [ "$1" = --mode ] && [ "$2" = rpc-ui ] || exit 71
+[ -z "${CATALY_WORKER_WORKSPACE_FAILURE+x}" ] || exit 72
+printf '%s\n' 'cataly: worker workspace launch: starting omp: no such file' >&2
+printf '%s\n' '{"type":"ready"}'
+read -r input
+exit 1
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&omp, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    assert_not_spawned(&mut s, "invalid-cwd", &json!(e.root()));
+
+    // A started OMP can print a launch-looking error and exit with the verifier's exit code.
+    let reply = s
+        .call("spawn", &spawn("omp-exit", &workspace["cwd"]))
+        .unwrap();
+    let channel = s.spawn_channel(&reply, "omp-exit");
+    s.ready(channel);
+    s.send(channel, EOF, &[]);
+    assert_eq!(
+        s.exit_of(channel),
+        json!({ "attempt": "omp-exit", "state": "reaped", "exit": { "code": 1 }, "lease": "unknown" })
+    );
+    s.hang_up();
+
+    // A fresh worker can answer from the persisted attempt records without the original channel.
+    let mut s = Stream::connect(&e);
+    let states = s.states(&["missing-omp", "invalid-cwd", "omp-exit"]);
+    assert_eq!(states["missing-omp"], not_spawned);
+    assert_eq!(states["invalid-cwd"], not_spawned);
+    assert_eq!(
+        states["omp-exit"],
+        json!({ "state": "reaped", "exit": { "code": 1 }, "lease": "unknown" })
+    );
 }
 
 /// A normal exit and a kill are each acknowledged once, on the attempt's channel, with the exit

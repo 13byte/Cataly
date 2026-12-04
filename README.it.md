@@ -178,10 +178,14 @@ della chiave host. Poi `cataly worker add user@host --host-key SHA256:…` la fi
 connessione; `cataly worker list` e `cataly worker doctor` ne mostrano lo stato. Le lane lì usano
 gli strumenti con i diritti di quell'utente, quindi è consigliato un utente di sistema dedicato.
 Chiedi una lane "su linux-box" (o nomina una piattaforma che solo quella macchina ha) e il lead la
-apre lì: il worker usa un proprio clone del repository su un commit già inviato, le modifiche non
-committate sull'hub restano indietro e la prima riga del thread lo dice. Se il worker è offline la
-lane aspetta e parte appena è raggiungibile; se la connessione cade, la lane riprende sulla stessa
-sessione quando il worker torna.
+apre lì. Per il lavoro su un repository il worker usa un proprio clone da un commit già inviato.
+Le modifiche non committate sull'hub restano indietro e la prima riga del thread lo dice. Se il
+worker è offline la lane aspetta e parte appena è raggiungibile. Se la connessione cade, riprende
+sulla stessa sessione quando il worker torna.
+
+Per attività come il controllo dello spazio su disco, il lead può aprire una cartella vuota sul
+worker scelto con `workspace: "empty"`. Cartella e file restano dopo la chiusura e la riapertura
+riprende la stessa sessione. [Configurazione dei worker ed esempio CLI](docs/config.md#workersname).
 
 ## Aiuto
 

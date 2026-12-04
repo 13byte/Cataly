@@ -10,11 +10,14 @@ async fn only_acknowledged_reaped_attempts_are_forgotten() {
     let (link, serving) = served(&root);
     let cwd = root.display().to_string();
     let argv = vec!["omp".into(), "-c".into(), "exec cat >/dev/null".into()];
-    let mut old = link.spawn(&argv, &cwd, &[], "old", None).await.unwrap();
+    let mut old = link
+        .spawn(&argv, &cwd, &[], "old", None, None)
+        .await
+        .unwrap();
     old.stream.shutdown().await.unwrap();
     assert!(matches!(old.exit.wait().await, AttemptState::Reaped { .. }));
     let mut retained = link
-        .spawn(&argv, &cwd, &[], "retained", None)
+        .spawn(&argv, &cwd, &[], "retained", None, None)
         .await
         .unwrap();
     retained.stream.shutdown().await.unwrap();

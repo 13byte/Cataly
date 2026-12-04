@@ -10,7 +10,7 @@ use tokio::time::Instant;
 
 use crate::jobs::owner::gh_list;
 use crate::sys::command::{self, Output, Spec};
-use crate::worker::Place;
+use crate::worker::{Place, WorkspaceIdentity, link};
 
 /// GitHub reads and commands (EVR req. 57).
 pub(super) const LIMIT: Duration = Duration::from_secs(120);
@@ -193,23 +193,25 @@ fn split_url(url: &str) -> Result<(String, String), String> {
 /// Git and gh run with their redirecting variables removed and the C locale (LANE req. 60).
 pub(crate) const CLEAN_ENV: [(&str, &str); 2] = [("LC_ALL", "C"), ("GIT_TERMINAL_PROMPT", "0")];
 
-async fn run(
-    place: &Place,
-    argv: &[String],
-    cwd: &Path,
-    limit: Duration,
-) -> Result<(bool, String), String> {
-    let finished = place
-        .run(&Spec {
-            argv,
-            cwd: Some(cwd),
-            env: &CLEAN_ENV,
-            timeout: limit,
-            kill_grace: command::KILL_GRACE,
-            output_cap: OUTPUT_CAP,
-            output: Output::Capture,
-        })
-        .await?;
+async fn run(site: &Site<'_>, argv: &[String], limit: Duration) -> Result<(bool, String), String> {
+    let spec = Spec {
+        argv,
+        cwd: Some(site.cwd),
+        env: &CLEAN_ENV,
+        timeout: limit,
+        kill_grace: command::KILL_GRACE,
+        output_cap: OUTPUT_CAP,
+        output: Output::Capture,
+    };
+    let finished = match (site.place, &site.workspace) {
+        (Place::Worker(name), Some(workspace)) => {
+            link::connect(name)
+                .await?
+                .exec_in_workspace(&spec, workspace)
+                .await?
+        }
+        _ => site.place.run(&spec).await?,
+    };
     if finished.timed_out {
         return Err(format!("no answer within {} s", limit.as_secs()));
     }
@@ -285,6 +287,7 @@ pub(crate) struct Site<'a> {
     pub(crate) place: &'a Place,
     pub(crate) cwd: &'a Path,
     pub(crate) hub_dir: &'a Path,
+    pub(crate) workspace: Option<WorkspaceIdentity>,
 }
 
 /// This machine, for lanes that run here.
@@ -297,6 +300,7 @@ impl Site<'_> {
             place: &HERE,
             cwd,
             hub_dir: cwd,
+            workspace: None,
         }
     }
 
@@ -305,6 +309,23 @@ impl Site<'_> {
         match signal {
             Signal::Command { .. } | Signal::File { .. } => self.place.name(),
             _ => Place::Local.name(),
+        }
+    }
+
+    async fn read(&self, path: &str) -> Result<Vec<u8>, String> {
+        match (self.place, &self.workspace) {
+            (Place::Local, _) => std::fs::read(resolve(path, self.cwd)).map_err(|e| e.to_string()),
+            (Place::Worker(name), Some(workspace)) => {
+                link::connect(name)
+                    .await?
+                    .read_in_workspace(path, self.cwd, workspace)
+                    .await
+            }
+            (Place::Worker(_), None) => {
+                self.place
+                    .read(&self.cwd.join(path), crate::worker::FILE_MAX)
+                    .await
+            }
         }
     }
 }
@@ -341,7 +362,7 @@ async fn check(
     site: &Site<'_>,
     identities: &[(String, String)],
 ) -> Result<String, String> {
-    let (cwd, hub) = (site.cwd, site.hub_dir);
+    let hub = site.hub_dir;
     match signal {
         Signal::PrMerged { repo, number } => {
             let pr = gh(&format!("repos/{repo}/pulls/{number}"), hub).await?;
@@ -359,7 +380,7 @@ async fn check(
             }
         }
         Signal::Command { argv, pattern } => {
-            let (ok, out) = run(site.place, argv, cwd, LIMIT).await?;
+            let (ok, out) = run(site, argv, LIMIT).await?;
             if !ok {
                 return Err("exited with a failure".into());
             }
@@ -375,17 +396,10 @@ async fn check(
             field: key,
             value,
         } => {
-            let bytes = match site.place {
-                Place::Local => {
-                    std::fs::read(resolve(path, cwd)).map_err(|e| format!("not readable: {e}"))?
-                }
-                // On a worker the path is the worktree's; its home is not the hub's.
-                Place::Worker(_) => site
-                    .place
-                    .read(&cwd.join(path), crate::worker::FILE_MAX)
-                    .await
-                    .map_err(|e| format!("not readable: {e}"))?,
-            };
+            let bytes = site
+                .read(path)
+                .await
+                .map_err(|e| format!("not readable: {e}"))?;
             file(&bytes, sha256.as_deref(), key.as_deref(), value.as_ref())
         }
         Signal::Web {

@@ -62,6 +62,8 @@ pub(crate) fn definition() -> Value {
     kickoff? (with thread_from: one line posted first in the new thread), cwd?, model?, origin?, look_only?, ceilings?, \
     worktree? {path, branch, base} (the lane works there), worker? (a configured worker from lane.workers, only on \
     evidence: the owner named it or a platform only it has, or the repository is listed for it), \
+    workspace? (empty: for work without a Git checkout, give worker and omit cwd and worktree; \
+    omit workspace for the usual lane setup), \
     priority? 1-9, expires_hours? (worker-offline wait), preview?, message?: owner's word to bypass count/pressure holds), lane.list (all?), lane.board (key?), \
     lane.pause|resume (key, reason?), lane.park|abandon (key, reason, condition?), lane.object (key, reason), \
     lane.close (key, note?, lesson?, message?: close on owner's word despite unsent work or failing checks), \
