@@ -245,6 +245,6 @@ paginate for results that do not exist.
 
 ## Naming correspondence in 0.2.11
 
-A lane is now called a **work session**. Its briefing is the `request` or `request_file` supplied to `work.open`. These names do not change the OMP interfaces described above.
+A lane is now called a **work session**. It starts from the owner's own message named by `origin` or `thread_from` in `work.open`, not from a briefing Cataly writes. These names do not change the OMP interfaces described above.
 
 See the [0.2.11 naming guide](../docs/config.md#names-in-0211) for current names and compatibility.

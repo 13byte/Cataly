@@ -592,8 +592,12 @@ Defaults for work sessions that Cataly opens and the rules they run under.
 | `owner_alerts` | boolean | `true` | | Post work session alerts directly to you in the work session's thread, its original room, or your home room. With `false`, only urgent alerts reach you, and the others go to Cataly. Alerts are worded in your `[hub] language`. |
 | `eval` | string | `"ask"` | `ask`, `deny` | The work sessions' OMP `eval` tool (browser and computer use). `ask`: offered, and every cell waits for your approval on a card in the work session's thread; Cataly cannot approve it. `deny`: hidden and refused. Look-only work sessions always deny. Applies after a hub restart. See [`[sessions]`](#sessions). |
 
-Cataly opens a session with the `cataly` tool's `work.open` op. Supply the task as `request` text
-or an absolute `request_file` path, not both. The work session reports through `cataly_work`.
+Cataly opens a session with the `cataly` tool's `work.open` op. The session starts from your own
+message: `origin` (or `thread_from`) names it, and the hub hands on its text as Cataly received it,
+with at most one line of Cataly's (`note`). Cataly writes no request of its own; `request` and
+`request_file` are accepted with a warning for one version. On the command line you give your
+request yourself as `request` text or an absolute `request_file` path, not both. The work session
+reports through `cataly_work`.
 
 A work session starts under the same fixed rules as Cataly: 60 seconds per attempt, one notice
 if it is still starting at 15 seconds, and retries within 5 minutes when resuming a known session

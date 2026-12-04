@@ -2884,6 +2884,121 @@ fn the_lead_delegates_to_a_lane_in_a_thread_and_a_split_opens_another() {
     hub.stop();
 }
 
+/// The first user message in a work session's file, once its start is written.
+fn first_prompt(hub: &TestHub, file: &Value) -> String {
+    hub.until(WAIT, || {
+        std::fs::read_to_string(file.as_str()?)
+            .ok()?
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .find(|e| e["message"]["role"] == "user")
+            .and_then(|e| {
+                e["message"]["content"][0]["text"]
+                    .as_str()
+                    .map(str::to_string)
+            })
+            .filter(|t| t.contains("Work session instructions"))
+    })
+}
+
+/// Cataly writes no request: `work.open` names the owner's message, and the work session starts
+/// from its text as Cataly received it, without Cataly's answer instructions, plus Cataly's one-line
+/// note. Without an owner message to start from, or naming one that is not his, nothing opens.
+#[test]
+fn a_work_session_starts_from_the_owners_own_words() {
+    let fake = FakeDiscord::start();
+    let (mut hub, work) = lane_hub("");
+    let token = hub.private_file("token", "fake-token");
+    fake.channel(CH, 0, None);
+    let config = std::fs::read_to_string(hub.config_path()).unwrap();
+    hub.write_config(&format!(
+        "{config}[lead]\nmodel = \"fake/primary\"\nanswers = \"tool\"\ncwd = \"{}\"\n{}",
+        work.display(),
+        fake.config(&token, OWNER, &[CH])
+    ));
+    start(&mut hub);
+    hub.until(WAIT, || {
+        (hub.json(&["status", "discord", "--json"])["healthy"] == true).then_some(())
+    });
+    let (mut b, meta) = lead_bridge(&hub);
+    let s = meta["session"].clone();
+    let lead_file = hub.json(&["lead", "status", "--json"])["session"]["session_file"].clone();
+    let words = "fix the login bug\nthe form loses the password";
+    std::fs::write(data(&hub).join("hold"), "the form loses the password").unwrap();
+    let asked = 800_000_000_000_000_121u64;
+    fake.say(FakeDiscord::message(CH, asked, OWNER, words));
+    hub.until(WAIT, || {
+        holds(&lead_file, "the form loses the password").then_some(())
+    });
+    assert!(
+        holds(&lead_file, "[answer]"),
+        "the lead is told to answer with its tool"
+    );
+    let open = |key: &str, extra: Value| {
+        let mut input = json!({
+            "op": "work.open", "key": key, "title": "Fix login",
+            "checks": [{ "kind": "command", "argv": ["true"] }], "cwd": work,
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            input[k] = v.clone();
+        }
+        input
+    };
+    let (text, err) = lead_tool(&mut b, &s, "o1", open("no-words", json!({})));
+    assert!(err && text.contains("give origin"), "{text}");
+    let bot = FakeDiscord::message(CH, 800_000_000_000_000_122, support::discord::BOT, "hi");
+    fake.say(bot);
+    let (text, err) = lead_tool(
+        &mut b,
+        &s,
+        "o2",
+        open(
+            "not-his",
+            json!({ "origin": format!("discord:{CH}/800000000000000122") }),
+        ),
+    );
+    assert!(err && text.contains("not an owner message"), "{text}");
+    assert!(record(&hub, "not-his").is_null() && record(&hub, "no-words").is_null());
+    let note = "the form is in src/auth/login.rs";
+    let (text, err) = lead_tool(
+        &mut b,
+        &s,
+        "o3",
+        open(
+            "login-fix",
+            json!({ "origin": format!("[discord {CH}/{asked}]"), "note": note }),
+        ),
+    );
+    assert!(!err && text.contains("started"), "{text}");
+    let rec = record(&hub, "login-fix");
+    // The cited form is stored as the record's origin reference.
+    let stored = stored_record(&hub, "login-fix");
+    assert_eq!(
+        stored["origin"],
+        format!("discord:{CH}/{asked}"),
+        "{stored}"
+    );
+    let start = first_prompt(&hub, &rec["session_file"]);
+    assert!(
+        start.contains(&format!(
+            "[discord {CH}/{asked}] request from the owner (authenticated)"
+        )),
+        "{start}"
+    );
+    assert!(
+        start.contains("> fix the login bug\n> the form loses the password"),
+        "{start}"
+    );
+    assert!(start.contains(&format!("Cataly's note: {note}")), "{start}");
+    assert!(
+        !start.contains("[answer]"),
+        "the lead's answer instructions stay its own: {start}"
+    );
+    std::fs::write(data(&hub).join("release"), "").unwrap();
+    drop(b);
+    hub.stop();
+}
+
 /// With the work-session forum watched, a lane the lead opens from an owner message is a post in
 /// that forum, wherever the message was: titled without a status word, starting with a link to the
 /// message and tagged in progress; its close tags it done and archives nothing.
