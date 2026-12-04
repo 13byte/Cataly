@@ -218,7 +218,7 @@ fn cancelling_an_offline_threaded_workspace_releases_its_unallocated_key() {
 }
 
 #[test]
-fn a_repaired_threaded_workspace_keeps_kickoff_first_during_a_model_hold() {
+fn a_repaired_threaded_workspace_keeps_kickoff_first_and_reports_its_model() {
     let fake = FakeDiscord::start();
     let mut hub = threaded_hub(&fake);
     let worker = WorkerBox::new(&hub, "box", 22);
@@ -246,7 +246,8 @@ fn a_repaired_threaded_workspace_keeps_kickoff_first_during_a_model_hold() {
     fs::write(worker.root.join("bin/omp-data/model"), "fake/other\n").unwrap();
 
     let result = lane(&hub, "open", &input).unwrap();
-    assert_eq!(result["outcome"], "start held: model", "{result}");
+    // A headless session on another model keeps working; the check is reported (O11).
+    assert_eq!(result["outcome"], "started", "{result}");
     assert!(
         result["worker"]
             .as_str()
@@ -257,8 +258,11 @@ fn a_repaired_threaded_workspace_keeps_kickoff_first_during_a_model_hold() {
     let thread = fake.bot_messages(&message.to_string());
     assert_eq!(thread.len(), 1, "{thread:?}");
     assert_eq!(thread[0]["content"], input["kickoff"], "{thread:?}");
-    let held = record(&hub, key);
-    assert_eq!(held["state"], "held", "{held}");
-    assert!(held["session_id"].is_string(), "{held}");
+    let rec = hub.until(WAIT, || {
+        let rec = record(&hub, key);
+        rec["model_check"].is_string().then_some(rec)
+    });
+    assert_eq!(rec["state"], "running", "{rec}");
+    assert!(rec["session_id"].is_string(), "{rec}");
     assert!(hub.stop().success());
 }

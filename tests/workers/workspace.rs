@@ -103,8 +103,7 @@ fn empty_workspace_checks_and_reopens_on_its_worker() {
     let key = "artifact";
     let mut input = open_input(key);
     input["checks"] = json!([
-        { "kind": "command", "argv": ["sh", "-c", "test \"$HOME\" = \"$1\" && test ! -L artifact.json && test -f artifact.json", "check", home] },
-        { "kind": "file", "path": "artifact.json", "field": "ready", "value": true }
+        { "kind": "command", "argv": ["sh", "-c", "test \"$HOME\" = \"$1\" && test ! -L artifact.json && grep -qx '{\"ready\":true}' artifact.json", "check", home] }
     ]);
     assert_eq!(lane(&hub, "open", &input).unwrap()["outcome"], "started");
     let before = running(&hub, key);
@@ -122,8 +121,8 @@ fn empty_workspace_checks_and_reopens_on_its_worker() {
     assert_eq!(header["id"], before["session_id"]);
     assert!(!work.join(".git").exists(), "{work:?}");
 
-    // The fake SSH fixture shares a filesystem. A local read would follow this link, but
-    // the worker's file check must refuse it because the target is outside its workspace root.
+    // The fake SSH fixture shares a filesystem. The worker's proof command runs in the verified
+    // workspace and refuses this link to a file outside it.
     let artifact = work.join("artifact.json");
     let decoy = home.join("decoy.json");
     fs::write(&decoy, ARTIFACT).unwrap();
@@ -131,12 +130,7 @@ fn empty_workspace_checks_and_reopens_on_its_worker() {
 
     let close = json!({ "key": key, "note": "artifact checked" });
     let failed = lane(&hub, "close", &close).unwrap_err();
-    for check in ["command sh (box)", "file artifact.json (box)"] {
-        assert!(
-            failed.contains(&format!("check failed: {check}")),
-            "{failed}"
-        );
-    }
+    assert!(failed.contains("fail command sh (box)"), "{failed}");
 
     fs::remove_file(&artifact).unwrap();
     if model.is_some() {
@@ -160,15 +154,13 @@ fn empty_workspace_checks_and_reopens_on_its_worker() {
     git(&work, &["add", "artifact.json"]);
     hub.until(WAIT, || match lane(&hub, "close", &close) {
         Ok(result) => Some(result),
-        Err(why) if why.contains("undelivered or the lane is busy") => None,
+        Err(why) if why.contains("undelivered or the work session is busy") => None,
         Err(why) => panic!("close failed: {why}"),
     });
     let closed = record(&hub, key);
     assert_eq!(closed["outcome"], "completed", "{closed}");
     let receipt = closed["receipt"].to_string();
-    for check in ["command sh (box)", "file artifact.json (box)"] {
-        assert!(receipt.contains(&format!("pass {check}:")), "{receipt}");
-    }
+    assert!(receipt.contains("pass command sh (box):"), "{receipt}");
     assert_eq!(fs::read_to_string(&artifact).unwrap(), ARTIFACT);
     assert!(work.join(".git").is_dir());
 

@@ -206,7 +206,7 @@ fn empty_workspace_reopen_cannot_start_omp_in_a_replacement_directory() {
     let close = json!({ "key": key, "note": "done" });
     hub.until(WAIT, || match lane(&hub, "close", &close) {
         Ok(result) => Some(result),
-        Err(why) if why.contains("undelivered or the lane is busy") => None,
+        Err(why) if why.contains("undelivered or the work session is busy") => None,
         Err(why) => panic!("close failed: {why}"),
     });
 
@@ -257,13 +257,12 @@ fn hide_exit_proof(
     fs::rename(&attempt, &proof).unwrap();
     start(hub);
     // Let restart recovery observe the missing proof before the caller restores it.
+    let key = json!({ "key": request["key"] });
     hub.until(WAIT, || {
-        hub.events()
-            .iter()
-            .any(|event| {
-                event["kind"] == "lane.recap"
-                    && event.to_string().contains("writer's exit is unconfirmed")
-            })
+        lane(hub, "history", &key)
+            .ok()?
+            .to_string()
+            .contains("writer's exit is unconfirmed")
             .then_some(())
     });
     (attempt, proof)
@@ -314,7 +313,7 @@ fn empty_workspace_close_holds_until_worker_exit_can_be_proven() {
 
 #[cfg(debug_assertions)]
 #[test]
-fn empty_workspace_reopen_preserves_a_park_with_unconfirmed_exit() {
+fn empty_workspace_reopen_preserves_a_stop_with_unconfirmed_exit() {
     let mut hub = workspace_hub(None);
     let worker = WorkerBox::new(&hub, "box", 22);
     let hub_id = enrol(&hub, &worker, "dev@box", &[]);
@@ -322,17 +321,16 @@ fn empty_workspace_reopen_preserves_a_park_with_unconfirmed_exit() {
         .push(("CATALY_FAULT".into(), "lane_after_close_intent".into()));
     start(&mut hub);
 
-    let key = "pending-park";
+    let key = "pending-stop";
     let reason = "waiting for review";
-    let condition = "review approved";
-    let park = json!({ "key": key, "reason": reason, "condition": condition });
+    let stop = json!({ "key": key, "reason": reason });
     lane(&hub, "open", &open_input(key)).unwrap();
     let before = running(&hub, key);
     let launches = worker.tokens(&before["session_id"]);
     assert_eq!(launches.len(), 1);
     let lanes = worker_lanes(&worker, &hub_id);
-    let (attempt, proof) = hide_exit_proof(&mut hub, &lanes, "park", &park);
-    let why = lane(&hub, "park", &park).unwrap_err();
+    let (attempt, proof) = hide_exit_proof(&mut hub, &lanes, "stop", &stop);
+    let why = lane(&hub, "stop", &stop).unwrap_err();
     assert!(why.contains("writer's exit is unconfirmed"), "{why}");
 
     let reopen = json!({ "key": key });
@@ -340,7 +338,7 @@ fn empty_workspace_reopen_preserves_a_park_with_unconfirmed_exit() {
     let held = record(&hub, key);
     assert_eq!(held["state"], "held", "{held}");
     assert_eq!(held["reason"], reason, "{held}");
-    assert_eq!(held["resume_condition"], condition, "{held}");
+    assert_eq!(held["resume_condition"], "explicit reopen", "{held}");
     assert_eq!(held["run_id"], before["run_id"], "{held}");
     assert_eq!(held["live"], false, "{held}");
     assert_eq!(worker.tokens(&before["session_id"]), launches);
