@@ -325,6 +325,29 @@ pub(crate) fn remove_key(text: &str, section: &str, key: &str) -> String {
     out
 }
 
+/// Removes the `[section]` table with its lines; every other byte is kept, except that trailing
+/// blank lines are trimmed to one newline.
+pub(crate) fn remove_section(text: &str, section: &str) -> String {
+    let header = format!("[{section}]");
+    let mut inside = false;
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        let bare = line.split('#').next().unwrap_or_default().trim();
+        if bare.starts_with('[') {
+            inside = bare == header;
+        }
+        if !inside {
+            out.push_str(line);
+        }
+    }
+    let trimmed = out.trim_end();
+    if trimmed.is_empty() {
+        String::new()
+    } else {
+        format!("{trimmed}\n")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -338,6 +361,17 @@ mod tests {
             "[a]\nx = 1\nxy = 2\n[voice]\n# keep\nx_more = 4\n"
         );
         assert_eq!(remove_key(text, "voice", "absent"), text);
+    }
+
+    #[test]
+    fn remove_section_takes_out_one_table() {
+        let text = "[hub]\nlog_level = \"info\"\n\n[voice.live_prices]\ntext_input = 1\n\n[voice]\nenabled = true\n";
+        assert_eq!(
+            remove_section(text, "voice.live_prices"),
+            "[hub]\nlog_level = \"info\"\n\n[voice]\nenabled = true\n"
+        );
+        assert_eq!(remove_section(text, "voice.absent"), text);
+        assert_eq!(remove_section("[voice.x]\na = 1\n", "voice.x"), "");
     }
 
     /// A 0.2.3 config with the retired `hold` still loads; the key is named for one notice.
