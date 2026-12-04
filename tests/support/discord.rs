@@ -318,7 +318,8 @@ impl FakeDiscord {
     }
 
     /// Takes the bot's View Channel (`code` 50001) or Read Message History (50013) in `channel`;
-    /// 0 gives it back.
+    /// 0 gives it back. A category denied any code refuses channels created inside it (403, 50013,
+    /// as a category's permission overwrite takes Manage Channels there).
     pub fn deny(&self, channel: &str, code: u64) {
         let mut s = self.state.lock().unwrap();
         if code == 0 {
@@ -573,6 +574,15 @@ impl FakeDiscord {
             id.into(),
             json!({ "id": id, "name": name, "type": kind, "guild_id": guild }),
         );
+    }
+
+    /// Deletes channel `id`, as the owner does in Discord: it leaves the server's list and
+    /// reading it answers unknown channel.
+    pub fn delete_channel(&self, id: &str) {
+        let mut s = self.state.lock().unwrap();
+        s.channels.remove(id);
+        s.failing_reads
+            .insert(format!("/channels/{id}"), (404, None));
     }
 
     /// The `@everyone` permissions of every server.
@@ -859,6 +869,16 @@ fn setup_route(
                 .cloned()
                 .collect();
             reply(200, &Value::Array(list))
+        }
+        ("POST", ["guilds", _, "channels"])
+            if body["parent_id"]
+                .as_str()
+                .is_some_and(|p| s.denied.contains_key(p)) =>
+        {
+            reply(
+                403,
+                &json!({ "message": "Missing Permissions", "code": 50013 }),
+            )
         }
         ("POST", ["guilds", _, "channels"]) if s.no_forums && body["type"] == 15 => {
             let why =

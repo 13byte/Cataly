@@ -249,8 +249,12 @@
 
 - `cataly setup` now creates `#cataly`, `#cataly-ops` and the forum `#cataly-work` inside a
   `Cataly` category (#278). The category is made once and found by its name on every later run.
-  Channels that already exist stay where they are: setup moves nothing, and makes no category when
-  there is no channel to create. When Discord refuses the forum, setup says so and carries on.
+  Channels that already exist stay where they are: setup moves nothing, renames nothing, and makes
+  no category when there is no channel to create. When Discord refuses the forum, setup says so and
+  carries on. A channel you deleted is made again in the category its partner channel sits in, so a
+  category you renamed is kept and not doubled by a new `Cataly`. When the bot may not create
+  channels in that category, setup stops, names the category and says where to grant Manage
+  Channels.
 - A work session opens in `#cataly-work` only when that forum shows it to exactly who sees the
   message it started from: the same server and the same channel permission overwrites. From a
   channel whose permission overwrites differ from the forum's (a private channel, say), a DM, or

@@ -560,7 +560,7 @@ fn decide(
                 },
                 shown(discord::WORK, d.work),
                 if makes {
-                    format!("; new ones go in the {} category", discord::CATEGORY)
+                    format!("; new ones go in the {} category", d.category_name())
                 } else {
                     String::new()
                 }
