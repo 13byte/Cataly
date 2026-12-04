@@ -132,6 +132,13 @@ fn service(hub: &TestHub) -> (String, String) {
     (read(&unit), read(&hub.root.join("bin/manager.log")))
 }
 
+/// The service runs the runtime, the installed binary's copy at a path every version shares.
+fn assert_runs_the_runtime(hub: &TestHub, unit: &str) {
+    let runtime = hub.root.join("home/.local/share/cataly/runtime/cataly");
+    assert!(unit.contains(&runtime.display().to_string()), "{unit}");
+    assert_eq!(std::fs::read(&runtime).unwrap(), INSTALLED);
+}
+
 /// Runs `cataly setup` with `args` and `--json`: success, the report, stderr.
 fn json_run(hub: &TestHub, args: &[&str]) -> (bool, Value, String) {
     let mut all = vec!["setup", "--json"];
@@ -247,10 +254,7 @@ fn first_run_at_a_terminal_then_a_second_run_changes_nothing() {
     );
     assert!(hub.state().join(".git").exists());
     let (unit, log) = service(&hub);
-    // The service runs the runtime, the installed binary's copy at a path every version shares.
-    let runtime = hub.root.join("home/.local/share/cataly/runtime/cataly");
-    assert!(unit.contains(&runtime.display().to_string()), "{unit}");
-    assert_eq!(std::fs::read(&runtime).unwrap(), INSTALLED);
+    assert_runs_the_runtime(&hub, &unit);
     if cfg!(target_os = "macos") {
         assert!(log.contains("bootstrap"), "{log}");
     } else {
