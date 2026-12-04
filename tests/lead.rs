@@ -32,6 +32,21 @@ fn live(hub: &TestHub, not: &Value) -> Value {
     })
 }
 
+/// [`live`], and taking input: OMP has reported its state since the start, so the start itself no
+/// longer blocks the session. Reading `lead status` the moment the lead is live can still see that
+/// first report missing, under load.
+fn taking_input(hub: &TestHub, not: &Value) -> Value {
+    hub.until(Duration::from_secs(20), || {
+        let v = hub.json(&["lead", "status", "--json"]);
+        let pid = &v["session"]["pid"];
+        (v["phase"] == "live"
+            && pid.is_u64()
+            && pid != not
+            && v["session"]["input_blocked"] == false)
+            .then_some(v)
+    })
+}
+
 /// DESIGN 2.2 supervision for the lead: when its OMP exits by itself the hub resumes the same session
 /// after 1 s, then 2 s; the owner is alerted at the first exit only and the lead gets one resume
 /// note; `lead stop` cancels a planned restart.
@@ -1945,8 +1960,7 @@ fn a_startup_model_mismatch_is_reported_and_the_lead_keeps_working() {
     w.hub.fixture("omp", "model", Some("fake/other"));
     let out = w.hub.cli(&["lead", "start", "--fresh"]);
     assert!(out.status.success(), "{out:?}");
-    let started = live(&w.hub, &first["session"]["pid"]);
-    assert_eq!(started["session"]["input_blocked"], false, "{started}");
+    let started = taking_input(&w.hub, &first["session"]["pid"]);
     let check = started["model_check"].as_str().unwrap_or_default();
     assert!(check.starts_with("model mismatch"), "{started}");
     assert_eq!(
@@ -1985,8 +1999,7 @@ fn a_resume_on_another_model_ends_its_recovery_episode() {
     w.hub.fixture("omp", "model", Some("fake/other"));
     let out = w.hub.cli(&["lead", "start"]);
     assert!(out.status.success(), "{out:?}");
-    let resumed = live(&w.hub, &first["session"]["pid"]);
-    assert_eq!(resumed["session"]["input_blocked"], false, "{resumed}");
+    let resumed = taking_input(&w.hub, &first["session"]["pid"]);
     assert!(resumed["model_check"].is_string(), "{resumed}");
     let episode: String = store(&w.hub)
         .query_row(
@@ -2019,12 +2032,11 @@ fn a_suffixed_model_verifies_and_an_old_bridge_is_reported_unverified_once() {
     let asked = std::time::Instant::now();
     let out = w.hub.cli(&["lead", "start"]);
     assert!(out.status.success(), "{out:?}");
-    let started = live(&w.hub, &first["session"]["pid"]);
+    let started = taking_input(&w.hub, &first["session"]["pid"]);
     assert!(
         asked.elapsed() < Duration::from_secs(15),
         "no deadline spent"
     );
-    assert_eq!(started["session"]["input_blocked"], false, "{started}");
     let check = started["model_check"].as_str().unwrap_or_default();
     assert!(check.starts_with("model unverified"), "{started}");
     assert_eq!(w.starts("resume").len(), 1, "never retried");
@@ -2054,8 +2066,7 @@ fn a_suffixed_model_verifies_and_an_old_bridge_is_reported_unverified_once() {
     for _ in 0..2 {
         assert!(w.hub.stop().success());
         w.hub.start();
-        let again = live(&w.hub, &Value::Null);
-        assert_eq!(again["session"]["input_blocked"], false, "{again}");
+        taking_input(&w.hub, &Value::Null);
         std::thread::sleep(Duration::from_secs(2));
         assert_eq!(
             told(&w.hub, "session.model_unverified").len(),
@@ -2077,11 +2088,13 @@ fn a_lead_whose_bridge_never_connects_is_bound_working_and_told_once() {
     let bound = |hub: &TestHub| {
         hub.until(Duration::from_secs(90), || {
             let v = lead_view(hub);
-            (v["phase"] == "live" && v["session"]["pid"].is_u64()).then_some(v)
+            (v["phase"] == "live"
+                && v["session"]["pid"].is_u64()
+                && v["session"]["input_blocked"] == false)
+                .then_some(v)
         })
     };
     let started = bound(&w.hub);
-    assert_eq!(started["session"]["input_blocked"], false, "{started}");
     let check = started["model_check"].as_str().unwrap_or_default();
     assert!(
         check.starts_with("model unverified") && check.contains("didn't connect"),
@@ -2113,7 +2126,6 @@ fn a_lead_whose_bridge_never_connects_is_bound_working_and_told_once() {
         again["session"]["session_id"], started["session"]["session_id"],
         "{again}"
     );
-    assert_eq!(again["session"]["input_blocked"], false, "{again}");
     std::thread::sleep(Duration::from_secs(2));
     assert_eq!(
         told(&w.hub, "session.model_unverified").len(),
