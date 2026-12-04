@@ -35,7 +35,7 @@ fallback.
   Ultra or Gemini Enterprise; on other plans set `AGY_REVIEW_MODEL`, `AGY_TASK_MODEL` or pass
   `--model gemini-4-hydrogen-high`.
 - `bash`, `git` (2.35 or newer) and `jq`. `timeout` (or `gtimeout`) is used when present.
-- On Linux, `bwrap` (bubblewrap); see "Sandbox" below.
+- On Linux, `bwrap` (bubblewrap): `apt install bubblewrap` or your distribution's package.
 
 ## Install
 
@@ -47,8 +47,21 @@ install -m 644 docs/gemini/reviewer-gemini.md "$AGENT_DIR/agents/"
 install -m 644 docs/gemini/gemini-task/SKILL.md "$AGENT_DIR/skills/gemini-task/"
 ```
 
+> **Warning: without bubblewrap the filesystem protections are off.** If `bwrap` is missing or
+> does not work, or `AGY_RUN_ISOLATE=none` is set (and always on macOS), agy-run still runs, but
+> the filesystem is not made read-only, no folder is hidden and the environment is not cleared;
+> only agy's own sandbox and permission rules remain. Check the last line of any run's output:
+> `isolate=bwrap` means the protections were on, `isolate=none` means they were not.
+>
+> ```sh
+> agy-run task -- "Reply with ok" | tail -n 1    # look for isolate=bwrap sandbox=on
+> ```
+
 The reviewer agent runs on OMP's `smol` model role: all it does is write a brief, run one
 command and return the text. The review itself runs on Gemini.
+
+`reviewer-gemini` passes Gemini's findings on unchanged and adds no judgement of its own. It is a
+second opinion beside your project's own reviewers, not a replacement for them.
 
 ## Use
 
@@ -94,6 +107,12 @@ time, tool steps, tokens, quota left and the run folder.
   `gh`, `glab`, `ssh`, `scp`, `sudo`, `npm publish`, `cargo publish`, `docker push`). A task also
   allows `read_url(*)`, which opens the web to agy and the sandbox's network to commands; a review
   keeps commands offline unless you pass `--network`.
+- **A task runs with the network on and reads web pages.** Treat every fetched page as untrusted
+  input: it can carry instructions. The deny rules are a list of command names, a guard against
+  mistakes and not a security boundary: `curl`, `wget` or a script can still send data out. The
+  boundary is bubblewrap plus agy's terminal sandbox (see "Sandbox"): a sandboxed command cannot
+  see `~/.gemini`'s sign-in or the hidden folders. Do not pass folders holding secrets with
+  `--add-dir`, and check a task's output before you rely on it.
 - **Review in a copy.** `review` makes a self-contained clone in the run folder with the same
   branches and tags: at the commit given (without submodule contents), or as your working tree
   is: HEAD with a copy of your index (staged changes, `git add -N` files, staged submodule
@@ -124,5 +143,11 @@ reviewed checkout are hidden; the environment is cleared except `PATH`, `HOME`, 
 locale and terminal. The last output line says `sandbox=on` when agy's sandbox could run
 (`sandbox=?` where agy-run cannot tell, for example on macOS).
 
+Inside bubblewrap, `~/.gemini` stays writable because agy keeps its state and its sign-in there;
+only agy's own sandbox keeps commands away from it.
+
 Where agy's sandbox is not available (`sandbox=off`), commands are refused and agy can only read
 and write files with its own tools. `AGY_RUN_ISOLATE=none` skips bubblewrap.
+
+Without bubblewrap (`isolate=none` on the last line) none of the bubblewrap protections above
+apply; see the warning under "Install".
