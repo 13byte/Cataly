@@ -644,6 +644,46 @@ test("a terminal session takes deliveries, steer, interrupt, model, goal and shu
 	expect(sent.findLast(m => m.params?.kind === "message_end").params).toMatchObject({ delivery: "d1", file: "/s/s1.jsonl" });
 });
 
+test("the state answer says whether OMP still runs or owes delivery of background work", async () => {
+	const pi: any = fakePi();
+	const sent: any[] = [];
+	const hub: { push?: (cmd: any) => void } = {};
+	const state = { idle: true, aborts: 0, shutdowns: 0, goal: "active" };
+	let running: any[] = [{ id: "j1", state: "running" }];
+	let delivery = { queued: 0, delivering: false, pendingJobIds: [] as string[] };
+	const ctx: any = { ...ternCtx(pi, state),
+		getAsyncJobSnapshot: () => ({ running, recent: [], delivery }) };
+	bridge(pi, { env: { CATALY_LAUNCH: "t" }, connect: ternHub(sent, hub), uid: () => 1 });
+	await pi.emit("session_start", {}, ctx);
+	expect(sent[0].params).toMatchObject({ async_pending: true });
+	hub.push?.({ n: 1, session: "s1", file: "/s/s1.jsonl", op: "state" });
+	await settle();
+	expect(replies(sent).pop()).toMatchObject({ async_pending: true });
+	// A finished job still owed to the model counts as pending.
+	running = [];
+	delivery = { queued: 1, delivering: false, pendingJobIds: ["j1"] };
+	hub.push?.({ n: 2, session: "s1", file: "/s/s1.jsonl", op: "state" });
+	await settle();
+	expect(replies(sent).pop()).toMatchObject({ async_pending: true });
+	delivery = { queued: 0, delivering: false, pendingJobIds: [] };
+	hub.push?.({ n: 3, session: "s1", file: "/s/s1.jsonl", op: "state" });
+	await settle();
+	expect(replies(sent).pop()).toMatchObject({ async_pending: false });
+});
+
+test("an OMP without the job snapshot reports no async_pending, so the hub keeps its own record", async () => {
+	const pi: any = fakePi();
+	const sent: any[] = [];
+	const hub: { push?: (cmd: any) => void } = {};
+	bridge(pi, { env: { CATALY_LAUNCH: "t" }, connect: ternHub(sent, hub), uid: () => 1 });
+	await pi.emit("session_start", {}, ternCtx(pi, { idle: true, aborts: 0, shutdowns: 0, goal: "active" }));
+	hub.push?.({ n: 1, session: "s1", file: "/s/s1.jsonl", op: "state" });
+	await settle();
+	const out = replies(sent).pop();
+	expect(out).toMatchObject({ idle: true });
+	expect(out).not.toHaveProperty("async_pending");
+});
+
 test("a command in the same read as the hello answer runs once the answer is applied", async () => {
 	const pi = fakePi();
 	const sent: unknown[] = [];

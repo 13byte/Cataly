@@ -195,6 +195,14 @@
 
 ### Fixes
 
+- A global `[sessions] runtime = "tern"` no longer refuses work sessions on workers: remote sessions
+  always run headless, and close/reopen or a hub restart keeps the runtime stored with the session.
+
+- A new Cataly chat in Tern is no longer closed while it starts. Startup-record cleanup (run by
+  work-session passes and worker reconnects) could come after Tern opened the block but before the
+  bridge's hello, take that start for an abandoned one and close its block; the start then failed
+  at its 60 s deadline. Records of starts this hub is still running are now left alone.
+
 - An unpinned Cataly chat changes conversations at 56 MiB, once its current turn finishes. It
   saves a handoff naming the messages still awaiting a reply, keeps the original transcript, and
   takes new messages in the new conversation without replaying old input. This also brings back a
@@ -429,6 +437,16 @@
   (`awaitingAsyncWork`); the relay now posts the turn's answer at once, and a later turn the work
   starts is posted as before. Until OMP settles, the lead still counts as working for
   `cataly lead status`, stop and update, so the work is never cut off. (#434)
+- After an interrupt stopped a chat or work session turn that owned a background job, the session
+  kept showing `working` and its inbox stopped delivering: OMP ends that turn awaiting the job,
+  and once the job finishes it folds the result in without starting a turn. A turn the hub itself
+  interrupted is now idle as soon as nothing streams and nothing is queued, so the waiting
+  messages go out, and `cataly chat status` says the job is still running. Until OMP settles the
+  session still counts as busy for stop without `--force`, update, idle-sleep, rollover and a work
+  session's close, so the job is never cut off; once it settles, with or without a turn, they go
+  ahead. A turn that awaits background work without an interrupt still counts as working, as
+  before, and a terminal session's `interrupt` that finds a turn awaiting such work no longer
+  shows it idle, nor does a second interrupt of the same turn release it. (#486)
 - A headless lead or lane showed `unknown` for its whole turn, so a message sent mid-turn waited
   for the turn to end, steering was refused, and `cataly lead stop` and update did not see it as
   busy. The session now reads its state back when a turn starts and shows `working` (#334).

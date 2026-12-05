@@ -66,6 +66,9 @@ pub(crate) struct FakeState {
     /// The turn ended and only background work is pending (`awaitingAsyncWork`): not streaming,
     /// not settled.
     pub(crate) awaiting: bool,
+    /// The abort ends the turn while a background job still runs, as OMP does for a user interrupt
+    /// (`autoResumeSuppressed`): the reply is followed by `agent_end` with `awaitingAsyncWork`.
+    pub(crate) abort_awaits: bool,
     /// OMP's steering and follow-up queues, oldest first.
     pub(crate) steering: Vec<String>,
     pub(crate) follow_ups: Vec<String>,
@@ -120,6 +123,7 @@ impl Fake {
             hold_states: false,
             held: Vec::new(),
             awaiting: false,
+            abort_awaits: false,
             steering: Vec::new(),
             follow_ups: Vec::new(),
             answer_queued: true,
@@ -326,6 +330,8 @@ fn answer(command: &Value, state: &Arc<Mutex<FakeState>>) -> Vec<Value> {
             if st.write_entries {
                 append_user(&st.file, &text);
             }
+            // The turn a prompt starts ends here for good, whatever the last one awaited.
+            st.awaiting = false;
             vec![
                 response(id, kind, json!({})),
                 json!({"type": "agent_start"}),
@@ -362,10 +368,7 @@ fn answer(command: &Value, state: &Arc<Mutex<FakeState>>) -> Vec<Value> {
                 json!({"type": "session_settled"}),
             ]
         }
-        "abort" => {
-            st.streaming = false;
-            vec![response(id, kind, json!({}))]
-        }
+        "abort" => abort(id, &mut st),
         "set_model" if st.refuse_model => vec![json!({"type": "response", "id": id,
             "command": kind, "success": false, "error": "model not available"})],
         "goal" => goal(command, &mut st),
@@ -391,6 +394,19 @@ fn answer(command: &Value, state: &Arc<Mutex<FakeState>>) -> Vec<Value> {
         "extension_ui_response" => Vec::new(),
         _ => vec![response(id, kind, json!({}))],
     }
+}
+
+/// The abort ends the turn. A user interrupt leaves the running background job awaited, and OMP
+/// folds that job's result in later without starting a turn.
+fn abort(id: &Value, st: &mut FakeState) -> Vec<Value> {
+    st.streaming = false;
+    let mut out = vec![response(id, "abort", json!({}))];
+    if std::mem::take(&mut st.abort_awaits) {
+        st.awaiting = true;
+        out.push(json!({"type": "agent_end", "isTerminal": false,
+            "yielded": true, "awaitingAsyncWork": true}));
+    }
+    out
 }
 
 /// A `goal` command: refused while refusals remain (a readback never is), else pause and resume
@@ -514,6 +530,7 @@ pub(crate) fn bridged(handle: &str) -> Arc<Links> {
         hold_states: false,
         held: Vec::new(),
         awaiting: false,
+        abort_awaits: false,
         steering: Vec::new(),
         follow_ups: Vec::new(),
         answer_queued: true,

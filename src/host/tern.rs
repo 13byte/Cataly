@@ -315,6 +315,11 @@ struct State {
     /// The bridge reported its state since the link came up.
     known: bool,
     idle: bool,
+    /// The hub's own interrupt ended the current turn.
+    interrupted: bool,
+    /// The last turn ended while OMP still ran background work (`awaiting`): OMP starts a turn for
+    /// that work when it completes, so the bridge's `idle` alone does not make the session idle.
+    awaiting: bool,
     model: Option<String>,
     upstream: Option<String>,
     thinking: Option<String>,
@@ -358,6 +363,20 @@ struct ModelCommand<'a> {
 }
 
 impl State {
+    /// The hub's own interrupt ended a turn that still awaits background work: OMP starts no turn
+    /// for that work, so the session takes input, while the work is not cut off until OMP settles
+    /// (HOST req. 62).
+    fn background_pending(&self) -> bool {
+        self.awaiting && self.interrupted
+    }
+
+    /// What the bridge's `idle` means for the hub: OMP's `isIdle` is true while a turn only awaits
+    /// background work it starts a turn for later (#434), so that is idle only after the hub's own
+    /// interrupt ended the turn.
+    fn idle_from(&self, idle: bool) -> bool {
+        idle && (!self.awaiting || self.background_pending())
+    }
+
     fn current_id(&self) -> Option<&str> {
         self.current.as_ref().map(|(id, _)| id.as_str())
     }
@@ -390,6 +409,11 @@ impl State {
     }
 }
 
+/// How often a session whose interrupted turn left background work running asks the bridge whether
+/// that work is gone: OMP folds a finished job's result in without a turn, so no event says it
+/// ended (HOST req. 62). Nothing is asked once it is gone.
+const SETTLE_TICK: Duration = Duration::from_secs(2);
+
 /// The view token: changes with every start (HOST req. 78).
 static VIEWS: AtomicU64 = AtomicU64::new(0);
 
@@ -409,6 +433,8 @@ pub(crate) struct Port {
     snapshot: watch::Sender<Arc<Snapshot>>,
     events: broadcast::Sender<(u64, SessionEvent)>,
     busy: AtomicBool,
+    /// A task asks the bridge whether the background work is gone after the hub's interrupt.
+    settling: AtomicBool,
     block: tokio::sync::Mutex<Option<String>>,
     ownership: Mutex<Option<Arc<super::lead::ownership::Ownership>>>,
 }
@@ -486,6 +512,7 @@ impl Port {
                 turn_started_ms: None,
                 turn_ended_ms: None,
                 streaming: false,
+                background_pending: false,
                 reason: None,
                 quota_blocked: None,
                 fallback: None,
@@ -498,6 +525,7 @@ impl Port {
             .0,
             events: broadcast::channel(EVENT_KEEP).0,
             busy: AtomicBool::new(false),
+            settling: AtomicBool::new(false),
             block: tokio::sync::Mutex::new(None),
             ownership: Mutex::new(None),
         });
@@ -537,6 +565,9 @@ impl Port {
             held: st.held.is_some(),
             stopping: st.stopping || st.stop.is_some(),
             dialogs: !st.dialogs.is_empty(),
+            // The bridge's `idle` already carries this: it stays idle only after the hub's own
+            // interrupt ended an awaiting turn (HOST req. 62).
+            ended: false,
         })
     }
 
@@ -566,6 +597,7 @@ impl Port {
             turn_ended_ms: st.turn_ended_ms,
             // The bridge steers only a turn OMP streams: between its start and its end.
             streaming: !st.idle && st.turn_started_ms.is_some(),
+            background_pending: st.background_pending(),
             reason: st.fault.clone().or_else(|| st.held.clone()).or_else(|| {
                 st.lost
                     .then(|| "lost: the bridge was silent for 45 s".to_string())
@@ -710,6 +742,9 @@ impl Port {
             .then(|| super::model::old_bridge(text_of(hello, "version").unwrap_or_default()));
         st.model_facts = version == Some(super::model::FACTS_VERSION);
         st.change_proof = supports_change_proof(hello);
+        // The hub's interrupt and the wait for background work outlive the link: only the hello's
+        // `async_pending: false` ends them (in `read_facts`), so a reconnect while the job runs, or
+        // a bridge that cannot tell, keeps the session busy (HOST req. 62).
         Self::read_facts(&mut st, hello);
         if std::mem::take(&mut st.lost) {
             Self::notice(&mut st, "the bridge reconnected".into());
@@ -719,12 +754,25 @@ impl Port {
             let _ = waiter.send(());
         }
         self.publish(&mut st);
+        let waiting = st.background_pending();
+        drop(st);
+        if waiting {
+            self.watch_settle();
+        }
         Ok(())
     }
 
-    /// Idle, model, thinking and goal from a hello, snapshot or state answer.
+    /// Idle, model, thinking and goal from a hello, snapshot or state answer, and whether the
+    /// session's background work is still pending (`async_pending`, from the extension's job
+    /// snapshot). A bridge without that answer leaves the wait to the turn events.
     fn read_facts(st: &mut State, v: &Value) {
+        if v.get("async_pending").and_then(Value::as_bool) == Some(false) {
+            // OMP holds no background work: the turn that waited for it is over for good.
+            st.awaiting = false;
+            st.interrupted = false;
+        }
         if let Some(idle) = v.get("idle").and_then(Value::as_bool) {
+            let idle = st.idle_from(idle);
             st.idle = idle;
             st.known = true;
             // A turn whose end the bridge did not report (it ended while the link was down).
@@ -806,6 +854,28 @@ impl Port {
         });
     }
 
+    /// One `agent_end`: OMP's flags, and the turn the hub's own interrupt ended, which OMP will
+    /// not resume for the background work it waits on (HOST req. 62).
+    fn turn_end(&self, st: &mut State, params: &Value) {
+        let will_continue = params.get("will_continue").and_then(Value::as_bool) == Some(true);
+        let awaiting = params.get("awaiting").and_then(Value::as_bool) == Some(true);
+        st.awaiting = awaiting;
+        st.idle = !will_continue || st.background_pending();
+        st.turn_started_ms = None;
+        st.turn_ended_ms = Some(now_ms());
+        self.emit(
+            st,
+            SessionEvent::TurnEnded {
+                will_continue,
+                awaiting,
+                at_ms: now_ms(),
+            },
+        );
+        if st.idle {
+            self.emit(st, SessionEvent::Quiet);
+        }
+    }
+
     /// Any line from the bridge keeps the link alive.
     pub(crate) fn heard(&self) {
         self.lock().last_rx = Some(Instant::now());
@@ -841,6 +911,10 @@ impl Port {
             }
             "agent_start" => {
                 st.idle = false;
+                // A new turn is OMP's own: neither the hub's interrupt nor a wait for background
+                // work says anything about it.
+                st.interrupted = false;
+                st.awaiting = false;
                 st.turns = st.turns.wrapping_add(1);
                 st.turn_started_ms = Some(now_ms());
                 if let Some(written) = st.wake_written.take() {
@@ -848,25 +922,7 @@ impl Port {
                 }
                 self.emit(&mut st, SessionEvent::TurnStarted);
             }
-            "agent_end" => {
-                let will_continue =
-                    params.get("will_continue").and_then(Value::as_bool) == Some(true);
-                let awaiting = params.get("awaiting").and_then(Value::as_bool) == Some(true);
-                st.idle = !will_continue;
-                st.turn_started_ms = None;
-                st.turn_ended_ms = Some(now_ms());
-                self.emit(
-                    &mut st,
-                    SessionEvent::TurnEnded {
-                        will_continue,
-                        awaiting,
-                        at_ms: now_ms(),
-                    },
-                );
-                if !will_continue {
-                    self.emit(&mut st, SessionEvent::Quiet);
-                }
-            }
+            "agent_end" => self.turn_end(&mut st, params),
             "message_end" => self.message(&mut st, params),
             "tool_approval_requested" | "plan_review_requested" => {
                 // Belongs to the person at the terminal: blocks, never answerable here (HOST req. 96).
@@ -926,7 +982,14 @@ impl Port {
             }
             _ => return,
         }
+        let waiting = st.background_pending();
         self.publish(&mut st);
+        drop(st);
+        if waiting {
+            // OMP starts no turn for the work it left running: the bridge is asked until it says
+            // the work is gone (HOST req. 62).
+            self.watch_settle();
+        }
     }
 
     fn close_dialog(&self, st: &mut State, id: &str) {
@@ -1001,6 +1064,59 @@ impl Port {
     /// Sends one numbered command and waits for its reply; `Err` when nothing came back.
     async fn command(&self, op: &str, fields: Value) -> Result<Value, String> {
         self.command_for(op, fields, None).await
+    }
+
+    /// Reads the bridge's state again: its idle, the model, thinking and goal it reports, and
+    /// whether async work is still pending. A late answer for another conversation changes nothing,
+    /// and one overtaken by a turn start loses its `idle`.
+    async fn poll_state(&self) -> Result<(), String> {
+        let (turns, revision, generation) = {
+            let st = self.lock();
+            (st.turns, st.current_revision, st.generation)
+        };
+        let mut reply = self.command("state", json!({})).await?;
+        let mut st = self.lock();
+        if st.current_revision != revision || st.generation != generation {
+            return Err("the session changed".into());
+        }
+        if let Some(reason) = text_of(&reply, "refused").map(str::to_string) {
+            return Err(reason);
+        }
+        if st.turns != turns
+            && let Some(fields) = reply.as_object_mut()
+        {
+            fields.remove("idle");
+        }
+        if let (Some(id), Some(file)) = (text_of(&reply, "session"), text_of(&reply, "file")) {
+            st.set_current((id.to_string(), file.to_string()));
+            st.model = text_of(&reply, "model").map(str::to_owned);
+        }
+        Self::read_facts(&mut st, &reply);
+        self.publish(&mut st);
+        Ok(())
+    }
+
+    /// Asks the bridge, at [`SETTLE_TICK`], whether the background work is gone, until it says so
+    /// or the session stops; while the link is down an ask fails at once and the next tick asks
+    /// again. One task at a time, and none without work pending (HOST req. 62).
+    fn watch_settle(self: &Arc<Self>) {
+        if self.settling.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let port = Arc::clone(self);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(SETTLE_TICK).await;
+                {
+                    let st = port.lock();
+                    if !st.background_pending() || st.stop.is_some() {
+                        break;
+                    }
+                }
+                let _ = port.poll_state().await;
+            }
+            port.settling.store(false, Ordering::Release);
+        });
     }
 
     async fn command_for(
@@ -1257,32 +1373,7 @@ impl Control for Session {
     }
 
     async fn refresh(&self) -> Result<(), String> {
-        let (turns, revision, generation) = {
-            let st = self.port.lock();
-            (st.turns, st.current_revision, st.generation)
-        };
-        let mut reply = self.port.command("state", json!({})).await?;
-        let mut st = self.port.lock();
-        // A late state reply must not roll the port back to a previous conversation.
-        if st.current_revision != revision || st.generation != generation {
-            return Err("the session changed".into());
-        }
-        if let Some(reason) = Self::refused(&reply) {
-            return Err(reason);
-        }
-        // A turn that started after the bridge answered makes the answer's `idle` stale.
-        if st.turns != turns
-            && let Some(fields) = reply.as_object_mut()
-        {
-            fields.remove("idle");
-        }
-        if let (Some(id), Some(file)) = (text_of(&reply, "session"), text_of(&reply, "file")) {
-            st.set_current((id.to_string(), file.to_string()));
-            st.model = text_of(&reply, "model").map(str::to_owned);
-        }
-        Port::read_facts(&mut st, &reply);
-        self.port.publish(&mut st);
-        Ok(())
+        self.port.poll_state().await
     }
 
     async fn deliver(&self, d: Delivery) -> DeliverOutcome {
@@ -1383,17 +1474,38 @@ impl Control for Session {
 
     async fn interrupt(&self) -> Result<String, String> {
         let _busy = self.begin()?;
-        let reply = self.port.command("interrupt", json!({})).await?;
+        // Set before the command: the turn's `agent_end` may follow the reply, and it must know the
+        // hub stopped this turn (HOST req. 62). An earlier interrupt's mark is put back whenever
+        // this one aborts nothing: a second interrupt of the same turn must not release it (#486).
+        let was = std::mem::replace(&mut self.port.lock().interrupted, true);
+        let reply = match self.port.command("interrupt", json!({})).await {
+            Ok(reply) => reply,
+            Err(e) => {
+                self.port.lock().interrupted = was;
+                return Err(e);
+            }
+        };
         if let Some(r) = Self::refused(&reply) {
+            self.port.lock().interrupted = was;
             return Err(r);
         }
-        Ok(
-            if reply.get("idle").and_then(Value::as_bool) == Some(true) {
-                "idle".into()
-            } else {
-                "interrupted".into()
-            },
-        )
+        if reply.get("idle").and_then(Value::as_bool) == Some(true) {
+            // Nothing was aborted. The bridge's idle clears a working state the hub still held (a
+            // turn end it never read), unless a turn only awaits background work: OMP starts a turn
+            // for that work when it completes, so it stays working (#434).
+            let mut st = self.port.lock();
+            st.interrupted = was;
+            if !st.awaiting {
+                st.interrupted = false;
+                st.idle = true;
+                if st.turn_started_ms.take().is_some() {
+                    st.turn_ended_ms = Some(now_ms());
+                }
+                self.port.publish(&mut st);
+            }
+            return Ok("idle".into());
+        }
+        Ok("interrupted".into())
     }
 
     async fn resolve_model(
