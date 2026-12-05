@@ -1075,12 +1075,38 @@ mod tests {
         assert!(l.command.exists(), "a file Cataly did not create stays");
     }
 
-    /// An executable from PATH that runs whatever its file is named.
-    fn tool(name: &str) -> PathBuf {
-        std::env::split_paths(&std::env::var_os("PATH").unwrap())
-            .map(|d| d.join(name))
-            .find(|p| p.is_file())
-            .unwrap_or_else(|| panic!("{name} is not on PATH"))
+    /// A small program of its own, built with the toolchain running the tests: it holds on until
+    /// its stdin closes, and `tag` makes the two builds differ in bytes. A system program does not
+    /// do for a copy run from another path and name: Ubuntu 26.04's `sleep` is one multi-call
+    /// `coreutils` that refuses to run as `cataly`, and a copy of a macOS system binary is killed
+    /// for its signature. A Rust binary is neither (its signature, where there is one, is the
+    /// linker's own and travels with the copy), and is far under the size limit of a binary (the
+    /// test executable itself is not).
+    fn holder(dir: &Path, tag: &str) -> PathBuf {
+        let source = dir.join(format!("holder-{tag}.rs"));
+        let program = dir.join(format!("holder-{tag}"));
+        fs::write(
+            &source,
+            format!(
+                "fn main() {{ if std::env::args().count() > 99 {{ println!(\"{tag}\"); }} \
+                 let mut input = std::io::stdin(); let mut buf = [0u8; 64]; \
+                 while std::io::Read::read(&mut input, &mut buf).is_ok_and(|n| n > 0) {{}} }}"
+            ),
+        )
+        .unwrap();
+        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let built = std::process::Command::new(rustc)
+            .args(["--edition", "2021", "-C", "debuginfo=0", "-o"])
+            .arg(&program)
+            .arg(&source)
+            .output()
+            .unwrap();
+        assert!(
+            built.status.success(),
+            "rustc could not build the test program: {}",
+            String::from_utf8_lossy(&built.stderr)
+        );
+        program
     }
 
     /// A version whose binary is a copy of `program`.
@@ -1145,8 +1171,8 @@ mod tests {
         let dir = scratch("install-runtime");
         let l = layout(&dir);
         prepare_root(&l).unwrap();
-        real_version(&l, "1.0.0", &tool("sleep"));
-        real_version(&l, "1.1.0", &tool("cat"));
+        real_version(&l, "1.0.0", &holder(&dir, "old"));
+        real_version(&l, "1.1.0", &holder(&dir, "new"));
         let bytes = |v: &str| fs::read(l.version_dir(v).join(BINARY)).unwrap();
         switch(&l, "1.0.0").unwrap();
         settle_records(&l, None).unwrap();
