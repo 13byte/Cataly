@@ -315,6 +315,7 @@ fn effort_sandbox(model: &FakeModel) -> TestHub {
         models_yml(model.port, &["primary"])
     );
     let (hub, base) = session_profile(&models, "tern", "");
+    std::fs::write(hub.root.join("agent/.env"), "PI_DEBUG_STARTUP=1\n").unwrap();
     let cwd = hub.root.join("work");
     hub.write_config(&format!(
         "{base}[lanes]\nmodel = \"fake/primary\"\ncwd = \"{}\"\n",
@@ -373,6 +374,20 @@ fn select_medium(input: &mut std::fs::File) {
 fn type_prompt(input: &mut std::fs::File, text: &str) {
     input.write_all(format!("{text}\r").as_bytes()).unwrap();
     input.flush().unwrap();
+}
+
+/// OMP redirects its startup trace to the process log once the TUI owns the terminal.
+fn omp_initialized(hub: &TestHub, pid: u64) -> bool {
+    let suffix = format!(".{pid}.log");
+    std::fs::read_dir(hub.root.join("home/.omp/logs"))
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .any(|entry| {
+            entry.file_name().to_string_lossy().ends_with(&suffix)
+                && std::fs::read_to_string(entry.path())
+                    .is_ok_and(|log| log.contains("[startup] InteractiveMode.init:done"))
+        })
 }
 
 /// A Tern lane reopened on its exact file keeps an older terminal thinking choice in the journal,
@@ -452,6 +467,11 @@ fn tern_lane_resume_checks_live_thinking_in_stock_omp() {
     .unwrap();
     let after = hub.events().last().and_then(|e| e["id"].as_i64()).unwrap();
     let mut input = input.join().unwrap();
+    let pid = back["pid"].as_u64().unwrap();
+    // OMP ignores Enter while editor.disableSubmit is set, even after recovering its goal.
+    hub.until(WAIT, || {
+        (resumed(&hub) > earlier && omp_initialized(&hub, pid)).then_some(())
+    });
     type_prompt(&mut input, "run at the resumed pin");
     hub.until(WAIT, || {
         (seen("run at the resumed pin") || model_hold(&db, KEY, after).is_some()).then_some(())
@@ -477,8 +497,6 @@ fn tern_lane_resume_checks_live_thinking_in_stock_omp() {
     );
     assert!(!seen("run after the terminal change"));
     drop(input);
-    // The hub publishes its restart notice when the background goal restoration has finished.
-    hub.until(WAIT, || (resumed(&hub) > earlier).then_some(()));
     assert!(hub.stop().success());
 }
 

@@ -234,6 +234,7 @@ fn a_repaired_threaded_workspace_keeps_kickoff_first_and_reports_its_model() {
     fs::write(&blocked, "fixture blocks a fresh start").unwrap();
     start(&mut hub);
     let message = 800_000_000_000_000_105;
+    let thread_id = message.to_string();
     admit_owner_request(&fake, &hub, message, "Open a lane and check the model.");
     let key = "held-model";
     let mut input = open_input(key);
@@ -241,9 +242,12 @@ fn a_repaired_threaded_workspace_keeps_kickoff_first_and_reports_its_model() {
     input["kickoff"] = json!("I opened the requested worker lane.");
     let why = lane(&hub, "open", &input).unwrap_err();
     assert!(why.contains("retry the original open"), "{why}");
-    assert_eq!(fake.bot_messages(&message.to_string()), Vec::<Value>::new());
+    assert_eq!(fake.bot_messages(&thread_id), Vec::<Value>::new());
     fs::rename(&blocked, root.join("retained-settings")).unwrap();
-    fs::write(worker.root.join("bin/omp-data/model"), "fake/other\n").unwrap();
+    let worker_data = worker.root.join("bin/omp-data");
+    fs::write(worker_data.join("model"), "fake/other\n").unwrap();
+    let worker_reply = json!("The worker completed its first turn.");
+    fs::write(worker_data.join("answer.json"), worker_reply.to_string()).unwrap();
 
     let result = lane(&hub, "open", &input).unwrap();
     // A headless session on another model keeps working; the check is reported (O11).
@@ -255,9 +259,17 @@ fn a_repaired_threaded_workspace_keeps_kickoff_first_and_reports_its_model() {
             .contains("empty workspace"),
         "{result}"
     );
-    let thread = fake.bot_messages(&message.to_string());
-    assert_eq!(thread.len(), 1, "{thread:?}");
+    // The worker's first reply can arrive before or after the open call returns.
+    let thread = hub.until(WAIT, || {
+        let thread = fake.bot_messages(&thread_id);
+        thread
+            .iter()
+            .any(|m| m["content"] == worker_reply)
+            .then_some(thread)
+    });
+    assert_eq!(thread.len(), 2, "{thread:?}");
     assert_eq!(thread[0]["content"], input["kickoff"], "{thread:?}");
+    assert_eq!(thread[1]["content"], worker_reply, "{thread:?}");
     let rec = hub.until(WAIT, || {
         let rec = record(&hub, key);
         rec["model_check"].is_string().then_some(rec)

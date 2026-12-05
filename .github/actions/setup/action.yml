@@ -38,19 +38,21 @@ runs:
       with:
         key: ${{ inputs.target }}${{ inputs.variant && '-' || '' }}${{ inputs.variant }}
     # A self-hosted runner keeps `target` on its own disk: one folder per runner, then per job,
-    # target, variant, Cargo.lock with rust-toolchain.toml, and branch, so the runners sharing the
-    # machine never share a folder. Cargo builds into it by its real path (CARGO_TARGET_DIR): a test
-    # binary and the `cataly` it starts see one path, as tests compare `current_exe` with
-    # CARGO_BIN_EXE_cataly; a folder is never copied or moved, since its binaries hold that path.
-    # `target` in the checkout is a link to it for the workflow's own `target/release/cataly`
-    # (checkout's clean removes the link, not the folder). Cargo's fingerprints decide what
-    # rebuilds, as on a developer's machine; ~/.cargo keeps the downloaded crates. A runner keeps
-    # its 5 most recently used folders (one branch's build, build with voice, release build, contract
-    # and cargo deny); folders unused for 7 days go; and while less than 30 GiB or a quarter of the
-    # disk is free, whichever is more, the least recently used folders go first, never another
-    # runner's folder used in the last 3 hours (its job may be in it). 30 GiB is what three jobs
-    # starting together on a new branch fill: a build with voice reaches 7.3 GiB, a contract 3.4 GiB,
-    # and the test runs write to /tmp beside them.
+    # target, variant, and Cargo.lock with rust-toolchain.toml, so the runners sharing the machine
+    # never share a folder, and a runner runs one job at a time in it. Every branch builds in the
+    # same folder: Cargo's fingerprints rebuild what a branch changed, as on a developer's machine,
+    # and a new branch starts from the dependencies already built (a folder per branch started every
+    # new branch, and every runner's first job on it, from nothing: 390-490 crates). Cargo builds
+    # into it by its real path (CARGO_TARGET_DIR): a test binary and the `cataly` it starts see one
+    # path, as tests compare `current_exe` with CARGO_BIN_EXE_cataly; a folder is never copied or
+    # moved, since its binaries hold that path. `target` in the checkout is a link to it for the
+    # workflow's own `target/release/cataly` (checkout's clean removes the link, not the folder);
+    # ~/.cargo keeps the downloaded crates. A runner keeps its 5 most recently used folders (build,
+    # build with voice and cargo deny, with room for a changed Cargo.lock); folders unused for 7
+    # days go; and while less than 30 GiB or a quarter of the disk is free, whichever is more, the
+    # least recently used folders go first, never another runner's folder used in the last 3 hours
+    # (its job may be in it). 30 GiB is what three jobs starting together after a Cargo.lock change
+    # fill, with the test runs writing to /tmp beside them.
     - if: runner.environment == 'self-hosted'
       name: Target folder kept on the self-hosted runner
       shell: bash
@@ -62,7 +64,7 @@ runs:
         root="$HOME/.cache/cataly-ci/targets"
         slug() { printf '%s' "$1" | tr -c 'A-Za-z0-9._-' '_'; }
         lock=$(cat Cargo.lock rust-toolchain.toml | sha256sum | cut -c1-12)
-        dir="$root/$(slug "$RUNNER_NAME")/$GITHUB_JOB-$TARGET-$lock-$(slug "$BRANCH")"
+        dir="$root/$(slug "$RUNNER_NAME")/$GITHUB_JOB-$TARGET-$lock"
         mkdir -p "$dir"
         mine=$(dirname "$dir")
         touch "$dir" "$mine"

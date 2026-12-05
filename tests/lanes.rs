@@ -1468,6 +1468,122 @@ fn a_quiet_0_2_10_policy_is_warned_and_lane_text_still_posts() {
     hub.stop();
 }
 
+/// (text, urgent, fields, body) of each `work.message` event, oldest first.
+fn work_messages(hub: &TestHub) -> Vec<(String, bool, Value, Option<String>)> {
+    let db = recovery::db(hub);
+    let mut q = db
+        .prepare(
+            "SELECT json_extract(fields, '$.text'), urgent, fields, body FROM events \
+             WHERE kind = 'work.message' ORDER BY id",
+        )
+        .unwrap();
+    q.query_map([], |row| {
+        let fields: String = row.get(2)?;
+        Ok((
+            row.get(0)?,
+            row.get(1)?,
+            serde_json::from_str(&fields).unwrap(),
+            row.get(3)?,
+        ))
+    })
+    .unwrap()
+    .map(Result::unwrap)
+    .collect()
+}
+
+/// With `work_threads = "cataly"` the thread is Cataly's: a turn's last words and a report post
+/// nothing there; each reaches Cataly as a waking `work.message` marked for its thread, and the
+/// report is held for it.
+#[test]
+fn in_catalys_thread_lane_text_goes_to_cataly_not_the_thread() {
+    let fake = FakeDiscord::start();
+    let (mut hub, work) =
+        lane_hub("[cataly]\nmodel = 'fake/chat'\nautostart = false\nwork_threads = 'cataly'\n");
+    let token = hub.private_file("token", "fake-token");
+    fake.channel(CH, 0, None);
+    fake.thread(THREAD, CH);
+    let config = std::fs::read_to_string(hub.config_path()).unwrap();
+    hub.write_config(&format!("{config}{}", fake.config(&token, OWNER, &[CH])));
+    // Longer than the event's own text, which is cut.
+    let long = format!("Notes read.{}", " word".repeat(120));
+    std::fs::write(data(&hub).join("answer.json"), json!(long).to_string()).unwrap();
+    start(&mut hub);
+    open(
+        &hub,
+        "c-1",
+        &json!({ "thread": format!("discord:{THREAD}"), "cwd": work }),
+    );
+    // The first turn ends without a report: its words go to Cataly, whole in the body although
+    // the event's text is cut.
+    let words = hub.until(WAIT, || {
+        work_messages(&hub)
+            .into_iter()
+            .find(|(text, ..)| text.starts_with("Notes read."))
+    });
+    assert!(words.1, "last words wake Cataly");
+    assert_eq!(words.2["thread"], "cataly");
+    assert_eq!(words.2["turn"], "ended");
+    assert!(words.0.len() < long.len(), "{}", words.0);
+    assert_eq!(words.3.as_deref(), Some(long.as_str()));
+    let rec = record(&hub, "c-1");
+    let (mut b, _) = hello(&hub, &rec);
+    let reply = b.lane_tool(
+        "c1",
+        &rec["session_id"],
+        json!({ "op": "report", "text": "halfway" }),
+    );
+    assert_eq!(reply["error"], false, "{reply}");
+    let reports = lane(&hub, "reports", &json!({ "key": "c-1" })).unwrap();
+    assert_eq!(reports[0]["relay"], "held: Cataly's thread", "{reports}");
+    let report = hub.until(WAIT, || {
+        work_messages(&hub)
+            .into_iter()
+            .find(|(text, ..)| text == "halfway")
+    });
+    assert!(report.1, "a report in Cataly's thread wakes Cataly");
+    assert_eq!(report.2["thread"], "cataly");
+    assert_eq!(report.2.get("turn"), None);
+    assert_eq!(report.3.as_deref(), Some("halfway"));
+    // A report left unposted from before (0.2.10, or `work_threads = "work"`) is held at the next
+    // start, and Cataly hears it as a report in its thread.
+    hub.stop();
+    let db = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
+    db.execute(
+        "INSERT INTO reports (key, number, run_id, at_ms, kind, text, summary, evidence, \
+         new_items, relay) VALUES ('c-1', 2, ?1, 1, 'progress', 'held back', NULL, '{}', 0, \
+         'not posted')",
+        [rec["run_id"].as_str().unwrap()],
+    )
+    .unwrap();
+    drop(db);
+    start(&mut hub);
+    let carried = hub.until(WAIT, || {
+        work_messages(&hub)
+            .into_iter()
+            .find(|(text, ..)| text == "held back")
+    });
+    assert!(carried.1, "{carried:?}");
+    assert_eq!(carried.2["thread"], "cataly");
+    hub.until(WAIT, || {
+        let reports = lane(&hub, "reports", &json!({ "key": "c-1" })).unwrap();
+        reports
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["text"] == "held back")
+            .filter(|r| r["relay"] == "held: Cataly's thread")
+            .map(|_| ())
+    });
+    let posts = thread_posts(&fake);
+    assert!(
+        !posts
+            .iter()
+            .any(|p| p.contains("Notes read.") || p.contains("halfway") || p.contains("held back")),
+        "{posts:?}"
+    );
+    hub.stop();
+}
+
 /// Check 9: every report posts to the thread at once, progress included; paths are cleaned; each
 /// report posts once.
 #[test]
@@ -1567,7 +1683,8 @@ fn a_turn_without_a_report_posts_its_last_words_once() {
         &json!({ "key": "t-2", "text": "run the tests" }),
     )
     .unwrap();
-    let held = data(&hub).join(format!("held-{}", rec["session_id"].as_str().unwrap()));
+    let session = rec["session_id"].as_str().unwrap();
+    let held = data(&hub).join(format!("held-{session}"));
     // The report comes right after the turn starts, whether or not the hub has read the start yet.
     hub.until(WAIT, || held.exists().then_some(()));
     let reply = b.lane_tool(
@@ -1577,7 +1694,16 @@ fn a_turn_without_a_report_posts_its_last_words_once() {
     );
     assert_eq!(reply["error"], false, "{reply}");
     std::fs::write(data(&hub).join("release"), "").unwrap();
-    hub.until(WAIT, || (!held.exists()).then_some(()));
+    // The fake's marker orders its end frames, not the hub's readback. Make sure the hub
+    // has seen this answer and the lane is idle before sending a prompt for a new turn.
+    let finished = data(&hub).join(format!("held-finished-{session}"));
+    hub.until(WAIT, || {
+        if !finished.exists() {
+            return None;
+        }
+        let read = lane(&hub, "read", &json!({ "key": "t-2", "count": 1 })).unwrap();
+        (read["status"] == "idle" && read["entries"][0]["text"] == "The tests pass.").then_some(())
+    });
     // The next turn without a report posts its words, after anything the reported turn posted.
     answer("Docs updated.");
     lane(
@@ -1591,6 +1717,10 @@ fn a_turn_without_a_report_posts_its_last_words_once() {
             .iter()
             .any(|p| p == "Docs updated.")
             .then_some(())
+    });
+    hub.until(WAIT, || {
+        let reports = lane(&hub, "reports", &json!({ "key": "t-2" })).unwrap();
+        (reports[0]["relay"] == "posted").then_some(())
     });
     let all = thread_posts(&fake);
     assert!(!all.iter().any(|p| p == "The tests pass."), "{all:?}");

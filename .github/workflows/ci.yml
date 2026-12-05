@@ -3,7 +3,9 @@ name: ci
 on:
   push:
     branches: [main]
+  # `closed` only cancels the pull request's running checks (see concurrency); its run skips every job.
   pull_request:
+    types: [opened, synchronize, reopened, closed]
   schedule:
     # Nightly: the same minimum/latest stock OMP contract gate as PRs and releases (IR-38).
     - cron: "17 3 * * *"
@@ -21,26 +23,41 @@ on:
 permissions:
   contents: read
 
-# One run per event and ref; a newer push to a pull request cancels its running checks.
+# One run per event and pull request (or ref). A newer push to a pull request or to main cancels
+# the older run's checks; on main only the newest commit is tested to the end (a release runs the
+# full CI on its tagged commit when that commit has no green run). Closing or merging a pull
+# request cancels its running checks too: the group names the pull request's number, since the
+# `closed` event of a merged pull request has the base branch as its `github.ref`.
 concurrency:
-  group: ci-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
 
 env:
   CARGO_TERM_COLOR: never
   CARGO_INCREMENTAL: "0"
+  # Line tables only in the debug and test builds: panics and backtraces keep their file and line,
+  # and the build output is half the size (5.4 GB against 2.6 GB for the voice tests), so caches
+  # restore and save faster and the cue runners' disk holds more folders.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 # Forks: no job runs in a fork of the repository (where its owner would pay for the minutes, macOS
 # ten times over) unless the fork sets the repository variable FORK_CI to `on`. `targets` is the
 # entry job and every other job needs it. A pull request from a fork into vntrevx/Cataly runs here,
 # in this repository, and is not affected.
 #
-# The owner's self-hosted runners (labels self-hosted, linux, x64 and cue) take every linux-x64 job,
-# `targets` and `cargo deny` included, while the repository variable CUE_RUNNER is `on`, and then
+# The owner's self-hosted runners (labels self-hosted, linux, x64 and cue) take `targets`, `cargo
+# deny` and the two linux-x64 build jobs while the repository variable CUE_RUNNER is `on`, and then
 # only for this repository's own code in this workflow's own runs: a push, or a pull request from one
 # of its branches. A fork's pull request, and this CI when release.yml calls it, always run on
 # GitHub's runners. The condition is written once, in `targets`' runs-on; the other jobs follow where
-# `targets` ran.
+# `targets` ran. The linux-x64 release build, release smoke and contract jobs run on ubuntu-latest
+# even then: on cue they took 13.7, 8 and 19-22 minutes against 5.3, 4 and 10-11 on GitHub's
+# runners (one fat-LTO codegen unit and hub timing on a shared 8-CPU machine), and they kept the
+# build jobs waiting for a free cue runner.
+#
+# Pull requests run the Linux targets only, unless the pull request has the label `macos` when
+# `targets` runs: add the label, then re-run all jobs (a re-run reads the labels again). Pushes to
+# main, the nightly, dispatches and releases run every target.
 jobs:
   # The release targets this run covers: every target, or with a manual dispatch the Linux or the
   # macOS ones. `patience` stretches the tests' waits (CATALY_TEST_PATIENCE) on the slower macOS
@@ -48,13 +65,17 @@ jobs:
   # `max_idle_kb` are the release binary sizes (with and without voice) and the idle hub's resident
   # memory the release build job allows: about 2 % above the 0.2.10 figures CI printed (sizes) and 8 %
   # above the higher of two 0.2.9 runs (memory). A change that lowers a figure lowers its limit in the
-  # same pull request. `runs_on` is `os`, or the cue runners for linux-x64 when `targets` itself ran
-  # there; `linux_runner` is where the other Linux x64 jobs run. The latest stock
+  # same pull request. `runs_on` is `os`; the build jobs run linux-x64 on the cue runners when
+  # `targets` itself ran there. `linux_runner` is where `cargo deny` runs. The latest stock
   # OMP is resolved here once, so every target's contract job runs the same release; the omp follow
   # workflow reads it from the `OMP latest release:` line.
   targets:
     name: targets
-    if: github.repository == 'vntrevx/Cataly' || vars.FORK_CI == 'on'
+    if: (github.repository == 'vntrevx/Cataly' || vars.FORK_CI == 'on') && github.event.action != 'closed'
+    # A pull request's labels (`macos`), read when the job runs.
+    permissions:
+      contents: read
+      pull-requests: read
     runs-on: >-
       ${{ vars.CUE_RUNNER == 'on' && github.workflow == 'ci' && (github.event_name == 'push' ||
       (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))
@@ -72,8 +93,19 @@ jobs:
           OS: ${{ inputs.os || 'all' }}
           GH_TOKEN: ${{ github.token }}
           CUE: ${{ runner.environment == 'self-hosted' }}
+          EVENT: ${{ github.event_name }}
+          PR: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
+          # Read at run time, not from the event, so that a re-run sees the labels as they are then.
+          if [ "$EVENT" = pull_request ] && [ "$OS" = all ]; then
+            if gh api "repos/$GITHUB_REPOSITORY/issues/$PR/labels" --jq '.[].name' | grep -qx macos; then
+              echo "pull request #$PR has the label macos: every target runs"
+            else
+              OS=linux
+              echo "pull request #$PR without the label macos: the Linux targets only"
+            fi
+          fi
           all='[
             {"target": "linux-x64", "family": "linux", "os": "ubuntu-latest", "patience": 1, "test_jobs": "", "format": "ELF 64-bit LSB.*x86-64", "max_voice_bytes": 27000000, "max_bytes": 17740000, "max_idle_kb": 17720},
             {"target": "linux-arm64", "family": "linux", "os": "ubuntu-24.04-arm", "patience": 1, "test_jobs": "", "format": "ELF 64-bit LSB.*ARM aarch64", "max_voice_bytes": 22490000, "max_bytes": 15400000, "max_idle_kb": 15900},
@@ -87,11 +119,13 @@ jobs:
           # that pass on GitHub's runners can run out there (a Discord approval press, a hub's exit).
           # One target at a time (before) took a test step 24-28 minutes; three at once with all
           # three runners busy took 7.5-8.5 minutes and passed twice in a row.
-          matrix=$(echo "$all" | jq -c --arg os "$OS" --argjson cue "$CUE" --argjson linux "$linux_runner" '{include: [.[] | select($os == "all" or .family == $os) |
-            if .target == "linux-x64" then . + {runs_on: $linux, test_jobs: (if $cue then "3" else .test_jobs end), patience: (if $cue then 2 else .patience end)} else . + {runs_on: .os} end]}')
+          matrix=$(echo "$all" | jq -c --arg os "$OS" '{include: [.[] | select($os == "all" or .family == $os) | . + {runs_on: .os}]}')
           echo "$matrix"
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
-          build_matrix=$(echo "$matrix" | jq -c '{include: [.include[] | . + {voice: false}, . + {voice: true}]}')
+          build_matrix=$(echo "$matrix" | jq -c --argjson cue "$CUE" --argjson linux "$linux_runner" '{include: [.include[] |
+            if .target == "linux-x64" and $cue then . + {runs_on: $linux, test_jobs: "3", patience: 2} else . end |
+            . + {voice: false}, . + {voice: true}]}')
+          echo "$build_matrix"
           echo "build_matrix=$build_matrix" >> "$GITHUB_OUTPUT"
           latest=$(gh release view --repo can1357/oh-my-pi --json tagName --jq .tagName)
           echo "OMP latest release: $latest"

@@ -351,6 +351,7 @@ impl TestHub {
     }
 
     /// Polls `f` every 20 ms until it returns `Some`, for at most `limit`.
+    #[track_caller]
     #[allow(clippy::unused_self)]
     pub fn until<T>(&self, limit: Duration, mut f: impl FnMut() -> Option<T>) -> T {
         let limit = patience(limit);
