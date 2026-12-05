@@ -151,8 +151,8 @@ command name for all six commands; `get_state` fields including `model`, `sessio
 | rpc `set_ask_dialog` | Opt in to structured `ask` dialogs | live |
 | rpc `set_host_tools` | Probe only (host-tool support) | live |
 | rpc `get_session_lease` | Re-check before a resume | live |
-| rpc `set_event_filter` | Drop `message_update` deltas the hub never reads | docs |
-| Events `agent_start`, `agent_end` (`yielded`, `isTerminal`, `awaitingAsyncWork`), `turn_start`, `turn_end`, `message_end`, `tool_execution_start/end`, `queue_update`, `retry_fallback_applied`, `retry_fallback_succeeded`, `model_changed`, `notice`, `extension_error`, `rpc_frame_error` | Status, oversight, model watch | docs |
+| rpc `set_event_filter` | Each session keeps the session events it acts on; OMP stops sending the rest, the streamed `message_update` and `tool_execution_update` among them | live |
+| Events `agent_start`, `agent_end` (`yielded`, `isTerminal`, `awaitingAsyncWork`), `message_end`, `retry_fallback_applied`, `model_changed`, `rpc_frame_error` | Status, oversight, model watch | docs |
 | `extension_ui_request` methods `select`, `confirm`, `input` (`secret` hint), `editor`, `ask`, `form`, `cancel`; `extension_ui_response` with `value`, `confirmed`, `cancelled`, `answers`, `data` | Dialogs, approvals, forms, spend guard | docs |
 | End of stdin = drain, dispose, exit 0 | Close (HOST-20) | live |
 | Settings `ask.timeout`, `goal.continuationModes`, `codexResets.autoRedeem5h`, `codexResets.autoRedeemWeekly`, `claudeResets.autoRedeem5h`, `claudeResets.autoRedeemWeekly`, `claudeResets.autoRedeemFable`, `retry.modelFallback` (default true), `retry.fallbackOn` (default `any`), `retry.fallbackChains`, `retry.fallbackRevertPolicy` (default `cooldown-expiry`: OMP restores the primary model itself), `tools.approvalMode`; `--config` overlays rank above project and global config | Overlay (4.2) | docs |
@@ -580,7 +580,11 @@ inviting the bot.
   Timeouts, silence and recommendations never authorise (OPC-05, OPC-09, OPC-51).
 - Owner-bound ops on the `cataly` tool: `update.install`, `hub.restart`, `chat.restart`, `config.reload`,
   `job.enable`/`job.disable`, `pr.follow`/`pr.unfollow`, `work.stop`, `voice.restart`, `voice.reply`,
-  `model.set` (model), `worker.add` (with optional `work` capacity), `omp.reset` (spends a reset only
+  `model.set` (model), `persona.set` (Cataly's name and personality, into the
+  `[cataly] instructions` file; the name must be a word of his message and the text whole sentences or whole lines of it, verbatim, shown back to him after saving), `avatar.set` (the
+  bot's avatar and the application icon from the one image attached to the owner's own message: the hub
+  reads the message from Discord and downloads the image only from Discord's CDN, every redirect checked,
+  under one deadline), `worker.add` (with optional `work` capacity), `omp.reset` (spends a reset only
   when the owner names it, once), and `secret.show` (text unmasked, to the owner alone by Discord
   direct message).
 - Work session overrides with `message` use the same `word` and `once`: `work.open` past the session or

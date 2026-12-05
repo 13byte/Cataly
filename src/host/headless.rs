@@ -43,6 +43,12 @@ use crate::sys::now_ms;
 const CLOSE_WAIT: Duration = Duration::from_secs(15);
 /// A forced close waits this long for the interrupted turn to stop (HOST req. 66).
 const FORCE_IDLE_WAIT: Duration = Duration::from_secs(15);
+
+/// How often a session whose interrupted turn left background work running re-reads OMP's state
+/// until it settles: OMP folds a finished job's result in without starting a turn, so no event
+/// says the work is done (HOST req. 62). Nothing is read this way once it has settled.
+const SETTLE_TICK: Duration = Duration::from_secs(2);
+
 /// The part of the startup deadline the model query leaves for binding after it: a bridge that
 /// has not connected by then leaves the model unverified instead of failing the start.
 const BIND_MARGIN: Duration = Duration::from_secs(2);
@@ -51,6 +57,22 @@ const STDERR_CAP: u64 = 1024 * 1024;
 /// Events queued between OMP's reader and the session's event task. A full queue drops frames, which
 /// ends trust in the stream (a dropped frame could hide an approval).
 const EVENT_QUEUE: usize = 4096;
+/// The frame types [`Inner::on_frame`] acts on. They are the session's `set_event_filter`: OMP then
+/// sends no other session event, among them the streamed `message_update`s, each of which carries
+/// the whole message so far, and `tool_execution_update`s, each with the output so far. A type
+/// acted on there must be named here.
+const HANDLED_EVENTS: &[&str] = &[
+    "agent_start",
+    "agent_end",
+    "message_end",
+    "command_output",
+    "extension_ui_request",
+    "prompt_result",
+    "session_settled",
+    "retry_fallback_applied",
+    "model_changed",
+    "rpc_frame_error",
+];
 /// Numbered events kept per session (HOST req. 76).
 const EVENT_KEEP: usize = 256;
 /// Event page size on demand (HOST req. 76).
@@ -177,6 +199,10 @@ impl Headless {
                     return Err(StartError::Refused(error.to_string()));
                 }
             };
+        // Its shell and tools act in this session's role on the control socket (DESIGN 8).
+        if let Some(pid) = child.pid() {
+            self.links.adopt(pid, &spec.handle, spec.role);
+        }
         if let Err(detail) = ownership.spawned(child.pid()).await {
             return Err(local_cleanup::finish(
                 child,
@@ -188,10 +214,6 @@ impl Headless {
                 },
             )
             .await);
-        }
-        // Its shell and tools act in this session's role on the control socket (DESIGN 8).
-        if let Some(pid) = child.pid() {
-            self.links.adopt(pid, &spec.handle, spec.role);
         }
         let (Some(stdin), Some(stdout)) = (child.take_stdin(), child.take_stdout()) else {
             return Err(local_cleanup::finish(
@@ -490,6 +512,7 @@ pub(crate) struct Settings {
 }
 
 #[derive(Default)]
+#[allow(clippy::struct_excessive_bools)]
 struct State {
     bound: Option<(String, String)>,
     latest: Option<ReadState>,
@@ -507,6 +530,10 @@ struct State {
     /// A run ended since the last idle readback; `Some(true)` requires a transcript even if none
     /// has existed yet. OMP can leave a first run with no durable assistant message as a draft.
     turn_done: Option<bool>,
+    /// The last turn ended while OMP still ran background work (`awaitingAsyncWork`).
+    awaiting: bool,
+    /// The hub's own interrupt ended the current turn.
+    interrupted: bool,
     transcript_seen: bool,
     quota_blocked: Option<String>,
     spend_offers: VecDeque<i64>,
@@ -539,6 +566,35 @@ impl State {
         target.check_session(current.map(|s| s.session_id.as_str()))
     }
 
+    /// A turn the hub's own interrupt ended, which only waited for background work: OMP folds that
+    /// work's result in without starting a turn, so it never resumes this one (HOST req. 62).
+    fn ended_by_interrupt(&self) -> bool {
+        self.interrupted && self.awaiting
+    }
+
+    /// Whether the session is idle as the hub reads it: OMP's readback, or a turn its own interrupt
+    /// ended while nothing streams and nothing is queued.
+    fn idle(&self) -> bool {
+        self.latest
+            .as_ref()
+            .is_some_and(|s| s.idle() || (self.ended_by_interrupt() && s.quiet()))
+    }
+
+    /// OMP's own reading: nothing runs, nothing is queued and OMP is settled. A turn the hub's own
+    /// interrupt ended is over for input ([`State::idle`]), but the work it left running is not, so
+    /// a close waits for this (HOST req. 62).
+    fn settled(&self) -> bool {
+        self.latest.as_ref().is_some_and(ReadState::idle)
+    }
+
+    /// The hub's own interrupt ended a turn whose background work OMP still runs: OMP starts no
+    /// turn for that work, so the session takes input, while stop, update, idle-sleep, rollover and
+    /// a close wait for OMP to settle (HOST req. 62). A settled readback ends it, whether or not a
+    /// turn followed.
+    fn background_pending(&self) -> bool {
+        self.ended_by_interrupt() && !self.settled()
+    }
+
     fn idle_for_model(&self, target: Option<ChangeTarget<'_>>) -> Result<&ReadState, String> {
         if let Some(target) = target {
             self.check_model_session(target)?;
@@ -548,7 +604,7 @@ impl State {
         }
         self.latest
             .as_ref()
-            .filter(|s| s.idle())
+            .filter(|_| self.idle())
             .ok_or_else(|| "the session is not idle".into())
     }
 }
@@ -658,6 +714,8 @@ struct Inner {
     readback_gate: AsyncMutex<()>,
     readbacks: AtomicU64,
     readback_queued: AtomicBool,
+    /// A task waits for OMP to settle after the hub's interrupt left background work running.
+    settling: AtomicBool,
     settings: Settings,
 }
 
@@ -762,6 +820,7 @@ impl Session {
             readback_gate: AsyncMutex::new(()),
             readbacks: AtomicU64::new(0),
             readback_queued: AtomicBool::new(false),
+            settling: AtomicBool::new(false),
             settings,
         });
         tokio::spawn(event_loop(Arc::clone(&inner), events));
@@ -834,6 +893,8 @@ impl Session {
             )
         };
         let _ = call("set_ask_dialog", &[("enabled", json!(true))]).await;
+        // An OMP that refuses the filter keeps sending every event, which the session ignores.
+        let _ = call("set_event_filter", &[("events", json!(HANDLED_EVENTS))]).await;
         let state = async || {
             let reply = call("get_state", &[]).await.map_err(BindFailure::Rpc)?;
             if !reply.success {
@@ -1169,6 +1230,7 @@ fn placeholder(spec: &StartSpec, now: i64) -> Snapshot {
         turn_started_ms: None,
         turn_ended_ms: None,
         streaming: false,
+        background_pending: false,
         reason: None,
         quota_blocked: spec.quota_blocked.clone(),
         fallback: None,
@@ -1201,6 +1263,7 @@ impl Inner {
             held: false,
             stopping: st.stopping || st.stop.is_some(),
             dialogs: !st.dialogs.is_empty(),
+            ended: st.ended_by_interrupt(),
         })
     }
 
@@ -1230,6 +1293,7 @@ impl Inner {
             turn_started_ms: st.turn_started_ms,
             turn_ended_ms: st.turn_ended_ms,
             streaming: st.fresh && latest.is_some_and(|s| s.streaming),
+            background_pending: st.background_pending(),
             reason: st.fault.clone(),
             quota_blocked: st.quota_blocked.clone(),
             fallback: st.fallback.as_ref().map(|f| f.notice.clone()),
@@ -1343,8 +1407,17 @@ impl Inner {
                     fault = Some("the transcript is missing after a completed turn".into());
                 }
             }
-            if state.idle() && st.turn_started_ms.take().is_some() {
+            // A turn the hub's own interrupt ended is over even while OMP is not settled (HOST
+            // req. 62); its start time is kept in `turn_ended_ms` for delivery confirmation.
+            let over = state.idle() || (st.ended_by_interrupt() && state.quiet());
+            if over && st.turn_started_ms.take().is_some() {
                 st.turn_ended_ms = Some(now_ms());
+            }
+            if state.idle() {
+                // OMP settled, with or without a turn after the interrupt: nothing of that turn is
+                // left to protect.
+                st.interrupted = false;
+                st.awaiting = false;
             }
             let changed = st.latest.as_ref().is_some_and(|previous| {
                 previous.model.is_some()
@@ -1406,7 +1479,7 @@ impl Inner {
             );
         }
         self.settle_fallback(st);
-        if !st.latest.as_ref().is_some_and(ReadState::idle) {
+        if !st.idle() {
             return;
         }
         let live = st.latest.as_ref().map_or_default(ReadState::model_state);
@@ -1596,6 +1669,30 @@ impl Inner {
         });
     }
 
+    /// Waits for OMP to settle while the hub's own interrupt has left background work running: no
+    /// event says a finished job's result was folded in without a turn, so the state is re-read at
+    /// [`SETTLE_TICK`] until the readback shows it settled, or the session stops or faults. One
+    /// task at a time, and none at all for a session that has nothing pending.
+    fn watch_settle(self: &Arc<Self>) {
+        if self.settling.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let me = Arc::clone(self);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(SETTLE_TICK).await;
+                {
+                    let st = me.lock();
+                    if !st.background_pending() || st.stop.is_some() || st.fault.is_some() {
+                        break;
+                    }
+                }
+                let _ = me.readback().await;
+            }
+            me.settling.store(false, Ordering::Release);
+        });
+    }
+
     fn terminal_requires_file(frame: &Value) -> bool {
         // OMP defers its first file until it has a durable assistant message.
         // Unknown/legacy events still require the transcript.
@@ -1618,10 +1715,15 @@ impl Inner {
             .get("type")
             .and_then(Value::as_str)
             .unwrap_or_default();
+        // A type acted on here must be in HANDLED_EVENTS, else OMP does not send it.
         match kind {
             "agent_start" => {
                 let mut st = self.lock();
                 st.fresh = false;
+                // A new turn is OMP's own: neither the hub's interrupt nor a wait for background
+                // work says anything about it.
+                st.interrupted = false;
+                st.awaiting = false;
                 st.turn_started_ms.get_or_insert_with(now_ms);
                 if let Some(written) = st.wake_written.take() {
                     self.settings.agent_start.record(written.elapsed());
@@ -1639,6 +1741,7 @@ impl Inner {
                     frame.get("isTerminal") == Some(&Value::Bool(false)) || awaiting;
                 let mut st = self.lock();
                 st.fresh = false;
+                st.awaiting = awaiting;
                 st.turn_done = (!will_continue).then(|| Self::terminal_requires_file(frame));
                 self.emit(
                     &mut st,
@@ -1649,8 +1752,12 @@ impl Inner {
                     },
                 );
                 self.publish(&mut st);
+                let waiting = st.background_pending();
                 drop(st);
                 self.queue_readback();
+                if waiting {
+                    self.watch_settle();
+                }
             }
             "message_end" => self.on_message(frame),
             "command_output" => {
@@ -1968,9 +2075,15 @@ impl Control for Session {
         if !running {
             return Err("nothing to interrupt".into());
         }
+        // The abort is the hub's own interrupt: a turn it ends that only waits for background work
+        // is over, and OMP will not resume it for that work (HOST req. 62).
+        inner.lock().interrupted = true;
         match inner.call("abort", &[]).await {
             Ok(reply) if reply.success => {}
-            Ok(reply) => return Err(reply.error.unwrap_or_else(|| "OMP refused abort".into())),
+            Ok(reply) => {
+                inner.lock().interrupted = false;
+                return Err(reply.error.unwrap_or_else(|| "OMP refused abort".into()));
+            }
             Err(e) => {
                 inner.fault(&format!("abort unconfirmed: {e}"));
                 return Err("abort sent, outcome unknown".into());
@@ -2108,10 +2221,7 @@ impl Control for Session {
             let _ = inner.readback().await;
             let (idle, dialogs) = {
                 let st = inner.lock();
-                (
-                    st.latest.as_ref().is_some_and(ReadState::idle),
-                    !st.dialogs.is_empty(),
-                )
+                (st.settled(), !st.dialogs.is_empty())
             };
             if dialogs {
                 return Err("a dialog is pending; answer it first".into());
@@ -2120,16 +2230,16 @@ impl Control for Session {
                 if !force {
                     return Err("the session is working; close with force to interrupt it".into());
                 }
+                // The hub's own interrupt (HOST req. 62): a turn it ends that only waits for
+                // background work is over.
+                inner.lock().interrupted = true;
                 let _ = inner.call("abort", &[]).await;
                 let deadline = Instant::now() + FORCE_IDLE_WAIT;
                 loop {
                     let _ = inner.readback().await;
                     let (dialog, done) = {
                         let st = inner.lock();
-                        (
-                            !st.dialogs.is_empty(),
-                            st.latest.as_ref().is_some_and(ReadState::idle),
-                        )
+                        (!st.dialogs.is_empty(), st.settled())
                     };
                     if dialog {
                         return Err("a dialog appeared while stopping; answer it first".into());
@@ -2339,6 +2449,22 @@ mod tests {
         drop(spawned.stream);
     }
 
+    /// Waits for a snapshot the watcher's readback publishes: longer than [`Fake::wait_for`],
+    /// which a settle tick can outlast.
+    async fn wait_for(session: &Session, f: impl Fn(&Snapshot) -> bool) -> Arc<Snapshot> {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let snapshot = session.snapshot();
+                if f(&snapshot) {
+                    return snapshot;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the settle readback never came")
+    }
+
     async fn started(fake: &Fake) -> Arc<Session> {
         let (session, started) = fake.bind(spec("h1", None)).await.unwrap();
         assert_eq!(started.session_id, fake.session_id());
@@ -2351,6 +2477,13 @@ mod tests {
         let fake = Fake::start();
         let session = started(&fake).await;
         assert_eq!(session.snapshot().status, Status::Idle);
+        // The handshake asks OMP for the events the session acts on.
+        assert_eq!(
+            fake.seen("set_event_filter")
+                .first()
+                .map(|f| f["events"].clone()),
+            Some(json!(HANDLED_EVENTS))
+        );
         let outcome = session
             .deliver(Delivery {
                 expected_session: fake.session_id(),
@@ -2969,6 +3102,104 @@ mod tests {
         assert_eq!(record.how, "clean");
         assert_eq!(record.session_id, Some(id));
         assert!(!session.alive());
+    }
+
+    /// #486: the hub's own interrupt of a turn that left background work running ends the turn for
+    /// input, but the work is not cut off: stop without force is refused, and sleep, rollover and a
+    /// work session's close wait for OMP to settle, while the inbox still goes out.
+    #[tokio::test]
+    async fn an_interrupted_turn_awaiting_background_work_is_busy_until_omp_settles() {
+        let fake = Fake::start();
+        let session = started(&fake).await;
+        fake.set(|s| s.streaming = true);
+        fake.push(json!({"type": "agent_start"}));
+        fake.wait_for(&session, |s| s.status == Status::Working)
+            .await;
+        fake.set(|s| s.abort_awaits = true);
+        assert!(
+            session
+                .interrupt()
+                .await
+                .unwrap()
+                .starts_with("interrupted")
+        );
+        let waiting = fake
+            .wait_for(&session, |s| {
+                s.status == Status::Idle && s.background_pending
+            })
+            .await;
+        assert_eq!(waiting.busy(), Some(super::super::Busy::Working));
+        // The turn is over; only its work runs, so it is no turn (a relay's typing stops) while
+        // stop and update still see it busy.
+        assert!(!waiting.in_turn(), "{waiting:?}");
+        assert!(!waiting.settled_idle(), "OMP has not settled: {waiting:?}");
+        // It takes input, but an orderly close waits for OMP.
+        assert!(waiting.takes_input());
+        assert!(session.close(false).await.unwrap_err().contains("working"));
+        // The inbox goes out all the same: a wake starts a turn at once.
+        let delivered = session
+            .deliver(Delivery {
+                expected_session: fake.session_id(),
+                text: "[cataly:aaaaaaa1] after the interrupt".into(),
+                timing: Timing::Idle,
+                steer: false,
+                fresh: false,
+            })
+            .await;
+        assert!(
+            matches!(
+                delivered,
+                DeliverOutcome::Delivered {
+                    turn_started: true,
+                    ..
+                }
+            ),
+            "{delivered:?}"
+        );
+        // That turn ends settled, as OMP does once the background work is done.
+        let settled = fake
+            .wait_for(&session, |s| {
+                s.status == Status::Idle && !s.background_pending
+            })
+            .await;
+        assert_eq!(settled.busy(), None);
+        assert!(settled.settled_idle(), "{settled:?}");
+        assert!(session.close(false).await.is_ok());
+    }
+
+    /// #486: OMP can settle without a turn after the interrupt (the job's result is folded in
+    /// without starting one), and no event says so. The session is then idle with nothing pending,
+    /// so stop, update, sleep and a close go ahead, and a second interrupt is refused as idle.
+    #[tokio::test]
+    async fn an_interrupted_turn_awaiting_background_work_settles_without_a_turn() {
+        let fake = Fake::start();
+        let session = started(&fake).await;
+        fake.set(|s| s.streaming = true);
+        fake.push(json!({"type": "agent_start"}));
+        fake.wait_for(&session, |s| s.status == Status::Working)
+            .await;
+        fake.set(|s| s.abort_awaits = true);
+        session.interrupt().await.unwrap();
+        fake.wait_for(&session, |s| {
+            s.status == Status::Idle && s.background_pending
+        })
+        .await;
+        assert_eq!(
+            session.interrupt().await.unwrap_err(),
+            "nothing to interrupt",
+            "a second interrupt aborts nothing and must not release the work"
+        );
+        let waiting = session.snapshot();
+        assert_eq!(waiting.busy(), Some(super::super::Busy::Working));
+        // The job ends and OMP settles: no agent_start, no agent_end, nothing but the readback.
+        fake.set(|s| s.awaiting = false);
+        let settled = wait_for(&session, |s| {
+            s.fresh && s.status == Status::Idle && !s.background_pending
+        })
+        .await;
+        assert_eq!(settled.busy(), None, "{settled:?}");
+        assert!(settled.settled_idle(), "{settled:?}");
+        assert!(session.close(false).await.is_ok());
     }
 
     /// `Snapshot::in_turn` follows the turn OMP runs, not a status that is merely not idle: a goal

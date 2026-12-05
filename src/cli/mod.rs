@@ -7,7 +7,7 @@ mod install;
 mod lead;
 pub(crate) mod out;
 pub(crate) mod setup;
-mod setup_discord;
+pub(crate) mod setup_discord;
 mod setup_voice;
 mod worker;
 
@@ -450,6 +450,9 @@ fn config_check(path: &Path, as_json: bool) -> Result<(), Failure> {
                 );
             }
             soon.extend(c.alias_warnings);
+            // A panel image the hub cannot use falls back to the embedded one; the file is still
+            // valid configuration.
+            soon.extend(crate::jobs::ops::media::warnings(&c.ops));
             if let config::voice::VoiceConfig::Refused(errors) = &c.voice {
                 soon.push(format!("voice stays off: {}", config::describe(errors)));
             }

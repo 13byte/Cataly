@@ -122,6 +122,11 @@ every 15 minutes and on dispatch, on the cue runners while `CUE_RUNNER` is `on`.
 request it runs the failed jobs of a failed ci run again until the run's third attempt; a third
 failure stays for a person to read. It never merges, and it never runs pull request code.
 
+Main gets the same retries for the newest ci run of a push to `main`; a run cancelled by a newer
+push is left alone. When that run fails on its third attempt, the issue "main CI fails after 3
+attempts" opens with the commit, the run and the failed jobs, or the open one is updated. The next
+main run that passes closes it, so it never needs a pull request.
+
 ### Following OMP releases
 
 `.github/workflows/omp-follow.yml` runs after each nightly or manually dispatched ci run on `main`

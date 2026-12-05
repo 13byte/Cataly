@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use super::checks::Outcome;
 use super::record::{Record, State};
 use super::{Lanes, evidence, git};
-use crate::host::{Control, Runtime, Status};
+use crate::host::{Control, Runtime};
 use crate::jobs::event::{Emit, EventKind, Severity};
 use crate::sys::now_ms;
 
@@ -216,7 +216,7 @@ impl<R: Runtime> Lanes<R> {
             && self.undelivered(&rec.key).await == 0
             && self.session(&rec.key).is_some_and(|s| {
                 let snap = s.snapshot();
-                snap.status == Status::Idle && snap.dialogs.is_empty()
+                snap.settled_idle() && snap.dialogs.is_empty()
             })
     }
 

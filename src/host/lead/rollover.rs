@@ -6,7 +6,7 @@ use std::sync::PoisonError;
 use std::sync::atomic::Ordering;
 
 use super::{HUB_SENDER, Lead, Message, Phase, SessionUpdate};
-use crate::host::{Control, Runtime, Status};
+use crate::host::{Control, Runtime};
 use crate::log;
 use crate::omp::transcript::LEAD_ROLLOVER_BYTES;
 use crate::store::host::HANDOFF_PREFIX;
@@ -47,7 +47,7 @@ impl<R: Runtime> Lead<R> {
 
     pub(super) async fn rollover_if_idle(&self) {
         let Some(first) = self.current() else { return };
-        if first.snapshot().status != Status::Idle || !self.rollover_due(Some(&first)) {
+        if !first.snapshot().settled_idle() || !self.rollover_due(Some(&first)) {
             return;
         }
         let _start = self.starting.lock().await;
@@ -57,7 +57,7 @@ impl<R: Runtime> Lead<R> {
         };
         let snapshot = session.snapshot();
         if self.shutting_down.load(Ordering::Acquire)
-            || snapshot.status != Status::Idle
+            || !snapshot.settled_idle()
             || !snapshot.takes_input()
             || snapshot.busy().is_some()
             || !self.rollover_due(Some(&session))

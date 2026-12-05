@@ -54,19 +54,13 @@ impl Prepared {
     }
 }
 
-/// Refusals of a placement that need nothing but the config (design 2.6): an unknown worker, a
-/// terminal lane.
+/// Refusal of a placement that needs nothing but the config (design 2.6): an unknown worker.
 pub(super) fn placement(config: &Config, v: &Validated) -> Result<(), String> {
     let Some(worker) = &v.worker else {
         return Ok(());
     };
     if !config.workers.contains_key(worker) {
         return Err(format!("no worker named {worker}; see `work.workers`"));
-    }
-    if config.sessions.runtime == crate::config::session::RuntimeKind::Tern {
-        return Err(format!(
-            "a work session on {worker} runs headless only; the terminal runtime needs this screen"
-        ));
     }
     Ok(())
 }
