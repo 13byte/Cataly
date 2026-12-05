@@ -195,6 +195,11 @@
 
 ### Fixes
 
+- A new Cataly chat in Tern is no longer closed while it starts. Startup-record cleanup (run by
+  work-session passes and worker reconnects) could come after Tern opened the block but before the
+  bridge's hello, take that start for an abandoned one and close its block; the start then failed
+  at its 60 s deadline. Records of starts this hub is still running are now left alone.
+
 - An unpinned Cataly chat changes conversations at 56 MiB, once its current turn finishes. It
   saves a handoff naming the messages still awaiting a reply, keeps the original transcript, and
   takes new messages in the new conversation without replaying old input. This also brings back a

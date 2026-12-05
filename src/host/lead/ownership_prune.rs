@@ -1,8 +1,9 @@
-//! Prune settled attempt receipts only after all durable consumers have released their handles.
+//! Prune settled attempt receipts only after all durable consumers have released their handles. An
+//! attempt this hub process still owns is never settled.
 
 use std::path::Path;
 
-use super::{Evidence, reconcile_attempt};
+use super::{Evidence, owned_here, reconcile_attempt};
 use crate::store::Store;
 
 async fn referenced(store: &Store, handle: &str, evidence: &Evidence) -> Result<bool, String> {
@@ -28,6 +29,9 @@ pub(crate) async fn prune(state: &Path, store: &Store) -> Result<(), String> {
             continue;
         };
         let path = entry.path();
+        if owned_here(&path) {
+            continue;
+        }
         let bytes = match crate::sys::fs::read_private(&path, 4096) {
             Ok(Some(bytes)) => bytes,
             Ok(None) => continue,
@@ -143,6 +147,25 @@ mod tests {
         assert!(recorded(&state, "corrupt").unwrap());
         assert!(recorded(&state, "offline").unwrap());
         drop(conn);
+        drop(store);
+        writer.join().unwrap().unwrap();
+    }
+
+    /// A Tern start between opening its block and the bridge hello is referenced nowhere yet. While
+    /// this hub still owns it, retention neither closes its block nor drops its journal; once its
+    /// owner is gone, the close settles it as before.
+    #[tokio::test]
+    async fn pruning_leaves_an_attempt_this_hub_still_owns() {
+        let state = crate::sys::fs::tests::scratch("attempt-in-flight");
+        let (store, writer) = Store::open(&state.join("store.db"), &state.join("backup")).unwrap();
+        let owner = Ownership::prepare(&state, "starting").unwrap();
+        // `true close 7` answers as Tern does for a block it closed.
+        owner.terminal(Path::new("true"), "7").unwrap();
+        prune(&state, &store).await.unwrap();
+        assert!(recorded(&state, "starting").unwrap());
+        drop(owner);
+        prune(&state, &store).await.unwrap();
+        assert!(!recorded(&state, "starting").unwrap());
         drop(store);
         writer.join().unwrap().unwrap();
     }
