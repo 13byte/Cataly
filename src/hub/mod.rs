@@ -7,6 +7,7 @@
 pub(crate) mod bridge;
 pub(crate) mod dispatch;
 pub(crate) mod owner;
+mod persona;
 pub(crate) mod setup_completion;
 pub(crate) mod shell_rule;
 pub(crate) mod socket;

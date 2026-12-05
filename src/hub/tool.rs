@@ -42,7 +42,8 @@ pub(crate) fn definition(name: &str) -> Value {
     after your reply), config.reload (message), job.enable|job.disable (name, message), pr.follow|pr.unfollow (pr, \
     name?: the pr job, message), voice.restart (message), voice.reply (voice, text, \
     title?: the subject; the voice request is the owner's word), model.set (model, \
-    message), worker.add (host, name?, host_key?, repo?, work?, tailscale?, message), omp.reset (reset?: without it \
+    message), persona.set (name?: a name his message says, text?: whole sentences or whole lines of personality copied word for word from his message, not a fragment; at least one; message), \
+    worker.add (host, name?, host_key?, repo?, work?, tailscale?, message), omp.reset (reset?: without it \
     lists the saved resets; with it spends that one, once per owner message, only when the owner named it; message). \
     secret.show (text, message: the owner's message asking to see it unmasked; it goes to him alone by direct \
     message). Work sessions: \
