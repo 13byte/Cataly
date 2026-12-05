@@ -217,7 +217,9 @@ operator who configures the daemon (in practice the same person).
     owned conversation (item 40 (a2)). With `[lead] lane_threads = "lead"` no conversation is
     owned: step (b) is skipped, nothing is held for two claimants, and the lead gets the message
     with one line naming the lane (or the claimants) whose thread it is (a reply taken at (a2)
-    gets no line); the lead passes the lane its part with `lane.send`.
+    gets no line); the lead passes the lane its part with `lane.send`. Such a thread is the lead's:
+    the daemon posts none of the lane's reports or last words in it (EVR req. 19a), and every lane
+    alert reaches the lead, the ones the owner is told included.
 42. Delivery to an owning session: if the session is running, the message is added to its inbox
     keyed by (session, channel, message), so a repeat is a no-op, and the session is woken. If the
     session is closing, or its identity cannot be verified, the message is held. If the session is

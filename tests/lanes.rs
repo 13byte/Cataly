@@ -1468,6 +1468,88 @@ fn a_quiet_0_2_10_policy_is_warned_and_lane_text_still_posts() {
     hub.stop();
 }
 
+/// With `work_threads = "cataly"` the thread is Cataly's: a turn's last words and a report post
+/// nothing there; each reaches Cataly as a waking `work.message` marked for its thread, and the
+/// report is held for it.
+#[test]
+fn in_catalys_thread_lane_text_goes_to_cataly_not_the_thread() {
+    let fake = FakeDiscord::start();
+    let (mut hub, work) =
+        lane_hub("[cataly]\nmodel = 'fake/chat'\nautostart = false\nwork_threads = 'cataly'\n");
+    let token = hub.private_file("token", "fake-token");
+    fake.channel(CH, 0, None);
+    fake.thread(THREAD, CH);
+    let config = std::fs::read_to_string(hub.config_path()).unwrap();
+    hub.write_config(&format!("{config}{}", fake.config(&token, OWNER, &[CH])));
+    std::fs::write(
+        data(&hub).join("answer.json"),
+        json!("Notes read.").to_string(),
+    )
+    .unwrap();
+    start(&mut hub);
+    open(
+        &hub,
+        "c-1",
+        &json!({ "thread": format!("discord:{THREAD}"), "cwd": work }),
+    );
+    // (text, urgent, fields) of each work.message, oldest first.
+    let messages = |hub: &TestHub| -> Vec<(String, bool, Value)> {
+        let db = recovery::db(hub);
+        let mut q = db
+            .prepare(
+                "SELECT json_extract(fields, '$.text'), urgent, fields FROM events \
+                 WHERE kind = 'work.message' ORDER BY id",
+            )
+            .unwrap();
+        q.query_map([], |row| {
+            let fields: String = row.get(2)?;
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                serde_json::from_str(&fields).unwrap(),
+            ))
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+    };
+    // The first turn ends without a report: its words go to Cataly.
+    let words = hub.until(WAIT, || {
+        messages(&hub)
+            .into_iter()
+            .find(|(text, ..)| text == "Notes read.")
+    });
+    assert!(words.1, "last words wake Cataly");
+    assert_eq!(words.2["thread"], "cataly");
+    assert_eq!(words.2["turn"], "ended");
+    let rec = record(&hub, "c-1");
+    let (mut b, _) = hello(&hub, &rec);
+    let reply = b.lane_tool(
+        "c1",
+        &rec["session_id"],
+        json!({ "op": "report", "text": "halfway" }),
+    );
+    assert_eq!(reply["error"], false, "{reply}");
+    let reports = lane(&hub, "reports", &json!({ "key": "c-1" })).unwrap();
+    assert_eq!(reports[0]["relay"], "held: Cataly's thread", "{reports}");
+    let report = hub.until(WAIT, || {
+        messages(&hub)
+            .into_iter()
+            .find(|(text, ..)| text == "halfway")
+    });
+    assert!(report.1, "a report in Cataly's thread wakes Cataly");
+    assert_eq!(report.2["thread"], "cataly");
+    assert_eq!(report.2.get("turn"), None);
+    let posts = thread_posts(&fake);
+    assert!(
+        !posts
+            .iter()
+            .any(|p| p.contains("Notes read.") || p.contains("halfway")),
+        "{posts:?}"
+    );
+    hub.stop();
+}
+
 /// Check 9: every report posts to the thread at once, progress included; paths are cleaned; each
 /// report posts once.
 #[test]

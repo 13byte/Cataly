@@ -22,8 +22,12 @@ use crate::sys::now_ms;
 /// without either, such as a queued launch whose worker became ready.
 const BACKSTOP: Duration = Duration::from_mins(1);
 
+/// The relay state of a report held because its thread is Cataly's (EVR req. 21, 24).
+const HELD_FOR_CATALY: &str = "held: Cataly's thread";
+
 impl<R: Runtime> Lanes<R> {
-    /// Stores a lane's message, then tells the lead and posts it to the thread.
+    /// Stores a lane's message, then tells the lead and posts it to the thread. In a thread that is
+    /// Cataly's ([`Lanes::cataly_thread`]) nothing is posted: Cataly hears it and decides.
     pub(super) async fn report(
         self: &Arc<Self>,
         rec: &Record,
@@ -34,6 +38,12 @@ impl<R: Runtime> Lanes<R> {
         let uploads = attach::of_report(rec, &r.attach)?;
         let needs = r.needs.map(evidence::Needs::as_str);
         let text = r.text.trim();
+        let cataly = self.cataly_thread(rec);
+        let relay = if cataly {
+            HELD_FOR_CATALY
+        } else {
+            "not posted"
+        };
         let stored =
             json!({ "files": [], "calls": [], "attach": uploads, "needs": needs }).to_string();
         // Keep the old report row readable after a rollback. Its kind is no longer a policy input.
@@ -46,7 +56,7 @@ impl<R: Runtime> Lanes<R> {
             summary: None,
             evidence: stored.clone(),
             items: Vec::new(),
-            relay: "not posted".into(),
+            relay: relay.into(),
         };
         let number = match self
             .env
@@ -63,17 +73,23 @@ impl<R: Runtime> Lanes<R> {
             &evidence::display(&crate::sys::secrets::mask(text)),
             super::WAKE_TEXT,
         );
+        // In Cataly's thread the report is its only way to the owner, so it wakes Cataly.
         let event = Emit::new(
             EventKind::WorkMessage,
             Severity::Info,
-            needs.is_some(),
+            needs.is_some() || cataly,
             &rec.key,
         )
         .with("lane", &rec.key)
         .with("text", shown);
-        self.emit(match needs {
+        let event = match needs {
             Some(who) => event.with("needs", who),
             None => event,
+        };
+        self.emit(if cataly {
+            event.with("thread", "cataly")
+        } else {
+            event
         });
         let row = ReportRow {
             key: rec.key.clone(),
@@ -84,36 +100,53 @@ impl<R: Runtime> Lanes<R> {
             text: text.to_string(),
             summary: None,
             new_items: 0,
-            relay: "not posted".into(),
+            relay: relay.into(),
             evidence: stored,
         };
         let at = row.at_ms;
-        // The post can outlast the tool's answer deadline (Discord retries, uploads): it goes on its
-        // own task after the lane's previous report post, and its outcome lands in the report's
-        // relay state (EVR req. 66).
-        let (done, posted) = tokio::sync::watch::channel(false);
-        let before = self
-            .posts
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(rec.key.clone(), posted);
-        let (lanes, rec, needs) = (Arc::clone(self), rec.clone(), r.needs);
-        tokio::spawn(async move {
-            if let Some(mut before) = before {
-                // A sender dropped without finishing (a panicked post) also lets the next one go.
-                let _ = before.wait_for(|finished| *finished).await;
-            }
-            lanes.relay(&rec, &row, needs).await;
-            let _ = done.send(true);
-        });
-        let files = match uploads.len() {
-            0 => String::new(),
-            n => format!("; {n} file(s) attached for the thread post"),
+        let files = match (uploads.len(), cataly) {
+            (0, false) => String::new(),
+            (n, false) => format!("; {n} file(s) attached for the thread post"),
+            (0, true) => "; not posted: Cataly posts in this thread".to_string(),
+            (n, true) => format!(
+                "; not posted: Cataly posts in this thread, so the {n} attached file(s) are not \
+                 posted"
+            ),
         };
+        if !cataly {
+            // The post can outlast the tool's answer deadline (Discord retries, uploads): it goes
+            // on its own task after the lane's previous report post, and its outcome lands in the
+            // report's relay state (EVR req. 66).
+            let (done, posted) = tokio::sync::watch::channel(false);
+            let before = self
+                .posts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(rec.key.clone(), posted);
+            let (lanes, rec, needs) = (Arc::clone(self), rec.clone(), r.needs);
+            tokio::spawn(async move {
+                if let Some(mut before) = before {
+                    // A sender dropped without finishing (a panicked post) also lets the next go.
+                    let _ = before.wait_for(|finished| *finished).await;
+                }
+                lanes.relay(&rec, &row, needs).await;
+                let _ = done.send(true);
+            });
+        }
         Ok(format!(
             "report {id} recorded at {}{files}",
             crate::jobs::instant_text(at)
         ))
+    }
+
+    /// Whether the lane's Discord thread is Cataly's (`[cataly] work_threads = "cataly"`): Cataly
+    /// takes the owner's messages there and decides what goes in it, so the hub posts none of the
+    /// lane's own text there; Cataly hears it instead.
+    fn cataly_thread(&self, rec: &Record) -> bool {
+        rec.thread
+            .as_deref()
+            .is_some_and(|t| t.starts_with("discord:"))
+            && self.cfg().lead_takes_lane_threads()
     }
 
     /// At hub start: the newest report of the lane's run, when it is a progress report not yet
@@ -143,7 +176,7 @@ impl<R: Runtime> Lanes<R> {
         }
     }
 
-    /// Posts a stored message to its thread at most once.
+    /// Posts a stored message to its thread at most once; in Cataly's thread it is held instead.
     async fn relay(&self, rec: &Record, row: &ReportRow, needs: Option<Needs>) {
         let set = |relay: String| LaneWrite::Relay {
             key: row.key.clone(),
@@ -158,6 +191,10 @@ impl<R: Runtime> Lanes<R> {
             let _ = self.env.store.lanes(set("held: no thread".into())).await;
             return;
         };
+        if self.cataly_thread(rec) {
+            let _ = self.env.store.lanes(set(HELD_FOR_CATALY.into())).await;
+            return;
+        }
         let mark = match needs {
             None => "",
             Some(Needs::Owner) => "[needs: owner] ",
@@ -188,8 +225,8 @@ impl<R: Runtime> Lanes<R> {
     }
 
     /// A turn of the lane ended without a report: its last words go to its thread once, masked as
-    /// the hub's other posts. A report recorded in the turn already spoke for it; one of a later
-    /// turn does not.
+    /// the hub's other posts; in Cataly's thread they go to Cataly instead. A report recorded in
+    /// the turn already spoke for it; one of a later turn does not.
     pub(super) async fn turn_words(&self, key: &str, turn: super::life::Turn) {
         let Ok((rec, _)) = self.load(key).await else {
             return;
@@ -215,6 +252,19 @@ impl<R: Runtime> Lanes<R> {
             return;
         }
         let text = crate::sys::secrets::mask(&turn.words);
+        if self.cataly_thread(&rec) {
+            let shown = evidence::cut(&evidence::display(&text), super::WAKE_TEXT);
+            let mut event = Emit::new(EventKind::WorkMessage, Severity::Info, true, key)
+                .with("lane", key)
+                .with("text", &shown)
+                .with("thread", "cataly")
+                .with("turn", "ended");
+            if shown != evidence::display(&text) {
+                event.body = Some(text.into_owned());
+            }
+            self.emit(event);
+            return;
+        }
         let seed = format!("lane-turn:{key}:{}:{until}", rec.run_id);
         if let Posted::Rejected(why) | Posted::Uncertain(why) =
             self.env.threads.post(thread, &text, &seed, &[]).await

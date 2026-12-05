@@ -129,6 +129,10 @@
 - With `owner_alerts = false`, the alerts you are not told go to the lead, and
   queued launches are told to the lead again. A lane without a thread no longer posts its proof
   result in your home room; the lead hears it, and only a card you must answer goes there.
+- With `[cataly] work_threads = "cataly"` a work session's thread is Cataly's: the hub posts none
+  of the work session's reports or last words there (the report shows `held: Cataly's thread`);
+  each wakes Cataly, which decides what goes in the thread. Every work session alert, urgent ones
+  included, reaches Cataly too. The default (`"work"`) posts as above. (#487)
 - Low memory or disk still raises an alert, but no longer stops the lead or a work session from
   starting. `[sessions] cap` limits session starts; workers keep their own caps. `[lanes] max`
   is ignored.

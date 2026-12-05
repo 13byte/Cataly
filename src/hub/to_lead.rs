@@ -42,10 +42,12 @@ const BODY_INLINE: usize = 64 * 1024;
 const PAGE: u32 = 256;
 
 /// The lead's kinds, and a lane alert the owner was not told (`[lanes] owner_alerts = false`).
-fn routed(e: &EventRecord) -> bool {
+/// When work threads are Cataly's (`[cataly] work_threads = "cataly"`) every lane alert reaches
+/// it, as it runs those threads.
+fn routed(e: &EventRecord, cataly_threads: bool) -> bool {
     TO_LEAD.iter().any(|k| k.name() == e.kind)
         || (e.kind == EventKind::LaneAlert.name()
-            && field(e.fields.as_deref(), "to").as_deref() == Some("lead"))
+            && (cataly_threads || field(e.fields.as_deref(), "to").as_deref() == Some("lead")))
 }
 
 /// Whether an event wakes the lead. A held room does not: the owner was told in the room, only he
@@ -128,6 +130,20 @@ fn text_of(e: &EventRecord, executable: &std::path::Path) -> String {
         };
         let _ = write!(text, "\nNeeds: {needs}");
     }
+    if e.kind == EventKind::WorkMessage.name()
+        && field(e.fields.as_deref(), "thread").as_deref() == Some("cataly")
+    {
+        let what = if field(e.fields.as_deref(), "turn").as_deref() == Some("ended") {
+            "Its last words of a turn that made no report"
+        } else {
+            "This report"
+        };
+        let _ = write!(
+            text,
+            "\n{what}, not posted: its thread is yours (`work_threads = \"cataly\"`); post there \
+             what the owner should read."
+        );
+    }
     let body = proof.as_deref().or(e.body.as_deref());
     if let Some(body) = body.filter(|b| !b.trim().is_empty()) {
         if body.len() <= BODY_INLINE {
@@ -160,7 +176,8 @@ pub(crate) async fn route(hub: Arc<Hub>, mut stop: watch::Receiver<bool>) -> Res
             .await
             .map_err(|e| e.to_string())?;
         let moved = page.last().map(|e| e.id);
-        for e in page.iter().filter(|e| routed(e) && !e.dry) {
+        let cataly_threads = hub.config().lead_takes_lane_threads();
+        for e in page.iter().filter(|e| routed(e, cataly_threads) && !e.dry) {
             let message = Message {
                 sender: HUB_SENDER.into(),
                 text: text_of(e, &executable),
@@ -232,18 +249,19 @@ mod tests {
         }
     }
 
-    /// A lane alert reaches the lead only when the owner was not told; queued launches always do.
+    /// A lane alert reaches the lead only when the owner was not told, or every one when work
+    /// threads are Cataly's; queued launches always do.
     #[test]
     fn the_lead_hears_alerts_the_owner_was_not_told() {
-        assert!(routed(&record(
-            EventKind::LaneAlert,
-            Some(r#"{"to":"lead"}"#)
-        )));
-        assert!(!routed(&record(
-            EventKind::LaneAlert,
-            Some(r#"{"to":"owner"}"#)
-        )));
-        assert!(!routed(&record(EventKind::LaneAlert, None)));
-        assert!(routed(&record(EventKind::LaneQueued, None)));
+        let to_lead = record(EventKind::LaneAlert, Some(r#"{"to":"lead"}"#));
+        let to_owner = record(EventKind::LaneAlert, Some(r#"{"to":"owner"}"#));
+        let untold = record(EventKind::LaneAlert, None);
+        assert!(routed(&to_lead, false));
+        assert!(!routed(&to_owner, false));
+        assert!(!routed(&untold, false));
+        assert!(routed(&record(EventKind::LaneQueued, None), false));
+        for alert in [&to_lead, &to_owner, &untold] {
+            assert!(routed(alert, true), "{:?}", alert.fields);
+        }
     }
 }
