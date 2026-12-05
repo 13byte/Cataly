@@ -57,6 +57,22 @@ const STDERR_CAP: u64 = 1024 * 1024;
 /// Events queued between OMP's reader and the session's event task. A full queue drops frames, which
 /// ends trust in the stream (a dropped frame could hide an approval).
 const EVENT_QUEUE: usize = 4096;
+/// The frame types [`Inner::on_frame`] acts on. They are the session's `set_event_filter`: OMP then
+/// sends no other session event, among them the streamed `message_update`s, each of which carries
+/// the whole message so far, and `tool_execution_update`s, each with the output so far. A type
+/// acted on there must be named here.
+const HANDLED_EVENTS: &[&str] = &[
+    "agent_start",
+    "agent_end",
+    "message_end",
+    "command_output",
+    "extension_ui_request",
+    "prompt_result",
+    "session_settled",
+    "retry_fallback_applied",
+    "model_changed",
+    "rpc_frame_error",
+];
 /// Numbered events kept per session (HOST req. 76).
 const EVENT_KEEP: usize = 256;
 /// Event page size on demand (HOST req. 76).
@@ -877,6 +893,8 @@ impl Session {
             )
         };
         let _ = call("set_ask_dialog", &[("enabled", json!(true))]).await;
+        // An OMP that refuses the filter keeps sending every event, which the session ignores.
+        let _ = call("set_event_filter", &[("events", json!(HANDLED_EVENTS))]).await;
         let state = async || {
             let reply = call("get_state", &[]).await.map_err(BindFailure::Rpc)?;
             if !reply.success {
@@ -1697,6 +1715,7 @@ impl Inner {
             .get("type")
             .and_then(Value::as_str)
             .unwrap_or_default();
+        // A type acted on here must be in HANDLED_EVENTS, else OMP does not send it.
         match kind {
             "agent_start" => {
                 let mut st = self.lock();
@@ -2458,6 +2477,13 @@ mod tests {
         let fake = Fake::start();
         let session = started(&fake).await;
         assert_eq!(session.snapshot().status, Status::Idle);
+        // The handshake asks OMP for the events the session acts on.
+        assert_eq!(
+            fake.seen("set_event_filter")
+                .first()
+                .map(|f| f["events"].clone()),
+            Some(json!(HANDLED_EVENTS))
+        );
         let outcome = session
             .deliver(Delivery {
                 expected_session: fake.session_id(),

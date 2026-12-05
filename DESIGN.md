@@ -151,8 +151,8 @@ command name for all six commands; `get_state` fields including `model`, `sessio
 | rpc `set_ask_dialog` | Opt in to structured `ask` dialogs | live |
 | rpc `set_host_tools` | Probe only (host-tool support) | live |
 | rpc `get_session_lease` | Re-check before a resume | live |
-| rpc `set_event_filter` | Drop `message_update` deltas the hub never reads | docs |
-| Events `agent_start`, `agent_end` (`yielded`, `isTerminal`, `awaitingAsyncWork`), `turn_start`, `turn_end`, `message_end`, `tool_execution_start/end`, `queue_update`, `retry_fallback_applied`, `retry_fallback_succeeded`, `model_changed`, `notice`, `extension_error`, `rpc_frame_error` | Status, oversight, model watch | docs |
+| rpc `set_event_filter` | Each session keeps the session events it acts on; OMP stops sending the rest, the streamed `message_update` and `tool_execution_update` among them | live |
+| Events `agent_start`, `agent_end` (`yielded`, `isTerminal`, `awaitingAsyncWork`), `message_end`, `retry_fallback_applied`, `model_changed`, `rpc_frame_error` | Status, oversight, model watch | docs |
 | `extension_ui_request` methods `select`, `confirm`, `input` (`secret` hint), `editor`, `ask`, `form`, `cancel`; `extension_ui_response` with `value`, `confirmed`, `cancelled`, `answers`, `data` | Dialogs, approvals, forms, spend guard | docs |
 | End of stdin = drain, dispose, exit 0 | Close (HOST-20) | live |
 | Settings `ask.timeout`, `goal.continuationModes`, `codexResets.autoRedeem5h`, `codexResets.autoRedeemWeekly`, `claudeResets.autoRedeem5h`, `claudeResets.autoRedeemWeekly`, `claudeResets.autoRedeemFable`, `retry.modelFallback` (default true), `retry.fallbackOn` (default `any`), `retry.fallbackChains`, `retry.fallbackRevertPolicy` (default `cooldown-expiry`: OMP restores the primary model itself), `tools.approvalMode`; `--config` overlays rank above project and global config | Overlay (4.2) | docs |
