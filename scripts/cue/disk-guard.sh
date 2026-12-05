@@ -1,5 +1,5 @@
 #!/bin/sh
-# Keeps 30 GiB free on the machine of the self-hosted cue runners between jobs, the floor
+# Keeps 16 GiB free on the machine of the self-hosted cue runners between jobs, the floor
 # .github/actions/setup/action.yml applies when a job starts. Installed as root with the
 # cataly-ci-disk-guard service and timer beside this file (see CONTRIBUTING.md), it runs every
 # 5 minutes:
@@ -20,7 +20,7 @@ export LC_ALL=C
 
 RUNNER_HOME=/home/runner
 ROOT=$RUNNER_HOME/.cache/cataly-ci/targets
-FLOOR_KIB=$((${CATALY_DISK_FLOOR_GIB:-30} * 1024 * 1024))
+FLOOR_KIB=$((${CATALY_DISK_FLOOR_GIB:-16} * 1024 * 1024))
 
 dry=
 [ "${1:-}" = --dry-run ] && dry=1

@@ -1,5 +1,5 @@
 [Unit]
-Description=Keep 30 GiB free for the Cataly cue runners (scripts/cue/disk-guard.sh)
+Description=Keep 16 GiB free for the Cataly cue runners (scripts/cue/disk-guard.sh)
 
 [Service]
 Type=oneshot
