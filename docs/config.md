@@ -318,8 +318,8 @@ usable by hosted code. See [the safety limits](../DESIGN.md#92-accidental-spend-
 | `credentials` | list of strings | `[]` | environment variable names: upper-case letters, digits, `_`, not starting with a digit, not starting with `CATALY_` | Variables passed from the hub's environment to OMP (provider keys). Nothing else is passed. A name the hosted policy pins (`PI_PY`, `PI_JS`) gets the overlay's value instead. |
 | `extra_flags` | list of strings | `[]` | `--name` or `--name=value` only | Extra OMP command-line flags. Refused: flags the hub sets itself (`--mode`, `--session-dir`, `--resume`/`-r`, `--continue`/`-c`, `--restore`, `--fork`, `--print`/`-p`, `--goal`, `--plan`, `--approval-mode`, `--auto-approve`, `--yolo`, `--cwd`, `--config`, `--model`, `--thinking`, `--append-system-prompt`, `--system-prompt`, `--tools`, `--no-session`), `--extension`, and anything starting with `approval` or containing `approve`. |
 | `spend_phrases` | list of strings | `[]` | any; matched case-insensitively, blanks dropped | Extra phrases that mark an OMP dialog as an offer to spend money, beside the built-in ones. Such dialogs are never accepted for you. |
-| `runtime` | string | `"headless"` | `headless`, `tern` | Where new sessions run. A stored session keeps the runtime it started with. |
-| `tern` | string | `"tern"` | non-blank; absolute path or name on `PATH` | The Tern executable, used when `runtime = "tern"`. |
+| `runtime` | string | `"headless"` | `headless`, `tern` | Where new sessions on this machine run. Work sessions on remote workers always run headless, independent of this setting. A stored session keeps the runtime selected when it started. |
+| `tern` | string | `"tern"` | non-blank; absolute path or name on `PATH` | The Tern executable, used for sessions on this machine when `runtime = "tern"`. |
 | `tern_session` | string | none (the session shown) | any non-blank name | The Tern session new blocks open in. |
 
 ```toml
@@ -1020,8 +1020,9 @@ coordination documents of kind `worker` (no schema migration).
 Work sessions on a worker: `work.open` takes `worker = <name>` (Cataly sets it only from evidence). The
 worker keeps one bare clone per Git origin under `<root>/repos/` and a worktree per work session under
 `<root>/lanes/<key>`, at a commit that must be on the origin; the session file stays under
-`<root>/sessions/`. Remote starts use the worker's `work` cap and run headless only. `repos` is
-placement evidence, not an allow-list.
+`<root>/sessions/`. Remote starts use the worker's `work` cap and always run headless, independent
+of the hub's `[sessions] runtime`; recovery and reopening keep the runtime stored with the session.
+`repos` is placement evidence, not an allow-list.
 
 For work without a checkout, pass `"workspace": "empty"` and an explicit `worker` name, and omit
 `cwd` and `worktree`. Cataly ignores `[work] cwd` for this open and starts OMP in

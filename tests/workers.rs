@@ -36,6 +36,8 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -602,6 +604,404 @@ fn lane_hub(extra: &str) -> (TestHub, PathBuf) {
     (hub, repo)
 }
 
+/// `lane_hub` with new sessions configured for the terminal runtime. The fake OMP can therefore
+/// run TUI blocks, and its account-limit answer lets a local tern lane through the spend fence.
+fn mixed_lane_hub() -> (TestHub, PathBuf) {
+    let (hub, repo) = lane_hub("");
+    let tern = hub.install_fake("tern");
+    hub.fixture("omp", "tui", Some(""));
+    let usage = json!({
+        "generatedAt": 1,
+        "reports": [{ "provider": "fake", "limits": [{
+            "id": "fake:5h", "label": "5h",
+            "scope": { "provider": "fake", "windowId": "5h" },
+            "amount": { "used": 1, "limit": 100, "unit": "percent" }
+        }]}],
+        "accountsWithoutUsage": [], "disabledCredentials": [], "capacity": {}
+    });
+    hub.fixture("omp", "usage.json", Some(&usage.to_string()));
+    let config = std::fs::read_to_string(hub.config_path()).unwrap();
+    hub.write_config(&format!(
+        "{config}\n[sessions]\nruntime = \"tern\"\ntern = \"{}\"\n",
+        tern.display()
+    ));
+    (hub, repo)
+}
+
+/// What one fake OMP TUI process in a Tern block presented, plus the transcript identity the test
+/// gives it. The fake records its launch but does not implement OMP's terminal bridge.
+#[derive(Clone, Debug)]
+struct TernBlock {
+    index: usize,
+    token: String,
+    socket: PathBuf,
+    pid: u64,
+    tty: String,
+    args: String,
+    session: String,
+    file: PathBuf,
+}
+
+impl TernBlock {
+    fn new(index: usize, raw: &Value) -> Result<Self, String> {
+        let text = |key| {
+            raw[key]
+                .as_str()
+                .map(str::to_string)
+                .ok_or_else(|| format!("tern block {index} has no {key}: {raw}"))
+        };
+        let pid = raw["pid"]
+            .as_u64()
+            .ok_or_else(|| format!("tern block {index} has no pid: {raw}"))?;
+        let cwd = PathBuf::from(text("cwd")?);
+        let cwd = std::fs::canonicalize(&cwd).unwrap_or(cwd);
+        let args = text("args")?;
+        let (session, file) = tern_identity(index, &args, pid, &cwd)?;
+        Ok(Self {
+            index,
+            token: text("token")?,
+            socket: PathBuf::from(text("socket")?),
+            pid,
+            tty: text("tty")?,
+            args,
+            session,
+            file,
+        })
+    }
+}
+
+/// The identity a real OMP TUI would write for this launch. A resume names its transcript and
+/// must continue that exact session; a fresh launch gets a valid OMP transcript name and header.
+fn tern_identity(
+    index: usize,
+    args: &str,
+    pid: u64,
+    cwd: &Path,
+) -> Result<(String, PathBuf), String> {
+    let words: Vec<&str> = args.split_whitespace().collect();
+    if let Some(file) = words.iter().find_map(|word| word.strip_prefix("--resume=")) {
+        let file = PathBuf::from(file);
+        let text =
+            std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+        let header: Value = serde_json::from_str(text.lines().next().unwrap_or_default())
+            .map_err(|e| format!("{}: session header: {e}", file.display()))?;
+        let session = header["id"]
+            .as_str()
+            .ok_or_else(|| format!("{}: session header has no id", file.display()))?;
+        return Ok((session.to_string(), file));
+    }
+    let dir = words
+        .iter()
+        .find_map(|word| word.strip_prefix("--session-dir="))
+        .ok_or_else(|| format!("tern block {index} names no session directory: {args}"))?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("{dir}: {e}"))?;
+    let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| PathBuf::from(dir));
+    let unique = pid.wrapping_mul(256).wrapping_add(index as u64) & 0xffff_ffff_ffff;
+    let session = format!("00000000-0000-4000-8000-{unique:012x}");
+    let file = dir.join(format!("2026-12-05T00-00-00-000Z_{session}.jsonl"));
+    let header = json!({
+        "type": "session", "version": 3, "id": session, "cwd": cwd.display().to_string()
+    });
+    std::fs::write(&file, format!("{header}\n")).map_err(|e| format!("{}: {e}", file.display()))?;
+    Ok((session, file))
+}
+
+fn tern_facts(
+    cmd: &Value,
+    session: &str,
+    file: &Path,
+    idle: bool,
+    status: &str,
+    objective: &str,
+) -> Value {
+    json!({
+        "n": cmd["n"],
+        "idle": idle,
+        "session": session,
+        "file": file.display().to_string(),
+        "model": "fake/primary",
+        "goal": { "status": status, "objective": objective }
+    })
+}
+
+/// The fake provider's answer to the read-only model query, as stock OMP resolves its selectors.
+fn fake_resolution(selector: &str) -> Value {
+    let Some((provider, ident)) = selector.split_once('/') else {
+        return json!({ "model_unverified": format!("OMP does not know the model {selector}") });
+    };
+    let levels = [
+        "off", "minimal", "low", "medium", "high", "xhigh", "max", "auto",
+    ];
+    let (mut id, mut requested) = (ident, None);
+    if let Some((base, suffix)) = ident.rsplit_once(':')
+        && levels.contains(&suffix)
+    {
+        (id, requested) = (base, Some(suffix));
+    }
+    json!({
+        "model_resolution": {
+            "version": 1,
+            "selector": selector,
+            "provider": provider,
+            "id": id,
+            "thinking": { "requested": requested, "observed": "high" }
+        }
+    })
+}
+
+fn send_tern(
+    writer: &mut UnixStream,
+    next: &mut u64,
+    method: &str,
+    params: &Value,
+) -> Result<(), String> {
+    *next += 1;
+    let line = json!({ "v": 1, "id": *next, "method": method, "params": params });
+    writeln!(writer, "{line}").map_err(|e| format!("tern bridge write: {e}"))
+}
+
+/// Plays the OMP side of one terminal-runtime block: hello, model resolution, goal commands,
+/// deliveries confirmed in the transcript, turn events, and shutdown. This is the terminal
+/// consumer the TUI fixture intentionally does not implement.
+#[allow(clippy::too_many_lines)]
+fn consume_tern(block: &TernBlock, data: &Path) -> Result<(), String> {
+    let mut writer = UnixStream::connect(&block.socket)
+        .map_err(|e| format!("{}: {e}", block.socket.display()))?;
+    let mut reader = BufReader::new(
+        writer
+            .try_clone()
+            .map_err(|e| format!("clone tern bridge: {e}"))?,
+    );
+    let hello = json!({
+        "v": 1, "id": 1, "method": "bridge.hello", "params": {
+            "ext": 1,
+            "token": block.token.as_str(),
+            "session": block.session.as_str(),
+            "file": block.file.display().to_string(),
+            "pid": block.pid,
+            "agent": "main",
+            "idle": true,
+            "model": "fake/primary",
+            "model_resolution_version": 1,
+            "model_change_proof": true
+        }
+    });
+    writeln!(writer, "{hello}").map_err(|e| format!("tern hello write: {e}"))?;
+    let mut next = 1;
+    let idle = true;
+    let mut status = "none";
+    let mut objective = String::new();
+    loop {
+        let mut line = String::new();
+        let read = reader
+            .read_line(&mut line)
+            .map_err(|e| format!("tern bridge read: {e}"))?;
+        if read == 0 {
+            return Ok(());
+        }
+        let response: Value = serde_json::from_str(&line)
+            .map_err(|e| format!("tern bridge line is not JSON: {e}: {line}"))?;
+        if response["id"] == 1
+            && let Some(key) = response["ok"]["key"].as_str()
+        {
+            std::fs::write(data.join(format!("bridge-{}", block.session)), key)
+                .map_err(|e| format!("tern bridge key: {e}"))?;
+        }
+        let cmd = response["item"]["cmd"].clone();
+        let Some(op) = cmd["op"].as_str() else {
+            continue;
+        };
+        let mut fields = tern_facts(&cmd, &block.session, &block.file, idle, status, &objective);
+        match op {
+            "model.resolve" => {
+                for (key, value) in fake_resolution(cmd["selector"].as_str().unwrap_or_default())
+                    .as_object()
+                    .unwrap()
+                {
+                    fields[key.as_str()] = value.clone();
+                }
+            }
+            "goal" => match cmd["action"].as_str().unwrap_or_default() {
+                "pause" => status = "paused",
+                "drop" => status = "none",
+                action => {
+                    if action == "enter"
+                        && let Some(text) = cmd["objective"].as_str()
+                    {
+                        objective = text.to_string();
+                    }
+                    status = "active";
+                }
+            },
+            "deliver" => {
+                let entry = json!({
+                    "type": "custom_message",
+                    "customType": "cataly-delivery",
+                    "content": cmd["text"],
+                    "display": true,
+                    "details": { "delivery": cmd["id"] }
+                });
+                let mut transcript = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&block.file)
+                    .map_err(|e| format!("{}: {e}", block.file.display()))?;
+                writeln!(transcript, "{entry}")
+                    .map_err(|e| format!("{}: {e}", block.file.display()))?;
+                fields["sent"] = true.into();
+                send_tern(&mut writer, &mut next, "bridge.reply", &fields)?;
+                send_tern(
+                    &mut writer,
+                    &mut next,
+                    "bridge.event",
+                    &json!({ "session": block.session.as_str(), "kind": "agent_start" }),
+                )?;
+                send_tern(
+                    &mut writer,
+                    &mut next,
+                    "bridge.event",
+                    &json!({
+                        "session": block.session.as_str(),
+                        "kind": "agent_end",
+                        "will_continue": false
+                    }),
+                )?;
+                continue;
+            }
+            "shutdown" => {
+                send_tern(&mut writer, &mut next, "bridge.reply", &fields)?;
+                send_tern(
+                    &mut writer,
+                    &mut next,
+                    "bridge.event",
+                    &json!({ "session": block.session.as_str(), "kind": "session_shutdown" }),
+                )?;
+                let _ = Command::new("kill").arg(block.pid.to_string()).status();
+                return Ok(());
+            }
+            "state" | "interrupt" | "form" => {}
+            other => {
+                fields["refused"] = format!("the fake terminal cannot {other}").into();
+                send_tern(&mut writer, &mut next, "bridge.reply", &fields)?;
+                return Err(format!("unexpected terminal command {other}: {cmd}"));
+            }
+        }
+        if op == "goal" {
+            fields = tern_facts(&cmd, &block.session, &block.file, idle, status, &objective);
+        }
+        send_tern(&mut writer, &mut next, "bridge.reply", &fields)?;
+    }
+}
+
+/// Watches the fake OMP's TUI record and drives every block Tern opens. Green tests stop the hub
+/// before `finish`, so the consumer connections have already closed and can be joined here.
+struct TernRuntime {
+    stop: Arc<AtomicBool>,
+    watcher: Option<std::thread::JoinHandle<()>>,
+    blocks: Arc<Mutex<Vec<TernBlock>>>,
+    consumers: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>,
+    errors: Arc<Mutex<Vec<String>>>,
+}
+
+impl TernRuntime {
+    fn start(hub: &TestHub) -> Self {
+        let mut this = Self {
+            stop: Arc::new(AtomicBool::new(false)),
+            watcher: None,
+            blocks: Arc::new(Mutex::new(Vec::new())),
+            consumers: Arc::new(Mutex::new(Vec::new())),
+            errors: Arc::new(Mutex::new(Vec::new())),
+        };
+        let root = hub.root.clone();
+        let (stop, blocks, consumers, errors) = (
+            Arc::clone(&this.stop),
+            Arc::clone(&this.blocks),
+            Arc::clone(&this.consumers),
+            Arc::clone(&this.errors),
+        );
+        this.watcher = Some(std::thread::spawn(move || {
+            let data = root.join("bin/omp-data");
+            let record = data.join("tui.jsonl");
+            let mut next = 0;
+            while !stop.load(Ordering::Relaxed) {
+                if let Ok(text) = std::fs::read_to_string(&record) {
+                    while !stop.load(Ordering::Relaxed) {
+                        let Some(line) = text.lines().nth(next) else {
+                            break;
+                        };
+                        let Ok(raw) = serde_json::from_str::<Value>(line) else {
+                            break;
+                        };
+                        next += 1;
+                        match TernBlock::new(next - 1, &raw) {
+                            Ok(block) => {
+                                let consumer_data = data.clone();
+                                let consumer_errors = Arc::clone(&errors);
+                                let consumer_block = block.clone();
+                                blocks.lock().unwrap().push(block);
+                                let consumer = std::thread::spawn(move || {
+                                    if let Err(error) =
+                                        consume_tern(&consumer_block, &consumer_data)
+                                    {
+                                        consumer_errors.lock().unwrap().push(format!(
+                                            "tern block {} ({}): {error}",
+                                            consumer_block.index, consumer_block.session
+                                        ));
+                                    }
+                                });
+                                consumers.lock().unwrap().push(consumer);
+                            }
+                            Err(error) => errors.lock().unwrap().push(error),
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }));
+        this
+    }
+
+    /// The blocks seen so far, in launch order.
+    fn blocks(&self) -> Vec<TernBlock> {
+        self.blocks.lock().unwrap().clone()
+    }
+
+    fn stop_scan(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(watcher) = self.watcher.take()
+            && watcher.join().is_err()
+        {
+            self.errors
+                .lock()
+                .unwrap()
+                .push("tern watcher panicked".into());
+        }
+    }
+
+    /// Stops the scanner and joins the consumers after the hub closed their connections.
+    fn finish(mut self) {
+        self.stop_scan();
+        let consumers = std::mem::take(&mut *self.consumers.lock().unwrap());
+        for consumer in consumers {
+            if consumer.join().is_err() {
+                self.errors
+                    .lock()
+                    .unwrap()
+                    .push("tern consumer panicked".into());
+            }
+        }
+        let errors = self.errors.lock().unwrap().clone();
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+}
+
+impl Drop for TernRuntime {
+    fn drop(&mut self) {
+        // Never join consumers here: a failing test can drop this before its hub, and their
+        // connections close when the hub drops. The scanner itself never blocks in a read.
+        self.stop_scan();
+    }
+}
+
 fn git(dir: &Path, args: &[&str]) {
     let out = Command::new("git")
         .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
@@ -639,6 +1039,32 @@ fn record(hub: &TestHub, key: &str) -> Value {
         .find(|l| l["key"] == key)
         .cloned()
         .unwrap_or(Value::Null)
+}
+
+/// The persisted lane record, including fields the operational status projection omits.
+fn stored_lane(hub: &TestHub, key: &str) -> Value {
+    let raw: String = rusqlite::Connection::open(hub.state().join("cataly.db"))
+        .unwrap()
+        .query_row("SELECT record FROM lanes WHERE key = ?1", [key], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    serde_json::from_str(&raw).unwrap()
+}
+
+/// The worker's OMP process for `key` really launched as an rpc-ui session there. The fake only
+/// starts its automatic bridge in that mode, so this line witnesses the mode the consumer runs.
+fn assert_worker_headless_launch(w: &WorkerBox, key: &str) {
+    let argv = std::fs::read_to_string(w.root.join("bin/omp-data/argv")).unwrap_or_default();
+    let lines: Vec<&str> = argv
+        .lines()
+        .filter(|line| line.contains(&format!("/sessions/{key}")))
+        .collect();
+    assert!(!lines.is_empty(), "no worker launch for {key}: {argv}");
+    assert!(
+        lines.iter().all(|line| line.contains("--mode rpc-ui")),
+        "worker launches for {key} are not all headless: {lines:?}"
+    );
 }
 
 /// The session file a worker lane recorded (`worker:<name>:/path`), read on this machine.
@@ -716,13 +1142,26 @@ fn bridge_key(root: &Path, session: &Value) -> String {
 
 /// The lead's bridge, reconnected with its fake bridge's key, and its session.
 fn lead_bridge(hub: &TestHub) -> (Bridge, Value) {
-    let session = hub.until(WAIT, || {
+    let live = hub.until(WAIT, || {
         let v = hub.json(&["lead", "status", "--json"]);
-        (v["phase"] == "live").then(|| v["session"]["session_id"].clone())
+        (v["phase"] == "live").then(|| v["session"].clone())
     });
+    let session = live["session_id"].clone();
     let key = bridge_key(&hub.root, &session);
-    let hello =
-        json!({ "ext": 1, "key": key, "session": session, "agent": "main", "renamed_tools": true });
+    // A terminal port admits a reconnect only from the same OMP process and transcript; headless
+    // sessions accept the same identity fields as the ordinary bridge hello carries.
+    let hello = json!({
+        "ext": 1,
+        "key": key,
+        "session": session,
+        "file": live["session_file"],
+        "pid": live["pid"],
+        "agent": "main",
+        "idle": true,
+        "model": "fake/primary",
+        "model_resolution_version": 1,
+        "renamed_tools": true
+    });
     let (bridge, answer) = Bridge::connect(&hub.socket(), hello);
     assert_eq!(answer["role"], "lead", "{answer}");
     (
@@ -966,10 +1405,24 @@ fn a_worker_lane_runs_from_a_thread_and_checks_there() {
 /// its thread hears it in the owner's language, `worker.offline` and `worker.online` come once each,
 /// and the lane comes back by itself on the same session file and takes messages.
 #[test]
-#[allow(clippy::too_many_lines)]
 fn a_dropped_worker_lane_resumes_on_its_session() {
+    dropped_worker_lane_resumes_on_its_session(false);
+}
+
+/// With new local sessions configured for Tern, the same worker recovery is still headless.
+#[test]
+fn mixed_runtime_dropped_worker_lane_resumes_headless_on_its_session() {
+    dropped_worker_lane_resumes_on_its_session(true);
+}
+
+#[allow(clippy::too_many_lines)]
+fn dropped_worker_lane_resumes_on_its_session(mixed: bool) {
     let fake = FakeDiscord::start();
-    let (mut hub, repo) = lane_hub("");
+    let (mut hub, repo) = if mixed {
+        mixed_lane_hub()
+    } else {
+        lane_hub("")
+    };
     let token = hub.private_file("token", "fake-token");
     fake.channel(CH, 0, None);
     fake.thread(THREAD, CH);
@@ -986,6 +1439,10 @@ fn a_dropped_worker_lane_resumes_on_its_session() {
     let opened = lane(&hub, "open", &open).unwrap();
     assert_eq!(opened["outcome"], "started", "{opened}");
     let rec = record(&hub, "drop");
+    if mixed {
+        assert_eq!(stored_lane(&hub, "drop")["runtime"], "headless");
+        assert_worker_headless_launch(&w, "drop");
+    }
     let pid = w.serve_pid(&hub_id).unwrap();
     rustix_kill(pid);
     // Back on the same session: a second start of that session on the worker, the lane live.
@@ -999,6 +1456,15 @@ fn a_dropped_worker_lane_resumes_on_its_session() {
     assert_eq!(back["session_id"], rec["session_id"]);
     assert_eq!(back["session_file"], rec["session_file"]);
     assert_ne!(w.serve_pid(&hub_id), Some(pid), "a new serve took over");
+    if mixed {
+        assert_eq!(stored_lane(&hub, "drop")["runtime"], "headless");
+        let tui =
+            std::fs::read_to_string(hub.root.join("bin/omp-data/tui.jsonl")).unwrap_or_default();
+        assert!(
+            tui.is_empty(),
+            "a worker lane opened a terminal block: {tui}"
+        );
+    }
     let lost = hub.events().into_iter().any(|e| {
         e["kind"] == "work.ended"
             && e.to_string().contains("drop")
@@ -1128,7 +1594,21 @@ fn rustix_kill(pid: i32) {
 /// A lane for a worker that is offline is queued, and starts by itself once the worker answers.
 #[test]
 fn a_lane_for_an_offline_worker_waits_and_starts() {
-    let (mut hub, repo) = lane_hub("");
+    lane_for_an_offline_worker_waits_and_starts(false);
+}
+
+/// The same offline queue drains headless when new local sessions are configured for Tern.
+#[test]
+fn mixed_runtime_lane_for_an_offline_worker_waits_and_starts_headless() {
+    lane_for_an_offline_worker_waits_and_starts(true);
+}
+
+fn lane_for_an_offline_worker_waits_and_starts(mixed: bool) {
+    let (mut hub, repo) = if mixed {
+        mixed_lane_hub()
+    } else {
+        lane_hub("")
+    };
     let w = WorkerBox::new(&hub, "box", 22);
     enrol(&hub, &w, "dev@box", &[]);
     start(&mut hub);
@@ -1153,6 +1633,16 @@ fn a_lane_for_an_offline_worker_waits_and_starts() {
         (r["live"] == true && r["state"] == "running").then_some(r)
     });
     assert_eq!(rec["worker"], "box");
+    if mixed {
+        assert_eq!(stored_lane(&hub, "later")["runtime"], "headless");
+        assert_worker_headless_launch(&w, "later");
+        let tui =
+            std::fs::read_to_string(hub.root.join("bin/omp-data/tui.jsonl")).unwrap_or_default();
+        assert!(
+            tui.is_empty(),
+            "a worker lane opened a terminal block: {tui}"
+        );
+    }
     assert!(
         remote_text(&rec).contains("Work session instructions"),
         "{rec}"
@@ -1164,12 +1654,27 @@ fn a_lane_for_an_offline_worker_waits_and_starts() {
 /// socket only, never another worker's nor this machine's, and no worker can say hello as the lead.
 #[test]
 fn a_worker_bridge_reaches_only_its_own_lanes() {
-    let (mut hub, repo) = lane_hub("");
+    worker_bridge_reaches_only_its_own_lanes(false);
+}
+
+/// Worker-channel isolation is unchanged when the local lead uses Tern and worker lanes headless.
+#[test]
+fn mixed_runtime_worker_bridge_reaches_only_its_own_lanes() {
+    worker_bridge_reaches_only_its_own_lanes(true);
+}
+
+fn worker_bridge_reaches_only_its_own_lanes(mixed: bool) {
+    let (mut hub, repo) = if mixed {
+        mixed_lane_hub()
+    } else {
+        lane_hub("")
+    };
     let config = std::fs::read_to_string(hub.config_path()).unwrap();
     hub.write_config(&format!(
         "{config}[lead]\nmodel = \"fake/primary\"\ncwd = \"{}\"\n",
         repo.display()
     ));
+    let terns = mixed.then(|| TernRuntime::start(&hub));
     let w = WorkerBox::new(&hub, "box", 22);
     let other = WorkerBox::new(&hub, "other", 22);
     let hub_id = enrol(&hub, &w, "dev@box", &[]);
@@ -1202,10 +1707,23 @@ fn a_worker_bridge_reaches_only_its_own_lanes() {
     let (_y, through_hub) = Bridge::connect(&hub.socket(), again);
     assert_eq!(through_hub["role"], "none", "{through_hub}");
     // The lead's session identity gets nothing through a worker.
-    let lead = hub.until(WAIT, || {
+    let lead_status = hub.until(WAIT, || {
         let v = hub.json(&["lead", "status", "--json"]);
-        (v["phase"] == "live").then(|| v["session"]["session_id"].clone())
+        (v["phase"] == "live").then(|| v["session"].clone())
     });
+    let lead = lead_status["session_id"].clone();
+    if mixed {
+        assert!(
+            lead_status["reason"].is_null(),
+            "the local Tern lead is held or faulted: {lead_status}"
+        );
+        assert_eq!(stored_lane(&hub, "mine")["runtime"], "headless");
+        assert_worker_headless_launch(&w, "mine");
+        let blocks = terns.as_ref().unwrap().blocks();
+        assert_eq!(blocks.len(), 1, "only the local lead uses Tern: {blocks:?}");
+        assert_eq!(blocks[0].tty, "yes", "{blocks:?}");
+        assert!(!blocks[0].args.contains("rpc-ui"), "{blocks:?}");
+    }
     let marker = json!({ "ext": 1, "marker": true, "session": lead, "agent": "main" });
     let (_z, as_lead) = Bridge::connect(&w.socket(&hub_id), marker);
     assert_eq!(as_lead["role"], "none", "{as_lead}");
@@ -1217,6 +1735,91 @@ fn a_worker_bridge_reaches_only_its_own_lanes() {
     let mut reply = String::new();
     BufReader::new(raw).read_line(&mut reply).unwrap();
     assert!(reply.contains("carries only the bridge"), "{reply}");
+    hub.stop();
+    if let Some(terns) = terns {
+        terns.finish();
+    }
+}
+
+/// Placement guardrails still own the worker boundary under a terminal local runtime: an unknown
+/// worker names that worker, and the enrolled per-worker lane cap refuses a second start before
+/// anything is launched there.
+#[test]
+fn mixed_runtime_unknown_worker_and_worker_cap_are_enforced() {
+    let (mut hub, repo) = mixed_lane_hub();
+    let w = WorkerBox::new(&hub, "box", 22);
+    let hub_id = enrol(&hub, &w, "dev@box", &["--lanes", "1"]);
+    start(&mut hub);
+    let open = |key: &str, worker: &str| {
+        json!({
+            "key": key, "title": format!("Run {key}"), "brief": "Work.",
+            "checks": [{
+                "kind": "command",
+                "argv": ["sh", "-c", "test \"$(cat a.txt)\" = 1 && pwd -P | grep -q /cataly/worker/ && printf worker-ready && exit 7"],
+                "expected_exit": 7,
+                "pattern": "^worker-ready$",
+                "timeout": 10
+            }],
+            "cwd": repo, "worker": worker,
+        })
+    };
+    let unknown = lane(&hub, "open", &open("missing-target", "missing")).unwrap_err();
+    assert!(unknown.contains("no worker named missing"), "{unknown}");
+    assert!(record(&hub, "missing-target").is_null());
+    let opened = lane(&hub, "open", &open("cap-one", "box")).unwrap();
+    assert_eq!(opened["outcome"], "started", "{opened}");
+    assert_eq!(stored_lane(&hub, "cap-one")["runtime"], "headless");
+    assert_worker_headless_launch(&w, "cap-one");
+    let rec = record(&hub, "cap-one");
+    let cwd = rec["cwd"].as_str().unwrap();
+    let tree = PathBuf::from(cwd);
+    let worker_root = w
+        .root
+        .join(format!("state/cataly/worker/{hub_id}"))
+        .canonicalize()
+        .unwrap();
+    assert!(
+        tree.starts_with(worker_root.join("lanes")),
+        "the checkout is not a worker lane worktree: {rec}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(tree.join("a.txt")).unwrap(),
+        "1",
+        "the worker checkout does not hold the pushed commit: {rec}"
+    );
+    let refused = lane(&hub, "open", &open("cap-two", "box")).unwrap_err();
+    assert!(
+        refused.contains("its maximum of 1"),
+        "the worker cap did not refuse the second lane: {refused}"
+    );
+    assert!(record(&hub, "cap-two").is_null());
+    let argv = std::fs::read_to_string(w.root.join("bin/omp-data/argv")).unwrap_or_default();
+    assert!(
+        !argv.contains("/sessions/cap-two"),
+        "the refused worker lane launched: {argv}"
+    );
+    let close = json!({ "key": "cap-one", "note": "done" });
+    hub.until(WAIT, || match lane(&hub, "close", &close) {
+        Ok(result) => Some(result),
+        Err(why) if why.contains("undelivered or the work session is busy") => None,
+        Err(why) => panic!("close failed: {why}"),
+    });
+    let closed = record(&hub, "cap-one");
+    assert_eq!(closed["outcome"], "completed", "{closed}");
+    let receipt = closed["receipt"].to_string();
+    assert!(
+        receipt.contains("pass command sh (box): exit 7: worker-ready"),
+        "{receipt}"
+    );
+    assert!(
+        !tree.exists(),
+        "the worker worktree was not reaped: {receipt}"
+    );
+    let tui = std::fs::read_to_string(hub.root.join("bin/omp-data/tui.jsonl")).unwrap_or_default();
+    assert!(
+        tui.is_empty(),
+        "a worker lane opened a terminal block: {tui}"
+    );
     hub.stop();
 }
 

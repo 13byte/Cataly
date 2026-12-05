@@ -195,6 +195,9 @@
 
 ### Fixes
 
+- A global `[sessions] runtime = "tern"` no longer refuses work sessions on workers: remote sessions
+  always run headless, and close/reopen or a hub restart keeps the runtime stored with the session.
+
 - A new Cataly chat in Tern is no longer closed while it starts. Startup-record cleanup (run by
   work-session passes and worker reconnects) could come after Tern opened the block but before the
   bridge's hello, take that start for an abandoned one and close its block; the start then failed
