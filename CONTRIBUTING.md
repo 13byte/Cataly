@@ -52,7 +52,9 @@ git config core.hooksPath .githooks
 `.github/workflows/ci.yml` runs on every pull request, every push to `main`, nightly and on a
 manual dispatch, on the four release targets: `linux-x64` (`ubuntu-latest`), `linux-arm64`
 (`ubuntu-24.04-arm`), `darwin-arm64` (`macos-latest`) and `darwin-x64` (`macos-15-intel`). A
-dispatch takes `os` = `linux`, `macos` or `all` (the default) to pick the Linux or macOS rows.
+pull request runs the two Linux targets only, unless it has the label `macos` when the run's
+`targets` job runs: add the label, then re-run all jobs. A dispatch takes `os` = `linux`,
+`macos` or `all` (the default) to pick the Linux or macOS rows.
 Every job sets up through `.github/actions/setup`: the toolchain from `rust-toolchain.toml`, the
 Cargo cache per OS, CPU, target and `Cargo.lock`, and Bun with its cache per `extension/bun.lock`.
 
@@ -75,20 +77,26 @@ Cargo cache per OS, CPU, target and `Cargo.lock`, and Bun with its cache per `ex
   with a throwaway key, installed by `install.sh` from a signed local folder into an empty home,
   then `cataly version` and `cataly health`.
 
-A newer push to a pull request cancels its running checks. On macOS the tests' waits for
-something to happen are three times as long (`CATALY_TEST_PATIENCE`, read by `tests/support`);
-what they check is the same on every target. Windows is not a target.
+A newer push to a pull request or to `main` cancels the older run's checks, so on `main` only the
+newest commit is tested to the end; a release runs the full CI on its tagged commit when that
+commit has no green run. Closing or merging a pull request cancels its running checks. On macOS
+the tests' waits for something to happen are three times as long (`CATALY_TEST_PATIENCE`, read
+by `tests/support`); what they check is the same on every target. Debug and test builds keep line
+tables only (`CARGO_PROFILE_DEV_DEBUG=line-tables-only`): panics keep their file and line, at
+half the build size. Windows is not a target.
 
-With the repository variable `CUE_RUNNER` set to `on`, every Linux x64 job of this workflow
-(`targets`, `cargo deny` and every `linux-x64` job) runs on the owner's self-hosted runners
-(labels `self-hosted`, `linux`, `x64`, `cue`; several instances on one machine) instead of
-`ubuntu-latest`, for pushes and for pull requests from branches of this repository. A fork's pull
-request, and the CI that `release.yml` calls, always run on GitHub's runners. Each runner keeps
-its own Cargo target folders on the machine's disk (`~/.cache/cataly-ci/targets`), per job,
-target, `Cargo.lock` and branch, at most 5 per runner; one unused for 7 days goes, and while less
-than 30 GiB or a quarter of the disk is free, whichever is more, the least recently used go
-first. The machine needs a disk with room for that floor besides the system, so that three jobs
-starting together on a new branch do not fill it. It also needs, besides
+With the repository variable `CUE_RUNNER` set to `on`, `targets`, `cargo deny` and the two
+`linux-x64` build jobs run on the owner's self-hosted runners (labels `self-hosted`, `linux`,
+`x64`, `cue`; several instances on one machine) instead of `ubuntu-latest`, for pushes and for
+pull requests from branches of this repository. The `linux-x64` release build, release smoke and
+contract jobs stay on `ubuntu-latest`, where they take about half as long. A fork's pull request,
+and the CI that `release.yml` calls, always run on GitHub's runners. Each runner keeps its own
+Cargo target folders on the machine's disk (`~/.cache/cataly-ci/targets`), per job, target and
+`Cargo.lock`, shared by every branch (Cargo rebuilds what a branch changed), at most 5 per runner;
+one unused for 7 days goes, and while less than 30 GiB or a quarter of the disk is free,
+whichever is more, the least recently used go first. The machine needs a disk with room for that
+floor besides the system, so that three jobs starting together after a `Cargo.lock` change do not
+fill it. It also needs, besides
 the Actions runner: `rustup` owned by the runner user, a C toolchain with `cmake`, `git`, `curl`,
 `unzip`, `jq`, `gh`, `openssl` and `flock`. Unset the variable (or set it to anything else) and
 the jobs go back to `ubuntu-latest`.
