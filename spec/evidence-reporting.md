@@ -131,6 +131,10 @@ lane lifecycle area consumes the completion checker, the step records and the pu
 19. Thread relay: when the lane has a messenger thread, the daemon posts the report there unless policy holds it.
     Policy, set in config: which kinds post automatically (default all) and whether raw text may be posted (default
     yes). If raw text may not be posted, only reports with an owner summary post automatically and the summary is used.
+19a. A thread the lead takes (`[cataly] work_threads = "cataly"`, DISC-IN req. 41) is the lead's: the daemon posts
+    neither the lane's reports nor the last words of a turn without a report there. Each wakes the lead instead,
+    marked as not posted; the report is held ("held: Cataly's thread") and its files are not posted. The lead
+    decides what goes in the thread.
 20. A thread post reads "Lane update:" followed by the summary or display text, with the home directory
     shown as "~", any other absolute local path replaced by "[path removed]", web links reduced to origin and path,
     and mentions disabled. Each report ID is posted at most once.

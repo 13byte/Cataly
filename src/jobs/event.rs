@@ -477,7 +477,7 @@ const KINDS: [KindRow; 67] = [
     (
         EventKind::WorkMessage,
         "work.message",
-        &["lane", "text", "needs"],
+        &["lane", "text", "needs", "thread", "turn"],
         "work session {lane}: {text}",
     ),
     (
