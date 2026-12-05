@@ -84,6 +84,17 @@ function safe<T>(fn: () => T): T | undefined {
 	try { return fn(); } catch { return undefined; }
 }
 
+/** Whether OMP still runs or still owes the delivery of background work this session owns
+ * (`ctx.getAsyncJobSnapshot`, EXT req. 30), or `undefined` on an OMP without that call: the hub
+ * then keeps its own record of the turn. */
+function asyncPending(ctx: Ctx): boolean | undefined {
+	const snapshot = safe(() => ctx.getAsyncJobSnapshot?.());
+	if (!snapshot) return undefined;
+	const delivery = snapshot.delivery as { queued?: number; delivering?: boolean; pendingJobIds?: string[] } | undefined;
+	return snapshot.running.length > 0 || Boolean(delivery?.delivering)
+		|| (delivery?.queued ?? 0) > 0 || (delivery?.pendingJobIds?.length ?? 0) > 0;
+}
+
 function marked(ctx: Ctx): boolean {
 	const branch = safe(() => ctx.sessionManager.getBranch()) ?? [];
 	return branch.some(e => e.type === "custom" && e.customType === MARKER);
@@ -220,11 +231,14 @@ export class Bridge {
 			thinking_journal: this.thinkingJournal };
 	}
 
-	/** Idle, model, thinking and goal as OMP reports them now (HOST req. 94-95). */
+	/** Idle, model, thinking and goal as OMP reports them now (HOST req. 94-95), and whether the
+	 * session's background work is still pending: OMP's `isIdle` is true while a turn only awaits
+	 * such work, which it resumes on its own, so the hub needs the fact to tell the two apart. */
 	facts(ctx: Ctx): Json {
 		const modes = safe(() => ctx.sessionModes?.getState());
 		const goal = modes && { status: modes.goal.status, objective: modes.goal.objective };
-		return { idle: Boolean(safe(() => ctx?.isIdle?.())), ...this.liveModelFacts(ctx), goal };
+		return { idle: Boolean(safe(() => ctx?.isIdle?.())), async_pending: asyncPending(ctx),
+			...this.liveModelFacts(ctx), goal };
 	}
 
 	async connect(): Promise<void> {

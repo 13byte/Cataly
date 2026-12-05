@@ -18,8 +18,9 @@ pub(crate) fn definition(name: &str) -> Value {
         "name": name,
         "legacy_name": crate::omp::tools::LEAD_BRIDGE_LEGACY,
         "label": "Cataly",
-        // `answer` waits for the messenger to post (at most `relay::intake::ANSWER_WAIT`).
-        "op_timeout_ms": { "answer": ANSWER_TIMEOUT_MS },
+        // `answer` waits for the messenger to post (at most `relay::intake::ANSWER_WAIT`);
+        // `avatar.set` for the hub's own deadline (`avatar::WAIT`).
+        "op_timeout_ms": { "answer": ANSWER_TIMEOUT_MS, "avatar.set": super::avatar::BRIDGE_WAIT_MS },
         "description": "Cataly's records and watches. op is one of: answer (message: the owner message as \
     <relay>:<room>/<message> from its [<relay> <room>/<message>] tag, text, room?: another room such as a thread you \
     opened, not on Slack; attach?: 1 to 10 files, 24 MiB together, from your working directory or an open work session's, \
@@ -42,7 +43,9 @@ pub(crate) fn definition(name: &str) -> Value {
     after your reply), config.reload (message), job.enable|job.disable (name, message), pr.follow|pr.unfollow (pr, \
     name?: the pr job, message), voice.restart (message), voice.reply (voice, text, \
     title?: the subject; the voice request is the owner's word), model.set (model, \
-    message), worker.add (host, name?, host_key?, repo?, work?, tailscale?, message), omp.reset (reset?: without it \
+    message), persona.set (name?: a name his message says, text?: whole sentences or whole lines of personality copied word for word from his message, not a fragment; at least one; message), \
+    avatar.set (message: his message with one JPEG, PNG or GIF image attached; you name no address), \
+    worker.add (host, name?, host_key?, repo?, work?, tailscale?, message), omp.reset (reset?: without it \
     lists the saved resets; with it spends that one, once per owner message, only when the owner named it; message). \
     secret.show (text, message: the owner's message asking to see it unmasked; it goes to him alone by direct \
     message). Work sessions: \

@@ -345,6 +345,50 @@ fn rpc_contract_against_stock_omp() {
     assert_ne!(sandbox.model.seen().len(), 0);
 }
 
+/// One streamed turn: the types of the frames it brought.
+fn streamed_turn(omp: &mut Rpc) -> Vec<String> {
+    omp.frames.clear();
+    let p = omp.send(
+        json!({"type": "prompt", "message": "SLOW streamed", "streamingBehavior": "followUp"}),
+    );
+    assert_eq!(omp.result_of(&p)["status"], "completed");
+    omp.until(|f| f["type"] == "session_settled");
+    omp.frames
+        .iter()
+        .filter_map(|f| f["type"].as_str().map(str::to_string))
+        .collect()
+}
+
+/// `set_event_filter`, as each headless session sends it: the events it names still come, the
+/// streamed `message_update`s (each with the whole message so far) and the turn events do not.
+#[test]
+fn the_event_filter_keeps_named_events_only() {
+    if !enabled() {
+        return;
+    }
+    let sandbox = Sandbox::new("filter");
+    let mut omp = sandbox.fresh();
+    let all = streamed_turn(&mut omp);
+    assert!(all.iter().any(|t| t == "message_update"), "{all:?}");
+    let filter = omp.call(json!({"type": "set_event_filter", "events": [
+        "agent_start", "agent_end", "message_end", "prompt_result", "session_settled"]}));
+    assert_eq!(filter["success"], true, "{filter}");
+    let kept = streamed_turn(&mut omp);
+    for t in [
+        "agent_start",
+        "agent_end",
+        "message_end",
+        "prompt_result",
+        "session_settled",
+    ] {
+        assert!(kept.iter().any(|k| k == t), "{t} missing: {kept:?}");
+    }
+    for t in ["message_update", "message_start", "turn_start", "turn_end"] {
+        assert!(!kept.iter().any(|k| k == t), "{t} sent: {kept:?}");
+    }
+    omp.close();
+}
+
 fn lead_hub(sandbox: &Sandbox, model: &str, extra: &str) -> TestHub {
     let mut hub = TestHub::new("");
     hub.env

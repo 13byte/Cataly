@@ -1479,3 +1479,46 @@ fn assert_greeting(fake: &FakeDiscord, channel: &str, wording: &str) {
     assert_eq!(messages.len(), 1, "{messages:?}");
     assert_eq!(messages[0]["content"], wording);
 }
+
+/// An avatar the owner chose in chat (`avatar.set` records it with `chosen`) is kept by a plain run
+/// even though its image is not Cataly's default; without the mark the same record is Cataly's
+/// stale default and is replaced.
+#[test]
+fn an_avatar_chosen_in_chat_is_kept_by_setup() {
+    let (hub, fake) = sandbox(false);
+    let token = hub.private_file("discord-token", TOKEN);
+    fake.join(GUILD, "home");
+    let flags = apply_flags(&token);
+    let (ok, _, stderr) = run_with(&hub, &flags, &[]);
+    assert!(ok, "{stderr}");
+    assert_eq!(fake.calls("PATCH", "/users/@me").len(), 1);
+    let path = hub.state().join("discord-profile.json");
+    let mut record: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    for field in ["avatar", "icon"] {
+        record[field]["image"] = json!("0".repeat(64));
+    }
+    std::fs::write(&path, record.to_string()).unwrap();
+
+    // The image is not the default and nothing says the owner chose it: Cataly's own, stale.
+    let (ok, again, stderr) = run_with(&hub, &flags, &[]);
+    assert!(ok, "{stderr}");
+    assert_eq!(fake.calls("PATCH", "/users/@me").len(), 2, "{again}");
+
+    let mut record: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    for field in ["avatar", "icon"] {
+        record[field]["image"] = json!("0".repeat(64));
+        record[field]["chosen"] = json!(true);
+    }
+    std::fs::write(&path, record.to_string()).unwrap();
+    let (ok, kept, stderr) = run_with(&hub, &flags, &[]);
+    assert!(ok, "{stderr}");
+    assert_eq!(fake.calls("PATCH", "/users/@me").len(), 2, "{kept}");
+    let profile = item(&kept, "profile");
+    assert!(
+        profile["value"]
+            .as_str()
+            .unwrap()
+            .contains("avatar and icon: yours, kept"),
+        "{profile}"
+    );
+}

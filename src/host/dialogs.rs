@@ -121,7 +121,13 @@ pub(crate) struct ReadState {
 impl ReadState {
     /// Idle means no streaming, no compaction, nothing queued and settled (HOST req. 37).
     pub(crate) fn idle(&self) -> bool {
-        self.settled && !self.foreground && self.queued == 0
+        self.settled && self.quiet()
+    }
+
+    /// Nothing runs and nothing waits in OMP's queues; only `isSettled` could still say otherwise,
+    /// as it does while OMP waits for background work.
+    pub(crate) fn quiet(&self) -> bool {
+        !self.foreground && self.queued == 0
     }
 
     pub(crate) fn model_state(&self) -> ModelState<'_> {
@@ -730,6 +736,9 @@ pub(crate) struct Facts<'a> {
     pub(crate) held: bool,
     pub(crate) stopping: bool,
     pub(crate) dialogs: bool,
+    /// The hub's own interrupt ended the turn, which only waited for background work: OMP never
+    /// resumes such a turn for that work, so its `isSettled` is not a running turn (HOST req. 62).
+    pub(crate) ended: bool,
 }
 
 /// Status precedence is error, blocked, unknown, idle, working (HOST req. 36); input is blocked on a
@@ -749,7 +758,7 @@ pub(crate) fn status(f: &Facts<'_>) -> (Status, bool) {
     } else {
         match f.state {
             None => Status::Unknown,
-            Some(state) if state.idle() => Status::Idle,
+            Some(state) if state.idle() || (f.ended && state.quiet()) => Status::Idle,
             Some(_) => Status::Working,
         }
     };
@@ -1144,6 +1153,7 @@ mod tests {
             held: false,
             stopping: false,
             dialogs: false,
+            ended: false,
         };
         assert_eq!(status(&base), (Status::Idle, false));
         assert_eq!(
@@ -1152,6 +1162,26 @@ mod tests {
                 ..base
             }),
             (Status::Working, false)
+        );
+        // A turn the hub itself interrupted that only waits for background work is idle: nothing
+        // streams, nothing is queued, and OMP's not-settled is that work (HOST req. 62).
+        assert_eq!(
+            status(&Facts {
+                state: Some(&busy),
+                ended: true,
+                ..base
+            }),
+            (Status::Working, false)
+        );
+        let mut waiting = idle.clone();
+        waiting.settled = false;
+        assert_eq!(
+            status(&Facts {
+                state: Some(&waiting),
+                ended: true,
+                ..base
+            }),
+            (Status::Idle, false)
         );
         assert_eq!(
             status(&Facts {
