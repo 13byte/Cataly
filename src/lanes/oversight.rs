@@ -69,27 +69,26 @@ impl<R: Runtime> Lanes<R> {
             other => return Err(format!("report not stored: {other:?}")),
         };
         let id = format!("{}#{number}", rec.key);
-        let shown = evidence::cut(
-            &evidence::display(&crate::sys::secrets::mask(text)),
-            super::WAKE_TEXT,
-        );
         // In Cataly's thread the report is its only way to the owner, so it wakes Cataly.
-        let event = Emit::new(
-            EventKind::WorkMessage,
-            Severity::Info,
-            needs.is_some() || cataly,
-            &rec.key,
-        )
-        .with("lane", &rec.key)
-        .with("text", shown);
-        let event = match needs {
+        let event = if cataly {
+            to_cataly(&rec.key, text)
+        } else {
+            let shown = evidence::cut(
+                &evidence::display(&crate::sys::secrets::mask(text)),
+                super::WAKE_TEXT,
+            );
+            Emit::new(
+                EventKind::WorkMessage,
+                Severity::Info,
+                needs.is_some(),
+                &rec.key,
+            )
+            .with("lane", &rec.key)
+            .with("text", shown)
+        };
+        self.emit(match needs {
             Some(who) => event.with("needs", who),
             None => event,
-        };
-        self.emit(if cataly {
-            event.with("thread", "cataly")
-        } else {
-            event
         });
         let row = ReportRow {
             key: rec.key.clone(),
@@ -151,7 +150,8 @@ impl<R: Runtime> Lanes<R> {
 
     /// At hub start: the newest report of the lane's run, when it is a progress report not yet
     /// posted (0.2.10 held one back until the thread was quiet, or a post was cut short), goes to
-    /// the thread once, under the post key it always had.
+    /// the thread once, under the post key it always had. When the thread is now Cataly's it is
+    /// held, and Cataly hears it as it would a new report there.
     pub(super) async fn unposted_progress(&self, key: &str) {
         let Ok((rec, _)) = self.load(key).await else {
             return;
@@ -172,11 +172,21 @@ impl<R: Runtime> Lanes<R> {
             .into_iter()
             .find(|r| r.kind == "progress" && r.relay == "not posted")
         {
-            self.relay(&rec, &row, None).await;
+            if self.cataly_thread(&rec) {
+                let held = LaneWrite::Relay {
+                    key: row.key.clone(),
+                    number: row.number,
+                    relay: HELD_FOR_CATALY.into(),
+                };
+                let _ = self.env.store.lanes(held).await;
+                self.emit(to_cataly(&rec.key, &row.text));
+            } else {
+                self.relay(&rec, &row, None).await;
+            }
         }
     }
 
-    /// Posts a stored message to its thread at most once; in Cataly's thread it is held instead.
+    /// Posts a stored message to its thread at most once.
     async fn relay(&self, rec: &Record, row: &ReportRow, needs: Option<Needs>) {
         let set = |relay: String| LaneWrite::Relay {
             key: row.key.clone(),
@@ -191,10 +201,6 @@ impl<R: Runtime> Lanes<R> {
             let _ = self.env.store.lanes(set("held: no thread".into())).await;
             return;
         };
-        if self.cataly_thread(rec) {
-            let _ = self.env.store.lanes(set(HELD_FOR_CATALY.into())).await;
-            return;
-        }
         let mark = match needs {
             None => "",
             Some(Needs::Owner) => "[needs: owner] ",
@@ -251,20 +257,11 @@ impl<R: Runtime> Lanes<R> {
         if reported {
             return;
         }
-        let text = crate::sys::secrets::mask(&turn.words);
         if self.cataly_thread(&rec) {
-            let shown = evidence::cut(&evidence::display(&text), super::WAKE_TEXT);
-            let mut event = Emit::new(EventKind::WorkMessage, Severity::Info, true, key)
-                .with("lane", key)
-                .with("text", &shown)
-                .with("thread", "cataly")
-                .with("turn", "ended");
-            if shown != evidence::display(&text) {
-                event.body = Some(text.into_owned());
-            }
-            self.emit(event);
+            self.emit(to_cataly(key, &turn.words).with("turn", "ended"));
             return;
         }
+        let text = crate::sys::secrets::mask(&turn.words);
         let seed = format!("lane-turn:{key}:{}:{until}", rec.run_id);
         if let Posted::Rejected(why) | Posted::Uncertain(why) =
             self.env.threads.post(thread, &text, &seed, &[]).await
@@ -417,6 +414,20 @@ impl<R: Runtime> Lanes<R> {
         let why = why.map(str::to_string);
         self.keep(&rec.key, |r| r.watch.held_back = why).await;
     }
+}
+
+/// The `work.message` for lane text held from Cataly's thread: it wakes Cataly, is marked for that
+/// thread, and carries the whole masked text as its body, since the event's own text is cut and the
+/// thread never shows it.
+fn to_cataly(key: &str, text: &str) -> Emit {
+    let masked = crate::sys::secrets::mask(text);
+    let shown = evidence::cut(&evidence::display(&masked), super::WAKE_TEXT);
+    let mut event = Emit::new(EventKind::WorkMessage, Severity::Info, true, key)
+        .with("lane", key)
+        .with("text", shown)
+        .with("thread", "cataly");
+    event.body = Some(masked.into_owned());
+    event
 }
 
 /// The next change of the workers' connections; never, without a worker table.
