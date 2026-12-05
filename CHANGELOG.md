@@ -387,6 +387,9 @@
   keeps a startup receipt through the existing handle index instead of reading every lane record
   once per receipt, which grew with the square of the hub's history. On a copy of a hub with 42
   lanes and 24 receipts: 1,200 → 623 store pages read and 5.0 → 0.3 ms of SQLite CPU a pass.
+- The work-session pass (every minute and on every work-session change) looks for lanes to bring
+  back after a worker drop among open lanes only, instead of reading and parsing every lane ever
+  opened: on a copy of a hub with 42 lanes, 3 open, 233 KB → 14 KB of records a pass.
 - Each headless session asks OMP for the events it acts on only (`set_event_filter`), so OMP no
   longer sends the streamed `message_update` and `tool_execution_update` frames, each repeating
   the message or output so far, which the hub read, parsed (about 5 ms of CPU per MB) and dropped.
