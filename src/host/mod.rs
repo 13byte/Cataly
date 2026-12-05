@@ -285,6 +285,8 @@ impl SessionEvent {
 }
 
 /// The status snapshot (HOST req. 35-41). Reads never wait for it.
+// Independent facts the snapshot reports; none implies another.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct Snapshot {
     pub(crate) handle: String,
@@ -318,6 +320,10 @@ pub(crate) struct Snapshot {
     /// A turn that only waits for background work does not stream.
     #[serde(skip)]
     pub(crate) streaming: bool,
+    /// The hub's own interrupt ended a turn that still awaits background work: OMP starts no turn
+    /// for that work, so the session takes input and its inbox goes out, while stop, update,
+    /// idle-sleep, rollover and a work session's close wait for OMP to settle (HOST req. 62).
+    pub(crate) background_pending: bool,
     /// Fault or hold reason.
     pub(crate) reason: Option<String>,
     pub(crate) quota_blocked: Option<String>,
@@ -364,15 +370,23 @@ impl Snapshot {
         .routed_model()
     }
 
-    /// Why this session may not be stopped now: a running turn or an open dialog (IR req. 33).
+    /// Why this session may not be stopped now: a running turn, background work the hub's own
+    /// interrupt left running, or an open dialog (IR req. 33).
     pub(crate) fn busy(&self) -> Option<Busy> {
         if !self.dialogs.is_empty() {
             Some(Busy::Dialog)
-        } else if self.status == Status::Working {
+        } else if self.status == Status::Working || self.background_pending {
             Some(Busy::Working)
         } else {
             None
         }
+    }
+
+    /// Idle with nothing OMP still runs: no turn, and no background work the hub's own interrupt
+    /// left running. Idle-sleep, rollover and a work session's close add their own conditions to
+    /// this, so work the hub interrupted is never cut off (HOST req. 62).
+    pub(crate) fn settled_idle(&self) -> bool {
+        self.status == Status::Idle && !self.background_pending
     }
 
     /// Whether a turn runs or waits on a dialog, as OMP's events and readbacks show it: a turn start
@@ -405,7 +419,7 @@ impl Snapshot {
 pub(crate) enum Busy {
     /// It waits on a dialog.
     Dialog,
-    /// A turn runs.
+    /// A turn runs, or background work the hub's own interrupt left running still runs in OMP.
     Working,
 }
 

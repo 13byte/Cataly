@@ -88,6 +88,12 @@ pub(super) fn print_view(v: &Value) {
         if let Some(q) = s.get("quota_blocked").and_then(Value::as_str) {
             out::line(&format!("quota    blocked: {q}"));
         }
+        if s.get("background_pending") == Some(&Value::Bool(true)) {
+            out::line(
+                "background  a job the interrupted turn started is still running; \
+                 stop, update and sleep wait for it",
+            );
+        }
         let dialogs = s
             .get("dialogs")
             .and_then(Value::as_array)

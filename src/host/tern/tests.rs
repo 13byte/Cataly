@@ -425,7 +425,12 @@ async fn an_interrupted_turn_awaiting_background_work_is_idle() {
     session.port.event(&json!({
         "kind": "agent_end", "will_continue": true, "awaiting": true
     }));
-    assert_eq!(session.snapshot().status, Status::Idle);
+    let waiting = session.snapshot();
+    assert_eq!(waiting.status, Status::Idle);
+    // The job runs on: stop, update, sleep and rollover wait for OMP to settle.
+    assert!(waiting.background_pending);
+    assert!(waiting.busy().is_some());
+    assert!(!waiting.settled_idle());
     // Idle: the message starts a turn rather than a steer of one that never resumes.
     assert!(matches!(
         session
@@ -437,6 +442,13 @@ async fn an_interrupted_turn_awaiting_background_work_is_idle() {
         }
     ));
     assert_eq!(seen.lock().unwrap().last().unwrap()["mode"], "wake");
+    // A later turn ends settled, as OMP does once the job is done.
+    session.port.event(&json!({ "kind": "agent_start" }));
+    session.port.event(&json!({ "kind": "agent_end" }));
+    let settled = session.snapshot();
+    assert!(!settled.background_pending);
+    assert_eq!(settled.busy(), None);
+    assert!(settled.settled_idle());
 }
 
 /// A turn that ends awaiting background work without the hub's interrupt stays working: OMP starts
@@ -465,6 +477,34 @@ async fn an_interrupt_that_finds_the_bridge_idle_clears_the_working_state() {
     assert_eq!(session.snapshot().status, Status::Working);
     assert_eq!(session.interrupt().await.unwrap(), "idle");
     assert_eq!(session.snapshot().status, Status::Idle);
+}
+
+/// The bridge answers `interrupt` with `idle` when OMP is not streaming, which is also true for a
+/// turn that only awaits background work the hub did NOT interrupt: OMP starts a turn for that work
+/// when it completes, so the hub keeps it working (#434, #486).
+#[tokio::test]
+async fn an_interrupt_answered_idle_keeps_an_awaiting_turn_working() {
+    let (session, _seen) = bound(|cmd| match cmd["op"].as_str() {
+        Some("interrupt") => json!({ "idle": true }),
+        Some("state") => json!({ "idle": true, "session": "s1", "file": "/tmp/s1.jsonl" }),
+        _ => json!({}),
+    })
+    .await;
+    session.port.event(&json!({ "kind": "agent_start" }));
+    session.port.event(&json!({
+        "kind": "agent_end", "will_continue": true, "awaiting": true
+    }));
+    assert_eq!(session.snapshot().status, Status::Working);
+    assert_eq!(session.interrupt().await.unwrap(), "idle");
+    assert_eq!(
+        session.snapshot().status,
+        Status::Working,
+        "the work still runs"
+    );
+    assert!(!session.snapshot().background_pending);
+    // A refresh reporting the bridge idle keeps it working too: its idle is OMP's `isIdle`.
+    session.refresh().await.unwrap();
+    assert_eq!(session.snapshot().status, Status::Working);
 }
 
 #[tokio::test]

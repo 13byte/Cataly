@@ -558,6 +558,13 @@ impl State {
             .is_some_and(|s| s.idle() || (self.ended_by_interrupt() && s.quiet()))
     }
 
+    /// OMP's own reading: nothing runs, nothing is queued and OMP is settled. A turn the hub's own
+    /// interrupt ended is over for input ([`State::idle`]), but the work it left running is not, so
+    /// a close waits for this (HOST req. 62).
+    fn settled(&self) -> bool {
+        self.latest.as_ref().is_some_and(ReadState::idle)
+    }
+
     fn idle_for_model(&self, target: Option<ChangeTarget<'_>>) -> Result<&ReadState, String> {
         if let Some(target) = target {
             self.check_model_session(target)?;
@@ -1188,6 +1195,7 @@ fn placeholder(spec: &StartSpec, now: i64) -> Snapshot {
         turn_started_ms: None,
         turn_ended_ms: None,
         streaming: false,
+        background_pending: false,
         reason: None,
         quota_blocked: spec.quota_blocked.clone(),
         fallback: None,
@@ -1250,6 +1258,7 @@ impl Inner {
             turn_started_ms: st.turn_started_ms,
             turn_ended_ms: st.turn_ended_ms,
             streaming: st.fresh && latest.is_some_and(|s| s.streaming),
+            background_pending: st.ended_by_interrupt(),
             reason: st.fault.clone(),
             quota_blocked: st.quota_blocked.clone(),
             fallback: st.fallback.as_ref().map(|f| f.notice.clone()),
@@ -2142,7 +2151,7 @@ impl Control for Session {
             let _ = inner.readback().await;
             let (idle, dialogs) = {
                 let st = inner.lock();
-                (st.idle(), !st.dialogs.is_empty())
+                (st.settled(), !st.dialogs.is_empty())
             };
             if dialogs {
                 return Err("a dialog is pending; answer it first".into());
@@ -2160,7 +2169,7 @@ impl Control for Session {
                     let _ = inner.readback().await;
                     let (dialog, done) = {
                         let st = inner.lock();
-                        (!st.dialogs.is_empty(), st.idle())
+                        (!st.dialogs.is_empty(), st.settled())
                     };
                     if dialog {
                         return Err("a dialog appeared while stopping; answer it first".into());
@@ -3000,6 +3009,67 @@ mod tests {
         assert_eq!(record.how, "clean");
         assert_eq!(record.session_id, Some(id));
         assert!(!session.alive());
+    }
+
+    /// #486: the hub's own interrupt of a turn that left background work running ends the turn for
+    /// input, but the work is not cut off: stop without force is refused, and sleep, rollover and a
+    /// work session's close wait for OMP to settle, while the inbox still goes out.
+    #[tokio::test]
+    async fn an_interrupted_turn_awaiting_background_work_is_busy_until_omp_settles() {
+        let fake = Fake::start();
+        let session = started(&fake).await;
+        fake.set(|s| s.streaming = true);
+        fake.push(json!({"type": "agent_start"}));
+        fake.wait_for(&session, |s| s.status == Status::Working)
+            .await;
+        fake.set(|s| s.abort_awaits = true);
+        assert!(
+            session
+                .interrupt()
+                .await
+                .unwrap()
+                .starts_with("interrupted")
+        );
+        let waiting = fake
+            .wait_for(&session, |s| {
+                s.status == Status::Idle && s.background_pending
+            })
+            .await;
+        assert_eq!(waiting.busy(), Some(super::super::Busy::Working));
+        assert!(waiting.in_turn(), "the work runs: {waiting:?}");
+        assert!(!waiting.settled_idle(), "OMP has not settled: {waiting:?}");
+        // It takes input, but an orderly close waits for OMP.
+        assert!(waiting.takes_input());
+        assert!(session.close(false).await.unwrap_err().contains("working"));
+        // The inbox goes out all the same: a wake starts a turn at once.
+        let delivered = session
+            .deliver(Delivery {
+                expected_session: fake.session_id(),
+                text: "[cataly:aaaaaaa1] after the interrupt".into(),
+                timing: Timing::Idle,
+                steer: false,
+                fresh: false,
+            })
+            .await;
+        assert!(
+            matches!(
+                delivered,
+                DeliverOutcome::Delivered {
+                    turn_started: true,
+                    ..
+                }
+            ),
+            "{delivered:?}"
+        );
+        // That turn ends settled, as OMP does once the background work is done.
+        let settled = fake
+            .wait_for(&session, |s| {
+                s.status == Status::Idle && !s.background_pending
+            })
+            .await;
+        assert_eq!(settled.busy(), None);
+        assert!(settled.settled_idle(), "{settled:?}");
+        assert!(session.close(false).await.is_ok());
     }
 
     /// `Snapshot::in_turn` follows the turn OMP runs, not a status that is merely not idle: a goal

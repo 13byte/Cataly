@@ -317,6 +317,9 @@ struct State {
     idle: bool,
     /// The hub's own interrupt ended the current turn.
     interrupted: bool,
+    /// The last turn ended while OMP still ran background work (`awaiting`): OMP starts a turn for
+    /// that work when it completes, so the bridge's `idle` alone does not make the session idle.
+    awaiting: bool,
     model: Option<String>,
     upstream: Option<String>,
     thinking: Option<String>,
@@ -360,6 +363,20 @@ struct ModelCommand<'a> {
 }
 
 impl State {
+    /// The hub's own interrupt ended a turn that still awaits background work: OMP starts no turn
+    /// for that work, so the session takes input, while the work is not cut off until OMP settles
+    /// (HOST req. 62).
+    fn background_pending(&self) -> bool {
+        self.awaiting && self.interrupted
+    }
+
+    /// What the bridge's `idle` means for the hub: OMP's `isIdle` is true while a turn only awaits
+    /// background work it starts a turn for later (#434), so that is idle only after the hub's own
+    /// interrupt ended the turn.
+    fn idle_from(&self, idle: bool) -> bool {
+        idle && (!self.awaiting || self.background_pending())
+    }
+
     fn current_id(&self) -> Option<&str> {
         self.current.as_ref().map(|(id, _)| id.as_str())
     }
@@ -488,6 +505,7 @@ impl Port {
                 turn_started_ms: None,
                 turn_ended_ms: None,
                 streaming: false,
+                background_pending: false,
                 reason: None,
                 quota_blocked: None,
                 fallback: None,
@@ -539,8 +557,8 @@ impl Port {
             held: st.held.is_some(),
             stopping: st.stopping || st.stop.is_some(),
             dialogs: !st.dialogs.is_empty(),
-            // The bridge's own `idle` already carries this: `agent_end` after the hub's interrupt
-            // leaves it idle (HOST req. 62).
+            // The bridge's `idle` already carries this: it stays idle only after the hub's own
+            // interrupt ended an awaiting turn (HOST req. 62).
             ended: false,
         })
     }
@@ -571,6 +589,7 @@ impl Port {
             turn_ended_ms: st.turn_ended_ms,
             // The bridge steers only a turn OMP streams: between its start and its end.
             streaming: !st.idle && st.turn_started_ms.is_some(),
+            background_pending: st.background_pending(),
             reason: st.fault.clone().or_else(|| st.held.clone()).or_else(|| {
                 st.lost
                     .then(|| "lost: the bridge was silent for 45 s".to_string())
@@ -715,6 +734,10 @@ impl Port {
             .then(|| super::model::old_bridge(text_of(hello, "version").unwrap_or_default()));
         st.model_facts = version == Some(super::model::FACTS_VERSION);
         st.change_proof = supports_change_proof(hello);
+        // A new connection reports the session afresh: a wait for background work and the hub's
+        // interrupt belong to the turn it saw end, which the bridge's hello settles.
+        st.awaiting = false;
+        st.interrupted = false;
         Self::read_facts(&mut st, hello);
         if std::mem::take(&mut st.lost) {
             Self::notice(&mut st, "the bridge reconnected".into());
@@ -730,6 +753,7 @@ impl Port {
     /// Idle, model, thinking and goal from a hello, snapshot or state answer.
     fn read_facts(st: &mut State, v: &Value) {
         if let Some(idle) = v.get("idle").and_then(Value::as_bool) {
+            let idle = st.idle_from(idle);
             st.idle = idle;
             st.known = true;
             // A turn whose end the bridge did not report (it ended while the link was down).
@@ -816,8 +840,8 @@ impl Port {
     fn turn_end(&self, st: &mut State, params: &Value) {
         let will_continue = params.get("will_continue").and_then(Value::as_bool) == Some(true);
         let awaiting = params.get("awaiting").and_then(Value::as_bool) == Some(true);
-        let ended_by_hub = awaiting && std::mem::take(&mut st.interrupted);
-        st.idle = !will_continue || ended_by_hub;
+        st.awaiting = awaiting;
+        st.idle = !will_continue || st.background_pending();
         st.turn_started_ms = None;
         st.turn_ended_ms = Some(now_ms());
         self.emit(
@@ -868,8 +892,10 @@ impl Port {
             }
             "agent_start" => {
                 st.idle = false;
-                // A new turn is OMP's own: the hub's interrupt says nothing about it.
+                // A new turn is OMP's own: neither the hub's interrupt nor a wait for background
+                // work says anything about it.
                 st.interrupted = false;
+                st.awaiting = false;
                 st.turns = st.turns.wrapping_add(1);
                 st.turn_started_ms = Some(now_ms());
                 if let Some(written) = st.wake_written.take() {
@@ -1409,15 +1435,18 @@ impl Control for Session {
             return Err(r);
         }
         if reply.get("idle").and_then(Value::as_bool) == Some(true) {
-            // Nothing ran: the bridge is idle, and the hub takes its word, clearing any working
-            // state it still held (a turn end it never read).
+            // Nothing was aborted. The bridge's idle clears a working state the hub still held (a
+            // turn end it never read), unless a turn only awaits background work: OMP starts a turn
+            // for that work when it completes, so it stays working (#434).
             let mut st = self.port.lock();
             st.interrupted = false;
-            st.idle = true;
-            if st.turn_started_ms.take().is_some() {
-                st.turn_ended_ms = Some(now_ms());
+            if !st.awaiting {
+                st.idle = true;
+                if st.turn_started_ms.take().is_some() {
+                    st.turn_ended_ms = Some(now_ms());
+                }
+                self.port.publish(&mut st);
             }
-            self.port.publish(&mut st);
             return Ok("idle".into());
         }
         Ok("interrupted".into())

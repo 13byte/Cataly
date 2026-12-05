@@ -237,10 +237,15 @@ the lead session through Cataly commands, and the Cataly OMP extension running i
     It sends abort, then a readback must show the turn stopped; else the result is "abort sent, stop unconfirmed".
     Background jobs are not targeted and the result says so. A turn the daemon itself interrupted that ended
     while it only awaited background work is over once nothing streams and nothing is queued: OMP folds that
-    work's result in without starting a turn, so the session is idle (its inbox goes out) rather than working
-    until a later turn end that never comes. An interrupt that finds the runtime idle clears any working state
-    the daemon still held. A turn that awaits background work without the daemon's interrupt stays working:
-    OMP starts a turn when the work completes.
+    work's result in without starting a turn, so the session is idle and takes its inbox rather than waiting
+    for a turn end that never comes. It is not settled, though: until OMP settles, stop without force, update,
+    idle-sleep, rollover and a work session's close keep treating it as busy, so the work is never cut off. A
+    turn that awaits background work without the daemon's interrupt stays working: OMP starts a turn when the
+    work completes.
+    With no turn running the runtimes answer differently. A headless session's readback shows no streaming
+    turn, so the daemon refuses with "nothing to interrupt". A terminal (Tern) session's bridge answers "idle";
+    the daemon takes that as the session's state and clears a working state it still held (a turn end it never
+    read), unless the turn only awaits background work as above.
 63. Model change requires an idle, unheld session and a selector of the form provider/id (no spaces, at most 256
     characters). If already on that model it succeeds without a command. Otherwise it sends set_model, then the
     readback must show the requested model. OMP refusal is reported as refused; no confirmation is ambiguous.

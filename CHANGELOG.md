@@ -409,8 +409,11 @@
   kept showing `working` and its inbox stopped delivering: OMP ends that turn awaiting the job,
   and once the job finishes it folds the result in without starting a turn. A turn the hub itself
   interrupted is now idle as soon as nothing streams and nothing is queued, so the waiting
-  messages go out; an interrupt that finds the runtime idle clears a stale `working` state. A turn
-  that awaits background work without an interrupt still counts as working, as before. (#486)
+  messages go out, and `cataly chat status` says the job is still running. Until OMP settles the
+  session still counts as busy for stop without `--force`, update, idle-sleep, rollover and a work
+  session's close, so the job is never cut off. A turn that awaits background work without an
+  interrupt still counts as working, as before, and a terminal session's `interrupt` that finds a
+  turn awaiting such work no longer shows it idle. (#486)
 - A headless lead or lane showed `unknown` for its whole turn, so a message sent mid-turn waited
   for the turn to end, steering was refused, and `cataly lead stop` and update did not see it as
   busy. The session now reads its state back when a turn starts and shows `working` (#334).
