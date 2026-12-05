@@ -20,6 +20,9 @@ concurrency:
 jobs:
   provenance:
     name: provenance
+    # Not in a fork unless it sets FORK_CI to `on` (see ci.yml). A pull request from a fork into
+    # vntrevx/Cataly runs here, in this repository, so the required check still runs for it.
+    if: github.repository == 'vntrevx/Cataly' || vars.FORK_CI == 'on'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
