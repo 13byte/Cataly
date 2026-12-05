@@ -1,9 +1,10 @@
 name: ci watch
 
-# Runs the failed jobs of a failed ci run on an open pull request again, up to the run's third
-# attempt (scripts/ci-watch.sh). It runs when a ci run finishes, every 15 minutes (a rerun started
-# with the workflow token does not start this workflow again when it finishes) and on dispatch. It
-# never merges.
+# Runs the failed jobs of a failed ci run on an open pull request or of the newest push run on main
+# again, up to the run's third attempt (scripts/ci-watch.sh). A third failure on main opens the issue
+# "main CI fails after 3 attempts" (or updates the open one), and a later passing main run closes
+# it. It runs when a ci run finishes, every 15 minutes (a rerun started with the workflow token does
+# not start this workflow again when it finishes) and on dispatch. It never merges.
 #
 # It never checks out or runs pull request code: every trigger runs main's copy of the script, so
 # the cue runners take it when CUE_RUNNER is `on`.
@@ -19,6 +20,7 @@ on:
 permissions:
   actions: write
   contents: read
+  issues: write
   pull-requests: read
 
 # One sweep at a time; a newer trigger waits for the running one and replaces any already waiting.
@@ -37,7 +39,7 @@ jobs:
         with:
           ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
-      - name: Rerun failed ci jobs
+      - name: Rerun failed ci jobs and report main
         env:
           GH_TOKEN: ${{ github.token }}
         run: sh scripts/ci-watch.sh
