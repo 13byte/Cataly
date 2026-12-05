@@ -410,6 +410,63 @@ async fn interrupt_model_goal_and_shutdown_are_bridge_commands() {
     assert!(!session.alive());
 }
 
+/// The hub's own interrupt ends a turn that only waited for background work: OMP folds that work's
+/// result in without starting a turn, so the session is idle and its inbox goes as a wake (#486).
+#[tokio::test]
+async fn an_interrupted_turn_awaiting_background_work_is_idle() {
+    let (session, seen) = bound(|cmd| match cmd["op"].as_str() {
+        Some("deliver") => json!({ "sent": true }),
+        _ => json!({}),
+    })
+    .await;
+    session.port.event(&json!({ "kind": "agent_start" }));
+    assert_eq!(session.snapshot().status, Status::Working);
+    assert_eq!(session.interrupt().await.unwrap(), "interrupted");
+    session.port.event(&json!({
+        "kind": "agent_end", "will_continue": true, "awaiting": true
+    }));
+    assert_eq!(session.snapshot().status, Status::Idle);
+    // Idle: the message starts a turn rather than a steer of one that never resumes.
+    assert!(matches!(
+        session
+            .deliver(delivery("[cataly:4a4a4a4a] after the interrupt", false))
+            .await,
+        DeliverOutcome::Delivered {
+            turn_started: true,
+            ..
+        }
+    ));
+    assert_eq!(seen.lock().unwrap().last().unwrap()["mode"], "wake");
+}
+
+/// A turn that ends awaiting background work without the hub's interrupt stays working: OMP starts
+/// its run when the work completes, and the inbox sends a follow-up it will take (#434).
+#[tokio::test]
+async fn an_awaiting_turn_the_hub_did_not_interrupt_stays_working() {
+    let (session, _seen) = bound(|_| json!({})).await;
+    session.port.event(&json!({ "kind": "agent_start" }));
+    session.port.event(&json!({
+        "kind": "agent_end", "will_continue": true, "awaiting": true
+    }));
+    assert_eq!(session.snapshot().status, Status::Working);
+}
+
+/// An interrupt that finds the bridge idle clears the working state the hub still held, instead of
+/// leaving it working with nothing to interrupt (#486).
+#[tokio::test]
+async fn an_interrupt_that_finds_the_bridge_idle_clears_the_working_state() {
+    let (session, _seen) = bound(|cmd| match cmd["op"].as_str() {
+        Some("interrupt") => json!({ "idle": true }),
+        _ => json!({}),
+    })
+    .await;
+    // The hub saw a turn start and never read its end.
+    session.port.event(&json!({ "kind": "agent_start" }));
+    assert_eq!(session.snapshot().status, Status::Working);
+    assert_eq!(session.interrupt().await.unwrap(), "idle");
+    assert_eq!(session.snapshot().status, Status::Idle);
+}
+
 #[tokio::test]
 async fn approvals_block_and_are_never_answered_but_mirrored_forms_are() {
     let (session, seen) = bound(|_| json!({})).await;

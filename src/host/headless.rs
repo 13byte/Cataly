@@ -490,6 +490,7 @@ pub(crate) struct Settings {
 }
 
 #[derive(Default)]
+#[allow(clippy::struct_excessive_bools)]
 struct State {
     bound: Option<(String, String)>,
     latest: Option<ReadState>,
@@ -507,6 +508,10 @@ struct State {
     /// A run ended since the last idle readback; `Some(true)` requires a transcript even if none
     /// has existed yet. OMP can leave a first run with no durable assistant message as a draft.
     turn_done: Option<bool>,
+    /// The last turn ended while OMP still ran background work (`awaitingAsyncWork`).
+    awaiting: bool,
+    /// The hub's own interrupt ended the current turn.
+    interrupted: bool,
     transcript_seen: bool,
     quota_blocked: Option<String>,
     spend_offers: VecDeque<i64>,
@@ -539,6 +544,20 @@ impl State {
         target.check_session(current.map(|s| s.session_id.as_str()))
     }
 
+    /// A turn the hub's own interrupt ended, which only waited for background work: OMP folds that
+    /// work's result in without starting a turn, so it never resumes this one (HOST req. 62).
+    fn ended_by_interrupt(&self) -> bool {
+        self.interrupted && self.awaiting
+    }
+
+    /// Whether the session is idle as the hub reads it: OMP's readback, or a turn its own interrupt
+    /// ended while nothing streams and nothing is queued.
+    fn idle(&self) -> bool {
+        self.latest
+            .as_ref()
+            .is_some_and(|s| s.idle() || (self.ended_by_interrupt() && s.quiet()))
+    }
+
     fn idle_for_model(&self, target: Option<ChangeTarget<'_>>) -> Result<&ReadState, String> {
         if let Some(target) = target {
             self.check_model_session(target)?;
@@ -548,7 +567,7 @@ impl State {
         }
         self.latest
             .as_ref()
-            .filter(|s| s.idle())
+            .filter(|_| self.idle())
             .ok_or_else(|| "the session is not idle".into())
     }
 }
@@ -1201,6 +1220,7 @@ impl Inner {
             held: false,
             stopping: st.stopping || st.stop.is_some(),
             dialogs: !st.dialogs.is_empty(),
+            ended: st.ended_by_interrupt(),
         })
     }
 
@@ -1343,7 +1363,10 @@ impl Inner {
                     fault = Some("the transcript is missing after a completed turn".into());
                 }
             }
-            if state.idle() && st.turn_started_ms.take().is_some() {
+            // A turn the hub's own interrupt ended is over even while OMP is not settled (HOST
+            // req. 62); its start time is kept in `turn_ended_ms` for delivery confirmation.
+            let over = state.idle() || (st.ended_by_interrupt() && state.quiet());
+            if over && st.turn_started_ms.take().is_some() {
                 st.turn_ended_ms = Some(now_ms());
             }
             let changed = st.latest.as_ref().is_some_and(|previous| {
@@ -1406,7 +1429,7 @@ impl Inner {
             );
         }
         self.settle_fallback(st);
-        if !st.latest.as_ref().is_some_and(ReadState::idle) {
+        if !st.idle() {
             return;
         }
         let live = st.latest.as_ref().map_or_default(ReadState::model_state);
@@ -1622,6 +1645,10 @@ impl Inner {
             "agent_start" => {
                 let mut st = self.lock();
                 st.fresh = false;
+                // A new turn is OMP's own: neither the hub's interrupt nor a wait for background
+                // work says anything about it.
+                st.interrupted = false;
+                st.awaiting = false;
                 st.turn_started_ms.get_or_insert_with(now_ms);
                 if let Some(written) = st.wake_written.take() {
                     self.settings.agent_start.record(written.elapsed());
@@ -1639,6 +1666,7 @@ impl Inner {
                     frame.get("isTerminal") == Some(&Value::Bool(false)) || awaiting;
                 let mut st = self.lock();
                 st.fresh = false;
+                st.awaiting = awaiting;
                 st.turn_done = (!will_continue).then(|| Self::terminal_requires_file(frame));
                 self.emit(
                     &mut st,
@@ -1968,9 +1996,15 @@ impl Control for Session {
         if !running {
             return Err("nothing to interrupt".into());
         }
+        // The abort is the hub's own interrupt: a turn it ends that only waits for background work
+        // is over, and OMP will not resume it for that work (HOST req. 62).
+        inner.lock().interrupted = true;
         match inner.call("abort", &[]).await {
             Ok(reply) if reply.success => {}
-            Ok(reply) => return Err(reply.error.unwrap_or_else(|| "OMP refused abort".into())),
+            Ok(reply) => {
+                inner.lock().interrupted = false;
+                return Err(reply.error.unwrap_or_else(|| "OMP refused abort".into()));
+            }
             Err(e) => {
                 inner.fault(&format!("abort unconfirmed: {e}"));
                 return Err("abort sent, outcome unknown".into());
@@ -2108,10 +2142,7 @@ impl Control for Session {
             let _ = inner.readback().await;
             let (idle, dialogs) = {
                 let st = inner.lock();
-                (
-                    st.latest.as_ref().is_some_and(ReadState::idle),
-                    !st.dialogs.is_empty(),
-                )
+                (st.idle(), !st.dialogs.is_empty())
             };
             if dialogs {
                 return Err("a dialog is pending; answer it first".into());
@@ -2120,16 +2151,16 @@ impl Control for Session {
                 if !force {
                     return Err("the session is working; close with force to interrupt it".into());
                 }
+                // The hub's own interrupt (HOST req. 62): a turn it ends that only waits for
+                // background work is over.
+                inner.lock().interrupted = true;
                 let _ = inner.call("abort", &[]).await;
                 let deadline = Instant::now() + FORCE_IDLE_WAIT;
                 loop {
                     let _ = inner.readback().await;
                     let (dialog, done) = {
                         let st = inner.lock();
-                        (
-                            !st.dialogs.is_empty(),
-                            st.latest.as_ref().is_some_and(ReadState::idle),
-                        )
+                        (!st.dialogs.is_empty(), st.idle())
                     };
                     if dialog {
                         return Err("a dialog appeared while stopping; answer it first".into());

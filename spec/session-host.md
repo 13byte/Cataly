@@ -235,7 +235,12 @@ the lead session through Cataly commands, and the Cataly OMP extension running i
 
 62. Interrupt requires a running turn (streaming or compacting); otherwise it is refused as "nothing to interrupt".
     It sends abort, then a readback must show the turn stopped; else the result is "abort sent, stop unconfirmed".
-    Background jobs are not targeted and the result says so.
+    Background jobs are not targeted and the result says so. A turn the daemon itself interrupted that ended
+    while it only awaited background work is over once nothing streams and nothing is queued: OMP folds that
+    work's result in without starting a turn, so the session is idle (its inbox goes out) rather than working
+    until a later turn end that never comes. An interrupt that finds the runtime idle clears any working state
+    the daemon still held. A turn that awaits background work without the daemon's interrupt stays working:
+    OMP starts a turn when the work completes.
 63. Model change requires an idle, unheld session and a selector of the form provider/id (no spaces, at most 256
     characters). If already on that model it succeeds without a command. Otherwise it sends set_model, then the
     readback must show the requested model. OMP refusal is reported as refused; no confirmation is ambiguous.

@@ -315,6 +315,8 @@ struct State {
     /// The bridge reported its state since the link came up.
     known: bool,
     idle: bool,
+    /// The hub's own interrupt ended the current turn.
+    interrupted: bool,
     model: Option<String>,
     upstream: Option<String>,
     thinking: Option<String>,
@@ -537,6 +539,9 @@ impl Port {
             held: st.held.is_some(),
             stopping: st.stopping || st.stop.is_some(),
             dialogs: !st.dialogs.is_empty(),
+            // The bridge's own `idle` already carries this: `agent_end` after the hub's interrupt
+            // leaves it idle (HOST req. 62).
+            ended: false,
         })
     }
 
@@ -806,6 +811,28 @@ impl Port {
         });
     }
 
+    /// One `agent_end`: OMP's flags, and the turn the hub's own interrupt ended, which OMP will
+    /// not resume for the background work it waits on (HOST req. 62).
+    fn turn_end(&self, st: &mut State, params: &Value) {
+        let will_continue = params.get("will_continue").and_then(Value::as_bool) == Some(true);
+        let awaiting = params.get("awaiting").and_then(Value::as_bool) == Some(true);
+        let ended_by_hub = awaiting && std::mem::take(&mut st.interrupted);
+        st.idle = !will_continue || ended_by_hub;
+        st.turn_started_ms = None;
+        st.turn_ended_ms = Some(now_ms());
+        self.emit(
+            st,
+            SessionEvent::TurnEnded {
+                will_continue,
+                awaiting,
+                at_ms: now_ms(),
+            },
+        );
+        if st.idle {
+            self.emit(st, SessionEvent::Quiet);
+        }
+    }
+
     /// Any line from the bridge keeps the link alive.
     pub(crate) fn heard(&self) {
         self.lock().last_rx = Some(Instant::now());
@@ -841,6 +868,8 @@ impl Port {
             }
             "agent_start" => {
                 st.idle = false;
+                // A new turn is OMP's own: the hub's interrupt says nothing about it.
+                st.interrupted = false;
                 st.turns = st.turns.wrapping_add(1);
                 st.turn_started_ms = Some(now_ms());
                 if let Some(written) = st.wake_written.take() {
@@ -848,25 +877,7 @@ impl Port {
                 }
                 self.emit(&mut st, SessionEvent::TurnStarted);
             }
-            "agent_end" => {
-                let will_continue =
-                    params.get("will_continue").and_then(Value::as_bool) == Some(true);
-                let awaiting = params.get("awaiting").and_then(Value::as_bool) == Some(true);
-                st.idle = !will_continue;
-                st.turn_started_ms = None;
-                st.turn_ended_ms = Some(now_ms());
-                self.emit(
-                    &mut st,
-                    SessionEvent::TurnEnded {
-                        will_continue,
-                        awaiting,
-                        at_ms: now_ms(),
-                    },
-                );
-                if !will_continue {
-                    self.emit(&mut st, SessionEvent::Quiet);
-                }
-            }
+            "agent_end" => self.turn_end(&mut st, params),
             "message_end" => self.message(&mut st, params),
             "tool_approval_requested" | "plan_review_requested" => {
                 // Belongs to the person at the terminal: blocks, never answerable here (HOST req. 96).
@@ -1383,17 +1394,33 @@ impl Control for Session {
 
     async fn interrupt(&self) -> Result<String, String> {
         let _busy = self.begin()?;
-        let reply = self.port.command("interrupt", json!({})).await?;
+        // Set before the command: the turn's `agent_end` may follow the reply, and it must know the
+        // hub stopped this turn (HOST req. 62).
+        self.port.lock().interrupted = true;
+        let reply = match self.port.command("interrupt", json!({})).await {
+            Ok(reply) => reply,
+            Err(e) => {
+                self.port.lock().interrupted = false;
+                return Err(e);
+            }
+        };
         if let Some(r) = Self::refused(&reply) {
+            self.port.lock().interrupted = false;
             return Err(r);
         }
-        Ok(
-            if reply.get("idle").and_then(Value::as_bool) == Some(true) {
-                "idle".into()
-            } else {
-                "interrupted".into()
-            },
-        )
+        if reply.get("idle").and_then(Value::as_bool) == Some(true) {
+            // Nothing ran: the bridge is idle, and the hub takes its word, clearing any working
+            // state it still held (a turn end it never read).
+            let mut st = self.port.lock();
+            st.interrupted = false;
+            st.idle = true;
+            if st.turn_started_ms.take().is_some() {
+                st.turn_ended_ms = Some(now_ms());
+            }
+            self.port.publish(&mut st);
+            return Ok("idle".into());
+        }
+        Ok("interrupted".into())
     }
 
     async fn resolve_model(

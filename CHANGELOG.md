@@ -405,6 +405,12 @@
   (`awaitingAsyncWork`); the relay now posts the turn's answer at once, and a later turn the work
   starts is posted as before. Until OMP settles, the lead still counts as working for
   `cataly lead status`, stop and update, so the work is never cut off. (#434)
+- After an interrupt stopped a chat or work session turn that owned a background job, the session
+  kept showing `working` and its inbox stopped delivering: OMP ends that turn awaiting the job,
+  and once the job finishes it folds the result in without starting a turn. A turn the hub itself
+  interrupted is now idle as soon as nothing streams and nothing is queued, so the waiting
+  messages go out; an interrupt that finds the runtime idle clears a stale `working` state. A turn
+  that awaits background work without an interrupt still counts as working, as before. (#486)
 - A headless lead or lane showed `unknown` for its whole turn, so a message sent mid-turn waited
   for the turn to end, steering was refused, and `cataly lead stop` and update did not see it as
   busy. The session now reads its state back when a turn starts and shows `working` (#334).
