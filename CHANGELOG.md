@@ -334,6 +334,14 @@
   `instructions` the first `persona.set` makes `lead-instructions.md` in the state directory and
   points the key at it through the same config writer `cataly setup` uses. They reach Cataly
   when its session next starts.
+- The new `avatar.set` op of Cataly's tool sets the bot's avatar and the application's icon from
+  an image the owner attached to his own Discord message (#278). Cataly names no address: the
+  hub reads that message from Discord, accepts it only as the owner's own, and downloads the one
+  JPEG, PNG or GIF attachment only from Discord's CDN. The address of the first request and of
+  every redirect is checked, and the whole operation has one deadline (90 s) that cancels the
+  download. A change Discord may have made but did not confirm is told as uncertain, with no
+  advice to repeat it. The image is recorded in `discord-profile.json` as the owner's choice, so
+  `cataly setup` keeps it.
 
 ### Gemini through the Antigravity CLI (optional)
 

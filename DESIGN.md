@@ -581,7 +581,10 @@ inviting the bot.
 - Owner-bound ops on the `cataly` tool: `update.install`, `hub.restart`, `chat.restart`, `config.reload`,
   `job.enable`/`job.disable`, `pr.follow`/`pr.unfollow`, `work.stop`, `voice.restart`, `voice.reply`,
   `model.set` (model), `persona.set` (Cataly's name and personality, into the
-  `[cataly] instructions` file; the name must be a word of his message and the text whole sentences or whole lines of it, verbatim, shown back to him after saving), `worker.add` (with optional `work` capacity), `omp.reset` (spends a reset only
+  `[cataly] instructions` file; the name must be a word of his message and the text whole sentences or whole lines of it, verbatim, shown back to him after saving), `avatar.set` (the
+  bot's avatar and the application icon from the one image attached to the owner's own message: the hub
+  reads the message from Discord and downloads the image only from Discord's CDN, every redirect checked,
+  under one deadline), `worker.add` (with optional `work` capacity), `omp.reset` (spends a reset only
   when the owner names it, once), and `secret.show` (text unmasked, to the owner alone by Discord
   direct message).
 - Work session overrides with `message` use the same `word` and `once`: `work.open` past the session or

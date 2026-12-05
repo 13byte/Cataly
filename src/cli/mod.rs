@@ -7,7 +7,7 @@ mod install;
 mod lead;
 pub(crate) mod out;
 pub(crate) mod setup;
-mod setup_discord;
+pub(crate) mod setup_discord;
 mod setup_voice;
 mod worker;
 
