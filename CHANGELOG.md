@@ -334,6 +334,14 @@
 - The README and its diagrams are written anew: what Cataly gives you, how it fits together, and
   what it does not do.
 
+### Performance
+
+- Each headless session asks OMP for the events it acts on only (`set_event_filter`), so OMP no
+  longer sends the streamed `message_update` and `tool_execution_update` frames, each repeating
+  the message or output so far, which the hub read, parsed (about 5 ms of CPU per MB) and dropped.
+  One answer of 2,000 characters in 8 deltas on stock OMP 19.1.1: 28 frames and 37,641 bytes on the
+  pipe → 12 frames and 6,892 bytes. An OMP that refuses the command keeps sending everything.
+
 ### Removed
 
 - Named slots: `cataly slot`, its queue, the `lane.slots` op and `[coord.slots]` (accepted and
