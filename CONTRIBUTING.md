@@ -93,15 +93,15 @@ contract jobs stay on `ubuntu-latest`, where they take about half as long. A for
 and the CI that `release.yml` calls, always run on GitHub's runners. Each runner keeps its own
 Cargo target folders on the machine's disk (`~/.cache/cataly-ci/targets`), per job, target and
 `Cargo.lock`, shared by every branch (Cargo rebuilds what a branch changed), at most 5 per runner;
-one unused for 7 days goes, and while less than 30 GiB or a quarter of the disk is free,
-whichever is more, the least recently used go first. The machine needs a disk with room for that
-floor besides the system, so that three jobs starting together after a `Cargo.lock` change do not
-fill it. It also needs, besides
+one unused for 7 days goes, and while less than 16 GiB is free the least recently used go first.
+The machine needs a disk with room for that floor besides the system and three runners' build
+folders (about 9 GiB each), so that three jobs starting together after a `Cargo.lock` change do
+not fill it. It also needs, besides
 the Actions runner: `rustup` owned by the runner user, a C toolchain with `cmake`, `git`, `curl`,
 `unzip`, `jq`, `gh`, `openssl` and `flock`. Unset the variable (or set it to anything else) and
 the jobs go back to `ubuntu-latest`.
 
-Between jobs, `scripts/cue/disk-guard.sh` keeps the same 30 GiB free on that machine: every
+Between jobs, `scripts/cue/disk-guard.sh` keeps the same 16 GiB free on that machine: every
 5 minutes it removes the least recently used target folders no job is using, then the runner
 user's files in `/tmp` older than 6 hours. Install it as root:
 

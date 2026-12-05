@@ -49,10 +49,12 @@ runs:
     # workflow's own `target/release/cataly` (checkout's clean removes the link, not the folder);
     # ~/.cargo keeps the downloaded crates. A runner keeps its 5 most recently used folders (build,
     # build with voice and cargo deny, with room for a changed Cargo.lock); folders unused for 7
-    # days go; and while less than 30 GiB or a quarter of the disk is free, whichever is more, the
-    # least recently used folders go first, never another runner's folder used in the last 3 hours
-    # (its job may be in it). 30 GiB is what three jobs starting together after a Cargo.lock change
-    # fill, with the test runs writing to /tmp beside them.
+    # days go; and while less than 16 GiB is free, the least recently used folders go first, never
+    # another runner's folder used in the last 3 hours (its job may be in it). 16 GiB is what three
+    # jobs starting together after a Cargo.lock change fill (a build with voice reaches 4.8 GiB, a
+    # build 4.0 GiB), with the test runs writing to /tmp beside them. A higher floor evicted the
+    # folders the next jobs needed: the system takes 17 GiB of the cue machine's 72 GiB disk and
+    # each runner's two build folders 8.8 GiB, so with a 30 GiB floor most jobs started from nothing.
     - if: runner.environment == 'self-hosted'
       name: Target folder kept on the self-hosted runner
       shell: bash
@@ -71,13 +73,13 @@ runs:
         find "$mine" -mindepth 1 -maxdepth 1 -type d -printf '%T@ %p\n' | sort -rn | tail -n +6 | cut -d ' ' -f 2- |
           while read -r old; do echo "keeping 5 folders per runner: removing $old"; rm -rf "$old"; done
         find "$root" -mindepth 2 -maxdepth 2 -type d -mtime +7 -exec rm -rf {} +
-        low() { df -Pk "$root" | awk 'NR == 2 { exit !($4 < $2 / 4 || $4 < 30 * 1024 * 1024) }'; }
+        low() { df -Pk "$root" | awk 'NR == 2 { exit !($4 < 16 * 1024 * 1024) }'; }
         while low; do
           oldest=$( { find "$mine" -mindepth 1 -maxdepth 1 -type d ! -path "$dir" -printf '%T@ %p\n'
             find "$root" -mindepth 2 -maxdepth 2 -type d ! -path "$mine/*" -mmin +180 -printf '%T@ %p\n'; } |
             sort -n | head -n 1 | cut -d ' ' -f 2-)
           [ -n "$oldest" ] || break
-          echo "less than 30 GiB or a quarter of the disk free: removing $oldest"
+          echo "less than 16 GiB free: removing $oldest"
           rm -rf "$oldest"
         done
         dir=$(cd "$dir" && pwd -P)

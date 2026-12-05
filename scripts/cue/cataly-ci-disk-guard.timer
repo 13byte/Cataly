@@ -1,5 +1,5 @@
 [Unit]
-Description=Every 5 minutes: keep 30 GiB free for the Cataly cue runners
+Description=Every 5 minutes: keep 16 GiB free for the Cataly cue runners
 
 [Timer]
 OnBootSec=2min

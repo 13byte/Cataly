@@ -377,6 +377,26 @@
 
 ### Performance
 
+- Confirming that a running session took a written batch looks for the batch's marker in its
+  session file without also proving the marker absent, which read and parsed the whole file; the
+  full search runs once that process is gone, when absence decides. The marker scan also uses the
+  standard library's substring search. On a 45.8 MB lead transcript a check while the marker is
+  not there yet takes 268 → 41–46 ms of CPU, one that finds it near the end 46 → 8 ms (checks repeat
+  every 5 s, and shortly after each user message, until the batch is confirmed); a full search for
+  a session that is gone 268 → 94 ms.
+- A work session's turn start and end no longer rewrite its record when nothing in it changed:
+  with the fake OMP, a message to a running work session took 6 store commits (each a durable
+  `fsync`), now 2; its record was rewritten 4 times unchanged, now not at all.
+- The work-session pass (every minute and on every work-session change) finds the lane that
+  keeps a startup receipt through the existing handle index instead of reading every lane record
+  once per receipt, which grew with the square of the hub's history. On a copy of a hub with 42
+  lanes and 24 receipts: 1,200 → 623 store pages read and 5.0 → 0.3 ms of SQLite CPU a pass.
+- The work-session pass (every minute and on every work-session change) looks for lanes to bring
+  back after a worker drop among open lanes only, instead of reading and parsing every lane ever
+  opened: on a copy of a hub with 42 lanes, 3 open, 233 KB → 14 KB of records a pass.
+- A Discord answer other than a 429 is no longer parsed a second time to look for the global rate
+  limit flag: one parse less for every REST answer, about 0.55 ms of CPU for a 100-message history
+  page (catch-up reads at least one per room).
 - Each headless session asks OMP for the events it acts on only (`set_event_filter`), so OMP no
   longer sends the streamed `message_update` and `tool_execution_update` frames, each repeating
   the message or output so far, which the hub read, parsed (about 5 ms of CPU per MB) and dropped.
