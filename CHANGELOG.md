@@ -334,6 +334,12 @@
 - The README and its diagrams are written anew: what Cataly gives you, how it fits together, and
   what it does not do.
 
+### Performance
+
+- A Discord answer other than a 429 is no longer parsed a second time to look for the global rate
+  limit flag: one parse less for every REST answer, about 0.55 ms of CPU for a 100-message history
+  page (catch-up reads at least one per room).
+
 ### Removed
 
 - Named slots: `cataly slot`, its queue, the `lane.slots` op and `[coord.slots]` (accepted and
