@@ -442,7 +442,8 @@ fn upgrade(db: &mut Connection, name: &str) {
          ALTER TABLE outbox_parts DROP COLUMN retry_done; \
          ALTER TABLE outbox_parts DROP COLUMN attempted_ms; \
          ALTER TABLE event_deliveries DROP COLUMN retry_done; \
-         ALTER TABLE event_deliveries DROP COLUMN attempted_ms; PRAGMA user_version = 12",
+         ALTER TABLE event_deliveries DROP COLUMN attempted_ms; DROP TABLE restart_follow_ups; \
+         PRAGMA user_version = 12",
     )
     .unwrap();
     let backups = crate::sys::fs::tests::scratch(name);
