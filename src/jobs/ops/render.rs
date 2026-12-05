@@ -15,10 +15,12 @@ use crate::jobs::event::field;
 use crate::jobs::owner::pressure::Low;
 use crate::lanes::ThreadStatus;
 
+/// The embedded artwork's attachment names. An image of the owner's keeps the stem and takes its
+/// format's extension (`panel-banner.png`).
 pub(crate) const BANNER: &str = "panel-banner.jpg";
 pub(crate) const THUMB: &str = "panel-thumb.jpg";
-pub(crate) static BANNER_BYTES: &[u8] = include_bytes!("../../../assets/panel-banner.jpg");
-pub(crate) static THUMB_BYTES: &[u8] = include_bytes!("../../../assets/panel-thumb.jpg");
+pub(crate) const BANNER_STEM: &str = "panel-banner";
+pub(crate) const THUMB_STEM: &str = "panel-thumb";
 
 /// Button IDs on the panel.
 pub(crate) const REFRESH: &str = "ops:refresh";
@@ -269,6 +271,8 @@ pub(crate) struct Panel {
     pub(crate) mute_minutes: u64,
     /// The panel is not pinned because the bot may not pin messages.
     pub(crate) pin_refused: bool,
+    /// The attachment name of the banner the body shows (`attachment://<name>`).
+    pub(crate) banner: String,
 }
 
 /// Stands for the update time in a rendered panel; [`stamp`] puts the time in its place when the
@@ -784,7 +788,7 @@ pub(crate) fn panel(p: &Panel, lang: Language, version: &str) -> Value {
     let details = t(lang, "자세히", "Details");
     let mut parts = vec![
         json!({ "type": 12, "items": [{
-            "media": { "url": format!("attachment://{BANNER}") },
+            "media": { "url": format!("attachment://{}", p.banner) },
             "description": "Cataly",
         }]}),
         text_display(&header),
@@ -1241,13 +1245,14 @@ pub(crate) fn alert(
     opened_ms: i64,
     level: Level,
     lang: Language,
+    thumbnail: &str,
 ) -> Value {
     let colour = if level == Level::Act { RED } else { AMBER };
     let embed = json!({
         "title": cut(title, TITLE_MAX),
         "description": cut(detail, DESCRIPTION_MAX),
         "color": colour,
-        "thumbnail": { "url": format!("attachment://{THUMB}") },
+        "thumbnail": { "url": format!("attachment://{thumbnail}") },
         "fields": [{ "name": t(lang, "시작", "Since"), "value": format!("{} ({})", when(opened_ms, 't'), when(opened_ms, 'R')), "inline": true }],
     });
     json!({ "embeds": [fit(embed)] })
@@ -1260,12 +1265,13 @@ pub(crate) fn resolved(
     opened_ms: i64,
     resolved_ms: i64,
     lang: Language,
+    thumbnail: &str,
 ) -> Value {
     let embed = json!({
         "title": cut(&format!("✅ {} · {title}", t(lang, "해결됨", "Resolved")), TITLE_MAX),
         "description": cut(detail, DESCRIPTION_MAX),
         "color": GREEN,
-        "thumbnail": { "url": format!("attachment://{THUMB}") },
+        "thumbnail": { "url": format!("attachment://{thumbnail}") },
         "fields": [
             { "name": t(lang, "시작", "Since"), "value": when(opened_ms, 't'), "inline": true },
             { "name": t(lang, "해결", "Resolved"), "value": format!("{} ({})", when(resolved_ms, 't'), when(resolved_ms, 'R')), "inline": true },
@@ -1434,6 +1440,7 @@ pub(crate) mod tests {
 
     pub(crate) fn sample() -> Panel {
         Panel {
+            banner: BANNER.into(),
             host: Host {
                 load: Some(38.0),
                 memory_free: Some(62.0),
@@ -2144,6 +2151,7 @@ pub(crate) mod tests {
             0,
             Level::Act,
             Language::Korean,
+            THUMB,
         );
         assert!(embed_size(&alert["embeds"][0]) <= EMBED_TOTAL_MAX);
         assert!(
@@ -2175,7 +2183,7 @@ pub(crate) mod tests {
         assert_eq!(line(&r, Language::Korean), "📬 새 소식 · gsc");
         assert_eq!(line(&r, Language::English), "📬 New item · gsc");
         assert_eq!(detail(&r, Language::Korean), "New issue on your site");
-        let done = resolved("🔥 서버", "부하 172%", 0, 600_000, Language::Korean);
+        let done = resolved("🔥 서버", "부하 172%", 0, 600_000, Language::Korean, THUMB);
         assert!(
             done["embeds"][0]["title"]
                 .as_str()
@@ -2280,7 +2288,7 @@ pub(crate) mod tests {
             );
         }
         // An alert has no update time: it is left as it is.
-        let mut a = alert("t", "d", 0, Level::Watch, Language::Korean);
+        let mut a = alert("t", "d", 0, Level::Watch, Language::Korean, THUMB);
         let before = a.clone();
         stamp(&mut a, 1_795_660_240_551);
         assert_eq!(a, before);

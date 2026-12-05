@@ -48,6 +48,8 @@ pub struct Seen {
     pub body: Value,
     /// A multipart body's files, by name, each with its size.
     pub files: Vec<(String, usize)>,
+    /// A multipart body's files, by name, each with its bytes.
+    pub file_bytes: Vec<(String, Vec<u8>)>,
 }
 
 /// A command for the Gateway connection.
@@ -951,13 +953,13 @@ async fn answer(
         .map(str::to_string);
     let content_type = req.headers().get("content-type").cloned();
     let bytes = req.into_body().collect().await.unwrap().to_bytes();
-    let (body, files) = decode(content_type.as_ref().and_then(|v| v.to_str().ok()), &bytes);
+    let captured = decode(content_type.as_ref().and_then(|v| v.to_str().ok()), &bytes);
     let release = state
         .lock()
         .unwrap()
         .holds
         .remove(&(method.clone(), path.clone()));
-    let (response, held) = respond(&state, &method, &path, &query, authorization, &body, files);
+    let (response, held) = respond(&state, &method, &path, &query, authorization, captured);
     if let Some(release) = release {
         let _ = release.await;
     }
@@ -974,23 +976,17 @@ fn respond(
     path: &str,
     query: &str,
     authorization: Option<String>,
-    body: &Value,
-    files: Vec<(String, usize)>,
+    captured: Captured,
 ) -> (Response<Full<Bytes>>, bool) {
     let mut s = state.lock().unwrap();
     let refused = s
         .token
         .as_ref()
         .is_some_and(|t| authorization.as_deref() != Some(format!("Bot {t}").as_str()));
-    s.seen.push(Seen {
-        received_at: Instant::now(),
-        method: method.to_string(),
-        path: path.to_string(),
-        query: query.to_string(),
-        authorization,
-        body: body.clone(),
-        files,
-    });
+    let seen = seen_of(method, path, query, authorization, captured);
+    let body = seen.body.clone();
+    s.seen.push(seen);
+    let body = &body;
     let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
     if let ("PATCH", ["webhooks", application, token, "messages", "@original"]) =
         (method, parts.as_slice())
@@ -1092,14 +1088,47 @@ fn history_page(s: &State, id: &str, query: &str) -> Response<Full<Bytes>> {
     reply(200, &Value::Array(page))
 }
 
+/// One request as the fake records it.
+fn seen_of(
+    method: &str,
+    path: &str,
+    query: &str,
+    authorization: Option<String>,
+    captured: Captured,
+) -> Seen {
+    Seen {
+        received_at: Instant::now(),
+        method: method.to_string(),
+        path: path.to_string(),
+        query: query.to_string(),
+        authorization,
+        files: captured
+            .file_bytes
+            .iter()
+            .map(|(name, bytes)| (name.clone(), bytes.len()))
+            .collect(),
+        body: captured.body.clone(),
+        file_bytes: captured.file_bytes,
+    }
+}
+
 /// A request body: JSON, or a multipart body's `payload_json` with its files.
-fn decode(content_type: Option<&str>, bytes: &[u8]) -> (Value, Vec<(String, usize)>) {
+struct Captured {
+    body: Value,
+    /// Each file's name and bytes.
+    file_bytes: Vec<(String, Vec<u8>)>,
+}
+
+fn decode(content_type: Option<&str>, bytes: &[u8]) -> Captured {
     match content_type.and_then(|c| c.strip_prefix("multipart/form-data; boundary=")) {
-        Some(boundary) => multipart(bytes, boundary),
-        None => (
-            serde_json::from_slice(bytes).unwrap_or(Value::Null),
-            Vec::new(),
-        ),
+        Some(boundary) => {
+            let (body, file_bytes) = multipart(bytes, boundary);
+            Captured { body, file_bytes }
+        }
+        None => Captured {
+            body: serde_json::from_slice(bytes).unwrap_or(Value::Null),
+            file_bytes: Vec::new(),
+        },
     }
 }
 
@@ -1393,11 +1422,11 @@ fn create(s: &mut State, id: &str, body: &Value) -> Response<Full<Bytes>> {
     reply(200, &created)
 }
 
-/// The `payload_json` part of a multipart body and the name and size of each file part.
-fn multipart(bytes: &[u8], boundary: &str) -> (Value, Vec<(String, usize)>) {
+/// The `payload_json` part of a multipart body and the name and bytes of each file part.
+fn multipart(bytes: &[u8], boundary: &str) -> (Value, Vec<(String, Vec<u8>)>) {
     let delimiter = format!("--{boundary}");
     let mut payload = Value::Null;
-    let mut files = Vec::new();
+    let mut file_bytes = Vec::new();
     let find = |hay: &[u8], needle: &[u8], from: usize| {
         hay.get(from..)?
             .windows(needle.len())
@@ -1421,12 +1450,12 @@ fn multipart(bytes: &[u8], boundary: &str) -> (Value, Vec<(String, usize)>) {
                 .nth(1)
                 .and_then(|r| r.split('"').next())
             {
-                files.push((name.to_string(), data.len()));
+                file_bytes.push((name.to_string(), data.to_vec()));
             }
         }
         at = end;
     }
-    (payload, files)
+    (payload, file_bytes)
 }
 
 impl FakeDiscord {

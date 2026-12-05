@@ -6,7 +6,7 @@ use super::{Messages, channel_id, render};
 use crate::lanes::board::Found;
 use crate::relay::discord::Snowflake;
 
-impl Messages {
+impl Messages<'_> {
     pub(super) async fn find_panel(
         &self,
         channel: &str,

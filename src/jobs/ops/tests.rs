@@ -13,6 +13,8 @@ struct Fake {
     shown: Mutex<Option<bool>>,
     /// Deletes to refuse.
     delete_fails: Mutex<bool>,
+    /// The message of each edit that sent the board's images again.
+    uploads: Mutex<Vec<String>>,
 }
 
 impl Fake {
@@ -60,11 +62,15 @@ impl Board for Fake {
         _c: &'a str,
         m: &'a str,
         text: &'a str,
+        upload: bool,
     ) -> BoxFut<'a, Result<(), String>> {
         self.calls
             .lock()
             .unwrap()
             .push((format!("edit {m}"), text.into()));
+        if upload {
+            self.uploads.lock().unwrap().push(m.to_string());
+        }
         Box::pin(async { Ok(()) })
     }
     fn board_delete<'a>(&'a self, _c: &'a str, m: &'a str) -> BoxFut<'a, Result<(), String>> {
@@ -148,6 +154,7 @@ struct Room {
     store: Store,
     fake: Fake,
     settings: OpsSettings,
+    media: Media,
     pin: Mutex<PinTrack>,
     _keep: (crate::store::WriterHandle, crate::sys::fs::tests::Scratch),
 }
@@ -159,6 +166,7 @@ impl Room {
             store,
             fake: Fake::default(),
             settings: OpsSettings::default(),
+            media: Media::default(),
             pin: Mutex::default(),
             _keep: (handle, dir),
         }
@@ -185,18 +193,14 @@ impl Room {
         lang: Language,
         force: bool,
     ) -> Option<i64> {
-        let turn = Turn {
-            store: &self.store,
-            board: &self.fake,
-            settings: &self.settings,
-            lang,
-            dest: "cataly-ops",
-            channel: "100000000000000012",
-            now,
-            version: "0.1.1",
-            pin: &self.pin,
-        };
-        turn.run(panel, events, jobs, force).await
+        self.with_media(&self.media)
+            .pass(now, panel, events, jobs, lang, force)
+            .await
+    }
+
+    /// The room with `media` as the images the panel and alerts upload.
+    fn with_media<'a>(&'a self, media: &'a Media) -> WithMedia<'a> {
+        WithMedia { room: self, media }
     }
 
     /// The panel's board record version: one per stored change.
@@ -205,6 +209,39 @@ impl Room {
             .await
             .unwrap()
             .map_or(0, |(_, v)| v)
+    }
+}
+
+/// A room's pass with given images, so a test can upload the owner's own.
+struct WithMedia<'a> {
+    room: &'a Room,
+    media: &'a Media,
+}
+
+impl WithMedia<'_> {
+    async fn pass(
+        &self,
+        now: i64,
+        panel: Panel,
+        events: Vec<EventRecord>,
+        jobs: &[JobView],
+        lang: Language,
+        force: bool,
+    ) -> Option<i64> {
+        let room = self.room;
+        let turn = Turn {
+            store: &room.store,
+            board: &room.fake,
+            settings: &room.settings,
+            lang,
+            dest: "cataly-ops",
+            channel: "100000000000000012",
+            now,
+            version: "0.1.1",
+            pin: &room.pin,
+            media: self.media,
+        };
+        turn.run(panel, events, jobs, force).await
     }
 }
 
@@ -314,6 +351,255 @@ async fn panel_created_once_then_edited_at_most_once_a_minute() {
     assert_eq!(calls[2].0, format!("edit {id}"), "edited, not recreated");
     assert!(calls[2].1.contains("세션 5"));
     assert_eq!(room.fake.count("create"), 1);
+}
+
+/// The owner's image is uploaded with the panel's create, and an image replaced later is uploaded
+/// to the same panel once the minute allows; an image of the embedded name alone leaves the body
+/// as it was.
+#[tokio::test]
+async fn a_changed_panel_image_is_uploaded_to_the_existing_panel() {
+    let room = Room::new("ops-media");
+    let ko = Language::Korean;
+    let ready = || panel_with(40.0);
+    room.at(START, ready(), Vec::new(), &[], ko).await;
+    let created = room.fake.calls()[0].1.clone();
+    assert!(created.contains("attachment://panel-banner.jpg"));
+    let dir = crate::sys::fs::tests::scratch("ops-media-banner");
+    let file = dir.join("banner.jpg");
+    std::fs::write(&file, b"\xFF\xD8\xFF\xE0a banner of the owner's").unwrap();
+    let (custom, complaints) = Media::load(&OpsSettings {
+        banner: Some(file.clone()),
+        ..OpsSettings::default()
+    });
+    assert!(complaints.is_empty(), "{complaints:?}");
+    // The name and so the body stay as they were: the images alone changed.
+    let due = room
+        .with_media(&custom)
+        .pass(START + 30_000, ready(), Vec::new(), &[], ko, false)
+        .await;
+    assert_eq!(due, Some(START + MIN), "within the minute");
+    assert_eq!(room.fake.count("edit"), 0);
+    room.with_media(&custom)
+        .pass(START + MIN, ready(), Vec::new(), &[], ko, false)
+        .await;
+    let calls = room.fake.calls();
+    let (call, text) = calls.last().unwrap();
+    assert!(call.starts_with("edit "), "{call}");
+    assert_eq!(text, &created, "the body is unchanged");
+    assert_eq!(*room.fake.uploads.lock().unwrap(), [call[5..].to_string()]);
+    // The same images again: nothing to upload.
+    room.with_media(&custom)
+        .pass(START + 2 * MIN, ready(), Vec::new(), &[], ko, false)
+        .await;
+    assert_eq!(room.fake.count("edit"), 1);
+    // The panel shows the banner alone: a thumbnail of the owner's changes nothing for it.
+    let thumb = dir.join("thumb.png");
+    std::fs::write(&thumb, b"\x89PNG\r\n\x1a\n\x00a thumbnail").unwrap();
+    let (both, _) = Media::load(&OpsSettings {
+        banner: Some(file.clone()),
+        thumbnail: Some(thumb),
+        ..OpsSettings::default()
+    });
+    let due = room
+        .with_media(&both)
+        .pass(START + 3 * MIN, ready(), Vec::new(), &[], ko, false)
+        .await;
+    assert_eq!(due, None, "the panel's image did not change");
+    assert_eq!(room.fake.count("edit"), 1);
+}
+
+/// An image the hub cannot use falls back to the embedded one, and the reason is kept so it is
+/// logged once rather than on every pass; a file that works again clears it.
+#[tokio::test]
+async fn a_bad_panel_image_is_told_once() {
+    let ops = Ops::default();
+    let dir = crate::sys::fs::tests::scratch("ops-bad-image");
+    let file = dir.join("banner.png");
+    std::fs::write(&file, b"not an image").unwrap();
+    let settings = OpsSettings {
+        banner: Some(file.clone()),
+        ..OpsSettings::default()
+    };
+    assert_eq!(ops.media(&settings).await.banner.digest(), "");
+    let told = ops.images.lock().unwrap().clone();
+    let told = told.expect("a reason is kept");
+    assert!(told.contains("not a PNG or JPEG image"), "{told}");
+    assert!(told.contains("banner.png"), "{told}");
+    ops.media(&settings).await;
+    assert_eq!(ops.images.lock().unwrap().as_deref(), Some(told.as_str()));
+    std::fs::write(&file, b"\x89PNG\r\n\x1a\n\x00").unwrap();
+    assert_ne!(ops.media(&settings).await.banner.digest(), "");
+    assert_eq!(*ops.images.lock().unwrap(), None, "used again");
+}
+
+/// An alert uses the owner's thumbnail; its resolved card shows the same image, already on the
+/// post, so the edit sends no files.
+#[tokio::test]
+async fn an_alert_uses_the_owner_s_thumbnail() {
+    let room = Room::new("ops-alert-image");
+    let ko = Language::Korean;
+    let dir = crate::sys::fs::tests::scratch("ops-alert-thumb");
+    let file = dir.join("thumb.png");
+    std::fs::write(&file, b"\x89PNG\r\n\x1a\n\x00a thumbnail").unwrap();
+    let (media, complaints) = Media::load(&OpsSettings {
+        thumbnail: Some(file),
+        ..OpsSettings::default()
+    });
+    assert!(complaints.is_empty(), "{complaints:?}");
+    let alert = event(
+        "host.low",
+        "health",
+        START,
+        Some(r#"{"cause":"memory","detail":"free memory below 10%"}"#),
+    );
+    room.with_media(&media)
+        .pass(START, panel_with(40.0), vec![alert], &[], ko, false)
+        .await;
+    let calls = room.fake.calls();
+    let (created, text) = calls
+        .iter()
+        .find(|(c, t)| c.starts_with("create") && !t.contains("Cataly 상황판"))
+        .unwrap();
+    let body: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(
+        body["embeds"][0]["thumbnail"]["url"],
+        "attachment://panel-thumb.png"
+    );
+    let id = created.trim_start_matches("create ").to_string();
+    let clear = event("host.cleared", "health", START + 9 * MIN, None);
+    room.with_media(&media)
+        .pass(
+            START + 9 * MIN,
+            panel_with(40.0),
+            vec![clear],
+            &[],
+            ko,
+            false,
+        )
+        .await;
+    assert!(
+        room.fake.uploads.lock().unwrap().is_empty(),
+        "the post already shows this image"
+    );
+    let resolved = room
+        .fake
+        .calls()
+        .into_iter()
+        .find(|(c, _)| *c == format!("edit {id}"))
+        .unwrap();
+    let body: Value = serde_json::from_str(&resolved.1).unwrap();
+    assert_eq!(
+        body["embeds"][0]["thumbnail"]["url"],
+        "attachment://panel-thumb.png"
+    );
+}
+
+/// A thumbnail replaced between an alert's post and its resolve is uploaded with the edit, and the
+/// resolved card names the image in use now.
+#[tokio::test]
+async fn a_changed_thumbnail_reaches_a_resolved_alert() {
+    let room = Room::new("ops-alert-image-changed");
+    let ko = Language::Korean;
+    let dir = crate::sys::fs::tests::scratch("ops-alert-thumb-changed");
+    let first = dir.join("first.png");
+    let second = dir.join("second.jpg");
+    std::fs::write(&first, b"\x89PNG\r\n\x1a\n\x00the first").unwrap();
+    std::fs::write(&second, b"\xFF\xD8\xFF\xE0the second").unwrap();
+    let load = |file: &std::path::Path| {
+        Media::load(&OpsSettings {
+            thumbnail: Some(file.to_path_buf()),
+            ..OpsSettings::default()
+        })
+        .0
+    };
+    let alert = event(
+        "host.low",
+        "health",
+        START,
+        Some(r#"{"cause":"memory","detail":"free memory below 10%"}"#),
+    );
+    room.with_media(&load(&first))
+        .pass(START, panel_with(40.0), vec![alert], &[], ko, false)
+        .await;
+    let created = room.fake.calls()[0].1.clone();
+    assert!(created.contains("attachment://panel-thumb.png"));
+    let id = room.fake.calls()[0]
+        .0
+        .trim_start_matches("create ")
+        .to_string();
+    let clear = event("host.cleared", "health", START + 9 * MIN, None);
+    room.with_media(&load(&second))
+        .pass(
+            START + 9 * MIN,
+            panel_with(40.0),
+            vec![clear],
+            &[],
+            ko,
+            false,
+        )
+        .await;
+    assert_eq!(
+        *room.fake.uploads.lock().unwrap(),
+        std::slice::from_ref(&id)
+    );
+    let resolved = room
+        .fake
+        .calls()
+        .into_iter()
+        .find(|(c, _)| *c == format!("edit {id}"))
+        .unwrap();
+    let body: Value = serde_json::from_str(&resolved.1).unwrap();
+    assert_eq!(
+        body["embeds"][0]["thumbnail"]["url"],
+        "attachment://panel-thumb.jpg"
+    );
+}
+
+/// With no thumbnail configured, an alert and its resolve are the plain edits they always were:
+/// the embedded image is uploaded once with the post and never again.
+#[tokio::test]
+async fn an_unset_thumbnail_uploads_nothing_on_resolve() {
+    let room = Room::new("ops-alert-image-stock");
+    let ko = Language::Korean;
+    let alert = event(
+        "host.low",
+        "health",
+        START,
+        Some(r#"{"cause":"memory","detail":"free memory below 10%"}"#),
+    );
+    room.at(START, panel_with(40.0), vec![alert], &[], ko).await;
+    let created = room.fake.calls()[0].1.clone();
+    assert!(created.contains("attachment://panel-thumb.jpg"));
+    let id = room.fake.calls()[0]
+        .0
+        .trim_start_matches("create ")
+        .to_string();
+    let clear = event("host.cleared", "health", START + 9 * MIN, None);
+    room.at(START + 9 * MIN, panel_with(40.0), vec![clear], &[], ko)
+        .await;
+    assert!(
+        room.fake.uploads.lock().unwrap().is_empty(),
+        "no files on a plain edit"
+    );
+    assert!(
+        room.fake
+            .calls()
+            .iter()
+            .any(|(c, t)| *c == format!("edit {id}") && t.contains("✅ 해결됨 · "))
+    );
+}
+
+/// An alert record written before the owner could set images loads as the embedded thumbnail, so
+/// its resolve is the plain edit it always was.
+#[test]
+fn an_alert_record_from_before_the_images_loads_as_the_embedded_thumbnail() {
+    let alert: Alert = serde_json::from_str(
+        r#"{"title":"t","detail":"d","opened_ms":1,"message":"700000000000000001",
+            "resolved_ms":null}"#,
+    )
+    .unwrap();
+    assert_eq!(alert.thumb, "");
+    assert_eq!(alert.thumb, Media::default().thumbnail.digest());
 }
 
 /// A pin refused for lack of the permission is noted once in the last line and logged once, tried
