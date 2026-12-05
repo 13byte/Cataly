@@ -2,6 +2,7 @@
 //! one Discord message kept up to date; alerts are separate posts for what is worth a ping.
 
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::{ConfigError, Destination, Section};
@@ -56,6 +57,10 @@ pub(crate) struct OpsSettings {
     pub(crate) mute: Duration,
     /// Alert kinds turned off.
     pub(crate) off: Vec<AlertKind>,
+    /// The owner's panel banner, absolute or from `~/`; `None` keeps the embedded artwork.
+    pub(crate) banner: Option<PathBuf>,
+    /// The owner's alert thumbnail, absolute or from `~/`; `None` keeps the embedded artwork.
+    pub(crate) thumbnail: Option<PathBuf>,
 }
 
 impl Default for OpsSettings {
@@ -64,6 +69,8 @@ impl Default for OpsSettings {
             destination: None,
             mute: Duration::from_hours(1),
             off: Vec::new(),
+            banner: None,
+            thumbnail: None,
         }
     }
 }
@@ -104,6 +111,8 @@ pub(super) fn parse(
     ) {
         ops.mute = d;
     }
+    ops.banner = image_path(errors, &mut o, "banner");
+    ops.thumbnail = image_path(errors, &mut o, "thumbnail");
     if let Some(mut a) = o.table(errors, "alerts") {
         for kind in AlertKind::ALL {
             if a.bool(errors, kind.name()) == Some(false) {
@@ -113,6 +122,16 @@ pub(super) fn parse(
         a.finish(errors);
     }
     o.finish(errors);
+}
+
+/// An image path setting: absolute, or from the hub's home folder as `~/…`.
+fn image_path(errors: &mut Vec<ConfigError>, o: &mut Section<'_>, key: &str) -> Option<PathBuf> {
+    let text = o.string(errors, key)?;
+    if Path::new(text).is_absolute() || text.starts_with("~/") {
+        return Some(PathBuf::from(text));
+    }
+    errors.push(o.error(key, "must be an absolute path or start with ~/"));
+    None
 }
 
 #[cfg(test)]
@@ -140,5 +159,37 @@ mod tests {
         assert!(errors.iter().any(|e| e.path == "ops.destination"));
         let errors = config::parse("[ops.alerts]\nweather = true\n").unwrap_err();
         assert!(errors.iter().any(|e| e.path == "ops.alerts.weather"));
+    }
+
+    #[test]
+    fn the_panel_images_are_optional_paths() {
+        assert_eq!(config::parse("").unwrap().ops.banner, None);
+        assert_eq!(config::parse("").unwrap().ops.thumbnail, None);
+        let c = config::parse(
+            "[ops]\nbanner = \"/srv/skin/banner.png\"\nthumbnail = \"~/skin/thumb.jpg\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            c.ops.banner.as_deref(),
+            Some(Path::new("/srv/skin/banner.png"))
+        );
+        assert_eq!(
+            c.ops.thumbnail.as_deref(),
+            Some(Path::new("~/skin/thumb.jpg"))
+        );
+        for bad in ["banner", "thumbnail"] {
+            let errors =
+                config::parse(&format!("[ops]\n{bad} = \"skin/{bad}.png\"\n")).unwrap_err();
+            assert!(
+                errors
+                    .iter()
+                    .any(|e| e.path == format!("ops.{bad}") && e.message.contains("absolute path")),
+                "{errors:?}"
+            );
+            let errors = config::parse(&format!("[ops]\n{bad} = \"\"\n")).unwrap_err();
+            assert!(errors.iter().any(|e| e.path == format!("ops.{bad}")));
+            let errors = config::parse(&format!("[ops]\n{bad} = 3\n")).unwrap_err();
+            assert!(errors.iter().any(|e| e.path == format!("ops.{bad}")));
+        }
     }
 }

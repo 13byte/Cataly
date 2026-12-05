@@ -12,6 +12,7 @@
 //! alerts while the panel keeps updating. Owner-only buttons refresh the panel, show the usage
 //! table and mute.
 
+pub(crate) mod media;
 mod recovery;
 pub(crate) mod render;
 pub(crate) mod voice;
@@ -25,6 +26,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 
+use self::media::Media;
 use self::render::{Host, Issue, Level, Limit, Panel, People, Recent};
 use super::{Ctx, Jobs, JobsError};
 use crate::config::ops::{AlertKind, OpsSettings};
@@ -75,6 +77,9 @@ pub(crate) struct Ops {
     trouble: Mutex<Option<String>>,
     /// Whether the panel is pinned, for this hub run.
     pin: Mutex<PinTrack>,
+    /// Why a configured panel image was not used, as last told: a reason is logged once, not on
+    /// every pass.
+    images: Mutex<Option<String>>,
     /// Debug builds only: the panel waits for its people (fault point `people_late`).
     #[cfg(debug_assertions)]
     asked: Notify,
@@ -126,6 +131,21 @@ impl Ops {
             }
             *last = why;
         }
+    }
+
+    /// The images the panel and its alerts upload: the owner's files from `[ops]`, else the
+    /// embedded artwork. A file that cannot be used is told once, not on every pass.
+    fn media(&self, settings: &OpsSettings) -> Media {
+        let (media, complaints) = Media::load(settings);
+        let now = (!complaints.is_empty()).then(|| complaints.join("; "));
+        let mut last = self.images.lock().unwrap_or_else(PoisonError::into_inner);
+        if *last != now {
+            if let Some(reason) = &now {
+                log::warn("ops image not used", &[("reason", reason)]);
+            }
+            *last = now;
+        }
+        media
     }
 }
 
@@ -207,6 +227,8 @@ pub(crate) struct Turn<'a, B: Board + ?Sized> {
     pub(crate) version: &'a str,
     /// The panel's pin state, kept for the hub run.
     pub(crate) pin: &'a Mutex<PinTrack>,
+    /// The images the panel and its alerts upload.
+    pub(crate) media: &'a Media,
 }
 
 impl<B: Board + ?Sized> Turn<'_, B> {
@@ -284,7 +306,11 @@ impl<B: Board + ?Sized> Turn<'_, B> {
             &NoPin(self.board),
             &key,
             self.channel,
-            (&body, &gist),
+            board::Shown {
+                body: &body,
+                gist: &gist,
+                media: &self.media.digest(),
+            },
             now,
             force,
         )
@@ -429,8 +455,9 @@ impl<B: Board + ?Sized> Board for NoPin<'_, B> {
         channel: &'a str,
         message: &'a str,
         text: &'a str,
+        upload: bool,
     ) -> BoxFut<'a, Result<(), String>> {
-        self.0.board_edit(channel, message, text)
+        self.0.board_edit(channel, message, text, upload)
     }
     fn board_delete<'a>(
         &'a self,
@@ -501,10 +528,12 @@ impl<B: Board + ?Sized> Turn<'_, B> {
             alert.opened_ms,
             self.now,
             self.lang,
+            &self.media.thumbnail.name,
         );
+        // The thumbnail is uploaded again: the resolved card shows the image in use now.
         if let Err(e) = self
             .board
-            .board_edit(self.channel, &message, &body.to_string())
+            .board_edit(self.channel, &message, &body.to_string(), true)
             .await
         {
             log::warn("ops alert not marked resolved", &[("error", &e)]);
@@ -532,7 +561,14 @@ impl<B: Board + ?Sized> Turn<'_, B> {
             return None;
         }
         state.posted.insert(kind.name().to_string(), self.now);
-        let body = render::alert(title, detail, opened, level, self.lang);
+        let body = render::alert(
+            title,
+            detail,
+            opened,
+            level,
+            self.lang,
+            &self.media.thumbnail.name,
+        );
         let seed = format!("alert:{}:{}:{}", self.dest, kind.name(), self.now);
         match self
             .board
@@ -594,19 +630,36 @@ async fn muted_until(store: &Store, now: i64) -> Option<i64> {
 }
 
 /// The ops room's messenger on Discord: the panel (Components V2) and the alerts (embeds), the
-/// images uploaded with a create.
-struct Messages {
+/// images uploaded with a create or an edit that replaces them.
+struct Messages<'a> {
     rest: Arc<Rest>,
     /// The update time put on the panel.
     now: i64,
+    /// The banner and thumbnail a message body refers to.
+    media: &'a Media,
 }
 
-impl Messages {
+impl Messages<'_> {
     fn body(&self, text: &str) -> Result<Value, String> {
         let mut body: Value =
             serde_json::from_str(text).map_err(|e| format!("not a message body: {e}"))?;
         render::stamp(&mut body, self.now);
         Ok(body)
+    }
+
+    /// The images `text` refers to, ready to upload.
+    fn uploads(&self, text: &str) -> Vec<Upload<'_>> {
+        let mut files = Vec::new();
+        for image in [&self.media.banner, &self.media.thumbnail] {
+            if text.contains(&format!("attachment://{}", image.name)) {
+                files.push(Upload {
+                    name: &image.name,
+                    mime: image.mime,
+                    bytes: &image.bytes,
+                });
+            }
+        }
+        files
     }
 }
 
@@ -614,7 +667,7 @@ fn channel_id(text: &str) -> Result<Snowflake, String> {
     Snowflake::parse(text).ok_or_else(|| format!("'{text}' is not a Discord ID"))
 }
 
-impl Board for Messages {
+impl Board for Messages<'_> {
     fn board_find<'a>(
         &'a self,
         channel: &'a str,
@@ -632,22 +685,9 @@ impl Board for Messages {
             let channel = channel_id(channel).map_err(|e| (false, e))?;
             let mut body = self.body(text).map_err(|e| (false, e))?;
             render::set(&mut body, "nonce", json!(nonce(&format!("ops:{seed}"), 0)));
-            let mut files = Vec::new();
-            for (name, bytes) in [
-                (render::BANNER, render::BANNER_BYTES),
-                (render::THUMB, render::THUMB_BYTES),
-            ] {
-                if text.contains(&format!("attachment://{name}")) {
-                    files.push(Upload {
-                        name,
-                        mime: "image/jpeg",
-                        bytes,
-                    });
-                }
-            }
             let created = self
                 .rest
-                .create_with(channel, body, &files)
+                .create_with(channel, body, &self.uploads(text))
                 .await
                 .map_err(|e| (e.uncertain, e.why))?;
             created
@@ -663,14 +703,24 @@ impl Board for Messages {
         channel: &'a str,
         message: &'a str,
         text: &'a str,
+        upload: bool,
     ) -> BoxFut<'a, Result<(), String>> {
         Box::pin(async move {
             let (channel, message) = (channel_id(channel)?, channel_id(message)?);
-            // Without `attachments` the edit keeps the uploaded images.
-            self.rest
-                .edit(channel, message, self.body(text)?)
-                .await
-                .map_err(|e| e.why)
+            let body = self.body(text)?;
+            if upload {
+                // The edit's attachment list is the files uploaded with it: the old images go.
+                self.rest
+                    .edit_with(channel, message, body, &self.uploads(text))
+                    .await
+                    .map_err(|e| e.why)
+            } else {
+                // Without `attachments` the edit keeps the uploaded images.
+                self.rest
+                    .edit(channel, message, body)
+                    .await
+                    .map_err(|e| e.why)
+            }
         })
     }
 
@@ -781,8 +831,13 @@ async fn pass(ctx: &Arc<Ctx>, people: &PeopleFn) {
             Vec::new()
         }
     };
-    let panel = gather(ctx, &config, &jobs, people).await;
-    let board = Messages { rest, now };
+    let media = ctx.ops.media(&config.ops);
+    let panel = gather(ctx, &config, &jobs, people, &media).await;
+    let board = Messages {
+        rest,
+        now,
+        media: &media,
+    };
     let channel = channel.to_string();
     let turn = Turn {
         store: &ctx.store,
@@ -794,6 +849,7 @@ async fn pass(ctx: &Arc<Ctx>, people: &PeopleFn) {
         now,
         version: env!("CARGO_PKG_VERSION"),
         pin: &ctx.ops.pin,
+        media: &media,
     };
     let force = ctx.ops.refresh.swap(false, Ordering::SeqCst);
     turn.run(panel, events, &jobs, force).await;
@@ -801,7 +857,13 @@ async fn pass(ctx: &Arc<Ctx>, people: &PeopleFn) {
 
 /// The panel's facts: the host, usage, people, unanswered messages, and jobs. The host is
 /// numbers only: the health job tells when it is low.
-async fn gather(ctx: &Ctx, config: &Config, jobs: &[JobView], people: &PeopleFn) -> Panel {
+async fn gather(
+    ctx: &Ctx,
+    config: &Config,
+    jobs: &[JobView],
+    people: &PeopleFn,
+    media: &Media,
+) -> Panel {
     let limits = config
         .jobs
         .values()
@@ -844,6 +906,7 @@ async fn gather(ctx: &Ctx, config: &Config, jobs: &[JobView], people: &PeopleFn)
         })
         .collect();
     Panel {
+        banner: media.banner.name.clone(),
         host,
         limits,
         people,

@@ -245,6 +245,170 @@ fn the_panel_speaks_english_when_asked() {
     assert!(hub.stop().success());
 }
 
+/// A PNG the hub takes as it is: only the magic bytes are checked, so a few bytes suffice.
+fn png(tag: &str) -> Vec<u8> {
+    let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+    bytes.extend_from_slice(tag.as_bytes());
+    bytes
+}
+
+/// Adds the owner's images to the hub's config under `[ops]`.
+fn with_images(hub: &TestHub, banner: &std::path::Path, thumbnail: &std::path::Path) {
+    let config = std::fs::read_to_string(hub.config_path()).unwrap();
+    hub.write_config(&format!(
+        "{config}[ops]\nbanner = \"{}\"\nthumbnail = \"{}\"\n",
+        banner.display(),
+        thumbnail.display()
+    ));
+}
+
+/// The owner's banner is the panel's image: uploaded under its own format, with its bytes, so
+/// Discord shows it. The thumbnail is the alerts' image, uploaded with an alert, not the panel.
+#[test]
+fn the_owner_s_banner_reaches_the_panel_post() {
+    let fake = FakeDiscord::start();
+    let hub = hub(&fake, "en");
+    let skin = hub.root.join("skin");
+    std::fs::create_dir(&skin).unwrap();
+    let banner = skin.join("board.png");
+    let thumbnail = skin.join("small.png");
+    let banner_bytes = png("the owner's board");
+    std::fs::write(&banner, &banner_bytes).unwrap();
+    std::fs::write(&thumbnail, png("the owner's thumbnail")).unwrap();
+    with_images(&hub, &banner, &thumbnail);
+    let mut hub = hub;
+    let check = hub.json(&["config", "check", "--json"]);
+    assert_eq!(check["valid"], true);
+    let warnings = check["warnings"].as_array().unwrap();
+    assert!(
+        !warnings
+            .iter()
+            .any(|w| w.as_str().unwrap().contains("[ops]")),
+        "{warnings:?}"
+    );
+    hub.start();
+    let created = panel(&fake);
+    let names: Vec<&str> = created.files.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(names, ["panel-banner.png"]);
+    assert_eq!(
+        created.file_bytes,
+        vec![("panel-banner.png".to_string(), banner_bytes.clone())]
+    );
+    assert_eq!(
+        created.body["attachments"][0]["filename"],
+        "panel-banner.png"
+    );
+    assert_eq!(
+        created.body["components"][0]["components"][0]["items"][0]["media"]["url"],
+        "attachment://panel-banner.png"
+    );
+    assert!(hub.stop().success());
+}
+
+/// An image the hub cannot use is named by `config check` and the embedded artwork is shown
+/// instead: the file is still valid configuration and the hub runs.
+#[test]
+fn a_bad_panel_image_warns_and_falls_back_to_the_embedded_artwork() {
+    let fake = FakeDiscord::start();
+    let hub = hub(&fake, "en");
+    let banner = hub.root.join("banner.txt");
+    std::fs::write(&banner, "not an image").unwrap();
+    let missing = hub.root.join("gone.png");
+    with_images(&hub, &banner, &missing);
+    let mut hub = hub;
+    let check = hub.json(&["config", "check", "--json"]);
+    assert_eq!(check["valid"], true);
+    let warnings: Vec<String> = check["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w.as_str().unwrap().to_string())
+        .filter(|w| w.contains("[ops]"))
+        .collect();
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    assert!(
+        warnings[0].contains("[ops] banner") && warnings[0].contains("not a PNG or JPEG image"),
+        "{warnings:?}"
+    );
+    assert!(
+        warnings[1].contains("[ops] thumbnail") && warnings[1].contains("gone.png"),
+        "{warnings:?}"
+    );
+    hub.start();
+    let created = panel(&fake);
+    assert_eq!(
+        created.files,
+        vec![("panel-banner.jpg".to_string(), 108_063)]
+    );
+    assert_eq!(
+        created.file_bytes,
+        vec![(
+            "panel-banner.jpg".to_string(),
+            include_bytes!("../assets/panel-banner.jpg").to_vec()
+        )]
+    );
+    assert!(hub.stop().success());
+}
+
+/// An image replaced while the hub runs is uploaded to the panel already posted, not to a new one.
+#[test]
+fn a_replaced_banner_is_uploaded_to_the_existing_panel() {
+    let fake = FakeDiscord::start();
+    let hub = hub(&fake, "en");
+    let skin = hub.root.join("skin");
+    std::fs::create_dir(&skin).unwrap();
+    let first = skin.join("first.png");
+    let second = skin.join("second.png");
+    std::fs::write(&first, png("the first board")).unwrap();
+    let second_bytes = png("the second board");
+    std::fs::write(&second, &second_bytes).unwrap();
+    with_images(&hub, &first, &first);
+    let mut hub = hub;
+    hub.start();
+    let created = panel(&fake);
+    assert_eq!(
+        created.file_bytes,
+        vec![("panel-banner.png".to_string(), png("the first board"))]
+    );
+    let message = pinned(&fake);
+    assert!(hub.stop().success());
+    // The panel was edited a moment ago; its record waits for a minute before the next edit.
+    let config = std::fs::read_to_string(hub.config_path()).unwrap();
+    hub.write_config(&config.replace("first.png", "second.png"));
+    let db = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
+    let doc: String = db
+        .query_row(
+            "SELECT doc FROM coord WHERE kind = 'board' AND id = ?1",
+            [format!("panel:{OPS}")],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let mut post: Value = serde_json::from_str(&doc).unwrap();
+    post["at_ms"] = json!(0);
+    db.execute(
+        "UPDATE coord SET doc = ?1 WHERE kind = 'board' AND id = ?2",
+        [post.to_string(), format!("panel:{OPS}")],
+    )
+    .unwrap();
+    drop(db);
+    hub.start();
+    let edit = fake.wait(WAIT, |f| {
+        f.calls("PATCH", &format!("/channels/{OPS}/messages/{message}"))
+            .into_iter()
+            .find(|seen| {
+                seen.file_bytes
+                    .iter()
+                    .any(|(name, bytes)| name == "panel-banner.png" && *bytes == second_bytes)
+            })
+    });
+    assert_eq!(
+        edit.body["components"][0]["components"][0]["items"][0]["media"]["url"],
+        "attachment://panel-banner.png"
+    );
+    assert_eq!(edit.body["attachments"][0]["filename"], "panel-banner.png");
+    assert!(hub.stop().success());
+}
+
 fn model_hub(fake: &FakeDiscord) -> TestHub {
     let mut hub = hub(fake, "en");
     for fixture in ["rpc", "turns"] {
