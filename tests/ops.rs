@@ -409,6 +409,42 @@ fn a_replaced_banner_is_uploaded_to_the_existing_panel() {
     assert!(hub.stop().success());
 }
 
+/// `cataly config reload` applies a new image: the panel the reloaded settings post carries it.
+#[test]
+fn a_reload_applies_a_new_banner() {
+    const MOVED: &str = "600000000000000004";
+    let fake = FakeDiscord::start();
+    let hub = hub(&fake, "en");
+    let skin = hub.root.join("skin");
+    std::fs::create_dir(&skin).unwrap();
+    let first = skin.join("first.png");
+    let second = skin.join("second.png");
+    std::fs::write(&first, png("the first board")).unwrap();
+    let second_bytes = png("the second board");
+    std::fs::write(&second, &second_bytes).unwrap();
+    with_images(&hub, &first, &first);
+    let mut hub = hub;
+    fake.channel(MOVED, 0, None);
+    hub.start();
+    panel(&fake);
+    let config = std::fs::read_to_string(hub.config_path()).unwrap();
+    hub.write_config(&config.replace("first.png", "second.png").replace(
+        &format!("channel = \"{OPS}\""),
+        &format!("channel = \"{MOVED}\""),
+    ));
+    assert!(hub.cli(&["config", "reload"]).status.success());
+    let created = fake.wait(WAIT, |f| {
+        f.creates()
+            .into_iter()
+            .find(|c| c.path == format!("/channels/{MOVED}/messages"))
+    });
+    assert_eq!(
+        created.file_bytes,
+        vec![("panel-banner.png".to_string(), second_bytes)]
+    );
+    assert!(hub.stop().success());
+}
+
 fn model_hub(fake: &FakeDiscord) -> TestHub {
     let mut hub = hub(fake, "en");
     for fixture in ["rpc", "turns"] {
