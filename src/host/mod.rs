@@ -393,10 +393,13 @@ impl Snapshot {
     /// not read back as idle since (its readback may be stale meanwhile), a working readback, or an
     /// open dialog. A fault or a stop ends it. A status that is merely not idle (a goal blocked by
     /// its budget, no binding, no fresh readback) is none without one of these, however long.
+    /// Background work the hub's own interrupt left running is no turn, though [`Snapshot::busy`]
+    /// still protects it (HOST req. 62).
     pub(crate) fn in_turn(&self) -> bool {
         self.stop.is_none()
             && self.status != Status::Error
-            && (self.busy().is_some()
+            && (!self.dialogs.is_empty()
+                || self.status == Status::Working
                 || (self.turn_started_ms.is_some() && self.status != Status::Idle))
     }
 

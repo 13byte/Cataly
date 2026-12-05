@@ -90,8 +90,8 @@ pub(super) fn print_view(v: &Value) {
         }
         if s.get("background_pending") == Some(&Value::Bool(true)) {
             out::line(
-                "background  a job the interrupted turn started is still running; \
-                 stop, update and sleep wait for it",
+                "background  a job the interrupted turn started still runs; stop, update, \
+                 sleep and close wait for OMP to settle",
             );
         }
         let dialogs = s

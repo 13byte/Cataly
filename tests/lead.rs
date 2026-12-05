@@ -697,10 +697,9 @@ fn an_interrupt_leaving_background_work_shows_idle_but_never_cuts_it_off() {
     );
     assert!(said.contains("use --force"), "{said}");
     stays_awake(&hub, &after["session"]["pid"], 4);
-    // The inbox goes out all the same, and the job finishes in OMP's own time.
+    // The job ends and OMP settles with no turn and no event: the hub's own readback releases it.
     hub.fixture("omp", "awaiting", None);
     hub.fixture("omp", "unsettled", None);
-    assert!(hub.cli(&["chat", "send", "AFTER-1"]).status.success());
     let settled = hub.until(Duration::from_secs(20), || {
         let v = lead_view(&hub);
         (v["session"]["status"] == "idle"
@@ -711,6 +710,17 @@ fn an_interrupt_leaving_background_work_shows_idle_but_never_cuts_it_off() {
         settled["session"]["session_id"],
         after["session"]["session_id"]
     );
+    // Released: an orderly stop needs no --force, and the lead may sleep again.
+    let stopped = hub.cli(&["chat", "stop", "--json"]);
+    assert!(stopped.status.success(), "{stopped:?}");
+    assert!(hub.cli(&["chat", "start"]).status.success());
+    taking_input(&hub, &Value::Null);
+    // The inbox goes out all the same, and its turn settles.
+    assert!(hub.cli(&["chat", "send", "AFTER-1"]).status.success());
+    hub.until(Duration::from_secs(20), || {
+        let file = lead_view(&hub)["session"]["session_file"].clone();
+        (user_entries(&file, "AFTER-1") > 0).then_some(())
+    });
     let prompts = std::fs::read_to_string(hub.root.join("bin/omp-data/prompts")).unwrap();
     assert!(
         prompts
@@ -718,11 +728,6 @@ fn an_interrupt_leaving_background_work_shows_idle_but_never_cuts_it_off() {
             .any(|l| l.contains("\"type\":\"prompt\"") && l.contains("AFTER-1")),
         "the inbox went out: {prompts}"
     );
-    assert_eq!(
-        user_entries(&settled["session"]["session_file"], "AFTER-1"),
-        1
-    );
-    // OMP settled: sleep is allowed again.
     asleep(&hub);
     assert!(hub.stop().success());
 }

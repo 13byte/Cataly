@@ -43,6 +43,12 @@ use crate::sys::now_ms;
 const CLOSE_WAIT: Duration = Duration::from_secs(15);
 /// A forced close waits this long for the interrupted turn to stop (HOST req. 66).
 const FORCE_IDLE_WAIT: Duration = Duration::from_secs(15);
+
+/// How often a session whose interrupted turn left background work running re-reads OMP's state
+/// until it settles: OMP folds a finished job's result in without starting a turn, so no event
+/// says the work is done (HOST req. 62). Nothing is read this way once it has settled.
+const SETTLE_TICK: Duration = Duration::from_secs(2);
+
 /// The part of the startup deadline the model query leaves for binding after it: a bridge that
 /// has not connected by then leaves the model unverified instead of failing the start.
 const BIND_MARGIN: Duration = Duration::from_secs(2);
@@ -565,6 +571,14 @@ impl State {
         self.latest.as_ref().is_some_and(ReadState::idle)
     }
 
+    /// The hub's own interrupt ended a turn whose background work OMP still runs: OMP starts no
+    /// turn for that work, so the session takes input, while stop, update, idle-sleep, rollover and
+    /// a close wait for OMP to settle (HOST req. 62). A settled readback ends it, whether or not a
+    /// turn followed.
+    fn background_pending(&self) -> bool {
+        self.ended_by_interrupt() && !self.settled()
+    }
+
     fn idle_for_model(&self, target: Option<ChangeTarget<'_>>) -> Result<&ReadState, String> {
         if let Some(target) = target {
             self.check_model_session(target)?;
@@ -684,6 +698,8 @@ struct Inner {
     readback_gate: AsyncMutex<()>,
     readbacks: AtomicU64,
     readback_queued: AtomicBool,
+    /// A task waits for OMP to settle after the hub's interrupt left background work running.
+    settling: AtomicBool,
     settings: Settings,
 }
 
@@ -788,6 +804,7 @@ impl Session {
             readback_gate: AsyncMutex::new(()),
             readbacks: AtomicU64::new(0),
             readback_queued: AtomicBool::new(false),
+            settling: AtomicBool::new(false),
             settings,
         });
         tokio::spawn(event_loop(Arc::clone(&inner), events));
@@ -1258,7 +1275,7 @@ impl Inner {
             turn_started_ms: st.turn_started_ms,
             turn_ended_ms: st.turn_ended_ms,
             streaming: st.fresh && latest.is_some_and(|s| s.streaming),
-            background_pending: st.ended_by_interrupt(),
+            background_pending: st.background_pending(),
             reason: st.fault.clone(),
             quota_blocked: st.quota_blocked.clone(),
             fallback: st.fallback.as_ref().map(|f| f.notice.clone()),
@@ -1377,6 +1394,12 @@ impl Inner {
             let over = state.idle() || (st.ended_by_interrupt() && state.quiet());
             if over && st.turn_started_ms.take().is_some() {
                 st.turn_ended_ms = Some(now_ms());
+            }
+            if state.idle() {
+                // OMP settled, with or without a turn after the interrupt: nothing of that turn is
+                // left to protect.
+                st.interrupted = false;
+                st.awaiting = false;
             }
             let changed = st.latest.as_ref().is_some_and(|previous| {
                 previous.model.is_some()
@@ -1628,6 +1651,30 @@ impl Inner {
         });
     }
 
+    /// Waits for OMP to settle while the hub's own interrupt has left background work running: no
+    /// event says a finished job's result was folded in without a turn, so the state is re-read at
+    /// [`SETTLE_TICK`] until the readback shows it settled, or the session stops or faults. One
+    /// task at a time, and none at all for a session that has nothing pending.
+    fn watch_settle(self: &Arc<Self>) {
+        if self.settling.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let me = Arc::clone(self);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(SETTLE_TICK).await;
+                {
+                    let st = me.lock();
+                    if !st.background_pending() || st.stop.is_some() || st.fault.is_some() {
+                        break;
+                    }
+                }
+                let _ = me.readback().await;
+            }
+            me.settling.store(false, Ordering::Release);
+        });
+    }
+
     fn terminal_requires_file(frame: &Value) -> bool {
         // OMP defers its first file until it has a durable assistant message.
         // Unknown/legacy events still require the transcript.
@@ -1686,8 +1733,12 @@ impl Inner {
                     },
                 );
                 self.publish(&mut st);
+                let waiting = st.background_pending();
                 drop(st);
                 self.queue_readback();
+                if waiting {
+                    self.watch_settle();
+                }
             }
             "message_end" => self.on_message(frame),
             "command_output" => {
@@ -2379,6 +2430,22 @@ mod tests {
         drop(spawned.stream);
     }
 
+    /// Waits for a snapshot the watcher's readback publishes: longer than [`Fake::wait_for`],
+    /// which a settle tick can outlast.
+    async fn wait_for(session: &Session, f: impl Fn(&Snapshot) -> bool) -> Arc<Snapshot> {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let snapshot = session.snapshot();
+                if f(&snapshot) {
+                    return snapshot;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the settle readback never came")
+    }
+
     async fn started(fake: &Fake) -> Arc<Session> {
         let (session, started) = fake.bind(spec("h1", None)).await.unwrap();
         assert_eq!(started.session_id, fake.session_id());
@@ -3036,7 +3103,9 @@ mod tests {
             })
             .await;
         assert_eq!(waiting.busy(), Some(super::super::Busy::Working));
-        assert!(waiting.in_turn(), "the work runs: {waiting:?}");
+        // The turn is over; only its work runs, so it is no turn (a relay's typing stops) while
+        // stop and update still see it busy.
+        assert!(!waiting.in_turn(), "{waiting:?}");
         assert!(!waiting.settled_idle(), "OMP has not settled: {waiting:?}");
         // It takes input, but an orderly close waits for OMP.
         assert!(waiting.takes_input());
@@ -3068,6 +3137,41 @@ mod tests {
             })
             .await;
         assert_eq!(settled.busy(), None);
+        assert!(settled.settled_idle(), "{settled:?}");
+        assert!(session.close(false).await.is_ok());
+    }
+
+    /// #486: OMP can settle without a turn after the interrupt (the job's result is folded in
+    /// without starting one), and no event says so. The session is then idle with nothing pending,
+    /// so stop, update, sleep and a close go ahead, and a second interrupt is refused as idle.
+    #[tokio::test]
+    async fn an_interrupted_turn_awaiting_background_work_settles_without_a_turn() {
+        let fake = Fake::start();
+        let session = started(&fake).await;
+        fake.set(|s| s.streaming = true);
+        fake.push(json!({"type": "agent_start"}));
+        fake.wait_for(&session, |s| s.status == Status::Working)
+            .await;
+        fake.set(|s| s.abort_awaits = true);
+        session.interrupt().await.unwrap();
+        fake.wait_for(&session, |s| {
+            s.status == Status::Idle && s.background_pending
+        })
+        .await;
+        assert_eq!(
+            session.interrupt().await.unwrap_err(),
+            "nothing to interrupt",
+            "a second interrupt aborts nothing and must not release the work"
+        );
+        let waiting = session.snapshot();
+        assert_eq!(waiting.busy(), Some(super::super::Busy::Working));
+        // The job ends and OMP settles: no agent_start, no agent_end, nothing but the readback.
+        fake.set(|s| s.awaiting = false);
+        let settled = wait_for(&session, |s| {
+            s.fresh && s.status == Status::Idle && !s.background_pending
+        })
+        .await;
+        assert_eq!(settled.busy(), None, "{settled:?}");
         assert!(settled.settled_idle(), "{settled:?}");
         assert!(session.close(false).await.is_ok());
     }

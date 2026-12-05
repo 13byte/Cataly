@@ -479,6 +479,76 @@ async fn an_interrupt_that_finds_the_bridge_idle_clears_the_working_state() {
     assert_eq!(session.snapshot().status, Status::Idle);
 }
 
+/// #486: the bridge reports whether background work is still pending, so the hub releases the
+/// session when the job ends without a turn (OMP folds its result in silently).
+#[tokio::test]
+async fn an_interrupted_turn_awaiting_background_work_settles_when_the_bridge_reports_it() {
+    let pending = Arc::new(AtomicBool::new(true));
+    let ask = Arc::clone(&pending);
+    let (session, _seen) = bound(move |cmd| match cmd["op"].as_str() {
+        Some("state") => json!({ "idle": true, "async_pending": ask.load(Ordering::SeqCst),
+            "session": "s1", "file": "/tmp/s1.jsonl" }),
+        _ => json!({}),
+    })
+    .await;
+    session.port.event(&json!({ "kind": "agent_start" }));
+    session.interrupt().await.unwrap();
+    session.port.event(&json!({
+        "kind": "agent_end", "will_continue": true, "awaiting": true
+    }));
+    let waiting = session.snapshot();
+    assert_eq!(waiting.status, Status::Idle);
+    assert!(waiting.background_pending);
+    assert!(waiting.busy().is_some());
+    // Still pending: a state answer that says so changes nothing.
+    session.refresh().await.unwrap();
+    assert!(session.snapshot().background_pending);
+    // The job ends with no turn: the bridge reports it gone, and the hub lets go.
+    pending.store(false, Ordering::SeqCst);
+    session.refresh().await.unwrap();
+    let settled = session.snapshot();
+    assert!(!settled.background_pending, "{settled:?}");
+    assert_eq!(settled.status, Status::Idle);
+    assert_eq!(settled.busy(), None);
+    assert!(settled.settled_idle());
+}
+
+/// A second interrupt that aborts nothing must not drop the first one's mark: the turn it stopped
+/// still awaits its background work, so the session stays idle for input and busy for stop (#486).
+#[tokio::test]
+async fn a_second_interrupt_answered_idle_keeps_the_first_ones_mark() {
+    let calls = Arc::new(StdMutex::new(0u32));
+    let seen_calls = Arc::clone(&calls);
+    let (session, _seen) = bound(move |cmd| match cmd["op"].as_str() {
+        Some("interrupt") => {
+            let mut n = seen_calls.lock().unwrap();
+            *n += 1;
+            if *n == 1 {
+                json!({})
+            } else {
+                json!({ "idle": true })
+            }
+        }
+        Some("state") => json!({ "idle": true, "session": "s1", "file": "/tmp/s1.jsonl" }),
+        _ => json!({}),
+    })
+    .await;
+    session.port.event(&json!({ "kind": "agent_start" }));
+    assert_eq!(session.interrupt().await.unwrap(), "interrupted");
+    session.port.event(&json!({
+        "kind": "agent_end", "will_continue": true, "awaiting": true
+    }));
+    assert_eq!(session.interrupt().await.unwrap(), "idle");
+    let after = session.snapshot();
+    assert_eq!(after.status, Status::Idle, "{after:?}");
+    assert!(after.background_pending, "{after:?}");
+    assert!(after.busy().is_some(), "{after:?}");
+    // And a refresh that reports the bridge idle does not release it either.
+    session.refresh().await.unwrap();
+    assert_eq!(session.snapshot().status, Status::Idle);
+    assert!(session.snapshot().background_pending);
+}
+
 /// The bridge answers `interrupt` with `idle` when OMP is not streaming, which is also true for a
 /// turn that only awaits background work the hub did NOT interrupt: OMP starts a turn for that work
 /// when it completes, so the hub keeps it working (#434, #486).

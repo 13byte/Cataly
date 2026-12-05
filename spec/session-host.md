@@ -239,9 +239,13 @@ the lead session through Cataly commands, and the Cataly OMP extension running i
     while it only awaited background work is over once nothing streams and nothing is queued: OMP folds that
     work's result in without starting a turn, so the session is idle and takes its inbox rather than waiting
     for a turn end that never comes. It is not settled, though: until OMP settles, stop without force, update,
-    idle-sleep, rollover and a work session's close keep treating it as busy, so the work is never cut off. A
-    turn that awaits background work without the daemon's interrupt stays working: OMP starts a turn when the
-    work completes.
+    idle-sleep, rollover and a work session's close keep treating it as busy, so the work is never cut off. The
+    wait ends when OMP settles, whether or not a turn follows: OMP folds a finished job's result in with no turn,
+    so the daemon learns it from the state alone. A headless session re-reads that state at a low rate while the
+    work is pending, and nothing at all once it is; a terminal (Tern) session's bridge reports whether async work
+    is still pending (`ctx.getAsyncJobSnapshot`), and the daemon asks it until the answer is no. A turn that
+    awaits background work without the daemon's interrupt stays working: OMP starts a turn when the work
+    completes.
     With no turn running the runtimes answer differently. A headless session's readback shows no streaming
     turn, so the daemon refuses with "nothing to interrupt". A terminal (Tern) session's bridge answers "idle";
     the daemon takes that as the session's state and clears a working state it still held (a turn end it never
