@@ -191,6 +191,9 @@
 
 ### Fixes
 
+- A global `[sessions] runtime = "tern"` no longer refuses work sessions on workers: remote sessions
+  always run headless, and close/reopen or a hub restart keeps the runtime stored with the session.
+
 - An unpinned Cataly chat changes conversations at 56 MiB, once its current turn finishes. It
   saves a handoff naming the messages still awaiting a reply, keeps the original transcript, and
   takes new messages in the new conversation without replaying old input. This also brings back a

@@ -1306,6 +1306,11 @@ impl<R: Runtime> Lanes<R> {
     }
 
     fn build(v: &record::Validated, config: &Config, run_id: String) -> Record {
+        let runtime = if v.worker.is_some() {
+            crate::config::session::RuntimeKind::Headless
+        } else {
+            config.sessions.runtime
+        };
         let now = now_ms();
         Record {
             key: v.key.clone(),
@@ -1361,7 +1366,7 @@ impl<R: Runtime> Lanes<R> {
             },
             spend: None,
             priority: record::default_priority(),
-            runtime: config.sessions.runtime,
+            runtime,
             worker: v.worker.clone(),
             empty_workspace: None,
             empty_owner_admitted: false,
