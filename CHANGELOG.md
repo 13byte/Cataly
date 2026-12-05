@@ -334,6 +334,16 @@
 - The README and its diagrams are written anew: what Cataly gives you, how it fits together, and
   what it does not do.
 
+### Performance
+
+- Confirming that a running session took a written batch looks for the batch's marker in its
+  session file without also proving the marker absent, which read and parsed the whole file; the
+  full search runs once that process is gone, when absence decides. The marker scan also uses the
+  standard library's substring search. On a 45.8 MB lead transcript a check while the marker is
+  not there yet takes 268 → 41–46 ms of CPU, one that finds it near the end 46 → 8 ms (checks repeat
+  every 5 s, and shortly after each user message, until the batch is confirmed); a full search for
+  a session that is gone 268 → 94 ms.
+
 ### Removed
 
 - Named slots: `cataly slot`, its queue, the `lane.slots` op and `[coord.slots]` (accepted and
