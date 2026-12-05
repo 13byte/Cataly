@@ -37,6 +37,8 @@
 #                               as slow does); omp-data/hold-idle is consumed by a held turn to clear
 #                               streaming and emit session_settled without releasing its delayed final
 #                               answer;
+#                               held-finished-<session id> marks when the released held turn has
+#                               written its completion frames, after the streaming marker clears;
 #                               omp-data/noentry answers the prompt and writes nothing
 #                               (omp-data/noentry-once: for the next turn only); with omp-data/ask
 #                               a message containing ASK opens the HTML `form` dialog stock OMP's ask
@@ -257,6 +259,7 @@ turn() {
     */sessions/lanes/*) [ -f "$dir/lane-answer.json" ] && answer=$(cat "$dir/lane-answer.json") ;;
     esac
     if [ -n "$held" ]; then
+        rm -f "$dir/held-finished-$id"
         touch "$dir/held-$id"
         (
             # Like the background-result poller below, a held turn ends with its session.
@@ -279,6 +282,7 @@ turn() {
             else
                 finish "$answer" "$2"
             fi
+            touch "$dir/held-finished-$id"
         ) &
         return
     fi

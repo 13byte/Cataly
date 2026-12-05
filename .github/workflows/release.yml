@@ -101,6 +101,10 @@ jobs:
   ci:
     needs: reuse
     if: needs.reuse.outputs.run == ''
+    # ci.yml's `targets` reads pull request labels; a called workflow gets no more than this.
+    permissions:
+      contents: read
+      pull-requests: read
     uses: ./.github/workflows/ci.yml
 
   # A job whose needs include a skipped job is skipped unless its condition says otherwise, so this

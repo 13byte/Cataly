@@ -3742,26 +3742,36 @@ fn a_remote_approval_press_reaches_omp_once() {
     hub.start();
     ready(&hub);
     let request = "800000000000000433";
+    let create_response = fake.hold_create(CH);
     fake.say(FakeDiscord::message(
         CH,
         800_000_000_000_000_433,
         OWNER,
         "please APPROVE this",
     ));
+    // Discord has posted the reply, but the hub does not know its message ID yet.
+    let placeholder = fake.wait(WAIT, |f| {
+        f.bot_messages(CH)
+            .into_iter()
+            .find(|m| m["message_reference"]["message_id"] == request)
+    });
+    assert!(
+        placeholder["components"]
+            .as_array()
+            .is_none_or(Vec::is_empty),
+        "approval buttons became visible before the message ID was known: {placeholder}"
+    );
+    let id = placeholder["id"].as_str().unwrap();
+    let edit_response = fake.hold("PATCH", &format!("/channels/{CH}/messages/{id}"));
+    create_response.send(()).unwrap();
     let card = question(&fake);
-    let posted = fake
-        .creates()
-        .into_iter()
-        .find(|c| {
-            c.body["components"]
-                .as_array()
-                .is_some_and(|c| !c.is_empty())
-        })
-        .unwrap();
-    assert_eq!(posted.path, format!("/channels/{CH}/messages"));
-    assert_eq!(reference(&posted).as_deref(), Some(request));
-    let id = card["id"].as_str().unwrap().to_string();
-    fake.press(OWNER, CH, &id, &button(&card, 0));
+    assert_eq!(card["id"], id, "the buttons go on the reply");
+
+    // Press as soon as the buttons are visible, without waiting for the edit response.
+    fake.press(OWNER, CH, id, &button(&card, 0));
+    let ack = fake.wait(WAIT, |f| f.calls("POST", "/callback").into_iter().next());
+    assert_eq!(ack.body["type"], 7, "press was not accepted: {}", ack.body);
+    edit_response.send(()).unwrap();
     // The press answers the dialog; the turn it held then ends and its answer replies to the request.
     fake.wait(WAIT, |f| {
         f.creates().into_iter().find(|c| {
@@ -3778,7 +3788,12 @@ fn a_remote_approval_press_reaches_omp_once() {
     let approved =
         json!({ "type": "extension_ui_response", "id": "approval-1", "value": "Approve Once" });
     assert_eq!(responses(), vec![approved.clone()]);
-    fake.press(OWNER, CH, &id, &button(&card, 0));
+    fake.wait(WAIT, |f| {
+        f.bot_messages(CH)
+            .into_iter()
+            .find(|m| m["id"] == id && m["components"] == json!([]))
+    });
+    fake.press(OWNER, CH, id, &button(&card, 0));
     let late = fake.wait(WAIT, |f| f.calls("POST", "/callback").into_iter().nth(1));
     assert_eq!(late.body["type"], 4, "a second press is refused");
     assert_eq!(responses(), vec![approved], "OMP got the approval once");
