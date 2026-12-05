@@ -23,12 +23,13 @@ on:
 permissions:
   contents: read
 
-# One run per event and ref. A newer push to a pull request or to main cancels the older run's
-# checks; on main only the newest commit is tested to the end (a release runs the full CI on its
-# tagged commit when that commit has no green run). Closing or merging a pull request cancels its
-# running checks too.
+# One run per event and pull request (or ref). A newer push to a pull request or to main cancels
+# the older run's checks; on main only the newest commit is tested to the end (a release runs the
+# full CI on its tagged commit when that commit has no green run). Closing or merging a pull
+# request cancels its running checks too: the group names the pull request's number, since the
+# `closed` event of a merged pull request has the base branch as its `github.ref`.
 concurrency:
-  group: ci-${{ github.event_name }}-${{ github.ref }}
+  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
 
 env:
