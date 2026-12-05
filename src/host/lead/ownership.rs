@@ -1,6 +1,7 @@
 //! Pre-bind process ownership. An absent or incomplete journal is unknown, never proof of exit. A
 //! start on a worker is reconciled by its attempt token there; a disconnect alone proves nothing.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -40,10 +41,35 @@ struct Terminal {
 mod retention;
 pub(crate) use retention::prune;
 
+/// The journals of the attempts this hub process still owns: prepared and not yet dropped. Such an
+/// attempt is not settled even while the store does not reference it yet (a fresh lead is bound
+/// only after its hello), so retention leaves its journal alone: reconciling a Tern start before
+/// its hello would close the block it is starting.
+static LIVE: std::sync::Mutex<BTreeSet<PathBuf>> = std::sync::Mutex::new(BTreeSet::new());
+
+/// Whether this hub process still owns the attempt journaled at `path`.
+fn owned_here(path: &Path) -> bool {
+    LIVE.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(path)
+}
+
 #[derive(Debug)]
 pub(crate) struct Ownership {
     path: PathBuf,
     evidence: std::sync::Mutex<Evidence>,
+    /// This owner registered its journal in [`LIVE`] and unregisters it when it drops.
+    live: bool,
+}
+
+impl Drop for Ownership {
+    fn drop(&mut self) {
+        if self.live {
+            LIVE.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&self.path);
+        }
+    }
 }
 
 impl Ownership {
@@ -60,9 +86,17 @@ impl Ownership {
             terminal: None,
         };
         let bytes = serde_json::to_vec(&evidence).map_err(|e| e.to_string())?;
+        let path = dir.join(format!("{handle}.json"));
+        // Registered before the journal exists, so retention never finds it unowned; a failed
+        // create drops the owner, which unregisters it.
+        let live = LIVE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(path.clone());
         let owner = Self {
-            path: dir.join(format!("{handle}.json")),
+            path,
             evidence: std::sync::Mutex::new(evidence),
+            live,
         };
         fs::create_atomic(&owner.path, &bytes).map_err(|e| e.to_string())?;
         Ok(owner)
@@ -265,6 +299,7 @@ pub(crate) async fn reconcile(state: &Path, handle: &str) -> Result<Cleanup, Str
         let owner = Ownership {
             path,
             evidence: std::sync::Mutex::new(evidence),
+            live: false,
         };
         return owner.close_terminal(Duration::ZERO).await;
     }

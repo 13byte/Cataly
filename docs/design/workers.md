@@ -47,8 +47,8 @@ Tailscale claims cite their public documentation (Sources at the end). Estimates
   of its lanes. Nothing else. Cancelling a request releases its pending-operation count. A cancelled
   spawn drops its unclaimed channel, even if it arrives later, ending the child's input; cancellation
   is not a reap acknowledgement, so attempt reconciliation still applies (2.4).
-- Remote lanes are **headless** only. Tern lanes need a terminal on the hub's screen; a remote tern lane
-  is refused by name.
+- Remote lanes are **headless** only, whatever the hub's `[sessions] runtime` says. Tern needs a
+  terminal on the hub's screen, so it stays a local runtime rather than a reason to refuse remote work.
 - The `Headless` runtime stays one implementation. What changes is where its child lives: `command::attach`
   becomes `Place::attach`, where `Place` is `Local` or `Worker(name)`. A remote child gives the same
   stdin, stdout and close as a local one, so `omp::rpc`, the session actor, dialogs, the spend guard, the
@@ -227,7 +227,8 @@ changes, because tools come from the hub.
 
 - `lane.open` takes `worker` (a configured name). The hub refuses: an unknown worker; one that is not
   connected or cannot connect within 10 s ("offline since …"); a full one (`lanes` reached); an
-  incompatible one; a tern lane.
+  incompatible one. Runtime selection is local: a worker lane is always created headless, also when
+  `[sessions] runtime = "tern"`.
 - **Lead rule**, in its guidance: set `worker` only when the owner named that machine or a platform only
   it offers ("리눅스에서 테스트해" while the hub is a Mac), or the repository's origin is listed in that
   worker's `repos`. Never for load or speed alone. Two candidates: ask. `lane.workers` lists name, OS and

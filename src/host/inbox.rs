@@ -1983,6 +1983,42 @@ mod tests {
         assert_eq!(fake.seen("follow_up").len(), 1);
     }
 
+    /// The hub's own interrupt ends a turn that only waited for background work: OMP folds that
+    /// work's result in without starting a turn, so the session is idle at once, its inbox goes as
+    /// a wake rather than a follow-up that never runs, and a second interrupt finds it idle (#486).
+    #[tokio::test]
+    async fn an_interrupted_turn_awaiting_background_work_is_idle_and_its_inbox_goes() {
+        let (mailbox, fake, session, _dir) = box_and_session("inbox-interrupt-awaiting").await;
+        streaming(&fake, &session).await;
+        fake.set(|s| s.abort_awaits = true);
+        assert!(
+            session
+                .interrupt()
+                .await
+                .unwrap()
+                .starts_with("interrupted")
+        );
+        fake.wait_for(&session, |s| s.fresh && s.status == Status::Idle)
+            .await;
+        let (_, _, notes) = mailbox
+            .deliver(&owner("after the interrupt", None), Some(&*session), false)
+            .await
+            .unwrap();
+        assert!(matches!(notes.as_slice(), [Note::Sent { .. }]), "{notes:?}");
+        assert!(
+            fake.wait_seen("prompt", 1).await["message"]
+                .as_str()
+                .unwrap()
+                .contains("after the interrupt")
+        );
+        assert_eq!(fake.seen("follow_up").len(), 0);
+        assert_eq!(
+            session.interrupt().await.unwrap_err(),
+            "nothing to interrupt"
+        );
+        assert_eq!(session.snapshot().status, Status::Idle);
+    }
+
     /// Messages that wait behind an unconfirmed steer go together in the next one, in arrival order,
     /// each under its sender; every batch is confirmed exactly once by its own entry.
     #[tokio::test]

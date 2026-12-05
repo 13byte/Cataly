@@ -48,6 +48,8 @@ pub struct Seen {
     pub body: Value,
     /// A multipart body's files, by name, each with its size.
     pub files: Vec<(String, usize)>,
+    /// A multipart body's files, by name, each with its bytes.
+    pub file_bytes: Vec<(String, Vec<u8>)>,
 }
 
 /// A command for the Gateway connection.
@@ -67,6 +69,12 @@ struct Interaction {
     source: String,
     /// The new reply for type 4 or 5, or the source message for type 6 or 7.
     original: Option<String>,
+}
+
+/// What `GET /files/<name>` answers.
+enum Served {
+    Bytes(Vec<u8>),
+    Redirect(String),
 }
 
 #[derive(Default)]
@@ -125,6 +133,10 @@ struct State {
     hold_thread_starts: bool,
     /// Setup: forums cannot be made (a server without them).
     no_forums: bool,
+    /// Attachments served at `GET /files/<name>`, as the CDN would.
+    files: HashMap<String, Served>,
+    /// Statuses for the next profile changes, answered after they were applied.
+    profile_script: Vec<u16>,
 }
 
 pub struct FakeDiscord {
@@ -520,6 +532,27 @@ impl FakeDiscord {
         self.state.lock().unwrap().app_flags
     }
 
+    /// Serves `bytes` at `<base>/files/<name>`, without authorization, as an attachment's CDN link;
+    /// returns the address.
+    pub fn serve_file(&self, name: &str, bytes: &[u8]) -> String {
+        let mut s = self.state.lock().unwrap();
+        s.files.insert(name.into(), Served::Bytes(bytes.to_vec()));
+        format!("{}/files/{name}", self.base())
+    }
+
+    /// Makes `<base>/files/<name>` a redirect to `to`; returns its address.
+    pub fn redirect_file(&self, name: &str, to: &str) -> String {
+        let mut s = self.state.lock().unwrap();
+        s.files.insert(name.into(), Served::Redirect(to.into()));
+        format!("{}/files/{name}", self.base())
+    }
+
+    /// Statuses for the next profile changes (`PATCH /users/@me`): each is answered after the change
+    /// was applied, as a server that did the work but whose answer was lost or failed.
+    pub fn script_profile(&self, statuses: &[u16]) {
+        self.state.lock().unwrap().profile_script.extend(statuses);
+    }
+
     /// The bot's avatar or banner as its owner set it by hand: `hash`, from unknown data.
     pub fn set_image(&self, field: &str, hash: &str) {
         self.state
@@ -804,6 +837,34 @@ fn access(s: &State, method: &str, parts: &[&str]) -> Option<Response<Full<Bytes
     }
 }
 
+/// The bot account, read or changed (`avatar`, `banner`). A scripted status: a 4xx refuses the
+/// change; any other answers it after it was applied, as a server that did the work but whose
+/// answer failed (it may have happened).
+fn bot_profile(s: &mut State, method: &str, body: &Value) -> Response<Full<Bytes>> {
+    let scripted =
+        (method == "PATCH" && !s.profile_script.is_empty()).then(|| s.profile_script.remove(0));
+    let refusal = |status| reply(status, &json!({ "message": "scripted", "code": 50035 }));
+    if let Some(status @ 400..500) = scripted {
+        return refusal(status);
+    }
+    for field in ["avatar", "banner"] {
+        if let Some(data) = body[field].as_str() {
+            s.next_id += 1;
+            let hash = format!("{field}-{}", s.next_id);
+            s.profile.insert(field.into(), (hash, data.into()));
+        }
+    }
+    if let Some(status) = scripted {
+        return refusal(status);
+    }
+    let hash = |f: &str| s.profile.get(f).map(|(h, _)| h.clone());
+    reply(
+        200,
+        &json!({"id": BOT, "username": "fake-bot", "bot": true,
+            "avatar": hash("avatar"), "banner": hash("banner")}),
+    )
+}
+
 /// The calls `cataly setup` makes: the bot account (its avatar and banner kept and changed), the
 /// application's intent flags, the bot's servers, a server's channels and a new channel.
 fn setup_route(
@@ -826,21 +887,7 @@ fn setup_route(
             }
             reply(200, &application(s))
         }
-        ("GET" | "PATCH", ["users", "@me"]) => {
-            for field in ["avatar", "banner"] {
-                if let Some(data) = body[field].as_str() {
-                    s.next_id += 1;
-                    let hash = format!("{field}-{}", s.next_id);
-                    s.profile.insert(field.into(), (hash, data.into()));
-                }
-            }
-            let hash = |f: &str| s.profile.get(f).map(|(h, _)| h.clone());
-            reply(
-                200,
-                &json!({"id": BOT, "username": "fake-bot", "bot": true,
-                    "avatar": hash("avatar"), "banner": hash("banner")}),
-            )
-        }
+        ("GET" | "PATCH", ["users", "@me"]) => bot_profile(s, method, body),
         ("GET", ["users", "@me", "guilds"]) => reply(200, &Value::Array(s.guilds.clone())),
         // One direct-message channel per recipient, as Discord answers it every time.
         ("POST", ["users", "@me", "channels"]) => {
@@ -951,13 +998,13 @@ async fn answer(
         .map(str::to_string);
     let content_type = req.headers().get("content-type").cloned();
     let bytes = req.into_body().collect().await.unwrap().to_bytes();
-    let (body, files) = decode(content_type.as_ref().and_then(|v| v.to_str().ok()), &bytes);
+    let captured = decode(content_type.as_ref().and_then(|v| v.to_str().ok()), &bytes);
     let release = state
         .lock()
         .unwrap()
         .holds
         .remove(&(method.clone(), path.clone()));
-    let (response, held) = respond(&state, &method, &path, &query, authorization, &body, files);
+    let (response, held) = respond(&state, &method, &path, &query, authorization, captured);
     if let Some(release) = release {
         let _ = release.await;
     }
@@ -974,23 +1021,17 @@ fn respond(
     path: &str,
     query: &str,
     authorization: Option<String>,
-    body: &Value,
-    files: Vec<(String, usize)>,
+    captured: Captured,
 ) -> (Response<Full<Bytes>>, bool) {
     let mut s = state.lock().unwrap();
     let refused = s
         .token
         .as_ref()
         .is_some_and(|t| authorization.as_deref() != Some(format!("Bot {t}").as_str()));
-    s.seen.push(Seen {
-        received_at: Instant::now(),
-        method: method.to_string(),
-        path: path.to_string(),
-        query: query.to_string(),
-        authorization,
-        body: body.clone(),
-        files,
-    });
+    let seen = seen_of(method, path, query, authorization, captured);
+    let body = seen.body.clone();
+    s.seen.push(seen);
+    let body = &body;
     let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
     if let ("PATCH", ["webhooks", application, token, "messages", "@original"]) =
         (method, parts.as_slice())
@@ -1025,6 +1066,7 @@ fn respond(
     let mut held = false;
     let response = match (method, parts.as_slice()) {
         ("GET", ["applications", "@me"]) => reply(200, &application(&s)),
+        ("GET", ["files", name]) => served(&s, name),
         ("GET", ["gateway"]) => {
             let url = s
                 .channels
@@ -1077,6 +1119,23 @@ fn respond(
     (response, held)
 }
 
+/// What `GET /files/<name>` answers: the bytes, a redirect, or Discord's unknown.
+fn served(s: &State, name: &str) -> Response<Full<Bytes>> {
+    match s.files.get(name) {
+        Some(Served::Bytes(bytes)) => Response::builder()
+            .status(200)
+            .header("content-type", "application/octet-stream")
+            .body(Full::new(Bytes::from(bytes.clone())))
+            .unwrap(),
+        Some(Served::Redirect(to)) => Response::builder()
+            .status(302)
+            .header("location", to.as_str())
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
+        None => reply(404, &json!({ "message": "Unknown", "code": 0 })),
+    }
+}
+
 /// One page of a channel's history, newest first, as `limit` and `before` ask.
 fn history_page(s: &State, id: &str, query: &str) -> Response<Full<Bytes>> {
     let limit = usize::try_from(param(query, "limit").unwrap_or(50)).unwrap();
@@ -1092,14 +1151,47 @@ fn history_page(s: &State, id: &str, query: &str) -> Response<Full<Bytes>> {
     reply(200, &Value::Array(page))
 }
 
+/// One request as the fake records it.
+fn seen_of(
+    method: &str,
+    path: &str,
+    query: &str,
+    authorization: Option<String>,
+    captured: Captured,
+) -> Seen {
+    Seen {
+        received_at: Instant::now(),
+        method: method.to_string(),
+        path: path.to_string(),
+        query: query.to_string(),
+        authorization,
+        files: captured
+            .file_bytes
+            .iter()
+            .map(|(name, bytes)| (name.clone(), bytes.len()))
+            .collect(),
+        body: captured.body.clone(),
+        file_bytes: captured.file_bytes,
+    }
+}
+
 /// A request body: JSON, or a multipart body's `payload_json` with its files.
-fn decode(content_type: Option<&str>, bytes: &[u8]) -> (Value, Vec<(String, usize)>) {
+struct Captured {
+    body: Value,
+    /// Each file's name and bytes.
+    file_bytes: Vec<(String, Vec<u8>)>,
+}
+
+fn decode(content_type: Option<&str>, bytes: &[u8]) -> Captured {
     match content_type.and_then(|c| c.strip_prefix("multipart/form-data; boundary=")) {
-        Some(boundary) => multipart(bytes, boundary),
-        None => (
-            serde_json::from_slice(bytes).unwrap_or(Value::Null),
-            Vec::new(),
-        ),
+        Some(boundary) => {
+            let (body, file_bytes) = multipart(bytes, boundary);
+            Captured { body, file_bytes }
+        }
+        None => Captured {
+            body: serde_json::from_slice(bytes).unwrap_or(Value::Null),
+            file_bytes: Vec::new(),
+        },
     }
 }
 
@@ -1393,11 +1485,11 @@ fn create(s: &mut State, id: &str, body: &Value) -> Response<Full<Bytes>> {
     reply(200, &created)
 }
 
-/// The `payload_json` part of a multipart body and the name and size of each file part.
-fn multipart(bytes: &[u8], boundary: &str) -> (Value, Vec<(String, usize)>) {
+/// The `payload_json` part of a multipart body and the name and bytes of each file part.
+fn multipart(bytes: &[u8], boundary: &str) -> (Value, Vec<(String, Vec<u8>)>) {
     let delimiter = format!("--{boundary}");
     let mut payload = Value::Null;
-    let mut files = Vec::new();
+    let mut file_bytes = Vec::new();
     let find = |hay: &[u8], needle: &[u8], from: usize| {
         hay.get(from..)?
             .windows(needle.len())
@@ -1421,12 +1513,12 @@ fn multipart(bytes: &[u8], boundary: &str) -> (Value, Vec<(String, usize)>) {
                 .nth(1)
                 .and_then(|r| r.split('"').next())
             {
-                files.push((name.to_string(), data.len()));
+                file_bytes.push((name.to_string(), data.to_vec()));
             }
         }
         at = end;
     }
-    (payload, files)
+    (payload, file_bytes)
 }
 
 impl FakeDiscord {
