@@ -144,7 +144,7 @@ Then the defaults, each applied only where the config says nothing yet:
 | Work-session forum | the forum `#cataly-work`, where each [work session](#work) opens as a post tagged with where it stands (진행 / 확인 필요 / 끝남, or In progress / Needs you / Done in English, after `[hub] language`): a watched forum that already carries these tags is kept whatever its name, else a forum of that name is reused, else one is created in the `Cataly` category like the channels above. Setup adds the forum to `channels` and makes `#cataly` the `home` when several channels are watched. When Discord refuses the forum (a server without forums, for one), setup says so and carries on without it; work sessions then open threads on your messages, and a later run tries again | |
 | Cataly | the model OMP starts with (`omp config get modelRoles`) | `--model provider/id`, `--cwd` |
 | Remote approvals | on: OMP's permission requests get buttons; only your presses count | `--approvals on\|off` |
-| Bot profile | Cataly's avatar and banner on the bot (`PATCH /users/@me`) and the avatar as the application's icon (`PATCH /applications/@me`), each only where there is none or still the one Cataly set; your own images are kept | `--profile` re-applies Cataly's |
+| Bot profile | Cataly's avatar and banner on the bot (`PATCH /users/@me`) and the avatar as the application's icon (`PATCH /applications/@me`), each only where there is none or still the one Cataly set; your own images are kept, including one you chose in chat with Cataly (`avatar.set`: an image attached to your own message, taken only from Discord's CDN, recorded in `discord-profile.json` as your choice) | `--profile` re-applies Cataly's |
 | Home backup | to `<gh login>/cataly-home`, private, created if absent, when `gh` is logged in (see [Home backup](#home-backup)) | `--backup on\|off`, `--backup-repo owner/name` |
 | Jobs | `[jobs.health]` and `[jobs.pressure]` with their defaults, notices to `#cataly-ops`, unless a job of that kind exists | |
 | Service | the user service, enabled and started (see [`cataly service enable`](#cataly-service-enable)); only for an installed release, and not once you turned it off (`[setup] service = false`) | `--service on\|off` |
@@ -318,8 +318,8 @@ usable by hosted code. See [the safety limits](../DESIGN.md#92-accidental-spend-
 | `credentials` | list of strings | `[]` | environment variable names: upper-case letters, digits, `_`, not starting with a digit, not starting with `CATALY_` | Variables passed from the hub's environment to OMP (provider keys). Nothing else is passed. A name the hosted policy pins (`PI_PY`, `PI_JS`) gets the overlay's value instead. |
 | `extra_flags` | list of strings | `[]` | `--name` or `--name=value` only | Extra OMP command-line flags. Refused: flags the hub sets itself (`--mode`, `--session-dir`, `--resume`/`-r`, `--continue`/`-c`, `--restore`, `--fork`, `--print`/`-p`, `--goal`, `--plan`, `--approval-mode`, `--auto-approve`, `--yolo`, `--cwd`, `--config`, `--model`, `--thinking`, `--append-system-prompt`, `--system-prompt`, `--tools`, `--no-session`), `--extension`, and anything starting with `approval` or containing `approve`. |
 | `spend_phrases` | list of strings | `[]` | any; matched case-insensitively, blanks dropped | Extra phrases that mark an OMP dialog as an offer to spend money, beside the built-in ones. Such dialogs are never accepted for you. |
-| `runtime` | string | `"headless"` | `headless`, `tern` | Where new sessions run. A stored session keeps the runtime it started with. |
-| `tern` | string | `"tern"` | non-blank; absolute path or name on `PATH` | The Tern executable, used when `runtime = "tern"`. |
+| `runtime` | string | `"headless"` | `headless`, `tern` | Where new sessions on this machine run. Work sessions on remote workers always run headless, independent of this setting. A stored session keeps the runtime selected when it started. |
+| `tern` | string | `"tern"` | non-blank; absolute path or name on `PATH` | The Tern executable, used for sessions on this machine when `runtime = "tern"`. |
 | `tern_session` | string | none (the session shown) | any non-blank name | The Tern session new blocks open in. |
 
 ```toml
@@ -340,7 +340,7 @@ has no chat session to answer messages.
 | `thinking` | string | OMP's default | `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `auto` | Thinking level. |
 | `cwd` | string | your home folder | absolute path | Working folder for a new chat session. On resume, Cataly keeps the folder recorded in its session (a real folder you own), even if this setting or the default has changed. |
 | `session_id` | string | none | any non-blank | Cataly resumes exactly this earlier conversation, even behind newer ones; if it cannot, Cataly is held, never replaced. `cataly chat start --fresh` is refused while it is set. |
-| `instructions` | string | none | absolute path to an owner-only file | Role instructions appended to Cataly's system prompt. |
+| `instructions` | string | none | absolute path to an owner-only file | Role instructions appended to Cataly's system prompt. Cataly's name and personality, set in chat with `persona.set` on your message, live in one block of this file marked `<!-- cataly persona`; the rest of the file stays as you wrote it. The name must be a word of that message and the personality text whole sentences or whole lines of it, copied word for word (a fragment such as the part after a comma is refused), so Cataly adds nothing of its own; Cataly then shows you the saved words. They reach Cataly when its session next starts. |
 | `autostart` | boolean | `true` | | Start Cataly when the hub starts. |
 | `work_threads` | string | `"work"` | `work`, `cataly` | Who takes your messages in a work session's Discord thread. `work`: the session that owns the thread; two sessions claiming it hold the message. `cataly`: Cataly receives it with a line naming the work session, answers you in the thread, and passes the session its part with `work.send`, even when it is busy. Replies and presses answering Cataly's questions go to Cataly either way. With `cataly` the thread is Cataly's: the hub posts none of the work session's reports or last words there; they wake Cataly instead, which decides what you read there. Every work session alert reaches Cataly too, besides those you are told. |
 | `idle_sleep` | duration | `"2h"` | `"0s"` (off), or `"5m"` to `"720h"` | Put Cataly to sleep after it has been fully idle this long: no turn running, no message waiting for it or in doubt, no open question or approval card, no open work session and no message of yours still unanswered with a reminder to come (reminders reach Cataly only while it is awake). Quiet notes that wait for its next turn do not keep it awake; they go with its first turn after it wakes. The hub then stops Cataly's OMP the orderly way (never during a turn) and keeps its session. A message that would start a turn (yours, an urgent event, a work session report, `cataly chat send`) resumes the same session and is delivered once it is accepted. `cataly chat stop` and `cataly chat start` work as usual when Cataly is asleep, and an update keeps it asleep. |
@@ -889,6 +889,8 @@ lines; the panel words them, in `[hub] language`, and the event log keeps them a
 |---|---|---|---|---|
 | `destination` | string | `"cataly-ops"` when that is a Discord destination | a Discord destination in `[destinations]`; `""` turns the room off | Where the panel and alerts go. |
 | `mute` | duration | `"1h"` | 1m–24h | How long the mute button silences new alerts. |
+| `banner` | string | none | absolute path, or from your home folder as `~/…` | A PNG or JPEG image for the panel's banner, up to 8 MiB; 1024×341 (3:1) fits best. Unset shows the embedded artwork. |
+| `thumbnail` | string | none | absolute path, or from your home folder as `~/…` | A PNG or JPEG image for the alerts' thumbnail, up to 8 MiB; 512×512 fits best. Unset shows the embedded artwork. |
 | `alerts.pressure` | boolean | `true` | | Post when the host is low on memory or disk (`host.low`). |
 | `alerts.quota` | boolean | `true` | | Post when a provider limit reaches an alert level (`quota.level`). |
 | `alerts.jobs` | boolean | `true` | | Post when a job routed here fails twice in a row. |
@@ -897,7 +899,7 @@ lines; the panel words them, in `[hub] language`, and the event log keeps them a
 | `alerts.mail` | boolean | `true` | | Post new items of an `items` job, such as a mail watch (`items.new`). |
 
 **The panel** is one Discord [Components V2](https://discord.com/developers/docs/components/reference)
-message: created once with Cataly's banner, pinned when the bot may pin (the Pin Messages or
+message: created once with its banner, pinned when the bot may pin (the Pin Messages or
 Manage Messages permission; without it the panel stays unpinned and its last line says so), and
 then edited in place: at most once a minute when something shown changed (a state, a reason, the
 colour, a count, a job, a recent event), and at most once every 15 minutes when only the moving
@@ -971,6 +973,15 @@ A watched channel the bot cannot read, when intake starts, when the channels cha
 leaves intake alone with one `relay.held` notice naming the missing permission; the other
 channels are read as before. It is checked again at the next start or channel change.
 
+**The images** are Cataly's own unless `banner` and `thumbnail` name yours: PNG or JPEG, told by
+the file's first bytes rather than its extension, at most 8 MiB each (under Discord's upload
+limit), uploaded under the matching extension so Discord shows them. A file that is missing,
+unreadable, too large or not a PNG or JPEG is not a configuration error: the embedded image is
+uploaded instead, the hub logs the reason once, and `cataly config check` names it as a warning.
+The files are read on each pass of the panel (at least every 30 seconds), so an image replaced on
+disk reaches the panel already posted, with its attachment uploaded again, within a minute; a
+configuration change reaches it at the next pass after `cataly config reload` or a restart.
+
 **Alerts** are small embeds with the thumbnail, each kind at most once an hour and none while
 muted. One whose condition clears (`host.cleared`, `backup.clean`, the job working again) is
 edited to show it resolved and when, instead of a new post.
@@ -978,6 +989,8 @@ edited to show it resolved and when, instead of a new post.
 ```toml
 [ops]
 mute = "30m"
+banner = "~/skin/panel-banner.png"
+thumbnail = "~/skin/panel-thumb.jpg"
 alerts = { github = false }
 ```
 
@@ -1007,8 +1020,9 @@ coordination documents of kind `worker` (no schema migration).
 Work sessions on a worker: `work.open` takes `worker = <name>` (Cataly sets it only from evidence). The
 worker keeps one bare clone per Git origin under `<root>/repos/` and a worktree per work session under
 `<root>/lanes/<key>`, at a commit that must be on the origin; the session file stays under
-`<root>/sessions/`. Remote starts use the worker's `work` cap and run headless only. `repos` is
-placement evidence, not an allow-list.
+`<root>/sessions/`. Remote starts use the worker's `work` cap and always run headless, independent
+of the hub's `[sessions] runtime`; recovery and reopening keep the runtime stored with the session.
+`repos` is placement evidence, not an allow-list.
 
 For work without a checkout, pass `"workspace": "empty"` and an explicit `worker` name, and omit
 `cwd` and `worktree`. Cataly ignores `[work] cwd` for this open and starts OMP in

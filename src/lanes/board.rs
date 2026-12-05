@@ -28,11 +28,14 @@ pub(crate) trait Board: Send + Sync {
         text: &'a str,
         nonce: &'a str,
     ) -> BoxFut<'a, Result<String, (bool, String)>>;
+    /// Replaces a post's body. `upload` sends the board's images again, replacing the ones it
+    /// has (a changed image); without it the post keeps them.
     fn board_edit<'a>(
         &'a self,
         channel: &'a str,
         message: &'a str,
         text: &'a str,
+        upload: bool,
     ) -> BoxFut<'a, Result<(), String>>;
     /// Deletes a post; one already gone counts as deleted.
     fn board_delete<'a>(
@@ -75,18 +78,31 @@ pub(crate) struct Post {
     /// SHA-256 of the gist the post last showed; empty before the first post that recorded it.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub(crate) gist: String,
+    /// The images the post last uploaded, by their digest; empty while it shows the stock ones.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(crate) media: String,
     pub(crate) attempts: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) search_before: Option<String>,
 }
 
+/// What a post shows: its body, the gist worth an edit within the minute, and the digest of the
+/// images the body refers to (empty while they are the stock ones).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Shown<'a> {
+    pub(crate) body: &'a str,
+    pub(crate) gist: &'a str,
+    pub(crate) media: &'a str,
+}
+
 /// One step for one destination; returns the post to store, or `None` when nothing is due. `write`
-/// stores the pending mark before the create.
+/// stores the pending mark before the create. A changed `shown.media` edits the post and uploads
+/// its images again.
 pub(crate) async fn step<B: Board + ?Sized, F, Fut>(
     board: &B,
     channel: &str,
     post: &Post,
-    body: &str,
+    shown: Shown<'_>,
     now: i64,
     write: F,
 ) -> Option<Post>
@@ -125,16 +141,18 @@ where
             }
         }
     }
-    if prior.body == body || now - prior.at_ms < EVERY_MS {
+    let upload = prior.media != shown.media;
+    if (prior.body == shown.body && !upload) || now - prior.at_ms < EVERY_MS {
         return None;
     }
     let mut next = Post {
-        body: body.to_string(),
+        body: shown.body.to_string(),
         at_ms: now,
+        media: shown.media.to_string(),
         ..prior.clone()
     };
     if let Some(id) = &prior.message {
-        if let Err(e) = board.board_edit(channel, id, body).await {
+        if let Err(e) = board.board_edit(channel, id, shown.body, upload).await {
             crate::log::warn("board edit failed", &[("channel", &channel), ("error", &e)]);
             return Some(Post {
                 at_ms: now,
@@ -152,47 +170,50 @@ where
         return None;
     }
     let nonce = format!("board:{channel}:{}", next.attempts);
-    Some(match board.board_create(channel, body, &nonce).await {
-        Ok(id) => Post {
-            message: Some(id),
-            state: None,
-            ..next
-        },
-        Err((true, why)) => {
-            crate::log::warn(
-                "board creation uncertain",
-                &[("channel", &channel), ("error", &why)],
-            );
-            Post {
-                state: Some("doubt".into()),
-                ..next
-            }
-        }
-        Err((false, why)) => {
-            crate::log::warn(
-                "board creation refused",
-                &[("channel", &channel), ("error", &why)],
-            );
-            Post {
+    Some(
+        match board.board_create(channel, shown.body, &nonce).await {
+            Ok(id) => Post {
+                message: Some(id),
                 state: None,
-                body: String::new(),
                 ..next
+            },
+            Err((true, why)) => {
+                crate::log::warn(
+                    "board creation uncertain",
+                    &[("channel", &channel), ("error", &why)],
+                );
+                Post {
+                    state: Some("doubt".into()),
+                    ..next
+                }
             }
-        }
-    })
+            Err((false, why)) => {
+                crate::log::warn(
+                    "board creation refused",
+                    &[("channel", &channel), ("error", &why)],
+                );
+                Post {
+                    state: None,
+                    body: String::new(),
+                    ..next
+                }
+            }
+        },
+    )
 }
 
 /// One step for the post recorded under `key`, its record kept in the store: unchanged content and
 /// a pending or doubtful post are left alone; a change within the minute returns when it is due;
 /// else [`step`] runs and a new post is pinned. `shown` is the body and its gist, the part worth an
-/// edit within the minute; a body whose gist is the last post's waits [`QUIET_MS`] from it. `force`
-/// counts an unchanged body as a change (still at most once a minute).
+/// edit within the minute; a body whose gist is the last post's waits [`QUIET_MS`] from it, and a
+/// changed image is a change too. `force` counts an unchanged body as a change (still at most once
+/// a minute).
 pub(crate) async fn publish<B: Board + ?Sized>(
     store: &Store,
     board: &B,
     key: &str,
     channel: &str,
-    (body, gist): (&str, &str),
+    shown: Shown<'_>,
     now: i64,
     force: bool,
 ) -> Option<i64> {
@@ -210,11 +231,15 @@ pub(crate) async fn publish<B: Board + ?Sized>(
             return None;
         }
     };
-    if post.state.is_none() && !force && content(&post.body) == content(body) {
+    if post.state.is_none()
+        && !force
+        && content(&post.body) == content(shown.body)
+        && post.media == shown.media
+    {
         return None;
     }
-    let gist = crate::config::sha256_hex(gist.as_bytes());
-    let wait = if force || post.gist != gist {
+    let gist = crate::config::sha256_hex(shown.gist.as_bytes());
+    let wait = if force || post.gist != gist || post.media != shown.media {
         EVERY_MS
     } else {
         QUIET_MS
@@ -238,8 +263,8 @@ pub(crate) async fn publish<B: Board + ?Sized>(
         }
         saved
     };
-    let mut posted = step(board, channel, &post, body, now, write).await?;
-    if posted.body == body {
+    let mut posted = step(board, channel, &post, shown, now, write).await?;
+    if posted.body == shown.body {
         posted.gist = gist;
     }
     if created
@@ -423,6 +448,8 @@ mod tests {
     #[derive(Default)]
     struct Fake {
         calls: Mutex<Vec<String>>,
+        /// Each edit that sent the board's images again, by message.
+        uploads: Mutex<Vec<String>>,
         answer: Mutex<Option<Result<String, (bool, String)>>>,
         found: Mutex<Option<Result<Found, String>>>,
     }
@@ -456,8 +483,12 @@ mod tests {
             _c: &'a str,
             m: &'a str,
             text: &'a str,
+            upload: bool,
         ) -> BoxFut<'a, Result<(), String>> {
             self.calls.lock().unwrap().push(format!("edit {m} {text}"));
+            if upload {
+                self.uploads.lock().unwrap().push(m.to_string());
+            }
             Box::pin(async { Ok(()) })
         }
         fn board_delete<'a>(&'a self, _c: &'a str, m: &'a str) -> BoxFut<'a, Result<(), String>> {
@@ -470,36 +501,59 @@ mod tests {
         true
     }
 
+    /// A post's body with no gist, showing `media`.
+    fn shown<'a>(body: &'a str, media: &'a str) -> Shown<'a> {
+        Shown {
+            body,
+            gist: "",
+            media,
+        }
+    }
+
     /// Unknown history cannot trigger a create; finding the original edits that same message.
     #[tokio::test]
     async fn created_once_and_reconciled_after_a_lost_acknowledgement() {
         let fake = Fake::default();
         let p0 = Post::default();
-        let p1 = step(&fake, "c", &p0, "one", 100_000, ok).await.unwrap();
+        let p1 = step(&fake, "c", &p0, shown("one", ""), 100_000, ok)
+            .await
+            .unwrap();
         assert_eq!(p1.message.as_deref(), Some("700000000000000001"));
         assert!(
-            step(&fake, "c", &p1, "one", 400_000, ok).await.is_none(),
+            step(&fake, "c", &p1, shown("one", ""), 400_000, ok)
+                .await
+                .is_none(),
             "unchanged body"
         );
         assert!(
-            step(&fake, "c", &p1, "two", 130_000, ok).await.is_none(),
+            step(&fake, "c", &p1, shown("two", ""), 130_000, ok)
+                .await
+                .is_none(),
             "within the minute"
         );
-        let p2 = step(&fake, "c", &p1, "two", 160_001, ok).await.unwrap();
+        let p2 = step(&fake, "c", &p1, shown("two", ""), 160_001, ok)
+            .await
+            .unwrap();
         assert_eq!(p2.body, "two");
         assert_eq!(fake.calls.lock().unwrap().len(), 2);
         assert!(fake.calls.lock().unwrap()[1].starts_with("edit 700000000000000001"));
         // An uncertain create leaves the destination in doubt; nothing is created again.
         let fake = Fake::default();
         *fake.answer.lock().unwrap() = Some(Err((true, "timeout".into())));
-        let d = step(&fake, "c", &Post::default(), "one", 100_000, ok)
+        let d = step(&fake, "c", &Post::default(), shown("one", ""), 100_000, ok)
             .await
             .unwrap();
         assert_eq!(d.state.as_deref(), Some("doubt"));
-        assert!(step(&fake, "c", &d, "three", 900_000, ok).await.is_none());
+        assert!(
+            step(&fake, "c", &d, shown("three", ""), 900_000, ok)
+                .await
+                .is_none()
+        );
         assert_eq!(fake.calls.lock().unwrap().len(), 1);
         *fake.found.lock().unwrap() = Some(Ok(Found::Message("700000000000000099".into())));
-        let recovered = step(&fake, "c", &d, "three", 900_001, ok).await.unwrap();
+        let recovered = step(&fake, "c", &d, shown("three", ""), 900_001, ok)
+            .await
+            .unwrap();
         assert_eq!(recovered.message.as_deref(), Some("700000000000000099"));
         assert!(recovered.state.is_none());
         assert_eq!(
@@ -509,25 +563,65 @@ mod tests {
         // Only a complete successful search proving absence permits a new create.
         *fake.found.lock().unwrap() = Some(Ok(Found::Absent));
         *fake.answer.lock().unwrap() = Some(Ok("700000000000000100".into()));
-        let replaced = step(&fake, "c", &d, "four", 960_002, ok).await.unwrap();
+        let replaced = step(&fake, "c", &d, shown("four", ""), 960_002, ok)
+            .await
+            .unwrap();
         assert_eq!(replaced.message.as_deref(), Some("700000000000000100"));
         assert_eq!(fake.calls.lock().unwrap().last().unwrap(), "create four");
         // A clear refusal clears the pending mark, so a later pass may try again.
         let fake = Fake::default();
         *fake.answer.lock().unwrap() = Some(Err((false, "403".into())));
-        let r = step(&fake, "c", &Post::default(), "one", 100_000, ok)
+        let r = step(&fake, "c", &Post::default(), shown("one", ""), 100_000, ok)
             .await
             .unwrap();
         assert!(r.state.is_none() && r.message.is_none());
         // A pending mark that cannot be stored stops before the create.
         let fake = Fake::default();
         assert!(
-            step(&fake, "c", &Post::default(), "one", 100_000, |_| async {
-                false
-            })
+            step(
+                &fake,
+                "c",
+                &Post::default(),
+                shown("one", ""),
+                100_000,
+                |_| async { false }
+            )
             .await
             .is_none()
         );
         assert!(fake.calls.lock().unwrap().is_empty());
+    }
+
+    /// An image changed while the body stayed as it was is a change: the post is edited and its
+    /// images are sent again, once the minute allows.
+    #[tokio::test]
+    async fn a_changed_image_edits_the_post_and_sends_it_again() {
+        let fake = Fake::default();
+        let p1 = step(&fake, "c", &Post::default(), shown("one", ""), 100_000, ok)
+            .await
+            .unwrap();
+        assert_eq!(p1.media, "");
+        assert!(fake.uploads.lock().unwrap().is_empty());
+        let p2 = step(&fake, "c", &p1, shown("one", "digest"), 160_001, ok)
+            .await
+            .unwrap();
+        assert_eq!(p2.media, "digest");
+        assert_eq!(p2.body, "one");
+        assert_eq!(
+            fake.uploads.lock().unwrap().as_slice(),
+            ["700000000000000001"]
+        );
+        assert!(
+            step(&fake, "c", &p2, shown("one", "digest"), 900_000, ok)
+                .await
+                .is_none(),
+            "the same images again"
+        );
+        // Back to the stock images: they are sent again too.
+        let p3 = step(&fake, "c", &p2, shown("one", ""), 900_001, ok)
+            .await
+            .unwrap();
+        assert_eq!(p3.media, "");
+        assert_eq!(fake.uploads.lock().unwrap().len(), 2);
     }
 }
