@@ -252,6 +252,10 @@
   yourself stay.
 - The ops panel's lanes line uses the same words as the tags (`레인: 진행 2 · 확인 필요 1`), taken
   from the stored work-session state.
+- `[ops] banner` and `[ops] thumbnail` put your own PNG or JPEG images on the ops panel and its
+  alerts instead of the embedded artwork (1024×341 banner, 512×512 thumbnail, up to 8 MiB each).
+  A file that cannot be used falls back to the embedded image and is logged once; `cataly config
+  check` names it. An image changed while the hub runs is uploaded to the panel already posted.
 
 ### Voice
 
