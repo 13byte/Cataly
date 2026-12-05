@@ -652,8 +652,8 @@ fn an_open_card_keeps_the_lead_awake() {
 
 /// #486: an interrupt of a turn that left a background job running ends the turn at once, so the
 /// lead takes input and shows idle; the work is not cut off, though: stop without force is refused
-/// and idle-sleep waits for OMP to settle. Its inbox goes out meanwhile, and sleep resumes once
-/// OMP settles.
+/// and idle-sleep waits for OMP to settle. Once OMP settles with no turn, an orderly stop and
+/// sleep go ahead, and the inbox is delivered.
 #[test]
 fn an_interrupt_leaving_background_work_shows_idle_but_never_cuts_it_off() {
     let mut hub = sleepy_hub(&["awaiting"], "2s", "", "");
