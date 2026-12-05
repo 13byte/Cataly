@@ -776,9 +776,16 @@ fn an_open_lane_keeps_the_lead_awake() {
 
 #[test]
 fn the_lead_gets_the_proof_and_end_without_a_lane_start_notice() {
-    let mut hub = sleepy_hub(&[], "0s", "", "[lanes]\nmodel = \"fake/primary\"\n");
+    // This checks event delivery, not sleep. A zero debug idle timer can put the lead to
+    // sleep before its first live status is observed; turn sleep off in the lead config.
+    let mut hub = sleepy_hub(
+        &[],
+        "0s",
+        "idle_sleep = \"0s\"\n",
+        "[lanes]\nmodel = \"fake/primary\"\n",
+    );
     hub.start();
-    let first = live(&hub, &Value::Null);
+    let first = taking_input(&hub, &Value::Null);
     let file = &first["session"]["session_file"];
     let key = "proof-1";
     let params = serde_json::json!({
@@ -1169,6 +1176,8 @@ fn transcript_rollover_waits_for_the_active_turn_and_queues_the_next() {
 fn transcript_rollover_recovers_an_already_oversized_transcript_at_boot() {
     let mut w = wrapped("", None);
     let first = original(&mut w);
+    // Confirm the original delivery before growing its entry out of the search tail.
+    settled(&w.hub, |v| v["in_doubt"] == 0);
     assert!(w.hub.stop().success());
     grow_transcript(&first, 64 * 1024 * 1024 + 1);
 

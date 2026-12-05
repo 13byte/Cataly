@@ -40,7 +40,8 @@ pub(crate) struct LaneSettings {
     /// notices always reach the owner, in the lane's room (else the owner's home room).
     pub(crate) owner_alerts: bool,
     /// The 0.2.10 settings that kept lane text out of its threads (`post_kinds = []` or
-    /// `post_raw = false`), by path. Ignored: the text always posts; `config check` says so.
+    /// `post_raw = false`), by path. Ignored: the text posts unless the thread is Cataly's
+    /// (`[cataly] work_threads = "cataly"`); `config check` says so.
     pub(crate) quiet_posts: Vec<String>,
     /// The lanes' eval setting (`ask` by default); generic subagents inherit it, look-only lanes deny.
     pub(crate) eval: Eval,

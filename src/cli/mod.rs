@@ -427,11 +427,19 @@ fn config_check(path: &Path, as_json: bool) -> Result<(), Failure> {
             // Only reported: `config check` never writes the file.
             soon.extend(c.obsolete_hold().iter().map(|p| config::obsolete_notice(p)));
             soon.extend(c.retired.iter().map(|p| config::retired_notice(p)));
+            let cataly_threads = c.lead_takes_lane_threads();
             soon.extend(c.lanes.quiet_posts.iter().map(|p| {
-                format!(
-                    "{p} no longer keeps lane text out of its thread: reports and last words now \
-                     post there at once; it is ignored and can be deleted"
-                )
+                if cataly_threads {
+                    format!(
+                        "{p} is ignored and can be deleted: with work_threads = \"cataly\" the hub \
+                         posts no work session text in its thread; Cataly hears it and decides"
+                    )
+                } else {
+                    format!(
+                        "{p} no longer keeps lane text out of its thread: reports and last words \
+                         now post there at once; it is ignored and can be deleted"
+                    )
+                }
             }));
             if c.fallback.is_some() {
                 soon.push(
