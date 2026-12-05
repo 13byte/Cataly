@@ -134,9 +134,18 @@ impl Ops {
     }
 
     /// The images the panel and its alerts upload: the owner's files from `[ops]`, else the
-    /// embedded artwork. A file that cannot be used is told once, not on every pass.
-    fn media(&self, settings: &OpsSettings) -> Media {
-        let (media, complaints) = Media::load(settings);
+    /// embedded artwork. The files are read off the async runtime, up to two images of 8 MiB
+    /// each on every pass. A file that cannot be used is told once, not on every pass.
+    async fn media(&self, settings: &OpsSettings) -> Media {
+        let settings = settings.clone();
+        let (media, complaints) =
+            match tokio::task::spawn_blocking(move || Media::load(&settings)).await {
+                Ok(loaded) => loaded,
+                Err(e) => {
+                    log::warn("ops images not read", &[("error", &e.to_string())]);
+                    (Media::default(), Vec::new())
+                }
+            };
         let now = (!complaints.is_empty()).then(|| complaints.join("; "));
         let mut last = self.images.lock().unwrap_or_else(PoisonError::into_inner);
         if *last != now {
@@ -166,6 +175,10 @@ struct Alert {
     /// The alert post, when one was made.
     message: Option<String>,
     resolved_ms: Option<i64>,
+    /// The thumbnail the post was made with ([`Image::digest`]); empty for the embedded one, so a
+    /// record written before the owner could set images loads as the embedded one.
+    #[serde(default)]
+    thumb: String,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -309,7 +322,7 @@ impl<B: Board + ?Sized> Turn<'_, B> {
             board::Shown {
                 body: &body,
                 gist: &gist,
-                media: &self.media.digest(),
+                media: &self.media.banner.digest(),
             },
             now,
             force,
@@ -506,6 +519,7 @@ impl<B: Board + ?Sized> Turn<'_, B> {
                 opened_ms: self.now,
                 message,
                 resolved_ms: None,
+                thumb: self.media.thumbnail.digest(),
             },
         );
     }
@@ -530,13 +544,17 @@ impl<B: Board + ?Sized> Turn<'_, B> {
             self.lang,
             &self.media.thumbnail.name,
         );
-        // The thumbnail is uploaded again: the resolved card shows the image in use now.
-        if let Err(e) = self
+        // Only a thumbnail that changed since the post is uploaded again; with the embedded one
+        // the edit is the plain one an alert always had.
+        let thumb = self.media.thumbnail.digest();
+        let upload = alert.thumb != thumb;
+        match self
             .board
-            .board_edit(self.channel, &message, &body.to_string(), true)
+            .board_edit(self.channel, &message, &body.to_string(), upload)
             .await
         {
-            log::warn("ops alert not marked resolved", &[("error", &e)]);
+            Ok(()) => alert.thumb = thumb,
+            Err(e) => log::warn("ops alert not marked resolved", &[("error", &e)]),
         }
     }
 
@@ -831,7 +849,7 @@ async fn pass(ctx: &Arc<Ctx>, people: &PeopleFn) {
             Vec::new()
         }
     };
-    let media = ctx.ops.media(&config.ops);
+    let media = ctx.ops.media(&config.ops).await;
     let panel = gather(ctx, &config, &jobs, people, &media).await;
     let board = Messages {
         rest,

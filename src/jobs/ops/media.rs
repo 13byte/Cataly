@@ -101,23 +101,22 @@ impl Media {
         );
         (Self { banner, thumbnail }, complaints)
     }
+}
 
-    /// What the owner's images are: empty while both are the embedded artwork, so a panel that
-    /// shows the stock images never uploads them again. A changed image, or a fallback to the
-    /// embedded one, changes it, and the panel uploads its images once more.
+impl Image {
+    /// What this image is, by name and bytes: empty for the embedded artwork, so a message that
+    /// shows it never counts as changed and an unset key never uploads anything again.
     pub(crate) fn digest(&self) -> String {
-        if self.banner.file.is_none() && self.thumbnail.file.is_none() {
+        if self.file.is_none() {
             return String::new();
         }
         let mut text = String::new();
-        for image in [&self.banner, &self.thumbnail] {
-            let _ = writeln!(
-                text,
-                "{} {}",
-                image.name,
-                crate::config::sha256_hex(&image.bytes)
-            );
-        }
+        let _ = writeln!(
+            text,
+            "{} {}",
+            self.name,
+            crate::config::sha256_hex(&self.bytes)
+        );
         crate::config::sha256_hex(text.as_bytes())
     }
 }
@@ -225,7 +224,8 @@ mod tests {
         assert_eq!(media.thumbnail.name, "panel-thumb.jpg");
         assert_eq!(media.banner.mime, "image/jpeg");
         assert!(media.banner.bytes.starts_with(b"\xFF\xD8\xFF"));
-        assert_eq!(media.digest(), "");
+        assert_eq!(media.banner.digest(), "");
+        assert_eq!(media.thumbnail.digest(), "");
         let (loaded, complaints) = Media::load(&OpsSettings::default());
         assert_eq!(loaded, media);
         assert_eq!(complaints, Vec::<String>::new());
@@ -245,7 +245,8 @@ mod tests {
         assert_eq!(media.thumbnail.name, "panel-thumb.jpg");
         assert_eq!(media.thumbnail.mime, "image/jpeg");
         assert_eq!(media.thumbnail.bytes.as_ref(), JPEG);
-        assert_ne!(media.digest(), "");
+        assert_ne!(media.banner.digest(), "");
+        assert_ne!(media.thumbnail.digest(), "");
     }
 
     #[test]
@@ -265,7 +266,7 @@ mod tests {
         ] {
             let (media, complaints) = Media::load(&settings(Some(path), None));
             assert_eq!(media, Media::default(), "{}", path.display());
-            assert_eq!(media.digest(), "");
+            assert_eq!(media.banner.digest(), "");
             assert_eq!(complaints.len(), 1, "{complaints:?}");
             let told = &complaints[0];
             assert!(told.contains(&path.display().to_string()), "{told}");
@@ -282,10 +283,10 @@ mod tests {
         let jpg = write(&dir, "banner.jpg", JPEG);
         let (custom, _) = Media::load(&settings(Some(&jpg), None));
         assert_eq!(custom.banner.name, "panel-banner.jpg");
-        assert_ne!(custom.digest(), Media::default().digest());
+        assert_ne!(custom.banner.digest(), Media::default().banner.digest());
         assert_eq!(
-            custom.digest(),
-            Media::load(&settings(Some(&jpg), None)).0.digest()
+            custom.banner.digest(),
+            Media::load(&settings(Some(&jpg), None)).0.banner.digest()
         );
     }
 

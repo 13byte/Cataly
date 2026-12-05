@@ -337,10 +337,6 @@ fn a_bad_panel_image_warns_and_falls_back_to_the_embedded_artwork() {
     hub.start();
     let created = panel(&fake);
     assert_eq!(
-        created.files,
-        vec![("panel-banner.jpg".to_string(), 108_063)]
-    );
-    assert_eq!(
         created.file_bytes,
         vec![(
             "panel-banner.jpg".to_string(),
