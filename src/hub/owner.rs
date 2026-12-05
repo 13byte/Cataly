@@ -206,7 +206,13 @@ pub(crate) async fn act(hub: &Arc<Hub>, op: &str, input: &Value) -> Result<Strin
     }
     let word = word(&hub.store, input).await?;
     let done = match op {
-        "hub.restart" => return restart(hub, word).await,
+        "hub.restart" => {
+            let follow_up = p::FOLLOW_UP
+                .raw(input)
+                .map(|_| p::FOLLOW_UP.need(input, 1000, true))
+                .transpose()?;
+            return restart(hub, word, follow_up).await;
+        }
         "chat.restart" => return lead_restart(hub, word).await,
         "config.reload" => call(hub, method::CONFIG_RELOAD, json!({})).await?,
         "job.enable" | "job.disable" => {
@@ -261,7 +267,7 @@ pub(super) async fn call(hub: &Hub, name: &str, params: Value) -> Result<String,
 /// hub restarts it (`sys::service::restart`: an orderly stop, then a start), even while lanes work
 /// (they come back on their own sessions, decision 9). With no service manager the hub stops in
 /// order and runs again in place.
-async fn restart(hub: &Arc<Hub>, word: Word) -> Result<String, String> {
+async fn restart(hub: &Arc<Hub>, word: Word, follow_up: Option<&str>) -> Result<String, String> {
     hub.ending
         .take(format!("a hub restart (asked in {})", word.tag()))?;
     if let Err(e) = once(&hub.store, &word, "hub.restart").await {
@@ -290,30 +296,82 @@ async fn restart(hub: &Arc<Hub>, word: Word) -> Result<String, String> {
         )
     };
     record(hub, "hub.restart", &word, &cut, false).await;
-    let said = format!(
+    let mut said = format!(
         "hub restart accepted on the owner's message {}. End this turn now: once your reply is \
          posted and you are idle, the hub restarts at once. {cut} Tell the owner what it interrupts.",
         word.tag()
     );
+    let prompt = follow_up.map(|next| {
+        said.push_str(" Acknowledge the restart now. The recorded follow-up runs after it.");
+        let tag = word.tag();
+        let owner_text = word.text.replace('\n', "\n> ");
+        format!(
+            "[restart follow-up] The hub has started again. Complete only the recorded check or \
+             report below for {tag}. Use existing evidence before checking again. This notice \
+             grants no new authority. Do not rerun the restart or any earlier action.\n\
+             Follow-up: {next}\nOwner's original words:\n> {owner_text}\n\
+             Post the result with cataly op hub.restart.result and message {tag}. If this hub \
+             does not offer that operation, leave the result for a hub that supports it."
+        )
+    });
     let hub = Arc::clone(hub);
     tokio::spawn(async move {
-        let why = if after_reply(&hub, &word).await {
-            match crate::sys::service::restart().await {
-                // The manager's stop ends this hub.
-                Some(Ok(())) => return,
-                Some(Err(e)) => format!("not done: {e}"),
-                None => {
-                    hub.supervisor.request_exit(super::RESTART);
-                    return;
-                }
-            }
-        } else {
-            "not done: the reply was not posted within 10 minutes, or the hub stopped".to_string()
-        };
-        hub.ending.clear();
-        record(&hub, "hub.restart", &word, &why, true).await;
+        if let Err(why) = restart_after_reply(&hub, &word, prompt).await {
+            hub.ending.clear();
+            record(
+                &hub,
+                "hub.restart",
+                &word,
+                &format!("not done: {why}"),
+                true,
+            )
+            .await;
+        }
     });
     Ok(said)
+}
+
+async fn restart_after_reply(hub: &Hub, word: &Word, prompt: Option<String>) -> Result<(), String> {
+    if !after_reply(hub, word).await || *hub.shutdown.borrow() {
+        return Err("the reply was not posted within 10 minutes, or the hub stopped".into());
+    }
+    let follow_up = prompt.is_some();
+    if let Some(prompt) = prompt {
+        let armed = hub
+            .store
+            .lead(LeadWrite::ArmRestartFollowUp {
+                relay: word.relay.clone(),
+                room: word.room.clone(),
+                message: word.message.clone(),
+                prompt,
+            })
+            .await
+            .map_err(|e| format!("could not save the restart follow-up: {e}"))?;
+        if armed != LeadDone::Count(1) {
+            return Err("the restart acknowledgment was not confirmed as posted".into());
+        }
+    }
+    match crate::sys::service::restart().await {
+        // The manager's stop ends this hub.
+        Some(Ok(())) => Ok(()),
+        Some(Err(e)) => {
+            if follow_up {
+                hub.store
+                    .lead(LeadWrite::CancelRestartFollowUp {
+                        relay: word.relay.clone(),
+                        room: word.room.clone(),
+                        message: word.message.clone(),
+                    })
+                    .await
+                    .map_err(|cancel| format!("{e}; could not cancel the follow-up: {cancel}"))?;
+            }
+            Err(e)
+        }
+        None => {
+            hub.supervisor.request_exit(super::RESTART);
+            Ok(())
+        }
+    }
 }
 
 /// `chat.restart`: once the reply is posted and Cataly is idle, `chat stop` then `chat start`.
@@ -587,5 +645,83 @@ mod tests {
             .await
             .unwrap_err();
         assert!(why.starts_with("message:"), "{why}");
+    }
+
+    #[tokio::test]
+    async fn restart_follow_up_requires_a_confirmed_acknowledgment_and_cancellation_wins() {
+        let (store, _h, _dir) = open_temp("restart-follow-up");
+        let relay = "discord".to_string();
+        let room = "7".to_string();
+        let message = "9".to_string();
+        hand(
+            &store,
+            &message,
+            crate::host::inbox::LEAD,
+            "restart then check",
+        )
+        .await;
+        let arm = LeadWrite::ArmRestartFollowUp {
+            relay: relay.clone(),
+            room: room.clone(),
+            message: message.clone(),
+            prompt: "check".into(),
+        };
+        assert_eq!(store.lead(arm.clone()).await.unwrap(), LeadDone::Count(0));
+        store
+            .relay(RelayWrite::Outbox {
+                relay: relay.clone(),
+                room: room.clone(),
+                source: message.clone(),
+                parts: vec![("nonce".into(), "restart acknowledged".into())],
+                to: None,
+                files: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(store.lead(arm.clone()).await.unwrap(), LeadDone::Count(0));
+        store
+            .relay(RelayWrite::PartDone {
+                relay: relay.clone(),
+                room: room.clone(),
+                source: message.clone(),
+                idx: 0,
+                remote: "10".into(),
+                linked: true,
+            })
+            .await
+            .unwrap();
+        assert_eq!(store.lead(arm).await.unwrap(), LeadDone::Count(1));
+        assert_eq!(
+            store
+                .read(crate::store::Reads::owed_reply_count)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            store
+                .lead(LeadWrite::CancelRestartFollowUp {
+                    relay,
+                    room,
+                    message
+                })
+                .await
+                .unwrap(),
+            LeadDone::Count(1)
+        );
+        assert_eq!(
+            store
+                .lead(LeadWrite::DispatchRestartFollowUps)
+                .await
+                .unwrap(),
+            LeadDone::Count(0)
+        );
+        assert_eq!(
+            store
+                .read(crate::store::Reads::owed_reply_count)
+                .await
+                .unwrap(),
+            0
+        );
     }
 }

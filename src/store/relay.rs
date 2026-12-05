@@ -12,7 +12,9 @@ use crate::host::inbox;
 pub(crate) const QUEUE_CAP_BYTES: i64 = 256 * 1024 * 1024;
 /// Hand-offs, read marks and reply receipts are kept at least this long (DISC-IN req. 52,
 /// DISC-OUT req. 29).
-const KEEP_MS: i64 = 7 * 24 * 3600 * 1000;
+pub(super) const KEEP_MS: i64 = 7 * 24 * 3600 * 1000;
+/// The restart result has one outbox key per original message, independent of the answer text.
+pub(crate) const RESTART_RESULT_SUFFIX: &str = "~restart";
 /// Recent owed-reply rows kept in addition to any older outstanding ones (DISC-OUT req. 34).
 const OWED_KEEP: i64 = 200;
 /// The relay's recent-reply window, not the lifetime of an outstanding reply.
@@ -781,6 +783,11 @@ fn write_replies(
             to,
             files,
         } => {
+            if let Some(message) = source.strip_suffix(RESTART_RESULT_SUFFIX)
+                && !restart_result_allowed(tx, relay, room, message)?
+            {
+                return Ok(RelayDone::Done);
+            }
             let existing: i64 = tx.query_row(
                 "SELECT COUNT(*) FROM outbox_parts WHERE relay = ?1 AND room = ?2 AND source = ?3",
                 params![relay, room, source],
@@ -972,15 +979,18 @@ pub(super) fn maintain(tx: &Transaction<'_>, now: i64) -> rusqlite::Result<()> {
          AND (h.target <> ?2 OR h.answer NOT IN ('waiting', 'posting')) \
          AND NOT EXISTS (SELECT 1 FROM arrival_queue q \
          WHERE q.relay = h.relay AND q.room = h.room AND q.message = h.message) \
+         AND NOT EXISTS (SELECT 1 FROM outbox_parts p WHERE p.relay = h.relay AND p.room = h.room \
+                        AND p.source = h.message || ?3 AND p.state = 'pending') \
          AND EXISTS (SELECT 1 FROM positions p WHERE p.relay = h.relay AND p.room = h.room \
          AND p.position >= h.seq)",
-        params![old, inbox::LEAD],
+        params![old, inbox::LEAD, RESTART_RESULT_SUFFIX],
     )?;
     tx.execute(
         "DELETE FROM outbox_parts AS p WHERE p.updated_ms < ?1 AND NOT EXISTS (SELECT 1 FROM \
          outbox_parts o WHERE o.relay = p.relay AND o.room = p.room AND o.source = p.source \
-         AND o.state = 'pending')",
-        [old],
+         AND o.state = 'pending') AND NOT EXISTS (SELECT 1 FROM restart_follow_ups f \
+         WHERE f.relay = p.relay AND f.room = p.room AND (p.source = f.message OR p.source = f.message || ?2))",
+        params![old, RESTART_RESULT_SUFFIX],
     )?;
     tx.execute("DELETE FROM read_marks WHERE at_ms < ?1", [old])?;
     tx.execute(
@@ -993,7 +1003,42 @@ pub(super) fn maintain(tx: &Transaction<'_>, now: i64) -> rusqlite::Result<()> {
     .map(drop)
 }
 
+fn restart_result_allowed(
+    conn: &rusqlite::Connection,
+    relay: &str,
+    room: &str,
+    message: &str,
+) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM restart_follow_ups WHERE relay = ?1 AND room = ?2 \
+                        AND message = ?3 AND inbox_id IS NOT NULL)",
+        params![relay, room, message],
+        |r| r.get(0),
+    )
+}
+
 impl Reads {
+    pub(crate) fn restart_result_allowed(
+        &self,
+        relay: &str,
+        room: &str,
+        message: &str,
+    ) -> rusqlite::Result<bool> {
+        restart_result_allowed(&self.0, relay, room, message)
+    }
+
+    /// Restart results ready to post or retry beside the ordinary reply outbox.
+    pub(crate) fn restart_results_pending(&self, relay: &str) -> rusqlite::Result<Vec<HandoffRow>> {
+        let mut stmt = self.0.prepare(&format!(
+            "SELECT {HANDOFF_COLUMNS} FROM restart_follow_ups f JOIN handoffs USING (relay, room, message) \
+             WHERE relay = ?1 AND f.inbox_id IS NOT NULL AND EXISTS (SELECT 1 FROM outbox_parts p \
+             WHERE p.relay = f.relay AND p.room = f.room AND p.source = f.message || ?2 AND p.state = 'pending') \
+             ORDER BY created_ms, seq"
+        ))?;
+        stmt.query_map(params![relay, RESTART_RESULT_SUFFIX], handoff_from_row)?
+            .collect()
+    }
+
     pub(crate) fn positions(&self, relay: &str) -> rusqlite::Result<Vec<PositionRow>> {
         let mut stmt = self.0.prepare(&format!(
             "SELECT {POSITION_COLUMNS} FROM positions WHERE relay = ?1 ORDER BY room"
@@ -1300,8 +1345,13 @@ impl Reads {
     /// All outstanding owed replies, across relays and without an admission-time cutoff.
     pub(crate) fn owed_reply_count(&self) -> rusqlite::Result<i64> {
         self.0.query_row(
-            &format!("SELECT COUNT(*) FROM owed_replies o WHERE {OWED_OUTSTANDING}"),
-            [],
+            &format!(
+                "SELECT (SELECT COUNT(*) FROM owed_replies o WHERE {OWED_OUTSTANDING}) + \
+                 (SELECT COUNT(*) FROM restart_follow_ups f WHERE NOT COALESCE( \
+                  (SELECT MIN(p.state = 'confirmed') FROM outbox_parts p WHERE p.relay = f.relay \
+                   AND p.room = f.room AND p.source = f.message || ?1), 0))"
+            ),
+            [RESTART_RESULT_SUFFIX],
             |r| r.get(0),
         )
     }

@@ -3,7 +3,8 @@
 
 use rusqlite::{OptionalExtension, Transaction, params};
 
-use super::Reads;
+use super::{Reads, host};
+use crate::host::inbox;
 
 /// Reminders per owed reply the stop gate gives (DESIGN 12.2 C8).
 pub(crate) const REMINDERS_MAX: i64 = 3;
@@ -57,6 +58,18 @@ pub(crate) enum LeadWrite {
     /// Spends one owner message on one owner-bound op (plan §7): `Done` the first time, refused
     /// after that or when the message is older than once-only identities are remembered.
     OwnerOnce(OwnerAdmission),
+    ArmRestartFollowUp {
+        relay: String,
+        room: String,
+        message: String,
+        prompt: String,
+    },
+    CancelRestartFollowUp {
+        relay: String,
+        room: String,
+        message: String,
+    },
+    DispatchRestartFollowUps,
     /// Takes one reminder of an open owed reply, if any are left.
     Remind {
         relay: String,
@@ -108,6 +121,34 @@ pub(crate) fn write(tx: &Transaction<'_>, w: &LeadWrite, now: i64) -> rusqlite::
             params![key, value],
         )?),
         LeadWrite::OwnerOnce(owner) => spend_once(tx, owner, now)?,
+        LeadWrite::ArmRestartFollowUp {
+            relay,
+            room,
+            message,
+            prompt,
+        } => LeadDone::Count(tx.execute(
+            "INSERT INTO restart_follow_ups (relay, room, message, prompt, armed_ms) \
+             SELECT h.relay, h.room, h.message, ?4, ?5 FROM handoffs h \
+             WHERE h.relay = ?1 AND h.room = ?2 AND h.message = ?3 AND h.target = ?6 \
+               AND h.answer = 'posted' AND h.state IN ('handed', 'delivered') \
+               AND EXISTS (SELECT 1 FROM outbox_parts p WHERE p.relay = ?1 AND p.room = ?2 \
+                           AND p.source = ?3 AND p.turn = 0 AND p.state = 'confirmed') \
+               AND NOT EXISTS (SELECT 1 FROM outbox_parts p WHERE p.relay = ?1 AND p.room = ?2 \
+                               AND p.source = ?3 AND p.turn = 0 AND p.state != 'confirmed')",
+            params![relay, room, message, prompt, now, inbox::LEAD],
+        )?),
+        LeadWrite::CancelRestartFollowUp {
+            relay,
+            room,
+            message,
+        } => LeadDone::Count(tx.execute(
+            "DELETE FROM restart_follow_ups WHERE relay = ?1 AND room = ?2 AND message = ?3 \
+             AND inbox_id IS NULL",
+            params![relay, room, message],
+        )?),
+        LeadWrite::DispatchRestartFollowUps => {
+            LeadDone::Count(dispatch_restart_follow_ups(tx, now)?)
+        }
         LeadWrite::Remind {
             relay,
             room,
@@ -118,6 +159,43 @@ pub(crate) fn write(tx: &Transaction<'_>, w: &LeadWrite, now: i64) -> rusqlite::
             params![relay, room, message, REMINDERS_MAX],
         )?),
     })
+}
+
+/// Called only at hub startup. Store the inbox entry and advance the restart record together.
+/// A repeat start leaves delivery (including any in-doubt batch) to the inbox's normal rules.
+fn dispatch_restart_follow_ups(tx: &Transaction<'_>, now: i64) -> rusqlite::Result<usize> {
+    let pending: Vec<(String, String, String, String)> = tx
+        .prepare(
+            "SELECT relay, room, message, prompt FROM restart_follow_ups \
+             WHERE inbox_id IS NULL AND armed_ms >= ?1 ORDER BY armed_ms, rowid",
+        )?
+        .query_map([now - super::relay::KEEP_MS], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut dispatched = 0;
+    for (relay, room, message, prompt) in pending {
+        let tag = format!("{relay}:{room}/{message}");
+        let admit = host::Admit {
+            target: inbox::LEAD.into(),
+            // The leading '#' keeps this ID outside the caller-provided request ID namespace.
+            request_id: Some(format!("#restart:{}", inbox::digest("restart", &tag))),
+            digest: inbox::digest("prompt", &prompt),
+            sender: inbox::HUB_SENDER.into(),
+            text: prompt,
+            urgent: true,
+            owner: false,
+            identity: None,
+        };
+        let host::Admitted::Stored(id) = host::admit(tx, &admit, now)? else {
+            return Err(rusqlite::Error::InvalidQuery);
+        };
+        dispatched += tx.execute(
+            "UPDATE restart_follow_ups SET inbox_id = ?4 WHERE relay = ?1 AND room = ?2 AND message = ?3",
+            params![relay, room, message, id],
+        )?;
+    }
+    Ok(dispatched)
 }
 
 /// [`LeadWrite::OwnerOnce`]: remembered with the once-only identities, for as long as they are.

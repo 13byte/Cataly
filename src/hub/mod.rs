@@ -524,6 +524,13 @@ async fn serve(paths: &Paths, config: Config, store: Store) -> u8 {
         refuse(&format!("cataly hub: event cursor: {error}"));
         return exit::FAILED;
     }
+    if let Err(error) = store
+        .lead(crate::store::lead::LeadWrite::DispatchRestartFollowUps)
+        .await
+    {
+        refuse(&format!("cataly hub: restart follow-ups: {error}"));
+        return exit::FAILED;
+    }
     // An npm or Bun install has no installer of its own to link the bridge into OMP: the hub
     // links its package's extension before any session starts.
     if let Some(package) = crate::sys::package::Package::of_running()
