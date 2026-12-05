@@ -812,13 +812,13 @@ impl<T: Runtime> Intake<T> {
             ..dialog.clone()
         };
         let Some(message) = self
-            .first_message(&keyed, channel, None, &body, &stamp, Some(&components))
+            .first_message(&keyed, channel, None, &body, &stamp)
             .await
         else {
             return skip(self);
         };
         let posted = Card {
-            dialog: card.clone(),
+            dialog: card,
             channel,
             message,
             kind: Kind::Approval,
@@ -831,8 +831,7 @@ impl<T: Runtime> Intake<T> {
             extra: Vec::new(),
             lane: Some((key.to_string(), dialog.id.clone())),
         };
-        self.cards.lock().open.insert(card, posted);
-        self.mark_question(channel, message, true).await;
+        self.publish_card(posted, Some(components)).await;
     }
 
     /// The open dialog a card answers: the lead's, or a lane's.
@@ -919,8 +918,8 @@ impl<T: Runtime> Intake<T> {
         body
     }
 
-    /// The first message of a card: an approval card as a reply, or a question's placeholder.
-    /// Returns its ID; `None` (logged) when it was not posted.
+    /// Posts a card without controls: the approval reply or the question's placeholder.
+    /// Returns its ID so the card can be registered before its controls are shown.
     async fn first_message(
         &self,
         dialog: &Dialog,
@@ -928,14 +927,12 @@ impl<T: Runtime> Intake<T> {
         reply_to: Option<Snowflake>,
         body: &str,
         stamp: &str,
-        components: Option<&Value>,
     ) -> Option<Snowflake> {
         let approval = dialog.kind == DialogKind::Approval;
         let posted = if approval {
             let mut create = json!({
                 "content": body,
                 "nonce": nonce(&format!("approval:{}:{}:{stamp}", self.bot, dialog.id), 0),
-                "components": components.cloned().unwrap_or(Value::Array(Vec::new())),
             });
             if let Some(source) = reply_to {
                 super::put(
@@ -982,25 +979,24 @@ impl<T: Runtime> Intake<T> {
         }
     }
 
-    /// Edits a question's placeholder into the question; `false` when that failed and it stays local.
-    async fn show(
-        &self,
-        dialog: &str,
-        channel: Snowflake,
-        message: Snowflake,
-        body: &str,
-        components: Option<Value>,
-    ) -> bool {
+    /// Registers the message before exposing any answers. A press can arrive before the edit
+    /// response, so the card must already be open when Discord applies the edit.
+    async fn publish_card(&self, card: Card, components: Option<Value>) -> bool {
+        let dialog = card.dialog.clone();
+        let channel = card.channel;
+        let message = card.message;
         let edit = json!({
-            "content": body,
+            "content": card.body,
             "components": components.unwrap_or(Value::Array(Vec::new())),
         });
+        self.cards.lock().open.insert(dialog.clone(), card);
+        self.mark_question(channel, message, true).await;
         let Err(e) = self.rest.edit(channel, message, edit).await else {
             return true;
         };
-        log::warn("question not shown; it stays local", &[("error", &e)]);
-        self.cards.remove(dialog);
-        self.cards.lock().skipped.insert(dialog.to_string());
+        log::warn("question not shown", &[("error", &e)]);
+        self.cards.remove(&dialog);
+        self.cards.lock().skipped.insert(dialog);
         self.edit_closing(
             channel,
             message,
@@ -1099,16 +1095,8 @@ impl<T: Runtime> Intake<T> {
             (self.buttons && !multi && body.encode_utf16().count() <= DISCORD_LIMIT)
                 .then(|| buttons(&stamp, &choices, recommended, approval, mark))
         };
-        // The card exists before its buttons can be seen, so no press can find it missing.
         let message = self
-            .first_message(
-                dialog,
-                channel,
-                reply_to,
-                &body,
-                &stamp,
-                components.as_ref(),
-            )
+            .first_message(dialog, channel, reply_to, &body, &stamp)
             .await;
         let Some(message) = message else {
             if approval {
@@ -1124,7 +1112,7 @@ impl<T: Runtime> Intake<T> {
             message,
             kind,
             choices,
-            body: body.clone(),
+            body,
             stamp: stamp.clone(),
             state: State::Open,
             draft: items.as_deref().map_or_default(panel::draft),
@@ -1132,13 +1120,11 @@ impl<T: Runtime> Intake<T> {
             extra: Vec::new(),
             lane: None,
         };
-        self.cards.lock().open.insert(dialog.id.clone(), card);
-        self.mark_question(channel, message, true).await;
-        if !approval
-            && !self
-                .show(&dialog.id, channel, message, &body, components)
-                .await
-        {
+        if !self.publish_card(card, components).await {
+            if approval {
+                self.deny(dialog, "the approval card could not be shown")
+                    .await;
+            }
             return;
         }
         self.post_parts(&dialog.id, channel, &stamp, pages).await;
