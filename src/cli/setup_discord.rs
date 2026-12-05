@@ -29,7 +29,7 @@ use crate::config::file;
 use crate::config::{self, Config, Destination, Language, sha256_hex};
 use crate::lanes::ThreadStatus;
 use crate::relay::discord::threads::work_forum;
-use crate::relay::discord::{API, ChannelRef, Rest, Snowflake};
+use crate::relay::discord::{API, ChannelRef, Rest, RestError, Snowflake};
 use crate::relay::http::Base;
 use crate::sys::paths::Paths;
 
@@ -1133,9 +1133,12 @@ impl Discord {
                 && mine.and_then(|m| m.get("hash")).and_then(Value::as_str) == current;
             let fresh = mine.and_then(|m| m.get("image")).and_then(Value::as_str)
                 == Some(sha256_hex(bytes).as_str());
-            if force || current.is_none() || (ours && !fresh) {
+            // An image the owner chose in chat (`avatar.set`) is recorded like Cataly's own but
+            // stays his: a changed default never replaces it.
+            let chosen = ours && mine.and_then(|m| m.get("chosen")) == Some(&Value::Bool(true));
+            if force || current.is_none() || (ours && !fresh && !chosen) {
                 plan.set.push(field);
-            } else if ours {
+            } else if ours && !chosen {
                 plan.cataly.push(field);
             } else {
                 plan.kept.push(field);
@@ -1152,52 +1155,134 @@ impl Discord {
         state_dir: &Path,
         fields: &[&'static str],
     ) -> Result<(), String> {
-        let data = |bytes: &[u8]| {
-            Value::String(format!(
-                "data:image/jpeg;base64,{}",
-                crate::sys::base64::encode(bytes)
-            ))
-        };
-        let chosen = || IMAGES.iter().filter(|(f, _)| fields.contains(f));
-        let mut user = serde_json::Map::new();
-        let mut app = serde_json::Map::new();
-        for (field, bytes) in chosen() {
-            let body = if *field == APP_ICON {
-                &mut app
-            } else {
-                &mut user
-            };
-            body.insert((*field).to_string(), data(bytes));
-        }
-        let mut set = serde_json::Map::new();
-        for (body, is_app) in [(user, false), (app, true)] {
-            if body.is_empty() {
-                continue;
-            }
-            let answer = if is_app {
-                self.rest.set_application(Value::Object(body)).await
-            } else {
-                self.rest.set_profile(Value::Object(body)).await
-            };
-            if let Value::Object(v) = answer.map_err(|e| e.to_string())? {
-                set.extend(v);
-            }
-        }
-        let mut record = read_record(state_dir, &self.me);
-        record.insert(
-            "bot".into(),
-            self.me.get("id").cloned().unwrap_or(Value::Null),
-        );
-        for (field, bytes) in chosen() {
-            record.insert(
-                (*field).to_string(),
-                json!({ "hash": set.get(*field), "image": sha256_hex(bytes) }),
-            );
-        }
-        let text = serde_json::to_string(&record).map_err(|e| e.to_string())?;
-        crate::sys::fs::write_atomic(&state_dir.join(PROFILE_RECORD), text.as_bytes())
-            .map_err(|e| e.to_string())
+        let images: Vec<Image<'_>> = IMAGES
+            .iter()
+            .filter(|(f, _)| fields.contains(f))
+            .map(|(field, bytes)| Image {
+                field,
+                bytes,
+                mime: "image/jpeg",
+            })
+            .collect();
+        set_images(&self.rest, &self.me, state_dir, &images, false)
+            .await
+            .map_err(|stopped| stopped.to_string())
     }
+}
+
+/// One image for the bot account (`avatar`, `banner`) or the application (`icon`).
+pub(crate) struct Image<'a> {
+    pub(crate) field: &'static str,
+    pub(crate) bytes: &'a [u8],
+    /// The image's type, `image/jpeg`, `image/png` or `image/gif`.
+    pub(crate) mime: &'static str,
+}
+
+/// How [`set_images`] ended short of setting every image.
+pub(crate) enum Stopped {
+    /// Discord's answer for the image of `field` was an error; the images of `done` were set before
+    /// it and are recorded, unless `unrecorded` says why not.
+    Discord {
+        field: &'static str,
+        done: Vec<&'static str>,
+        error: RestError,
+        unrecorded: Option<String>,
+    },
+    /// Every image is set but the record of them could not be written.
+    Record(String),
+}
+
+impl std::fmt::Display for Stopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Discord { error, .. } => write!(f, "{error}"),
+            Self::Record(why) => f.write_str(why),
+        }
+    }
+}
+
+/// Sets `images` on the bot `me` (the bot account's through `/users/@me`, the icon through the
+/// application) and records them in `discord-profile.json` with the hashes Discord answered, so a
+/// later setup run tells them from images the owner set himself. `chosen` marks images the owner
+/// picked in chat: setup keeps those even when its own default changes. The hash of an image whose
+/// request ended uncertain is unknown, so it is not recorded.
+pub(crate) async fn set_images(
+    rest: &Rest,
+    me: &Value,
+    state_dir: &Path,
+    images: &[Image<'_>],
+    chosen: bool,
+) -> Result<(), Stopped> {
+    let mut set = serde_json::Map::new();
+    let mut done = Vec::new();
+    for is_app in [false, true] {
+        let group: Vec<&Image<'_>> = images
+            .iter()
+            .filter(|i| (i.field == APP_ICON) == is_app)
+            .collect();
+        let Some(first) = group.first() else {
+            continue;
+        };
+        let body: serde_json::Map<String, Value> = group
+            .iter()
+            .map(|i| {
+                let data = format!(
+                    "data:{};base64,{}",
+                    i.mime,
+                    crate::sys::base64::encode(i.bytes)
+                );
+                (i.field.to_string(), Value::String(data))
+            })
+            .collect();
+        let answer = if is_app {
+            rest.set_application(Value::Object(body)).await
+        } else {
+            rest.set_profile(Value::Object(body)).await
+        };
+        match answer {
+            Ok(Value::Object(v)) => set.extend(v),
+            Ok(_) => {}
+            Err(error) => {
+                let unrecorded = record_images(state_dir, me, images, &set, &done, chosen).err();
+                return Err(Stopped::Discord {
+                    field: first.field,
+                    done,
+                    error,
+                    unrecorded,
+                });
+            }
+        }
+        done.extend(group.iter().map(|i| i.field));
+    }
+    record_images(state_dir, me, images, &set, &done, chosen).map_err(Stopped::Record)
+}
+
+/// Writes the record of the `done` fields among `images`.
+fn record_images(
+    state_dir: &Path,
+    me: &Value,
+    images: &[Image<'_>],
+    set: &serde_json::Map<String, Value>,
+    done: &[&'static str],
+    chosen: bool,
+) -> Result<(), String> {
+    if done.is_empty() {
+        return Ok(());
+    }
+    let mut record = read_record(state_dir, me);
+    record.insert("bot".into(), me.get("id").cloned().unwrap_or(Value::Null));
+    for image in images.iter().filter(|i| done.contains(&i.field)) {
+        let hash = set.get(image.field);
+        let entry = if chosen {
+            json!({ "hash": hash, "image": sha256_hex(image.bytes), "chosen": true })
+        } else {
+            json!({ "hash": hash, "image": sha256_hex(image.bytes) })
+        };
+        record.insert(image.field.to_string(), entry);
+    }
+    let text = serde_json::to_string(&record).map_err(|e| e.to_string())?;
+    crate::sys::fs::write_atomic(&state_dir.join(PROFILE_RECORD), text.as_bytes())
+        .map_err(|e| e.to_string())
 }
 
 /// Cataly's default profile images: Discord's field and the bundled JPEG. The application's icon

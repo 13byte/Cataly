@@ -28,6 +28,73 @@ fn workspace_hub(omp: Option<&Path>) -> TestHub {
     hub
 }
 
+fn workspace_hub_with_runtime(omp: Option<&Path>, runtime: &str) -> TestHub {
+    let uses_fake_omp = omp.is_none();
+    let hub = workspace_hub(omp);
+    let tern = hub.install_fake("tern");
+    if uses_fake_omp {
+        // A wrong turn toward the terminal runtime leaves a visible TUI record in the fake OMP.
+        hub.fixture("omp", "tui", Some(""));
+        hub.fixture(
+            "omp",
+            "usage.json",
+            Some(
+                &json!({
+                    "generatedAt":1, "reports":[{"provider":"fake","limits":[{
+                        "id":"fake:5h","label":"5h","scope":{"provider":"fake","windowId":"5h"},
+                        "amount":{"used":1,"limit":100,"unit":"percent"}
+                    }]}],"accountsWithoutUsage":[],"disabledCredentials":[],"capacity":{}
+                })
+                .to_string(),
+            ),
+        );
+    }
+    let config = fs::read_to_string(hub.config_path()).unwrap();
+    let sessions = format!(
+        "[sessions]\nruntime = \"{runtime}\"\ntern = \"{}\"\n",
+        tern.display()
+    );
+    hub.write_config(&config.replacen("[sessions]\n", &sessions, 1));
+    hub
+}
+
+fn set_sessions_runtime(hub: &TestHub, runtime: &str) {
+    let config = fs::read_to_string(hub.config_path()).unwrap();
+    let current = if config.contains("runtime = \"headless\"") {
+        "headless"
+    } else if config.contains("runtime = \"tern\"") {
+        "tern"
+    } else {
+        panic!("sessions runtime missing from the test config")
+    };
+    let updated = config.replacen(
+        &format!("runtime = \"{current}\""),
+        &format!("runtime = \"{runtime}\""),
+        1,
+    );
+    hub.write_config(&updated);
+    let reload = hub.cli(&["config", "reload"]);
+    assert!(reload.status.success(), "{reload:?}");
+}
+
+/// A global Tern setting never starts a worker lane in a hub-side terminal block.
+fn assert_no_tern_block(hub: &TestHub) {
+    let calls = fs::read_to_string(hub.root.join("bin/tern-data/calls.log")).unwrap_or_default();
+    assert!(
+        !calls.lines().any(|line| line.starts_with("new tab")),
+        "{calls}"
+    );
+}
+
+/// End with the global runtime on Tern, flipping away first when the case already started there.
+/// The saved headless runtime of a worker lane must survive both edits.
+fn flip_runtime_to_tern(hub: &TestHub, initial: &str) {
+    if initial == "tern" {
+        set_sessions_runtime(hub, "headless");
+    }
+    set_sessions_runtime(hub, "tern");
+}
+
 fn open_input(key: &str) -> Value {
     json!({
         "key": key, "title": "Work in an empty directory", "request": "Work.",
@@ -60,6 +127,19 @@ fn workspace_dir(record: &Value, lanes: &Path, key: &str) -> PathBuf {
     expected
 }
 
+/// The runtime persisted with a lane record. Restart and reopen behavior is asserted separately;
+/// this guards the durable choice itself, which older and newer hub builds both read.
+fn stored_runtime(hub: &TestHub, key: &str) -> String {
+    rusqlite::Connection::open(hub.state().join("cataly.db"))
+        .unwrap()
+        .query_row(
+            "SELECT json_extract(record, '$.runtime') FROM lanes WHERE key = ?1",
+            [key],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
 fn stock_omp() -> Option<PathBuf> {
     if std::env::var("CATALY_CONTRACT_OMP").as_deref() != Ok("1") {
         return None;
@@ -76,19 +156,13 @@ fn stock_omp() -> Option<PathBuf> {
     Some(omp.canonicalize().unwrap())
 }
 
-/// The CLI opens a lane with neither a hub cwd nor a Git origin. Worker checks, close and
-/// explicit reopen agree on the same working directory and OMP session.
-#[test]
-fn empty_workspace_checks_and_reopens_on_its_worker() {
-    const ARTIFACT: &str = r#"{"ready":true}"#;
-    let omp = stock_omp();
-    let mut hub = workspace_hub(omp.as_deref());
-    let worker = WorkerBox::new(&hub, "box", 22);
-    let home = worker.root.join("home");
-    let model = omp.as_deref().map(|omp| {
+/// The stock-OMP contract path: the loopback model in the worker's profile, and stock OMP as the
+/// worker's executable. Returns `None` for the fake-OMP fixture runs.
+fn stock_model_on_worker(omp: Option<&Path>, worker: &WorkerBox) -> Option<FakeModel> {
+    omp.map(|omp| {
         let model = FakeModel::start();
         fs::write(
-            home.join(".omp/agent/models.yml"),
+            worker.root.join("home/.omp/agent/models.yml"),
             models_yml(model.port, &["primary"]),
         )
         .unwrap();
@@ -96,7 +170,29 @@ fn empty_workspace_checks_and_reopens_on_its_worker() {
         fs::remove_file(&executable).unwrap();
         symlink(omp, executable).unwrap();
         model
-    });
+    })
+}
+
+/// The CLI opens a lane with neither a hub cwd nor a Git origin. Worker checks, close and
+/// explicit reopen agree on the same working directory and OMP session.
+#[test]
+fn empty_workspace_checks_and_reopens_on_its_worker() {
+    empty_workspace_checks_and_reopens_on_its_worker_with_runtime("headless");
+}
+
+/// The same worker lane under a global Tern runtime still starts and reopens headless.
+#[test]
+fn mixed_runtime_empty_workspace_checks_and_reopens_on_its_worker() {
+    empty_workspace_checks_and_reopens_on_its_worker_with_runtime("tern");
+}
+
+fn empty_workspace_checks_and_reopens_on_its_worker_with_runtime(runtime: &str) {
+    const ARTIFACT: &str = r#"{"ready":true}"#;
+    let omp = stock_omp();
+    let mut hub = workspace_hub_with_runtime(omp.as_deref(), runtime);
+    let worker = WorkerBox::new(&hub, "box", 22);
+    let home = worker.root.join("home");
+    let model = stock_model_on_worker(omp.as_deref(), &worker);
     let hub_id = enrol(&hub, &worker, "dev@box", &[]);
     start(&mut hub);
 
@@ -120,6 +216,8 @@ fn empty_workspace_checks_and_reopens_on_its_worker() {
     assert_eq!(session_cwd, work);
     assert_eq!(header["id"], before["session_id"]);
     assert!(!work.join(".git").exists(), "{work:?}");
+    assert_no_tern_block(&hub);
+    assert_eq!(stored_runtime(&hub, key), "headless");
 
     // The fake SSH fixture shares a filesystem. The worker's proof command runs in the verified
     // workspace and refuses this link to a file outside it.
@@ -164,6 +262,8 @@ fn empty_workspace_checks_and_reopens_on_its_worker() {
     assert_eq!(fs::read_to_string(&artifact).unwrap(), ARTIFACT);
     assert!(work.join(".git").is_dir());
 
+    flip_runtime_to_tern(&hub, runtime);
+
     let reopened = lane(&hub, "reopen", &json!({ "key": key, "note": "continue" })).unwrap();
     assert!(
         reopened.as_str().unwrap().starts_with("resumed on session"),
@@ -174,12 +274,28 @@ fn empty_workspace_checks_and_reopens_on_its_worker() {
         assert_eq!(after[field], before[field], "{after}");
     }
     assert_eq!(fs::read_to_string(&artifact).unwrap(), ARTIFACT);
+    assert_eq!(stored_runtime(&hub, key), "headless");
+    assert_no_tern_block(&hub);
     assert!(hub.stop().success());
 }
 
 #[test]
 fn queued_empty_workspace_starts_when_the_worker_returns_after_hub_restart() {
-    let mut hub = workspace_hub(None);
+    queued_empty_workspace_starts_when_the_worker_returns_after_hub_restart_with_runtime(
+        "headless",
+    );
+}
+
+/// A queued worker lane under a global Tern runtime starts headless and stays headless.
+#[test]
+fn mixed_runtime_queued_empty_workspace_starts_when_the_worker_returns_after_hub_restart() {
+    queued_empty_workspace_starts_when_the_worker_returns_after_hub_restart_with_runtime("tern");
+}
+
+fn queued_empty_workspace_starts_when_the_worker_returns_after_hub_restart_with_runtime(
+    runtime: &str,
+) {
+    let mut hub = workspace_hub_with_runtime(None, runtime);
     let worker = WorkerBox::new(&hub, "box", 22);
     let hub_id = enrol(&hub, &worker, "dev@box", &[]);
     hub.fixture("ssh", "down", Some(""));
@@ -217,7 +333,12 @@ fn queued_empty_workspace_starts_when_the_worker_returns_after_hub_restart() {
     hub.fixture("ssh", "down", None);
     start(&mut hub);
 
-    workspace_dir(&running(&hub, key), &worker_lanes(&worker, &hub_id), key);
+    let started = running(&hub, key);
+    workspace_dir(&started, &worker_lanes(&worker, &hub_id), key);
+    let launches = worker.tokens(&started["session_id"]);
+    assert_eq!(launches.len(), 1, "{launches:?}");
+    assert_no_tern_block(&hub);
+    assert_eq!(stored_runtime(&hub, key), "headless");
     let repeated = hub.until(WAIT, || {
         lane(&hub, "open", &input)
             .ok()
@@ -225,6 +346,35 @@ fn queued_empty_workspace_starts_when_the_worker_returns_after_hub_restart() {
     });
     assert_eq!(repeated["repeat"], true, "{repeated}");
     assert!(record(&hub, "other-key").is_null());
+
+    flip_runtime_to_tern(&hub, runtime);
+    assert!(hub.stop().success());
+    if runtime == "tern" {
+        // A lane record written before the runtime field existed keeps the legacy shape until
+        // recovery reads it; its launch must still default to headless.
+        let db = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
+        assert_eq!(
+            db.execute(
+                "UPDATE lanes SET record = json_remove(record, '$.runtime') WHERE key = ?1",
+                [key],
+            )
+            .unwrap(),
+            1
+        );
+    }
+    start(&mut hub);
+    let recovered = running(&hub, key);
+    workspace_dir(&recovered, &worker_lanes(&worker, &hub_id), key);
+    for field in ["session_id", "session_file", "cwd"] {
+        assert_eq!(recovered[field], started[field], "{recovered}");
+    }
+    assert_eq!(
+        worker.tokens(&started["session_id"]).len(),
+        launches.len() + 1,
+        "{launches:?}"
+    );
+    assert_eq!(stored_runtime(&hub, key), "headless");
+    assert_no_tern_block(&hub);
     assert!(hub.stop().success());
 }
 

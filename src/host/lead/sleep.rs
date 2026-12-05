@@ -15,7 +15,7 @@ use std::sync::{MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use super::{Asleep, LEAD, Lead, Phase};
-use crate::host::{Control, Runtime, Status};
+use crate::host::{Control, Runtime};
 use crate::log;
 use crate::store::host::SessionUpdate;
 use crate::store::lead::REMINDERS_MAX;
@@ -141,9 +141,9 @@ impl<R: Runtime> Lead<R> {
         let session_idle = self.phase().0 == Phase::Live
             && self.current().filter(|s| s.alive()).is_some_and(|s| {
                 let snapshot = s.snapshot();
-                snapshot.status == Status::Idle
-                    && !snapshot.input_blocked
-                    && snapshot.dialogs.is_empty()
+                // Background work the hub's own interrupt left running keeps it awake: OMP
+                // settles first (HOST req. 62).
+                snapshot.settled_idle() && !snapshot.input_blocked && snapshot.dialogs.is_empty()
             });
         let since = crate::sys::now_ms() - OWED_WINDOW_MS;
         let idle = session_idle

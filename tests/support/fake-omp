@@ -30,7 +30,8 @@
 #                               background job still runs (agent_end with isTerminal false and
 #                               awaitingAsyncWork; prompt_result only for a prompt, never for a
 #                               follow-up), then sends nothing more: no session_settled, and
-#                               get_state reports isSettled false from then on;
+#                               get_state reports isSettled false from then on; an abort of such a
+#                               turn stops it at once and ends it the same way (awaiting, unsettled);
 #                               with omp-data/hold (a text) a message containing that text waits for
 #                               omp-data/release before its answer, and its session reports streaming
 #                               meanwhile (with omp-data/hold-busy that turn also queues later input,
@@ -502,6 +503,19 @@ rpc() {
             fi
             data='{}' ;;
         get_session_lease) data='{"held":[],"unknown":[]}' ;;
+        abort)
+            # A user interrupt: the streaming turn stops at once. With omp-data/awaiting the
+            # background job it left running keeps the session unsettled, and no turn resumes it
+            # (OMP's autoResumeSuppressed), so nothing more comes for it.
+            rm -f "$dir/busy" "$dir/held-$id"
+            if [ -f "$dir/awaiting" ]; then
+                touch "$dir/unsettled"
+                echo '{"type":"agent_end","isTerminal":false,"yielded":true,"awaitingAsyncWork":true}'
+            else
+                echo '{"type":"agent_end"}'
+                echo '{"type":"session_settled"}'
+            fi
+            data='{}' ;;
         goal)
             op=$(printf '%s' "$line" | sed -n 's/.*"op":"\([a-z]*\)".*/\1/p')
             now=$(cat "$gfile" 2>/dev/null)
