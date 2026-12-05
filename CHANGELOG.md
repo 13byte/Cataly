@@ -334,6 +334,12 @@
 - The README and its diagrams are written anew: what Cataly gives you, how it fits together, and
   what it does not do.
 
+### Performance
+
+- A work session's turn start and end no longer rewrite its record when nothing in it changed:
+  with the fake OMP, a message to a running work session took 6 store commits (each a durable
+  `fsync`), now 2; its record was rewritten 4 times unchanged, now not at all.
+
 ### Removed
 
 - Named slots: `cataly slot`, its queue, the `lane.slots` op and `[coord.slots]` (accepted and
