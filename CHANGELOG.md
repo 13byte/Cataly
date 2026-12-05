@@ -334,6 +334,12 @@
 - The README and its diagrams are written anew: what Cataly gives you, how it fits together, and
   what it does not do.
 
+### Performance
+
+- The work-session pass (every minute and on every work-session change) looks for lanes to bring
+  back after a worker drop among open lanes only, instead of reading and parsing every lane ever
+  opened: on a copy of a hub with 42 lanes, 3 open, 233 KB → 14 KB of records a pass.
+
 ### Removed
 
 - Named slots: `cataly slot`, its queue, the `lane.slots` op and `[coord.slots]` (accepted and
