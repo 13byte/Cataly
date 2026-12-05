@@ -650,6 +650,93 @@ fn an_open_card_keeps_the_lead_awake() {
     assert!(hub.stop().success());
 }
 
+/// #486: an interrupt of a turn that left a background job running ends the turn at once, so the
+/// lead takes input and shows idle; the work is not cut off, though: stop without force is refused
+/// and idle-sleep waits for OMP to settle. Once OMP settles with no turn, an orderly stop and
+/// sleep go ahead, and the inbox is delivered.
+#[test]
+fn an_interrupt_leaving_background_work_shows_idle_but_never_cuts_it_off() {
+    let mut hub = sleepy_hub(&["awaiting"], "2s", "", "");
+    hub.fixture("omp", "hold", Some("HOLDON"));
+    hub.start();
+    taking_input(&hub, &Value::Null);
+    assert!(
+        hub.cli(&["chat", "send", "HOLDON start the job"])
+            .status
+            .success()
+    );
+    // The held turn streams, so the interrupt has a turn to stop.
+    hub.until(Duration::from_secs(20), || {
+        (lead_view(&hub)["session"]["status"] == "working").then_some(())
+    });
+    let out = hub.cli(&["chat", "interrupt"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("interrupted"),
+        "{out:?}"
+    );
+    // OMP ends the aborted turn awaiting its background job: idle for input, the job running on.
+    let after = hub.until(Duration::from_secs(20), || {
+        let v = lead_view(&hub);
+        (v["session"]["status"] == "idle"
+            && v["session"]["background_pending"] == Value::Bool(true))
+        .then_some(v)
+    });
+    let status = hub.cli(&["chat", "status"]);
+    assert!(
+        String::from_utf8_lossy(&status.stdout).contains("background"),
+        "{status:?}"
+    );
+    // Nothing cuts the job off: an orderly stop is refused, and the idle timer never fires.
+    let refused = hub.cli(&["chat", "stop"]);
+    assert!(!refused.status.success(), "{refused:?}");
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&refused.stdout),
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    assert!(said.contains("use --force"), "{said}");
+    stays_awake(&hub, &after["session"]["pid"], 4);
+    // The job ends and OMP settles with no turn and no event: the hub's own readback releases it.
+    hub.fixture("omp", "awaiting", None);
+    hub.fixture("omp", "unsettled", None);
+    // Released: idle with nothing pending, or already asleep (idle_sleep is 2 s, and sleep needs
+    // the release), whichever the poll sees first.
+    let settled = hub.until(Duration::from_secs(20), || {
+        let v = lead_view(&hub);
+        let live = v["session"]["status"] == "idle"
+            && v["session"]["background_pending"] == Value::Bool(false);
+        (live || v["phase"] == "asleep").then_some(v)
+    });
+    let session = if settled["phase"] == "asleep" {
+        &settled["asleep"]["session_id"]
+    } else {
+        &settled["session"]["session_id"]
+    };
+    assert_eq!(session, &after["session"]["session_id"], "{settled}");
+    // An orderly stop needs no --force.
+    let stopped = hub.cli(&["chat", "stop", "--json"]);
+    assert!(stopped.status.success(), "{stopped:?}");
+    assert!(hub.cli(&["chat", "start"]).status.success());
+    let resumed = taking_input(&hub, &Value::Null);
+    // The inbox goes out all the same, and its turn settles. The file is the one read here: the
+    // lead may sleep again once the turn is over, and an asleep view names no file.
+    let file = resumed["session"]["session_file"].clone();
+    assert!(hub.cli(&["chat", "send", "AFTER-1"]).status.success());
+    hub.until(Duration::from_secs(20), || {
+        (user_entries(&file, "AFTER-1") > 0).then_some(())
+    });
+    let prompts = std::fs::read_to_string(hub.root.join("bin/omp-data/prompts")).unwrap();
+    assert!(
+        prompts
+            .lines()
+            .any(|l| l.contains("\"type\":\"prompt\"") && l.contains("AFTER-1")),
+        "the inbox went out: {prompts}"
+    );
+    asleep(&hub);
+    assert!(hub.stop().success());
+}
+
 /// An uncertain delivery remains visible but no longer prevents idle sleep.
 #[test]
 fn a_delivery_in_doubt_does_not_keep_the_lead_awake() {

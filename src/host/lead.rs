@@ -2292,7 +2292,7 @@ impl<R: Runtime> Lead<R> {
             }
         };
         let snapshot = session.snapshot();
-        if !force && (snapshot.status == Status::Working || !snapshot.dialogs.is_empty()) {
+        if !force && snapshot.busy().is_some() {
             return Err("Cataly is working or has a pending dialog; use --force".into());
         }
         let handle = snapshot.handle.clone();
