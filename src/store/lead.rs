@@ -3,6 +3,7 @@
 
 use rusqlite::{OptionalExtension, Transaction, params};
 
+use super::relay::RESTART_RESULT_SUFFIX;
 use super::{Reads, host};
 use crate::host::inbox;
 
@@ -21,6 +22,25 @@ pub(crate) struct OwedOpen {
     pub(crate) admitted_ms: i64,
     pub(crate) text: String,
     pub(crate) reminders: i64,
+}
+
+/// A dispatched restart follow-up whose result the lead has not given ([`Reads::restart_results_owed`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RestartOwed {
+    pub(crate) relay: String,
+    pub(crate) room: String,
+    pub(crate) message: String,
+    pub(crate) reminders: i64,
+}
+
+/// Over `restart_follow_ups f`: the follow-up reached the lead (or may have), and no
+/// `hub.restart.result` is stored for it.
+fn restart_result_owed() -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM inbox i WHERE i.id = f.inbox_id \
+         AND i.state IN ('sent', 'delivered', 'in_doubt')) AND NOT EXISTS (SELECT 1 FROM outbox_parts p \
+         WHERE p.relay = f.relay AND p.room = f.room AND p.source = f.message || '{RESTART_RESULT_SUFFIX}')"
+    )
 }
 
 /// One request a 0.2.10 lead left open ([`Reads::open_requests`]).
@@ -72,6 +92,12 @@ pub(crate) enum LeadWrite {
     DispatchRestartFollowUps,
     /// Takes one reminder of an open owed reply, if any are left.
     Remind {
+        relay: String,
+        room: String,
+        message: String,
+    },
+    /// Takes one reminder to post a dispatched restart follow-up's result, if any are left.
+    RemindRestart {
         relay: String,
         room: String,
         message: String,
@@ -156,6 +182,18 @@ pub(crate) fn write(tx: &Transaction<'_>, w: &LeadWrite, now: i64) -> rusqlite::
         } => LeadDone::Count(tx.execute(
             "UPDATE owed_replies SET reminders = reminders + 1 WHERE relay = ?1 AND room = ?2 \
              AND message = ?3 AND settled_ms IS NULL AND reminders < ?4",
+            params![relay, room, message, REMINDERS_MAX],
+        )?),
+        LeadWrite::RemindRestart {
+            relay,
+            room,
+            message,
+        } => LeadDone::Count(tx.execute(
+            &format!(
+                "UPDATE restart_follow_ups AS f SET reminders = reminders + 1 WHERE f.relay = ?1 \
+                 AND f.room = ?2 AND f.message = ?3 AND f.reminders < ?4 AND {}",
+                restart_result_owed()
+            ),
             params![relay, room, message, REMINDERS_MAX],
         )?),
     })
@@ -279,6 +317,26 @@ impl Reads {
                 admitted_ms: r.get(3)?,
                 text: r.get(4)?,
                 reminders: r.get(5)?,
+            })
+        })?
+        .collect()
+    }
+
+    /// Dispatched restart follow-ups that reached the lead since `since_ms` with no result given
+    /// yet, oldest first.
+    pub(crate) fn restart_results_owed(&self, since_ms: i64) -> rusqlite::Result<Vec<RestartOwed>> {
+        let mut stmt = self.0.prepare(&format!(
+            "SELECT f.relay, f.room, f.message, f.reminders FROM restart_follow_ups f \
+             WHERE {} AND EXISTS (SELECT 1 FROM inbox i \
+             WHERE i.id = f.inbox_id AND i.updated_ms >= ?1) ORDER BY f.armed_ms LIMIT 200",
+            restart_result_owed()
+        ))?;
+        stmt.query_map(params![since_ms], |r| {
+            Ok(RestartOwed {
+                relay: r.get(0)?,
+                room: r.get(1)?,
+                message: r.get(2)?,
+                reminders: r.get(3)?,
             })
         })?
         .collect()

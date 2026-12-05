@@ -197,7 +197,8 @@
 
 - When the owner asks Cataly to check or report something after `hub.restart`, it can keep that
   follow-up across the restart and post the result back to the original request. The restart
-  acknowledgment and the final result have separate delivery records.
+  acknowledgment and the final result have separate delivery records. The restart runs even when
+  the follow-up cannot be kept (the owner is told), and Cataly is reminded to post the result.
 
 - A process a new Cataly or work session starts in its first moments (before the hub had saved its
   startup record) is now recognised as inside that session on the control socket. Before, the hub

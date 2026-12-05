@@ -10,6 +10,7 @@
 //! and the lead to be idle, so nothing is left in doubt; only one hub-ending op waits at a time,
 //! and a restart or a reset runs once per owner message.
 
+use std::fmt::Write as _;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -302,8 +303,14 @@ async fn restart(hub: &Arc<Hub>, word: Word, follow_up: Option<&str>) -> Result<
         word.tag()
     );
     let prompt = follow_up.map(|next| {
-        said.push_str(" Acknowledge the restart now. The recorded follow-up runs after it.");
         let tag = word.tag();
+        let _ = write!(
+            said,
+            " Acknowledge the restart now. The follow-up is recorded once this reply is confirmed \
+             as its own posted answer to {tag}; if it is not (for example, it is answered together \
+             with a later message), the hub still restarts and the owner is told the follow-up will \
+             not run."
+        );
         let owner_text = word.text.replace('\n', "\n> ");
         format!(
             "[restart follow-up] The hub has started again. Complete only the recorded check or \
@@ -335,27 +342,29 @@ async fn restart_after_reply(hub: &Hub, word: &Word, prompt: Option<String>) -> 
     if !after_reply(hub, word).await || *hub.shutdown.borrow() {
         return Err("the reply was not posted within 10 minutes, or the hub stopped".into());
     }
-    let follow_up = prompt.is_some();
-    if let Some(prompt) = prompt {
-        let armed = hub
-            .store
-            .lead(LeadWrite::ArmRestartFollowUp {
-                relay: word.relay.clone(),
-                room: word.room.clone(),
-                message: word.message.clone(),
-                prompt,
-            })
-            .await
-            .map_err(|e| format!("could not save the restart follow-up: {e}"))?;
-        if armed != LeadDone::Count(1) {
-            return Err("the restart acknowledgment was not confirmed as posted".into());
-        }
-    }
+    // The restart the owner asked for runs whether or not his follow-up can be recorded.
+    let armed = match prompt {
+        Some(prompt) => match arm_follow_up(hub, word, prompt).await {
+            Ok(()) => true,
+            Err(why) => {
+                record(
+                    hub,
+                    "hub.restart",
+                    word,
+                    &format!("restarting; the follow-up was not recorded and will not run: {why}"),
+                    true,
+                )
+                .await;
+                false
+            }
+        },
+        None => false,
+    };
     match crate::sys::service::restart().await {
         // The manager's stop ends this hub.
         Some(Ok(())) => Ok(()),
         Some(Err(e)) => {
-            if follow_up {
+            if armed {
                 hub.store
                     .lead(LeadWrite::CancelRestartFollowUp {
                         relay: word.relay.clone(),
@@ -371,6 +380,29 @@ async fn restart_after_reply(hub: &Hub, word: &Word, prompt: Option<String>) -> 
             hub.supervisor.request_exit(super::RESTART);
             Ok(())
         }
+    }
+}
+
+/// Records the follow-up for the next start; `Err` says why it cannot run.
+async fn arm_follow_up(hub: &Hub, word: &Word, prompt: String) -> Result<(), String> {
+    let armed = hub
+        .store
+        .lead(LeadWrite::ArmRestartFollowUp {
+            relay: word.relay.clone(),
+            room: word.room.clone(),
+            message: word.message.clone(),
+            prompt,
+        })
+        .await
+        .map_err(|e| format!("it could not be saved: {e}"))?;
+    if armed == LeadDone::Count(1) {
+        Ok(())
+    } else {
+        Err(format!(
+            "the acknowledgment was not confirmed as its own posted reply to {} (answered together \
+             with another message, let go, or of uncertain outcome)",
+            word.tag()
+        ))
     }
 }
 

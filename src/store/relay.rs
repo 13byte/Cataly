@@ -1342,14 +1342,16 @@ impl Reads {
             .collect()
     }
 
-    /// All outstanding owed replies, across relays and without an admission-time cutoff.
+    /// All outstanding owed replies, across relays and without an admission-time cutoff, and the
+    /// restart follow-ups whose result is not confirmed, unless their inbox entry failed.
     pub(crate) fn owed_reply_count(&self) -> rusqlite::Result<i64> {
         self.0.query_row(
             &format!(
                 "SELECT (SELECT COUNT(*) FROM owed_replies o WHERE {OWED_OUTSTANDING}) + \
                  (SELECT COUNT(*) FROM restart_follow_ups f WHERE NOT COALESCE( \
                   (SELECT MIN(p.state = 'confirmed') FROM outbox_parts p WHERE p.relay = f.relay \
-                   AND p.room = f.room AND p.source = f.message || ?1), 0))"
+                   AND p.room = f.room AND p.source = f.message || ?1), 0) \
+                  AND NOT EXISTS (SELECT 1 FROM inbox i WHERE i.id = f.inbox_id AND i.state = 'failed'))"
             ),
             [RESTART_RESULT_SUFFIX],
             |r| r.get(0),
