@@ -2487,6 +2487,14 @@ fn persona_set_needs_the_owners_message_and_reaches_the_next_lead_start() {
         let why = refused(persona_input(Some("Mimi"), Some(text), Some(&said.own)));
         assert!(why.contains("word for word"), "{text}: {why}");
     }
+    // A fragment of his sentence is his words but can mean something else on its own.
+    for text in ["wit. Short answers.", "Short"] {
+        let why = refused(persona_input(Some("Mimi"), Some(text), Some(&said.own)));
+        assert!(
+            why.contains("whole sentences or whole lines"),
+            "{text}: {why}"
+        );
+    }
     let why = refused(persona_input(None, None, Some(&said.own)));
     assert!(why.contains("name or text"), "{why}");
     assert!(!instructions.exists(), "nothing was written");
@@ -2499,6 +2507,12 @@ fn persona_set_needs_the_owners_message_and_reaches_the_next_lead_start() {
         persona_input(Some("Mimi"), Some(text), Some(&said.own)),
     );
     assert!(!err && done.contains("chat.restart"), "{done}");
+    // The answer shows what was saved, to be shown to the owner as it is.
+    assert!(
+        done.contains("name: Mimi\npersonality: Dry wit. Short answers.\n")
+            && done.contains("verbatim"),
+        "{done}"
+    );
     let (why, err) = lead_tool(
         &mut b,
         &s,
@@ -2529,21 +2543,25 @@ fn persona_set_needs_the_owners_message_and_reaches_the_next_lead_start() {
     );
     assert!(hub.cli(&["config", "check"]).status.success());
 
-    // The running lead was started without it; its next start passes the file to OMP.
-    let flag = format!("--append-system-prompt={}", instructions.display());
-    assert!(!lead_starts(&hub).iter().any(|l| l.contains(&flag)));
     drop(b);
-    stop_lead(&hub);
+    next_start_passes(&mut hub, &instructions);
+}
+
+/// The running lead was started without the instructions file; its next start passes it to OMP.
+fn next_start_passes(hub: &mut TestHub, instructions: &Path) {
+    let flag = format!("--append-system-prompt={}", instructions.display());
+    assert!(!lead_starts(hub).iter().any(|l| l.contains(&flag)));
+    stop_lead(hub);
     let started = hub.cli(&["chat", "start"]);
     assert!(started.status.success(), "{started:?}");
     hub.until(WAIT, || {
-        lead_starts(&hub)
+        lead_starts(hub)
             .last()
             .is_some_and(|l| l.contains(&flag))
             .then_some(())
     });
     assert!(
-        std::fs::read_to_string(&instructions)
+        std::fs::read_to_string(instructions)
             .unwrap()
             .contains("Your name is Mimi."),
     );
@@ -2568,10 +2586,10 @@ fn persona_set_keeps_the_owners_own_instructions_file() {
         &fake,
         &hub,
         800_000_000_000_000_611,
-        "Your name is Ro, speak plainly",
+        "Your name is Ro. Speak plainly.",
     );
     let config = std::fs::read_to_string(hub.config_path()).unwrap();
-    let input = persona_input(Some("Ro"), Some("speak plainly"), Some(&first.own));
+    let input = persona_input(Some("Ro"), Some("Speak plainly."), Some(&first.own));
     let (why, err) = lead_tool(&mut b, &s, "open", input.clone());
     assert!(err && why.contains("chmod go"), "{why}");
     assert_eq!(
@@ -2584,7 +2602,7 @@ fn persona_set_keeps_the_owners_own_instructions_file() {
     let text = std::fs::read_to_string(&mine).unwrap();
     assert!(text.starts_with("Always answer in Korean.\n"), "{text}");
     assert!(
-        text.contains("Your name is Ro.") && text.contains("speak plainly"),
+        text.contains("Your name is Ro.") && text.contains("Speak plainly."),
         "{text}"
     );
     assert_eq!(std::fs::read_to_string(hub.config_path()).unwrap(), config);
@@ -2602,7 +2620,7 @@ fn persona_set_keeps_the_owners_own_instructions_file() {
         text.contains("Your name is Ro.") && text.contains("More cheerful please"),
         "{text}"
     );
-    assert!(!text.contains("speak plainly"), "{text}");
+    assert!(!text.contains("Speak plainly."), "{text}");
     assert_eq!(text.matches("cataly persona").count(), 2, "{text}");
     drop(b);
     hub.stop();

@@ -310,9 +310,10 @@
 ### The owner's word now does it
 
 - The new `persona.set` op of Cataly's tool sets Cataly's name and a few lines of personality
-  from chat (#278). It runs only on the owner's own message, once per message, and both the name
-  and the personality text must be words of that message, the text copied word for word, so
-  Cataly adds nothing of its own. Both go into one marked block of the `[cataly] instructions`
+  from chat (#278). It runs only on the owner's own message, once per message. The name must be a
+  word of that message and the personality text whole sentences or whole lines of it, copied word
+  for word (a fragment such as the part after a comma is refused, since it can mean the opposite),
+  so Cataly adds nothing of its own, and its answer shows you the saved words. Both go into one marked block of the `[cataly] instructions`
   file, so no new setting exists: the rest of the file stays as you wrote it, and without
   `instructions` the first `persona.set` makes `lead-instructions.md` in the state directory and
   points the key at it through the same config writer `cataly setup` uses. They reach Cataly
