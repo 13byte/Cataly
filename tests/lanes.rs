@@ -1578,10 +1578,16 @@ fn a_turn_without_a_report_posts_its_last_words_once() {
     );
     assert_eq!(reply["error"], false, "{reply}");
     std::fs::write(data(&hub).join("release"), "").unwrap();
-    // The fake clears `held` before it writes the turn's end events. Wait for all of those
-    // frames before the docs turn starts so the two turns stay in order.
+    // The fake's marker orders its end frames, not the hub's readback. Make sure the hub
+    // has seen this answer and the lane is idle before sending a prompt for a new turn.
     let finished = data(&hub).join(format!("held-finished-{session}"));
-    hub.until(WAIT, || finished.exists().then_some(()));
+    hub.until(WAIT, || {
+        if !finished.exists() {
+            return None;
+        }
+        let read = lane(&hub, "read", &json!({ "key": "t-2", "count": 1 })).unwrap();
+        (read["status"] == "idle" && read["entries"][0]["text"] == "The tests pass.").then_some(())
+    });
     // The next turn without a report posts its words, after anything the reported turn posted.
     answer("Docs updated.");
     lane(
