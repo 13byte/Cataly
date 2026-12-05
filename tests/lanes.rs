@@ -1567,7 +1567,8 @@ fn a_turn_without_a_report_posts_its_last_words_once() {
         &json!({ "key": "t-2", "text": "run the tests" }),
     )
     .unwrap();
-    let held = data(&hub).join(format!("held-{}", rec["session_id"].as_str().unwrap()));
+    let session = rec["session_id"].as_str().unwrap();
+    let held = data(&hub).join(format!("held-{session}"));
     // The report comes right after the turn starts, whether or not the hub has read the start yet.
     hub.until(WAIT, || held.exists().then_some(()));
     let reply = b.lane_tool(
@@ -1577,7 +1578,10 @@ fn a_turn_without_a_report_posts_its_last_words_once() {
     );
     assert_eq!(reply["error"], false, "{reply}");
     std::fs::write(data(&hub).join("release"), "").unwrap();
-    hub.until(WAIT, || (!held.exists()).then_some(()));
+    // The fake clears `held` before it writes the turn's end events. Wait for all of those
+    // frames before the docs turn starts so the two turns stay in order.
+    let finished = data(&hub).join(format!("held-finished-{session}"));
+    hub.until(WAIT, || finished.exists().then_some(()));
     // The next turn without a report posts its words, after anything the reported turn posted.
     answer("Docs updated.");
     lane(
@@ -1591,6 +1595,10 @@ fn a_turn_without_a_report_posts_its_last_words_once() {
             .iter()
             .any(|p| p == "Docs updated.")
             .then_some(())
+    });
+    hub.until(WAIT, || {
+        let reports = lane(&hub, "reports", &json!({ "key": "t-2" })).unwrap();
+        (reports[0]["relay"] == "posted").then_some(())
     });
     let all = thread_posts(&fake);
     assert!(!all.iter().any(|p| p == "The tests pass."), "{all:?}");
