@@ -183,6 +183,10 @@ impl Headless {
                     return Err(StartError::Refused(error.to_string()));
                 }
             };
+        // Its shell and tools act in this session's role on the control socket (DESIGN 8).
+        if let Some(pid) = child.pid() {
+            self.links.adopt(pid, &spec.handle, spec.role);
+        }
         if let Err(detail) = ownership.spawned(child.pid()).await {
             return Err(local_cleanup::finish(
                 child,
@@ -194,10 +198,6 @@ impl Headless {
                 },
             )
             .await);
-        }
-        // Its shell and tools act in this session's role on the control socket (DESIGN 8).
-        if let Some(pid) = child.pid() {
-            self.links.adopt(pid, &spec.handle, spec.role);
         }
         let (Some(stdin), Some(stdout)) = (child.take_stdin(), child.take_stdout()) else {
             return Err(local_cleanup::finish(

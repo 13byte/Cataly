@@ -195,6 +195,11 @@
 
 ### Fixes
 
+- A process a new Cataly or work session starts in its first moments (before the hub had saved its
+  startup record) is now recognised as inside that session on the control socket. Before, the hub
+  registered the session's OMP only after that save, so such a process could be taken for an
+  outside caller: refused with its launch token, and without it treated as the owner.
+
 - A global `[sessions] runtime = "tern"` no longer refuses work sessions on workers: remote sessions
   always run headless, and close/reopen or a hub restart keeps the runtime stored with the session.
 
