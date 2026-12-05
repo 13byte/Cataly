@@ -742,10 +742,9 @@ impl Port {
             .then(|| super::model::old_bridge(text_of(hello, "version").unwrap_or_default()));
         st.model_facts = version == Some(super::model::FACTS_VERSION);
         st.change_proof = supports_change_proof(hello);
-        // A new connection reports the session afresh: a wait for background work and the hub's
-        // interrupt belong to the turn it saw end, which the bridge's hello settles.
-        st.awaiting = false;
-        st.interrupted = false;
+        // The hub's interrupt and the wait for background work outlive the link: only the hello's
+        // `async_pending: false` ends them (in `read_facts`), so a reconnect while the job runs, or
+        // a bridge that cannot tell, keeps the session busy (HOST req. 62).
         Self::read_facts(&mut st, hello);
         if std::mem::take(&mut st.lost) {
             Self::notice(&mut st, "the bridge reconnected".into());
@@ -755,6 +754,11 @@ impl Port {
             let _ = waiter.send(());
         }
         self.publish(&mut st);
+        let waiting = st.background_pending();
+        drop(st);
+        if waiting {
+            self.watch_settle();
+        }
         Ok(())
     }
 
@@ -1092,9 +1096,9 @@ impl Port {
         Ok(())
     }
 
-    /// Asks the bridge, at [`SETTLE_TICK`], whether the background work is gone, until it says so,
-    /// or the session stops or loses its link. One task at a time, and none without work pending
-    /// (HOST req. 62).
+    /// Asks the bridge, at [`SETTLE_TICK`], whether the background work is gone, until it says so
+    /// or the session stops; while the link is down an ask fails at once and the next tick asks
+    /// again. One task at a time, and none without work pending (HOST req. 62).
     fn watch_settle(self: &Arc<Self>) {
         if self.settling.swap(true, Ordering::AcqRel) {
             return;
@@ -1105,8 +1109,7 @@ impl Port {
                 tokio::time::sleep(SETTLE_TICK).await;
                 {
                     let st = port.lock();
-                    if !st.background_pending() || st.stop.is_some() || st.wire.is_none() || st.lost
-                    {
+                    if !st.background_pending() || st.stop.is_some() {
                         break;
                     }
                 }

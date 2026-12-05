@@ -700,25 +700,30 @@ fn an_interrupt_leaving_background_work_shows_idle_but_never_cuts_it_off() {
     // The job ends and OMP settles with no turn and no event: the hub's own readback releases it.
     hub.fixture("omp", "awaiting", None);
     hub.fixture("omp", "unsettled", None);
+    // Released: idle with nothing pending, or already asleep (idle_sleep is 2 s, and sleep needs
+    // the release), whichever the poll sees first.
     let settled = hub.until(Duration::from_secs(20), || {
         let v = lead_view(&hub);
-        (v["session"]["status"] == "idle"
-            && v["session"]["background_pending"] == Value::Bool(false))
-        .then_some(v)
+        let live = v["session"]["status"] == "idle"
+            && v["session"]["background_pending"] == Value::Bool(false);
+        (live || v["phase"] == "asleep").then_some(v)
     });
-    assert_eq!(
-        settled["session"]["session_id"],
-        after["session"]["session_id"]
-    );
-    // Released: an orderly stop needs no --force, and the lead may sleep again.
+    let session = if settled["phase"] == "asleep" {
+        &settled["asleep"]["session_id"]
+    } else {
+        &settled["session"]["session_id"]
+    };
+    assert_eq!(session, &after["session"]["session_id"], "{settled}");
+    // An orderly stop needs no --force.
     let stopped = hub.cli(&["chat", "stop", "--json"]);
     assert!(stopped.status.success(), "{stopped:?}");
     assert!(hub.cli(&["chat", "start"]).status.success());
-    taking_input(&hub, &Value::Null);
-    // The inbox goes out all the same, and its turn settles.
+    let resumed = taking_input(&hub, &Value::Null);
+    // The inbox goes out all the same, and its turn settles. The file is the one read here: the
+    // lead may sleep again once the turn is over, and an asleep view names no file.
+    let file = resumed["session"]["session_file"].clone();
     assert!(hub.cli(&["chat", "send", "AFTER-1"]).status.success());
     hub.until(Duration::from_secs(20), || {
-        let file = lead_view(&hub)["session"]["session_file"].clone();
         (user_entries(&file, "AFTER-1") > 0).then_some(())
     });
     let prompts = std::fs::read_to_string(hub.root.join("bin/omp-data/prompts")).unwrap();

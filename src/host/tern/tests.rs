@@ -513,6 +513,39 @@ async fn an_interrupted_turn_awaiting_background_work_settles_when_the_bridge_re
     assert!(settled.settled_idle());
 }
 
+/// A bridge that reconnects while the interrupted turn's job runs keeps the session busy; only a
+/// hello that says the work is gone releases it (#486).
+#[tokio::test]
+async fn a_reconnect_keeps_the_wait_until_the_hello_says_the_work_is_gone() {
+    let (session, _seen) = bound(|_| json!({})).await;
+    session.port.event(&json!({ "kind": "agent_start" }));
+    session.interrupt().await.unwrap();
+    session.port.event(&json!({
+        "kind": "agent_end", "will_continue": true, "awaiting": true
+    }));
+    assert!(session.snapshot().background_pending);
+    let reconnect = |from: &str, key: &str, pending: Option<bool>| {
+        session.port.detach(from);
+        let (tx, _rx) = mpsc::channel::<Response>(8);
+        let mut hello = hello("s1", 42);
+        if let Some(pending) = pending {
+            hello["async_pending"] = json!(pending);
+        }
+        session.port.attach(&hello, key, tx, false).unwrap();
+        session.snapshot()
+    };
+    for (from, key, pending) in [("k1", "k2", Some(true)), ("k2", "k3", None)] {
+        let after = reconnect(from, key, pending);
+        assert_eq!(after.status, Status::Idle, "{pending:?}: {after:?}");
+        assert!(after.background_pending, "{pending:?}: {after:?}");
+        assert!(after.busy().is_some(), "{pending:?}: {after:?}");
+    }
+    let released = reconnect("k3", "k4", Some(false));
+    assert!(!released.background_pending, "{released:?}");
+    assert_eq!(released.busy(), None);
+    assert!(released.settled_idle());
+}
+
 /// A second interrupt that aborts nothing must not drop the first one's mark: the turn it stopped
 /// still awaits its background work, so the session stays idle for input and busy for stop (#486).
 #[tokio::test]
