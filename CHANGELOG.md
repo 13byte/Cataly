@@ -216,6 +216,11 @@
   `https://bob:secret@example.com/r.git` is posted as `https://example.com/r.git`. A link with a
   `?` or `#` before its `@`, where a raw one in a password cannot be told from an `@` in the
   query, is posted as `[link removed]`.
+- A setting you wrote over several lines in `config.toml`, such as a `[discord] channels` array
+  with one channel per line, is now replaced whole when Cataly writes it (the ops panel's 📡
+  Watched channels, setup's channels step and setup's other writes), on one line that keeps a
+  comment you wrote after its last line. Before, only its first line was replaced and the rest
+  stayed behind, so the file no longer parsed and the change was refused.
 - A subagent's own bridge connection can no longer run its parent's Cataly or lane tool. The hub
   answers its tool calls with "a subagent has no Cataly tool"; its shell and model checks are unchanged.
 - When the owner asks Cataly to check or report something after `hub.restart`, it can keep that

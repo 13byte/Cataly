@@ -130,9 +130,17 @@ pub(crate) fn set_rendered(text: &str, section: &str, key: &str, rendered: &str)
             .is_some_and(|rest| rest.trim_start().starts_with('='))
     });
     if let Some(i) = existing {
-        if let Some(l) = lines.get_mut(i) {
-            *l = line;
-        }
+        // A value may go on over several lines (an array, a multi-line string): all of them go,
+        // and a comment after a value that ends on a later line stays.
+        let (last, tail) = value_lines(text, section, key)
+            .filter(|v| v.first == i)
+            .map_or((i, ""), |v| (v.last, v.tail));
+        let line = if last > i && tail.trim_start().starts_with('#') {
+            format!("{line} {}", tail.trim_start())
+        } else {
+            line
+        };
+        lines.splice(i..=last, [line]);
     } else {
         let last = (start..end)
             .rev()
@@ -143,6 +151,31 @@ pub(crate) fn set_rendered(text: &str, section: &str, key: &str, rendered: &str)
     let mut out = lines.join("\n");
     out.push('\n');
     out
+}
+
+/// Where `key`'s value in `[section]` lies, from the parsed document: its first and last line
+/// (from 0) and the rest of its last line after it. `None` when the text does not parse or has no
+/// such value.
+fn value_lines<'a>(text: &'a str, section: &str, key: &str) -> Option<ValueLines<'a>> {
+    let document = source::document(text).ok()?;
+    let mut table = document.get_ref();
+    for name in section.split('.') {
+        table = table.get(name)?.get_ref().as_table()?;
+    }
+    let span = table.get(key)?.span();
+    let line = |at: usize| text.get(..at).map(|before| before.matches('\n').count());
+    let after = text.get(span.end..)?;
+    Some(ValueLines {
+        first: line(span.start)?,
+        last: line(span.end)?,
+        tail: after.get(..after.find('\n').unwrap_or(after.len()))?,
+    })
+}
+
+struct ValueLines<'a> {
+    first: usize,
+    last: usize,
+    tail: &'a str,
 }
 
 /// Adds a table already known to be missing from the parsed document.
@@ -461,6 +494,36 @@ mod tests {
         );
         let out = set_key("[omp]\n# keep\n\n[hub]\n", "omp", "path", "omp");
         assert_eq!(out, "[omp]\n# keep\npath = \"omp\"\n\n[hub]\n");
+    }
+
+    /// A value written over several lines is replaced whole, and everything around it is kept.
+    #[test]
+    fn set_key_replaces_a_value_over_several_lines() {
+        let text = "[discord]\nowner = \"2\"\nchannels = [\n  \"3\", # home\n  \"4\",\n]\nhome = \"3\"\n\
+                    \n[hub]\nnote = \"\"\"\nfirst\nsecond\"\"\"\nlog_level = \"warn\"\n";
+        let out = set_rendered(text, "discord", "channels", &string_list(&["3", "5"]));
+        assert_eq!(
+            out,
+            "[discord]\nowner = \"2\"\nchannels = [\"3\", \"5\"]\nhome = \"3\"\n\
+             \n[hub]\nnote = \"\"\"\nfirst\nsecond\"\"\"\nlog_level = \"warn\"\n"
+        );
+        let out = set_key(&out, "hub", "note", "one line");
+        assert_eq!(
+            out,
+            "[discord]\nowner = \"2\"\nchannels = [\"3\", \"5\"]\nhome = \"3\"\n\
+             \n[hub]\nnote = \"one line\"\nlog_level = \"warn\"\n"
+        );
+        // A comment after the value's last line stays; a literal string and an inline table
+        // written over several lines go whole too.
+        let text = "[hub]\nnote = '''\nfirst\nsecond''' # why\nt = {\n  a = 1,\n  b = 2 }\n\
+                    c = [\n  1,\n] # keep\nlog_level = \"warn\"\n";
+        let out = set_rendered(text, "hub", "note", "\"x\"");
+        let out = set_rendered(&out, "hub", "t", "{ a = 3 }");
+        let out = set_rendered(&out, "hub", "c", "[2]");
+        assert_eq!(
+            out,
+            "[hub]\nnote = \"x\" # why\nt = { a = 3 }\nc = [2] # keep\nlog_level = \"warn\"\n"
+        );
     }
 
     #[test]
