@@ -204,6 +204,9 @@
 
 ### Fixes
 
+- A cron job whose hub was down long enough to miss 1,000 runs (about 17 hours for a job every
+  minute) now still runs the occurrence due when the hub is back, as it does after a shorter stop.
+  Before, the count of skipped runs stopped at 1,000 and the run due right then was lost too.
 - A subagent's own bridge connection can no longer run its parent's Cataly or lane tool. The hub
   answers its tool calls with "a subagent has no Cataly tool"; its shell and model checks are unchanged.
 - When the owner asks Cataly to check or report something after `hub.restart`, it can keep that
