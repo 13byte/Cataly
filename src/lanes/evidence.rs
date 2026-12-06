@@ -1,5 +1,8 @@
 //! Report input validation and masked display text.
 
+use std::iter::Peekable;
+use std::str::Chars;
+
 use serde::Deserialize;
 
 const TEXT_MAX: usize = 8000;
@@ -49,15 +52,7 @@ pub(crate) fn display(text: &str) -> String {
     let mut space = false;
     while let Some(c) = chars.next() {
         if c == '\u{1b}' {
-            // ESC [ ... final byte
-            if chars.peek() == Some(&'[') {
-                chars.next();
-                for n in chars.by_ref() {
-                    if ('@'..='~').contains(&n) {
-                        break;
-                    }
-                }
-            }
+            skip_escape(&mut chars);
             continue;
         }
         let blank = c.is_whitespace()
@@ -76,6 +71,47 @@ pub(crate) fn display(text: &str) -> String {
     out
 }
 
+/// Consumes the escape sequence after an ESC (ECMA-48): a CSI (`ESC [`) through its final byte; a
+/// control string (`ESC ]` such as a title or a hyperlink, `ESC P`, `ESC X`, `ESC ^`, `ESC _`)
+/// through BEL or ST (`ESC \`); else intermediate bytes and one final byte. An ESC inside a control
+/// string ends it and starts the next sequence; an ESC that starts no sequence goes alone.
+fn skip_escape(chars: &mut Peekable<Chars<'_>>) {
+    loop {
+        match chars.peek() {
+            Some('[') => {
+                chars.next();
+                for n in chars.by_ref() {
+                    if ('@'..='~').contains(&n) {
+                        break;
+                    }
+                }
+                return;
+            }
+            Some(']' | 'P' | 'X' | '^' | '_') => {
+                chars.next();
+                loop {
+                    match chars.next() {
+                        None | Some('\u{7}') => return,
+                        Some('\u{1b}') if chars.next_if_eq(&'\\').is_some() => return,
+                        Some('\u{1b}') => break,
+                        Some(_) => {}
+                    }
+                }
+            }
+            Some(' '..='/') => {
+                while chars.next_if(|n| matches!(n, ' '..='/')).is_some() {}
+                chars.next_if(|n| matches!(n, '0'..='~'));
+                return;
+            }
+            Some('0'..='~') => {
+                chars.next();
+                return;
+            }
+            _ => return,
+        }
+    }
+}
+
 /// First `max` characters with "(truncated)" when cut (EVR req. 17).
 pub(crate) fn cut(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
@@ -87,9 +123,9 @@ pub(crate) fn cut(text: &str, max: usize) -> String {
 }
 
 /// Thread text (EVR req. 20, WS req. 15): masked as the hub masks all it shows (secrets, home as
-/// `~`), other absolute paths removed, links reduced to origin and path, backticks as plain quotes.
-/// Punctuation around a word is kept around its replacement, so "/etc/hosts," becomes
-/// "[path removed],".
+/// `~`), other absolute paths removed, links reduced to origin and path (no query, fragment, user
+/// name or password), backticks as plain quotes. Punctuation around a word is kept around its
+/// replacement, so "/etc/hosts," becomes "[path removed],".
 pub(crate) fn thread_text(text: &str) -> String {
     let flat = display(text);
     let flat = crate::sys::secrets::mask(&flat);
@@ -101,8 +137,16 @@ pub(crate) fn thread_text(text: &str) -> String {
         let core = rest.trim_end_matches([',', '.', ';', ':', '!', '?', ')', ']', '"', '\'']);
         let trail = rest.get(core.len()..).unwrap_or_default();
         let cleaned = if core.starts_with("http://") || core.starts_with("https://") {
-            let cut = core.find(['?', '#']).unwrap_or(core.len());
-            core.get(..cut).unwrap_or(core).to_string()
+            let link = core
+                .get(..core.find(['?', '#']).unwrap_or(core.len()))
+                .unwrap_or(core);
+            let (scheme, rest) = link.split_once("://").unwrap_or(("", link));
+            // The origin ends at the first `/`; credentials end at the last `@` before it.
+            let authority = rest
+                .get(..rest.find('/').unwrap_or(rest.len()))
+                .unwrap_or(rest);
+            let host = authority.rfind('@').map_or(0, |at| at + 1);
+            format!("{scheme}://{}", rest.get(host..).unwrap_or(rest))
         } else if core.starts_with('/') && core.len() > 1 {
             "[path removed]".to_string()
         } else {
