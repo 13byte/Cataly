@@ -1,6 +1,7 @@
 //! Report delivery, turn-end posting, proof settlement and the pass over open work sessions.
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -15,15 +16,20 @@ use crate::host::{Control, Runtime};
 use crate::jobs::event::{Emit, EventKind, Severity};
 use crate::log;
 use crate::params as p;
+pub(crate) use crate::store::lanes::HELD_FOR_CATALY;
 use crate::store::lanes::{LaneDone, LaneWrite, ReportRow};
-use crate::sys::now_ms;
+use crate::sys::{ErrorClass, now_ms};
 
 /// The longest the lane pass sleeps; events and deadlines wake it sooner. It catches what changes
 /// without either, such as a queued launch whose worker became ready.
 const BACKSTOP: Duration = Duration::from_mins(1);
 
-/// The relay state of a report held because its thread is Cataly's (EVR req. 21, 24).
-pub(crate) const HELD_FOR_CATALY: &str = "held: Cataly's thread";
+/// Brief retries for a transient hold or event write failure during lane recovery.
+const HOLD_RETRIES: [Duration; 3] = [
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+];
 
 impl<R: Runtime> Lanes<R> {
     /// Stores a lane's message, then tells the lead and posts it to the thread. In a thread that is
@@ -172,26 +178,56 @@ impl<R: Runtime> Lanes<R> {
             .find(|r| r.kind == "progress" && r.relay == "not posted")
         {
             if self.cataly_thread(&rec) {
-                let held = LaneWrite::Relay {
-                    key: row.key.clone(),
-                    number: row.number,
-                    relay: HELD_FOR_CATALY.into(),
-                };
-                if let Err(why) = self.env.store.lanes(held).await {
-                    log::warn(
-                        "report not held for Cataly",
-                        &[("lane", &rec.key), ("error", &why)],
-                    );
-                    return;
-                }
-                self.emit(report_to_cataly(
-                    &rec.key,
-                    &row.text,
-                    row.number,
-                    !attach::of_evidence(&row.evidence).is_empty(),
-                ));
+                self.hold_unposted_progress(&rec, &row).await;
             } else {
                 self.relay(&rec, &row, None).await;
+            }
+        }
+    }
+
+    /// Retry the original report only; a later run or newer report makes it ineligible.
+    async fn hold_unposted_progress(&self, rec: &Record, row: &ReportRow) {
+        let Some(thread) = &rec.thread else {
+            return;
+        };
+        let emit = report_to_cataly(
+            &rec.key,
+            &row.text,
+            row.number,
+            !attach::of_evidence(&row.evidence).is_empty(),
+        );
+        for delay in HOLD_RETRIES.iter().copied().map(Some).chain([None]) {
+            // A reload stops the next attempt; an already queued write keeps its route.
+            if self.starts.stopping.load(Ordering::Acquire) || !self.cataly_thread(rec) {
+                return;
+            }
+            let notice = crate::jobs::event::build("hub", emit.clone(), &[], false, &[], now_ms());
+            let write = LaneWrite::HoldUnpostedReport {
+                key: row.key.clone(),
+                run_id: row.run_id.clone(),
+                number: row.number,
+                thread: thread.clone(),
+                notice: Box::new(notice),
+            };
+            match self.env.store.lanes(write).await {
+                Ok(LaneDone::Done) => {
+                    self.env.event_stream.wake_after_commit();
+                    return;
+                }
+                Ok(_) => return,
+                Err(why) => {
+                    let retry = delay.filter(|_| why.class() == ErrorClass::Transient);
+                    log::warn(
+                        "report not held for Cataly",
+                        &[
+                            ("lane", &rec.key),
+                            ("error", &why),
+                            ("again", &retry.is_some()),
+                        ],
+                    );
+                    let Some(retry) = retry else { return };
+                    tokio::time::sleep(retry).await;
+                }
             }
         }
     }

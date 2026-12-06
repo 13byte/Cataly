@@ -1576,6 +1576,76 @@ fn insert_unposted_report(hub: &TestHub, run: &str, path: &std::path::Path) {
         .unwrap();
 }
 
+/// A report left over from before reaches Cataly on a retry without another hub restart.
+fn assert_recovers_unposted_report(hub: &mut TestHub, run: &str, local_path: &std::path::Path) {
+    hub.stop();
+    insert_unposted_report(hub, run, local_path);
+    let db = recovery::db(hub);
+    db.execute_batch(
+        "CREATE TRIGGER refuse_held_report BEFORE UPDATE OF relay ON reports
+         WHEN OLD.key = 'c-1' AND OLD.number = 2 AND NEW.relay = 'held: Cataly''s thread'
+         BEGIN SELECT RAISE(ABORT, 'forced report hold failure'); END;",
+    )
+    .unwrap();
+    start(hub);
+    let pid = hub.pid();
+    hub.until(WAIT, || {
+        std::fs::read_to_string(hub.state().join("logs/hub.log"))
+            .ok()?
+            .lines()
+            .any(|line| {
+                line.contains("report not held for Cataly")
+                    && line.contains("forced report hold failure")
+            })
+            .then_some(())
+    });
+    let relay: String = db
+        .query_row(
+            "SELECT relay FROM reports WHERE key = 'c-1' AND number = 2",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(relay, "not posted");
+    assert!(
+        !work_messages(hub)
+            .iter()
+            .any(|(text, ..)| text == "held back")
+    );
+    assert!(report_attachment_in_lead_inbox(hub, "held back", local_path).is_none());
+    db.execute_batch("DROP TRIGGER refuse_held_report;")
+        .unwrap();
+    let carried = hub.until(WAIT, || {
+        work_messages(hub)
+            .into_iter()
+            .find(|(text, ..)| text == "held back")
+    });
+    assert!(carried.1, "{carried:?}");
+    assert_eq!(carried.2["thread"], "cataly");
+    assert_eq!(carried.2["report_number"], "2");
+    assert_eq!(hub.pid(), pid, "the same hub retried the hold");
+    assert_eq!(
+        work_messages(hub)
+            .iter()
+            .filter(|(text, ..)| text == "held back")
+            .count(),
+        1,
+    );
+    hub.until(WAIT, || {
+        report_attachment_in_lead_inbox(hub, "held back", local_path)
+    });
+    hub.until(WAIT, || {
+        let reports = lane(hub, "reports", &json!({ "key": "c-1" })).unwrap();
+        reports
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["text"] == "held back")
+            .filter(|r| r["relay"] == "held: Cataly's thread")
+            .map(|_| ())
+    });
+}
+
 /// With `work_threads = "cataly"` the thread is Cataly's: a turn's last words and a report post
 /// nothing there; each reaches Cataly as a waking `work.message` marked for its thread, and the
 /// report is held for it.
@@ -1644,32 +1714,7 @@ fn in_catalys_thread_lane_text_goes_to_cataly_not_the_thread() {
     hub.until(WAIT, || {
         report_attachment_in_lead_inbox(&hub, "halfway", &local_path)
     });
-    // A report left unposted from before (0.2.10, or `work_threads = "work"`) is held at the next
-    // start, and Cataly hears it as a report in its thread.
-    hub.stop();
-    insert_unposted_report(&hub, rec["run_id"].as_str().unwrap(), &local_path);
-    start(&mut hub);
-    let carried = hub.until(WAIT, || {
-        work_messages(&hub)
-            .into_iter()
-            .find(|(text, ..)| text == "held back")
-    });
-    assert!(carried.1, "{carried:?}");
-    assert_eq!(carried.2["thread"], "cataly");
-    assert_eq!(carried.2["report_number"], "2");
-    hub.until(WAIT, || {
-        report_attachment_in_lead_inbox(&hub, "held back", &local_path)
-    });
-    hub.until(WAIT, || {
-        let reports = lane(&hub, "reports", &json!({ "key": "c-1" })).unwrap();
-        reports
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|r| r["text"] == "held back")
-            .filter(|r| r["relay"] == "held: Cataly's thread")
-            .map(|_| ())
-    });
+    assert_recovers_unposted_report(&mut hub, rec["run_id"].as_str().unwrap(), &local_path);
     let posts = thread_posts(&fake);
     assert!(
         !posts
