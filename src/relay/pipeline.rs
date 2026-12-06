@@ -19,7 +19,7 @@ use std::time::Instant;
 use tokio::sync::{Notify, RwLock, watch};
 
 use super::context::{self, Context};
-use super::intake::Shared;
+use super::intake::{LeadAnswer, Shared};
 use super::{Inbound, PartOutcome, Relay};
 use crate::config::Config;
 use crate::host::inbox::{self, Message, Receipt, ReceiptState};
@@ -30,8 +30,8 @@ use crate::log;
 use crate::omp::transcript::{self, Reply};
 use crate::store::Store;
 use crate::store::relay::{
-    Arrived, HandoffRow, OWED_WINDOW_MS, PartRow, QueueKey, QueueRow, RelayDone, RelayWrite,
-    done_mark,
+    Arrived, HandoffRow, OWED_WINDOW_MS, PartRow, QueueKey, QueueRow, RESTART_RESULT_SUFFIX,
+    RelayDone, RelayWrite, done_mark,
 };
 use crate::sys::latency::Latency;
 use crate::sys::{now_ms, secrets};
@@ -1329,9 +1329,14 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
             }
             self.swept.store(true, Ordering::Release);
         }
-        let open = self
+        let (open, restart_results) = self
             .store
-            .read(|r| r.answers_open(R::NAME))
+            .read(|r| {
+                Ok((
+                    r.answers_open(R::NAME)?,
+                    r.restart_results_pending(R::NAME)?,
+                ))
+            })
             .await
             .map_err(|e| e.to_string())?;
         // Lookups are kept while their request's answer is open.
@@ -1345,7 +1350,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
             .await
             .map_err(|e| e.to_string())?
             .filter(|h| self.later().ended.as_deref() != Some(h.message.as_str()));
-        if open.is_empty() && newest.is_none() {
+        if open.is_empty() && newest.is_none() && restart_results.is_empty() {
             *self
                 .reply_offsets
                 .lock()
@@ -1406,7 +1411,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
                 }
             }
         }
-        self.post_answers().await
+        self.post_answers(&restart_results).await
     }
 
     /// A rollover can bind the successor before a relay reads the previous turn's final answer.
@@ -1470,16 +1475,21 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
     }
 
     /// Posts the answers being posted, one delivery at a time in request order (DISC-OUT req. 28).
-    async fn post_answers(self: &Arc<Self>) -> Result<(), String> {
+    async fn post_answers(self: &Arc<Self>, restart_results: &[HandoffRow]) -> Result<(), String> {
         let posting = self
             .store
             .read(|r| r.answers_open(R::NAME))
             .await
             .map_err(|e| e.to_string())?;
+        let restart_sources: Vec<String> = restart_results
+            .iter()
+            .map(|h| format!("{}{RESTART_RESULT_SUFFIX}", h.message))
+            .collect();
         let still: HashSet<&str> = posting
             .iter()
             .filter(|h| h.answer == "posting")
             .map(|h| h.message.as_str())
+            .chain(restart_sources.iter().map(String::as_str))
             .collect();
         keep_only(&self.stuck, &still);
         self.targets
@@ -1491,15 +1501,18 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
                 break;
             }
         }
+        for (h, source) in restart_results.iter().zip(&restart_sources) {
+            if !self.post_parts(h, source).await? {
+                break;
+            }
+        }
         Ok(())
     }
 
     /// Takes the answers the lead gave with its tool and tells it each outcome (DISC-OUT req. 21).
     pub(crate) async fn lead_answers(self: &Arc<Self>, shared: &super::intake::Shared) {
         for a in shared.take_answers() {
-            let outcome = self
-                .lead_answer(&a.room, &a.message, &a.text, a.to.as_deref(), &a.files)
-                .await;
+            let outcome = self.lead_answer(&a).await;
             // The lead stopped waiting (its call timed out): the outcome is only logged.
             if let Err(Err(why) | Ok(why)) = a.done.send(outcome) {
                 log::info(
@@ -1514,14 +1527,8 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
     /// would go (or in `to`). The first is stored in the outbox like an auto answer, so it is posted
     /// once, in parts, and settles the owed reply; a later one is a follow-up posted at once. Named
     /// `files` go as one more part after the text: the line naming them (EVR req. 68).
-    async fn lead_answer(
-        self: &Arc<Self>,
-        room: &str,
-        message: &str,
-        text: &str,
-        to: Option<&str>,
-        files: &[String],
-    ) -> Result<String, String> {
+    async fn lead_answer(self: &Arc<Self>, answer: &LeadAnswer) -> Result<String, String> {
+        let (room, message) = (answer.room.as_str(), answer.message.as_str());
         let tag = Self::tag(room, message);
         // A message in doubt may have reached the lead, which was told of it: it may answer.
         let h = self
@@ -1533,15 +1540,15 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
             })
             .ok_or_else(|| format!("{tag} is not an owner message handed to Cataly"))?;
         // Masked before it is split, stored or compared, as an automatic answer is.
-        let masked = secrets::mask(text);
+        let masked = secrets::mask(&answer.text);
         let text: &str = &masked;
         let mut parts = self.relay.parts(text)?;
-        let files = (!files.is_empty()).then(|| {
-            parts.push(secrets::mask(&crate::lanes::attach::caption(files)).into_owned());
-            serde_json::to_string(files).unwrap_or_default()
+        let files = (!answer.files.is_empty()).then(|| {
+            parts.push(secrets::mask(&crate::lanes::attach::caption(&answer.files)).into_owned());
+            serde_json::to_string(&answer.files).unwrap_or_default()
         });
-        let named = to;
-        let to = to.filter(|t| *t != room);
+        let named = answer.to.as_deref();
+        let to = named.filter(|t| *t != room);
         // A refused post never moves to the request's room on such a relay (Slack), so a room
         // the bot cannot post in would hold its answers for good: none is taken.
         if to.is_some() && !R::REFUSED_FALLBACK {
@@ -1550,7 +1557,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
                 R::NAME
             ));
         }
-        if h.answer == "waiting" {
+        if !answer.restart_result && h.answer == "waiting" {
             return self.first_answer(h, parts, text, to, files).await;
         }
         if h.answer == "dropped" {
@@ -1564,6 +1571,18 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
             .into_iter()
             .filter(|p| p.turn == 0)
             .collect();
+        if answer.restart_result {
+            let (room, message) = (h.room.clone(), h.message.clone());
+            let allowed = self
+                .store
+                .read(move |r| r.restart_result_allowed(R::NAME, &room, &message))
+                .await
+                .map_err(|e| e.to_string())?;
+            if !allowed {
+                return Err(format!("{tag} has no dispatched restart follow-up"));
+            }
+            return self.follow_up(h, &first, &parts, text, answer, files).await;
+        }
         // An owed reply let go with nothing posted (DISC-OUT req. 21): a late answer is still the
         // reply, and settles the request as posted.
         if h.answer == "abandoned" && first.is_empty() {
@@ -1606,7 +1625,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
                 "the answer to {tag} is still being posted: call again for a follow-up once it is out"
             ));
         }
-        self.follow_up(h, &first, &parts, text, named, files).await
+        self.follow_up(h, &first, &parts, text, answer, files).await
     }
 
     /// `Err` when a repeated answer names a room other than the one it `went` to.
@@ -1696,19 +1715,26 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
         first: &[PartRow],
         parts: &[String],
         text: &str,
-        named: Option<&str>,
+        answer: &LeadAnswer,
         files: Option<String>,
     ) -> Result<String, String> {
         let tag = Self::tag(&h.room, &h.message);
-        let digest = ring::digest::digest(
-            &ring::digest::SHA256,
-            format!("{text}{}", files.as_deref().unwrap_or_default()).as_bytes(),
-        );
-        let digest = crate::sys::hex(digest.as_ref().get(..6).unwrap_or_default());
-        let source = format!("{}~{digest}", h.message);
+        let suffix = if answer.restart_result {
+            RESTART_RESULT_SUFFIX.to_string()
+        } else {
+            let digest = ring::digest::digest(
+                &ring::digest::SHA256,
+                format!("{text}{}", files.as_deref().unwrap_or_default()).as_bytes(),
+            );
+            format!(
+                "~{}",
+                crate::sys::hex(digest.as_ref().get(..6).unwrap_or_default())
+            )
+        };
+        let source = format!("{}{suffix}", h.message);
         let stored = self.parts_of(&h.room, &source).await?;
-        let dest = match (last_tried(&stored), named) {
-            (Some(part), _) => {
+        let dest = match (last_tried(&stored), answer.to.as_deref()) {
+            (Some(part), named) => {
                 // The same follow-up again goes only where it went.
                 let went = placed(part, &h.room).map(str::to_string);
                 if let Some(named) = named {
@@ -1744,7 +1770,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
             // Kept for the earlier-conversation lookup like the answer, once (DISC-IN req. 55).
             self.remember(
                 &h.room,
-                &format!("{}:answer~{digest}", h.message),
+                &format!("{}:answer{suffix}", h.message),
                 "lead",
                 text,
             )
@@ -1763,6 +1789,11 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
         };
         self.post_parts(&posting, &source).await?;
         let now = self.parts_of(&posting.room, &source).await?;
+        if now.is_empty() {
+            return Err(format!(
+                "the follow-up to {tag} was no longer pending when it was stored"
+            ));
+        }
         let out = now.iter().filter(|p| p.state == "confirmed").count();
         if out == now.len() {
             // A request let go after an answer of uncertain outcome is answered now.
@@ -2325,7 +2356,10 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
                         })
                         .await
                         .map_err(|e| e.to_string())?;
-                    if !unresolved && answered(&parts, part.idx) {
+                    if !source.ends_with(RESTART_RESULT_SUFFIX)
+                        && !unresolved
+                        && answered(&parts, part.idx)
+                    {
                         self.mark_done(&h.room, &h.message);
                     }
                 }

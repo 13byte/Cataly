@@ -334,12 +334,14 @@ fn events_since_and_follow() {
     let mut hub = TestHub::new(&probe("p", r#"["echo", "hello"]"#, ""));
     hub.start();
     // The primed probe fires once, and recovery emits its own startup event. Wait for both
-    // before following, so the dry run below is the first new event.
+    // before following, so the dry run below is the first new event. The primed run appends its
+    // event before it ends, and `job run` refuses to overlap a run, so wait for it to end too.
     hub.until(Duration::from_secs(10), || {
         let kinds = hub.event_kinds();
-        ["probe.fired", "hub.resumed"]
+        (["probe.fired", "hub.resumed"]
             .iter()
             .all(|expected| kinds.iter().any(|kind| kind.as_str() == *expected))
+            && hub.job("p")["state"] != "running")
             .then_some(())
     });
     let since = String::from_utf8(hub.cli(&["events", "--since", "1h"]).stdout).unwrap();

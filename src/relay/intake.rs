@@ -82,6 +82,7 @@ pub(crate) struct LeadAnswer {
     pub(crate) to: Option<String>,
     /// Checked files posted after the text (canonical paths).
     pub(crate) files: Vec<String>,
+    pub(crate) restart_result: bool,
     pub(crate) done: oneshot::Sender<Result<String, String>>,
 }
 
@@ -127,6 +128,7 @@ impl Shared {
         text: &str,
         to: Option<&str>,
         files: Vec<String>,
+        restart_result: bool,
     ) -> Result<String, String> {
         if self.health().state == "off" {
             return Err("this messenger's intake is off: nothing can be posted there".into());
@@ -140,6 +142,7 @@ impl Shared {
             text: text.into(),
             to: to.map(str::to_string),
             files,
+            restart_result,
             done,
         });
         self.answer_wake.notify_one();
@@ -410,7 +413,11 @@ impl<R: Relay, T: Runtime> Round<R, T> {
         self.turn_running.load(Ordering::Acquire)
             || self
                 .store
-                .read(|r| Ok(r.queue_waiting(R::NAME)? || !r.answers_open(R::NAME)?.is_empty()))
+                .read(|r| {
+                    Ok(r.queue_waiting(R::NAME)?
+                        || !r.answers_open(R::NAME)?.is_empty()
+                        || !r.restart_results_pending(R::NAME)?.is_empty())
+                })
                 .await
                 .unwrap_or(true)
     }

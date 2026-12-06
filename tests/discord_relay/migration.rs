@@ -58,6 +58,7 @@ fn restart_hands_open_requests_over_once_and_omp_ask_still_answers() {
     });
     assert_eq!(resumed["urgent"], false, "{resumed}");
     let handed = resumed["body"].as_str().unwrap_or_default();
+    assert!(handed.contains("Wait for the owner to ask"), "{resumed}");
     for request in ["#1 archived request body", "#2 second archived request"] {
         assert!(handed.contains(request), "{resumed}");
     }

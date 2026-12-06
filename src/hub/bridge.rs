@@ -828,17 +828,63 @@ async fn tool(hub: &Arc<Hub>, lane: Option<(&str, &str)>, params: &Value) -> Val
 
 /// The stop gate (DISC-OUT req. 35-37, DESIGN 12.2 C8): when the lead stops without a publishable
 /// answer and owner messages are still owed, it continues once with a notice; each obligation
-/// takes one of its three reminders. Quota-blocked leads get nothing (OPC-64).
+/// takes one of its three reminders. A dispatched restart follow-up without its result is reminded
+/// even after a final message, which never posts that result. Quota-blocked leads get nothing (OPC-64).
 pub(crate) async fn stop_gate(hub: &Hub, answered: bool) -> Option<String> {
-    if answered
-        || hub
-            .lead
-            .snapshot()
-            .is_some_and(|s| s.quota_blocked.is_some())
+    if hub
+        .lead
+        .snapshot()
+        .is_some_and(|s| s.quota_blocked.is_some())
     {
         return None;
     }
-    owed_notice(&hub.store, now_ms(), hub.lead.tool_answers()).await
+    let now = now_ms();
+    let owed = if answered {
+        None
+    } else {
+        owed_notice(&hub.store, now, hub.lead.tool_answers()).await
+    };
+    let restart = restart_notice(&hub.store, now).await;
+    match (owed, restart) {
+        (Some(owed), Some(restart)) => Some(format!("{owed}\n{restart}")),
+        (owed, restart) => owed.or(restart),
+    }
+}
+
+/// The stop gate's notice of restart follow-ups the lead was given and has posted no result for,
+/// each taking one of its reminders. Only `hub.restart.result` posts that result.
+async fn restart_notice(store: &Store, now: i64) -> Option<String> {
+    let since = now - OWED_WINDOW_MS;
+    let owed = store
+        .read(move |r| r.restart_results_owed(since))
+        .await
+        .ok()?;
+    let mut lines = Vec::new();
+    for o in owed
+        .iter()
+        .filter(|o| o.reminders < REMINDERS_MAX)
+        .take(STOP_LIST)
+    {
+        let took = store
+            .lead(LeadWrite::RemindRestart {
+                relay: o.relay.clone(),
+                room: o.room.clone(),
+                message: o.message.clone(),
+            })
+            .await;
+        if matches!(took, Ok(LeadDone::Count(1))) {
+            lines.push(format!("- {}:{}/{}", o.relay, o.room, o.message));
+        }
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "[reminder] The restart follow-up of these owner messages has no posted result yet:\n{}\n\
+         Post each result with your registered tool, op hub.restart.result (message: its tag above); \
+         a final message does not reach the owner.",
+        lines.join("\n")
+    ))
 }
 
 /// The stop gate's notice: owed messages on every relay, each taking one of its reminders.
@@ -938,6 +984,118 @@ mod tests {
         assert!(notice.contains("- [telegram c/12] at "), "{notice}");
         let open = store.read(|r| r.owed_open(0)).await.unwrap();
         assert_eq!((open[0].relay.as_str(), open[0].reminders), ("telegram", 1));
+    }
+
+    /// Writes every open lead inbox entry to the lead, as one sent delivery.
+    async fn send_lead_inbox(store: &Store, now: i64) {
+        use crate::store::host::{DeliveryRow, HostWrite};
+        let open = store.read(|r| r.inbox_open("lead")).await.unwrap();
+        let delivery = DeliveryRow {
+            id: "d1".into(),
+            target: "lead".into(),
+            handle: "h".into(),
+            session_id: "s".into(),
+            session_file: "/f".into(),
+            kind: "wake".into(),
+            text: "[cataly:d1]".into(),
+            state: "sent".into(),
+            resent: false,
+            created_ms: now,
+            sent_ms: now,
+            detail: None,
+        };
+        let inbox = open.iter().map(|r| r.id).collect();
+        store
+            .host(HostWrite::Send { delivery, inbox })
+            .await
+            .unwrap();
+    }
+
+    /// A restart follow-up given to the lead is reminded, naming `hub.restart.result`, until its
+    /// result is stored, at most three times; a confirmed result no longer counts as owed.
+    #[tokio::test]
+    async fn the_stop_gate_reminds_an_unposted_restart_result() {
+        use crate::store::Reads;
+        use crate::store::relay::RelayWrite;
+        let (store, _w, _dir) = crate::store::tests::open_temp("restart-reminder");
+        let relay = |w| store.relay(w);
+        relay(RelayWrite::Handed {
+            relay: "discord".into(),
+            room: "c".into(),
+            message: "12".into(),
+            seq: 12,
+            target: "lead".into(),
+            request_id: "discord:c:12".into(),
+            digest: "d".into(),
+            owed: Some("restart, then check".into()),
+        })
+        .await
+        .unwrap();
+        let out = |source: &str| RelayWrite::Outbox {
+            relay: "discord".into(),
+            room: "c".into(),
+            source: source.into(),
+            parts: vec![("n".into(), "text".into())],
+            to: None,
+            files: None,
+        };
+        let done = |source: &str| RelayWrite::PartDone {
+            relay: "discord".into(),
+            room: "c".into(),
+            source: source.into(),
+            idx: 0,
+            remote: format!("r{source}"),
+            linked: true,
+        };
+        relay(out("12")).await.unwrap();
+        relay(done("12")).await.unwrap();
+        let arm = LeadWrite::ArmRestartFollowUp {
+            relay: "discord".into(),
+            room: "c".into(),
+            message: "12".into(),
+            prompt: "check".into(),
+        };
+        assert_eq!(store.lead(arm).await.unwrap(), LeadDone::Count(1));
+        assert_eq!(
+            store
+                .lead(LeadWrite::DispatchRestartFollowUps)
+                .await
+                .unwrap(),
+            LeadDone::Count(1)
+        );
+        let now = now_ms();
+        assert_eq!(
+            restart_notice(&store, now).await,
+            None,
+            "not before the lead is given it"
+        );
+        send_lead_inbox(&store, now).await;
+        assert_eq!(
+            owed_notice(&store, now, true).await,
+            None,
+            "the ack is posted"
+        );
+        for _ in 0..REMINDERS_MAX {
+            let notice = restart_notice(&store, now).await.unwrap();
+            assert!(
+                notice.contains("- discord:c/12") && notice.contains("op hub.restart.result"),
+                "{notice}"
+            );
+        }
+        assert_eq!(restart_notice(&store, now).await, None, "three reminders");
+        assert_eq!(store.read(Reads::owed_reply_count).await.unwrap(), 1);
+        relay(out("12~restart")).await.unwrap();
+        assert!(
+            store
+                .read(move |r| r.restart_results_owed(now - OWED_WINDOW_MS))
+                .await
+                .unwrap()
+                .is_empty(),
+            "a stored result is no longer reminded"
+        );
+        assert_eq!(store.read(Reads::owed_reply_count).await.unwrap(), 1);
+        relay(done("12~restart")).await.unwrap();
+        assert_eq!(store.read(Reads::owed_reply_count).await.unwrap(), 0);
     }
 
     /// The lead and lanes address the owner as "주인님" in Korean and "Master" in English.
