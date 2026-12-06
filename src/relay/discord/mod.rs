@@ -1494,6 +1494,20 @@ mod tests {
             &answer(429, &[("x-ratelimit-global", "true")], "not json"),
         );
         assert!(global());
+        // A delay too long for a `Duration`, or for an instant, limits the route and the hub
+        // instead of panicking.
+        for after in ["1e20", "1e19"] {
+            let huge = [
+                ("x-ratelimit-remaining", "0"),
+                ("x-ratelimit-reset-after", after),
+                ("retry-after", after),
+                ("x-ratelimit-global", "true"),
+            ];
+            rest.observe("huge", &answer(429, &huge, ""));
+            let limits = rest.limits.lock().unwrap();
+            let far = Instant::now() + Duration::from_hours(24);
+            assert!(limits.routes["huge"] > far && limits.global.unwrap() > far);
+        }
     }
 
     #[test]

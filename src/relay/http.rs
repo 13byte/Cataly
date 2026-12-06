@@ -774,6 +774,18 @@ pub(crate) mod tests {
             Outcome::RateLimited(d) => assert_eq!(d, Duration::from_secs(90)),
             other => panic!("{other:?}"),
         }
+        // A delay too long for a `Duration`, in the header or the body, is reported, not a panic.
+        let (base, _) = canned(vec![
+            "HTTP/1.1 429 X\r\nretry-after: 1e20\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+            "HTTP/1.1 429 X\r\ncontent-length: 20\r\nconnection: close\r\n\r\n{\"retry_after\":1e20}",
+        ])
+        .await;
+        for _ in 0..2 {
+            match call(&base, &req(Kind::Once), FAST, |_| {}).await {
+                Outcome::RateLimited(d) => assert!(d > MAX_RETRY_AFTER, "{d:?}"),
+                other => panic!("{other:?}"),
+            }
+        }
         let closed = Base::parse("http://127.0.0.1:1").unwrap();
         let policy = Policy {
             attempts: 1,
