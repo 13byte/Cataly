@@ -463,6 +463,25 @@ mod tests {
         assert_eq!(out, "[omp]\n# keep\npath = \"omp\"\n\n[hub]\n");
     }
 
+    /// A value written over several lines is replaced whole, and everything around it is kept.
+    #[test]
+    fn set_key_replaces_a_value_over_several_lines() {
+        let text = "[discord]\nowner = \"2\"\nchannels = [\n  \"3\", # home\n  \"4\",\n]\nhome = \"3\"\n\
+                    \n[hub]\nnote = \"\"\"\nfirst\nsecond\"\"\"\nlog_level = \"warn\"\n";
+        let out = set_rendered(text, "discord", "channels", &string_list(&["3", "5"]));
+        assert_eq!(
+            out,
+            "[discord]\nowner = \"2\"\nchannels = [\"3\", \"5\"]\nhome = \"3\"\n\
+             \n[hub]\nnote = \"\"\"\nfirst\nsecond\"\"\"\nlog_level = \"warn\"\n"
+        );
+        let out = set_key(&out, "hub", "note", "one line");
+        assert_eq!(
+            out,
+            "[discord]\nowner = \"2\"\nchannels = [\"3\", \"5\"]\nhome = \"3\"\n\
+             \n[hub]\nnote = \"one line\"\nlog_level = \"warn\"\n"
+        );
+    }
+
     #[test]
     fn set_key_reuses_table_headers_with_comments() {
         for header in [
