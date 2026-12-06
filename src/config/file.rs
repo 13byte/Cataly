@@ -495,6 +495,17 @@ mod tests {
             "[discord]\nowner = \"2\"\nchannels = [\"3\", \"5\"]\nhome = \"3\"\n\
              \n[hub]\nnote = \"one line\"\nlog_level = \"warn\"\n"
         );
+        // A comment after the value's last line stays; a literal string and an inline table
+        // written over several lines go whole too.
+        let text = "[hub]\nnote = '''\nfirst\nsecond''' # why\nt = {\n  a = 1,\n  b = 2 }\n\
+                    c = [\n  1,\n] # keep\nlog_level = \"warn\"\n";
+        let out = set_rendered(text, "hub", "note", "\"x\"");
+        let out = set_rendered(&out, "hub", "t", "{ a = 3 }");
+        let out = set_rendered(&out, "hub", "c", "[2]");
+        assert_eq!(
+            out,
+            "[hub]\nnote = \"x\" # why\nt = { a = 3 }\nc = [2] # keep\nlog_level = \"warn\"\n"
+        );
     }
 
     #[test]
