@@ -1472,7 +1472,14 @@ impl Control for Session {
         outcome
     }
 
-    async fn interrupt(&self) -> Result<String, String> {
+    async fn interrupt(&self, turn: Option<i64>) -> Result<String, String> {
+        // The terminal's bridge takes its commands in a queue and names no turn, so the turn a
+        // command would reach cannot be held to the one meant: a named turn is refused here.
+        if turn.is_some() {
+            return Err(
+                "a terminal session's turn cannot be named; stop it at its terminal".into(),
+            );
+        }
         let _busy = self.begin()?;
         // Set before the command: the turn's `agent_end` may follow the reply, and it must know the
         // hub stopped this turn (HOST req. 62). An earlier interrupt's mark is put back whenever

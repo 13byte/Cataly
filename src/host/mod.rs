@@ -30,6 +30,16 @@ use tokio::sync::broadcast;
 
 pub(crate) use dialogs::{Dialog, Goal, RecentOutput, Status};
 
+/// An interrupt's refusal when no turn runs.
+pub(crate) const NOTHING_TO_INTERRUPT: &str = "nothing to interrupt";
+
+/// The turn a session runs (one waiting on a dialog included), named by its start time, so an
+/// interrupt can be held to the turn it was meant for; `None` when it runs none or OMP has not
+/// reported its start.
+pub(crate) fn running_turn(snap: &Snapshot) -> Option<i64> {
+    snap.in_turn().then_some(snap.turn_started_ms).flatten()
+}
+
 use crate::omp::launch::Target;
 
 /// What a session is for (HOST req. 6).
@@ -465,7 +475,9 @@ pub(crate) trait Control: Send + Sync + 'static {
     /// Reads the state back (HOST req. 5); a caller may overlap it with its own work.
     fn refresh(&self) -> impl Future<Output = Result<(), String>> + Send;
     fn deliver(&self, delivery: Delivery) -> impl Future<Output = DeliverOutcome> + Send;
-    fn interrupt(&self) -> impl Future<Output = Result<String, String>> + Send;
+    /// Interrupts the running turn; with `turn`, only while the turn running is still that one
+    /// ([`running_turn`]), checked once the state is read back, right before the abort.
+    fn interrupt(&self, turn: Option<i64>) -> impl Future<Output = Result<String, String>> + Send;
     /// Resolves a selector against this session's OMP without changing its model or saved pin.
     fn resolve_model(
         &self,

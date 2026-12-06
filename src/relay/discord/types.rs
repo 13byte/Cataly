@@ -204,6 +204,8 @@ pub(crate) fn normalise(raw: &Value, parent: Option<Snowflake>) -> Result<Inboun
         data,
         attachments: files.into_iter().map(|(line, _)| line).collect(),
         plain,
+        // The Gateway's edits are dropped before this (DISC-IN req. 43a).
+        edited: false,
         stable,
     })
 }

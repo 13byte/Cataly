@@ -400,6 +400,12 @@ impl Relay for TelegramRelay {
         normalise(&raw, row)
     }
 
+    /// The message's `date` (an edit keeps it; its `edit_date` is the edit's).
+    fn sent_ms(&self, row: &QueueRow) -> Option<i64> {
+        let raw: Value = serde_json::from_str(&row.raw).ok()?;
+        raw.get("message")?.get("date")?.as_i64()?.checked_mul(1000)
+    }
+
     async fn post(
         &self,
         room: &str,
@@ -567,6 +573,7 @@ fn normalise(raw: &Value, row: &QueueRow) -> Result<Inbound, String> {
         data,
         attachments,
         plain,
+        edited: edit,
         stable,
     })
 }
@@ -1271,5 +1278,8 @@ mod tests {
         assert_eq!(i.attachments, vec!["photo L".to_string()]);
         assert!(i.data.iter().any(|d| d.contains("edits")));
         assert!(!i.plain);
+        assert!(i.edited, "an edit is marked, so it is never a stop word");
+        let new = normalise(&json!({"kind": "new", "message": m}), &row).unwrap();
+        assert!(!new.edited);
     }
 }

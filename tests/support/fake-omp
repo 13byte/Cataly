@@ -40,6 +40,8 @@
 #                               answer;
 #                               held-finished-<session id> marks when the released held turn has
 #                               written its completion frames, after the streaming marker clears;
+#                               an abort is appended to omp-data/aborts and ends the held turn it
+#                               reaches there, with no answer, also after a later release;
 #                               omp-data/noentry answers the prompt and writes nothing
 #                               (omp-data/noentry-once: for the next turn only); with omp-data/ask
 #                               a message containing ASK opens the HTML `form` dialog stock OMP's ask
@@ -261,10 +263,12 @@ turn() {
     esac
     if [ -n "$held" ]; then
         rm -f "$dir/held-finished-$id"
-        touch "$dir/held-$id"
+        # The held turn's prompt ID, so an abort ends only the turn it reached, with this
+        # process's PID: another fake OMP counts its prompt IDs from 0 as well.
+        printf '%s-%s' "$$" "$2" > "$dir/held-$id"
         (
             # Like the background-result poller below, a held turn ends with its session.
-            while [ -d "$dir" ] && [ ! -f "$dir/release" ] &&
+            while [ -d "$dir" ] && [ ! -f "$dir/release" ] && [ ! -f "$dir/aborted-$$-$2" ] &&
                 s=$(ps -o stat= -p $$ 2>/dev/null) &&
                 case "$s" in *Z*) false ;; *) true ;; esac; do
                 if [ -f "$dir/hold-idle" ]; then
@@ -274,6 +278,7 @@ turn() {
                 boundary
                 sleep 0.1
             done
+            [ -f "$dir/aborted-$$-$2" ] && exit 0
             [ -f "$dir/release" ] || exit 0
             steered
             # Stock OMP stops streaming before it emits agent_end.
@@ -506,7 +511,11 @@ rpc() {
         abort)
             # A user interrupt: the streaming turn stops at once. With omp-data/awaiting the
             # background job it left running keeps the session unsettled, and no turn resumes it
-            # (OMP's autoResumeSuppressed), so nothing more comes for it.
+            # (OMP's autoResumeSuppressed), so nothing more comes for it. A held turn is marked
+            # aborted by its prompt ID, so only that turn ends and a later release finishes none
+            # of it. Each abort is appended to omp-data/aborts.
+            printf '%s\n' "$line" >> "$dir/aborts"
+            [ -f "$dir/held-$id" ] && touch "$dir/aborted-$(cat "$dir/held-$id")"
             rm -f "$dir/busy" "$dir/held-$id"
             if [ -f "$dir/awaiting" ]; then
                 touch "$dir/unsettled"

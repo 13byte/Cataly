@@ -428,7 +428,7 @@ impl<R: Runtime> Lanes<R> {
             if intent.outcome == "parked" {
                 // Interrupt may report an already-idle turn. Writer cleanup below,
                 // not the abort acknowledgement, establishes that this run stopped.
-                intent.receipt.push(match s.interrupt().await {
+                intent.receipt.push(match s.interrupt(None).await {
                     Ok(detail) => detail,
                     Err(error) => format!("interrupt not confirmed: {error}"),
                 });
