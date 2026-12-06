@@ -6,6 +6,10 @@ use rusqlite::{OptionalExtension, Transaction, params};
 
 use super::Reads;
 
+/// The kind of Cataly's timers (`hub::timers`). Relay retention reads their `message` field: a
+/// hand-off a timer names is kept while the timer lasts.
+pub(crate) const TIMER: &str = "timer";
+
 /// One stored document.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Doc {

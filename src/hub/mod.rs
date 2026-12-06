@@ -14,6 +14,7 @@ pub(crate) mod shell_rule;
 pub(crate) mod socket;
 mod streams;
 pub(crate) mod supervisor;
+mod timers;
 mod to_lead;
 mod tool;
 mod updater;
@@ -79,6 +80,7 @@ pub(crate) struct Hub {
     links: Arc<crate::host::bridge::Links>,
     workers: Arc<crate::worker::link::Workers>,
     streams: Arc<streams::Streams>,
+    timers: Arc<timers::Timers>,
     #[cfg(feature = "voice")]
     pub(crate) voice: Arc<voice::Voice<Hosted>>,
     /// The one owner-bound op waiting to end the hub (an update, a hub restart).
@@ -558,6 +560,11 @@ async fn serve(paths: &Paths, config: Config, store: Store) -> u8 {
         paths.files_dir.clone(),
         shutdown_rx.clone(),
     );
+    let timers = timers::Timers::new(jobs.clone(), store.clone());
+    {
+        let (timers, stop) = (Arc::clone(&timers), shutdown_rx.clone());
+        supervisor.spawn("timers", move || Arc::clone(&timers).run(stop.clone()));
+    }
     release_doubt_holds(&store).await;
     // Debug builds only: the hub wires the panel's people once the panel waits for them, as a
     // loaded host may.
@@ -594,6 +601,7 @@ async fn serve(paths: &Paths, config: Config, store: Store) -> u8 {
         links,
         workers,
         streams: Arc::clone(&streams),
+        timers,
         #[cfg(feature = "voice")]
         voice: relays.voice,
         ending: owner::Ending::default(),
