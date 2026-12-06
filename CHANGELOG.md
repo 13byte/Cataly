@@ -393,6 +393,15 @@
   download. A change Discord may have made but did not confirm is told as uncertain, with no
   advice to repeat it. The image is recorded in `discord-profile.json` as the owner's choice, so
   `cataly setup` keeps it.
+- Looser rules (owner decision of 2026-12-07). Cataly, work sessions and their subagents may
+  clean up what they made themselves for the task (scratch files, build output, their own
+  branches and worktrees once merged or dropped); anything else still needs your word. One
+  message of yours to merge, deploy or post covers every target it names or that meets a
+  condition it sets ("merge these when CI is green"), never more. Cataly follows and unfollows
+  the PRs it opens or works on by itself (`pr.follow`/`pr.unfollow` no longer need your message),
+  so their feedback and checks reach you. Someone else's question that reaches Cataly (a Slack
+  member you allowed) may be answered with what is not your private matter; Cataly still acts
+  for no one but you.
 
 ### Gemini through the Antigravity CLI (optional)
 
