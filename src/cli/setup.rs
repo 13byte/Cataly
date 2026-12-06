@@ -652,16 +652,18 @@ fn lead(planned: &Config, mut text: String, items: &mut Vec<Item>) -> Result<Str
 /// Browser and computer use (OMP's `eval`, `[cataly] eval` and `[work] eval`): what setup shows.
 fn eval_item(planned: &Config) -> Item {
     use crate::omp::tools::Eval;
+    let shown = |eval| match eval {
+        Eval::On => "on",
+        Eval::Ask => "on, each run needs your approval",
+        Eval::Deny => "off",
+    };
     let lead = planned.lead.as_ref().map_or_default(|l| l.eval);
     let state = match (lead, planned.lanes.eval) {
-        (Eval::Ask, Eval::Ask) => "on, each run needs your approval",
-        (Eval::Ask, Eval::Deny) => {
-            "on for Cataly, off for work sessions; each run needs your approval"
+        (Eval::Deny, Eval::Deny) => {
+            "off; `eval = \"on\"` under [cataly] or [work] turns it on".to_owned()
         }
-        (Eval::Deny, Eval::Ask) => {
-            "on for work sessions, off for Cataly; each run needs your approval"
-        }
-        (Eval::Deny, Eval::Deny) => "off; `eval = \"ask\"` under [cataly] or [work] turns it on",
+        (lead, work) if lead == work => shown(lead).to_owned(),
+        (lead, work) => format!("Cataly {}; work sessions {}", shown(lead), shown(work)),
     };
     Item::new("eval", format!("browser/computer use: {state}"), false)
 }

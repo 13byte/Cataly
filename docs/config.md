@@ -282,29 +282,36 @@ Settings for every OMP session the hub starts, including Cataly and work session
 OMP's `eval` tool runs Python and JavaScript cells, and OMP's browser and computer-use helpers
 run inside it. Both runtimes, including on remote workers, use `[cataly] eval` and `[work] eval`:
 
-- `ask` (the default): the overlay turns both kernels on (`eval.py: true`, `eval.js: true`) and
-  sets `tools.approval.eval: prompt`, so every cell waits for your approval, whatever your OMP
-  approval mode, and no approval covers the next cell. The approval shows the cell's code. The
-  approval for Cataly goes where its other approvals go (a Discord card with `[discord] remote_approvals`,
-  otherwise `cataly chat answer <dialog-id> <answer>`). In a work session, only you can approve
-  through its thread's card (with `remote_approvals`), or by running
-  `cataly work answer <key> <dialog-id> '{"value":"Approve"}'`. Cataly can deny the approval,
-  but cannot grant it. A work session's subagents cannot be asked, so OMP refuses their eval calls.
+- `on` (the default): the overlay turns both kernels on (`eval.py: true`, `eval.js: true`) and
+  sets no approval for eval, so it asks exactly when your OMP approval settings ask: under OMP's
+  default (`tools.approvalMode: yolo`) a cell runs without asking, and with your own
+  `tools.approval.eval: prompt` or a stricter `tools.approvalMode` it asks as below. A work
+  session's subagents run eval when your OMP settings let them run it unasked.
+- `ask`: as `on`, and the overlay also sets `tools.approval.eval: prompt`, so every cell waits for
+  your approval, whatever your OMP approval mode, and no approval covers the next cell. The
+  approval shows the cell's code. The approval for Cataly goes where its other approvals go (a
+  Discord card with `[discord] remote_approvals`, otherwise `cataly chat answer <dialog-id>
+  <answer>`). In a work session, only you can approve through its thread's card (with
+  `remote_approvals`), or by running `cataly work answer <key> <dialog-id> '{"value":"Approve"}'`.
+  Cataly can deny the approval, but cannot grant it. A work session's subagents cannot be asked,
+  so OMP refuses their eval calls.
 - `deny`: the overlay sets `eval.py: false`, `eval.js: false` and `tools.approval.eval: deny`, so
   neither eval nor its helper instructions are advertised. Cataly and work sessions are told to name
-  `eval = "ask"` to you when a task needs a browser or the desktop.
+  `eval = "on"` to you when a task needs a browser or the desktop.
 
-Look-only work sessions always deny. Either way `archive.enabled: false` keeps eval's archive prelude
+Look-only work sessions always deny. Each way `archive.enabled: false` keeps eval's archive prelude
 (past sessions) off. OMP lets `PI_PY` and `PI_JS` outrank the overlay and reads them from `.env`
 files (the working tree's included) when they are unset, so every launch sets both last to the
-overlay's own value (`1` with `ask`, `0` with `deny`); a Tern tab's inherited values, a `.env`
-file or a `credentials` entry of the same name cannot change it. The overlays are written once per
-hub run, so a change of `eval` takes effect when the hub restarts (`cataly config reload` alone
-does not change it).
+overlay's own value (`1` with `on` or `ask`, `0` with `deny`); a Tern tab's inherited values, a
+`.env` file or a `credentials` entry of the same name cannot change it. The overlays are written
+once per hub run, so a change of `eval` takes effect when the hub restarts (`cataly config reload`
+alone does not change it).
 
-Risk of `ask`: an approved cell runs with your user's rights, outside the shell rules. It can
-drive the browser you are logged in to and, when you turned on OMP's computer use
-(`computer.enabled`), your desktop. Read the code on each approval before you press it.
+Risk of `on` and `ask`: a cell runs with your user's rights, outside the shell rules, so the shell
+veto's spend guard (rule 0) does not see what it runs. It can drive the browser you are logged in
+to and, when you turned on OMP's computer use (`computer.enabled`), your desktop. With `on` and
+OMP's default approvals nothing asks first; with `ask`, read the code on each approval before you
+press it.
 
 Debug and LSP remain offered when enabled in your OMP
 configuration; your approvals still apply. Owner-installed MCP servers and extensions are trusted, and
@@ -345,7 +352,7 @@ has no chat session to answer messages.
 | `work_threads` | string | `"work"` | `work`, `cataly` | Who takes your messages in a work session's Discord thread. `work`: the session that owns the thread; two sessions claiming it hold the message. `cataly`: Cataly receives it with a line naming the work session, answers you in the thread, and passes the session its part with `work.send`, even when it is busy. Replies and presses answering Cataly's questions go to Cataly either way. With `cataly` the thread is Cataly's: the hub posts none of the work session's reports or last words there; they wake Cataly instead, which decides what you read there. Every work session alert reaches Cataly too, besides those you are told. |
 | `idle_sleep` | duration | `"2h"` | `"0s"` (off), or `"5m"` to `"720h"` | Put Cataly to sleep after it has been fully idle this long: no turn running, no message waiting for it or in doubt, no open question or approval card, no open work session and no message of yours still unanswered with a reminder to come (reminders reach Cataly only while it is awake). Quiet notes that wait for its next turn do not keep it awake; they go with its first turn after it wakes. The hub then stops Cataly's OMP the orderly way (never during a turn) and keeps its session. A message that would start a turn (yours, an urgent event, a work session report, `cataly chat send`) resumes the same session and is delivered once it is accepted. `cataly chat stop` and `cataly chat start` work as usual when Cataly is asleep, and an update keeps it asleep. |
 | `answers` | string | `"final"` | `final`, `tool` | How Cataly answers your messages. `final`: the hub posts the final message from the turn your message started and the text of later turns after it. `tool`: Cataly posts no turn text by itself; each message handed to Cataly says to answer it with its tool (`cataly` op `answer`), which posts it the same way (split, into the thread started from your message), settles the owed reply and can add follow-ups. Unanswered messages still bring reminders. A change applies from your next message: a message already handed keeps the way it was handed with, so the turn text of one handed with `tool` is never posted, also after a change back to `final`. Either way, a turn started only by notices (a work session report or alert, a watched job's line) answers none of your messages, and its text is not posted: Cataly tells you with its tool, in the room the matter belongs to. |
-| `eval` | string | `"ask"` | `ask`, `deny` | Cataly's OMP `eval` tool (browser and computer use). `ask`: offered, and every cell waits for your approval. `deny`: hidden and refused. Applies after a hub restart. See [`[sessions]`](#sessions) for what each sets and the risk. |
+| `eval` | string | `"on"` | `on`, `ask`, `deny` | Cataly's OMP `eval` tool (browser and computer use). `on`: offered, and it asks only when your OMP approval settings ask. `ask`: offered, and every cell waits for your approval. `deny`: hidden and refused. Applies after a hub restart. See [`[sessions]`](#sessions) for what each sets and the risk. |
 | `stop_words` | list of strings | `[]` (off) | at most 16, each 1–32 characters on one line; matched whole, ignoring case and surrounding blanks | A message of yours that is exactly one of these, with no file, stops the turn under way instead of reaching anyone: in a work session's thread that work session's, elsewhere Cataly's. It is not handed on, it is taken once however often the messenger delivers it, and a reply says what was stopped or that nothing was running. It stops only a turn that was already running when you sent it (one waiting on a question or approval included), and only when it reaches Cataly less than a minute after you sent it, also when it comes late over a lost connection; a turn that started after you sent it (after a restart, for one), or a stop that comes over a minute late, stops nothing, and the reply asks you to send it again. A session in a terminal (`runtime = "tern"`) is not stopped this way; stop it at its terminal. Nothing else is stripped: on Telegram `/stop@your_bot` is not `/stop`. Stopping keeps the conversation; it ends only the turn under way. |
 
 Memory uses your OMP `memory.backend` setting; Cataly does not enable a backend for you. Fixed
@@ -664,7 +671,7 @@ Defaults for work sessions that Cataly opens and the rules they run under.
 | `cwd` | string | none | absolute path | Default working folder of new work sessions. |
 | `thread_member` | boolean | `true` | | Add you to work session threads the hub creates. |
 | `owner_alerts` | boolean | `true` | | Post work session alerts directly to you in the work session's thread, its original room, or your home room. With `false`, only urgent alerts reach you, and the others go to Cataly. Alerts are worded in your `[hub] language`. |
-| `eval` | string | `"ask"` | `ask`, `deny` | The work sessions' OMP `eval` tool (browser and computer use). `ask`: offered, and every cell waits for your approval on a card in the work session's thread; Cataly cannot approve it. `deny`: hidden and refused. Look-only work sessions always deny. Applies after a hub restart. See [`[sessions]`](#sessions). |
+| `eval` | string | `"on"` | `on`, `ask`, `deny` | The work sessions' OMP `eval` tool (browser and computer use). `on`: offered, and it asks only when your OMP approval settings ask. `ask`: offered, and every cell waits for your approval on a card in the work session's thread; Cataly cannot approve it. `deny`: hidden and refused. Look-only work sessions always deny. Applies after a hub restart. See [`[sessions]`](#sessions). |
 
 Cataly opens a session with the `cataly` tool's `work.open` op. The session starts from your own
 message: `origin` (or `thread_from`) names it, and the hub hands on its text as Cataly received it,
