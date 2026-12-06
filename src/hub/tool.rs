@@ -235,10 +235,11 @@ async fn call_result(hub: &Hub, input: &Value) -> Result<String, String> {
     }
 }
 
-/// What a call whose run ended without an answer gives.
+/// What a call whose run ended without an answer gives: its task failed inside the hub, which went
+/// on (a hub that stopped forgets its calls, so those read back as unknown).
 pub(crate) fn lost(call: &str, op: &str) -> String {
     format!(
-        "call {call} ({op}) ended without an answer: Cataly stopped while it ran. Check what it \
+        "call {call} ({op}) ended without an answer: it failed inside Cataly. Check what it \
          would have changed (work.status for a work session) before repeating it"
     )
 }

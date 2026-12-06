@@ -213,6 +213,8 @@
   `call.result` op (`call`: the tool call ID) returns a call's own answer, waiting up to 50 s while
   it still runs. A call the bridge stops waiting for now says so with its call ID and
   `call.result`; the work-session tool, which has no such op, says to check before repeating.
+  A stop word or `cataly chat interrupt` during any Cataly or work-session tool call now ends its
+  wait at once instead of waiting for the hub's answer, so the longer wait never holds up a stop.
 
 - A subagent's own bridge connection can no longer run its parent's Cataly or lane tool. The hub
   answers its tool calls with "a subagent has no Cataly tool"; its shell and model checks are unchanged.

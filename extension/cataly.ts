@@ -428,8 +428,8 @@ export class Bridge {
 			// The hub checks every operation, so OMP need not ask (extension API `approval`; a user deny still wins). An
 			// `essential` tool stays a direct call, never a bash command, where the outer bash approval would ask.
 			const approval = { tier: "write", policy: "allow" } as const;
-			const execute: ToolDefinition["execute"] = (callId, params, _s, _u, ctx) =>
-				this.tool(name, Number(ops[String((params as Json)?.op)]) || ms, callId, params as Json, ctx, resultOp);
+			const execute: ToolDefinition["execute"] = (callId, params, signal, _u, ctx) =>
+				this.tool(name, Number(ops[String((params as Json)?.op)]) || ms, callId, params as Json, ctx, resultOp, signal);
 			pi.registerTool({ name, label, description, parameters, approval, legacyName, loadMode: "essential", execute });
 		}
 		this.toolsActive = this.toolsActive.then(() => safe(() => pi.setActiveTools?.([...(pi.getActiveTools?.() ?? []).filter(name => !this.registered.has(name)), ...names]))).catch(() => undefined);
@@ -670,14 +670,21 @@ export class Bridge {
 		this.event("tool_job_end", { call: id, tool: e.toolName, job: async.jobId, state: async.state });
 	}
 
-	/** Forward the hub's tool call; the hub owns its validation and effects. Without its answer in time the call may
-	 * still run there: the error names the call and the op that reads its result back. */
-	async tool(name: string, ms: number, callId: string, params: Json, ctx: Ctx, resultOp?: string): Promise<AgentToolResult> {
+	/** Forward the hub's tool call; the hub owns its validation and effects. Without its answer in time, or when the turn
+	 * is stopped first, the call may still run there: the error names the call and the op that reads its result back. A
+	 * stop never waits for the hub: OMP confirms an abort only once every tool call has ended. */
+	async tool(name: string, ms: number, callId: string, params: Json, ctx: Ctx, resultOp?: string, signal?: AbortSignal): Promise<AgentToolResult> {
 		if (!this.main(ctx) || !this.activeBridgeTools.has(name)) throw new Error(`${name} is not available in this session.`);
 		const call = { session: this.session, agent: ctx?.agent?.id, call: callId, tool: name, input: params };
-		const answer = await this.request("bridge.tool", call, ms);
-		if (!answer && resultOp)
-			throw new Error(`Cataly did not answer within ${ms / 1000} s; the call may still be running or may be done. Do not repeat it: read its result with op ${resultOp}, call "${callId}".`);
+		const stopped = Promise.withResolvers<"stopped">();
+		if (signal?.aborted) stopped.resolve("stopped");
+		else signal?.addEventListener("abort", () => stopped.resolve("stopped"), { once: true });
+		const answer = await Promise.race([this.request("bridge.tool", call, ms), stopped.promise]);
+		const unsure = resultOp
+			? `the call may still be running or may be done. Do not repeat it: read its result with op ${resultOp}, call "${callId}".`
+			: UNSURE;
+		if (answer === "stopped") throw new Error(`Stopped before Cataly answered: ${unsure}`);
+		if (!answer && resultOp) throw new Error(`Cataly did not answer within ${ms / 1000} s; ${unsure}`);
 		if (!answer) throw new Error(`Cataly did not answer in time: ${UNSURE}`);
 		const text = String(answer.text ?? "");
 		if (answer.error) throw new Error(text);

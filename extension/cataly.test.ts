@@ -1081,3 +1081,37 @@ test("a call the hub does not answer in time names its call ID and the op that r
 		globalThis.setTimeout = real;
 	}
 });
+
+test("a stopped turn ends a call the hub has not answered at once, naming the call and the op that reads it back", async () => {
+	const pi = fakePi();
+	const sent: string[] = [];
+	const connect: Deps["connect"] = async (_path, onLine) => ({
+		write(line: string) {
+			const msg = JSON.parse(line);
+			const tools = [{ name: "cataly_lead", parameters: { type: "object" }, timeout_ms: 60_000, result_op: "call.result" }];
+			if (msg.method === "bridge.hello") queueMicrotask(() => onLine(JSON.stringify({ v: 1, id: msg.id, ok: { role: "lead", key: "k1", tools } })));
+			if (msg.method === "bridge.tool") sent.push(msg.params.call);
+		},
+		close() {},
+	});
+	bridge(pi, { env: { CATALY_LAUNCH: "tok", CATALY_SOCKET: "/x.sock" }, connect, uid: () => 1 });
+	const ctx = ctxOf(pi);
+	await pi.emit("session_start", {}, ctx);
+	const real = globalThis.setTimeout;
+	// The 60 s wait is never armed: only the stop can end the call.
+	globalThis.setTimeout = (() => 0) as unknown as typeof setTimeout;
+	try {
+		const stop = new AbortController();
+		const done = pi.tools[0].execute("toolu_slow", { op: "work.open", key: "k" }, stop.signal, undefined, ctx).then(
+			() => "answered",
+			(e: Error) => e.message,
+		);
+		stop.abort();
+		expect(await done).toBe(
+			'Stopped before Cataly answered: the call may still be running or may be done. Do not repeat it: read its result with op call.result, call "toolu_slow".',
+		);
+		expect(sent).toEqual(["toolu_slow"]);
+	} finally {
+		globalThis.setTimeout = real;
+	}
+});

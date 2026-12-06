@@ -210,10 +210,11 @@ logic can move to Rust, leaving the extension as a forwarder.
     the background-job tool, 10 s for the report tool, 5 s when none is given), except that an operation the
     daemon lists with its own wait (`op_timeout_ms`) gets that wait: `answer` waits for the messenger's post,
     up to 150 s. The daemon records every call by its tool call ID for its run: the same call ID again gets the
-    first call's answer and runs nothing twice. On timeout or disconnect the call may still be running or done
-    in the daemon. When the definition names a `result_op` (the background-job tool's `call.result`), the
-    error names the call ID and that op, which returns the call's own answer, waiting while it still runs;
-    otherwise the error says to check what the call would change before repeating it.
+    first call's answer and runs nothing twice. A stop of the turn (OMP's abort signal) ends the wait at
+    once, so an interrupt is never held up by the daemon. On timeout, stop or disconnect the call may still
+    be running or done in the daemon. When the definition names a `result_op` (the background-job tool's
+    `call.result`), the error names the call ID and that op, which returns the call's own answer, waiting
+    while it still runs; otherwise the error says to check what the call would change before repeating it.
 19. The extension never checks lane registration, run identity or ownership for a report. The daemon does, based
     on the connection's accepted identity (evidence-reporting requirement 3).
 20. The goal tool is not managed by the extension. The daemon sets the lane's goal through OMP's goal feature at

@@ -33,7 +33,7 @@ pub(crate) struct Answer {
 enum State {
     Running,
     Done(Answer),
-    /// The call's task ended without an answer (it panicked or the hub stopped under it).
+    /// The call's task ended without an answer (it panicked; the hub went on).
     Lost,
 }
 
