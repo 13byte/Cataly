@@ -28,19 +28,43 @@ const NESTING: usize = 4;
 /// `(`, `)`, backquotes, `$(` and line breaks end a segment; quotes are removed and backslash
 /// escapes applied; `${…}` stays in its word. A quoted word keeps its spaces.
 fn segments(command: &str) -> Vec<Vec<String>> {
+    words(command)
+        .into_iter()
+        .map(|segment| segment.into_iter().map(|w| w.text).collect())
+        .collect()
+}
+
+/// A word of a segment, and whether the shell substitutes a command inside it: a backquote or `$(`
+/// in double quotes, or one inside an unquoted `${…}`. One in single quotes or after a backslash is
+/// text.
+struct Word {
+    text: String,
+    live: bool,
+}
+
+/// [`segments`] with each word's [`Word::live`]. `&` right after an unquoted `<` or `>` belongs to
+/// the redirection (`2>&1`, `>&2`), not a segment break.
+fn words(command: &str) -> Vec<Vec<Word>> {
     let mut out = Vec::new();
-    let mut words: Vec<String> = Vec::new();
+    let mut words: Vec<Word> = Vec::new();
     let mut word = String::new();
+    let mut live = false;
     let mut started = false;
+    let mut redirect = false;
     let mut quote: Option<char> = None;
     let mut chars = command.chars().peekable();
-    let end_word = |words: &mut Vec<String>, word: &mut String, started: &mut bool| {
-        if *started {
-            words.push(std::mem::take(word));
-            *started = false;
-        }
-    };
+    let end_word =
+        |words: &mut Vec<Word>, word: &mut String, live: &mut bool, started: &mut bool| {
+            if *started {
+                words.push(Word {
+                    text: std::mem::take(word),
+                    live: std::mem::take(live),
+                });
+                *started = false;
+            }
+        };
     while let Some(c) = chars.next() {
+        let after_redirect = std::mem::take(&mut redirect);
         match (quote, c) {
             (Some(q), c) if c == q => quote = None,
             (Some('"'), '\\')
@@ -49,6 +73,14 @@ fn segments(command: &str) -> Vec<Vec<String>> {
                     .is_some_and(|n| matches!(n, '"' | '\\' | '$' | '`')) =>
             {
                 word.extend(chars.next());
+            }
+            (Some('"'), '`') => {
+                live = true;
+                word.push(c);
+            }
+            (Some('"'), '$') if chars.peek() == Some(&'(') => {
+                live = true;
+                word.push(c);
             }
             (Some(_), c) => word.push(c),
             (None, '\'' | '"') => (quote, started) = (Some(c), true),
@@ -59,6 +91,7 @@ fn segments(command: &str) -> Vec<Vec<String>> {
                 }
             }
             (None, '$') if chars.peek() == Some(&'{') => {
+                let at = word.len();
                 word.push('$');
                 for inner in chars.by_ref() {
                     word.push(inner);
@@ -66,25 +99,34 @@ fn segments(command: &str) -> Vec<Vec<String>> {
                         break;
                     }
                 }
+                let braced = word.get(at..).unwrap_or_default();
+                live |= braced.contains("$(") || braced.contains('`');
+                started = true;
+            }
+            (None, '&') if after_redirect => {
+                word.push(c);
                 started = true;
             }
             (None, c)
                 if matches!(c, ';' | '&' | '|' | '(' | ')' | '`' | '\n')
                     || (c == '$' && chars.peek() == Some(&'(')) =>
             {
-                end_word(&mut words, &mut word, &mut started);
+                end_word(&mut words, &mut word, &mut live, &mut started);
                 if !words.is_empty() {
                     out.push(std::mem::take(&mut words));
                 }
             }
-            (None, c) if c.is_whitespace() => end_word(&mut words, &mut word, &mut started),
+            (None, c) if c.is_whitespace() => {
+                end_word(&mut words, &mut word, &mut live, &mut started);
+            }
             (None, c) => {
+                redirect = matches!(c, '<' | '>');
                 word.push(c);
                 started = true;
             }
         }
     }
-    end_word(&mut words, &mut word, &mut started);
+    end_word(&mut words, &mut word, &mut live, &mut started);
     if !words.is_empty() {
         out.push(words);
     }
@@ -137,17 +179,21 @@ fn omp_spends(args: &[String]) -> bool {
         || (has("config") && has("set") && args.iter().any(|a| a.to_lowercase().contains("resets")))
 }
 
-/// Rule 0 for one segment whose words are already resolved where they can be.
-fn segment_blocked(raw: &[String], words: &[Option<String>], depth: usize) -> bool {
-    // A substitution inside any word runs too.
-    let nested = raw
-        .iter()
-        .any(|w| (w.contains("$(") || w.contains('`')) && blocked_at(w, depth + 1));
+/// Rule 0 for one segment whose words after `at` leading assignments are already resolved where
+/// they can be.
+fn segment_blocked(raw: &[Word], at: usize, words: &[Option<String>], depth: usize) -> bool {
+    // A substitution inside any word runs too, unless the shell reads it as text: in single quotes
+    // or after a backslash. A word read again (a substitution, a quoted command line) is split with
+    // its own quotes, as the shell that runs it would.
+    let nested = raw.iter().any(|w| {
+        w.live && (w.text.contains("$(") || w.text.contains('`')) && blocked_at(&w.text, depth + 1)
+    });
     let start = words
         .iter()
         .take_while(|w| w.as_deref().is_some_and(|w| KEYWORDS.contains(&w)))
         .count();
     let words = words.get(start..).unwrap_or_default();
+    let raw = raw.get(at + start..).unwrap_or_default();
     let Some(first) = words.first() else {
         return nested;
     };
@@ -163,20 +209,26 @@ fn segment_blocked(raw: &[String], words: &[Option<String>], depth: usize) -> bo
         Some(w) => base(w) == "omp" && omp_spends(&rest(i + 1)),
         None => omp_spends(&rest(i + 1)),
     };
-    let runner = first
-        .as_deref()
-        .is_some_and(|c| RUNNERS.contains(&base(c)) || c.starts_with(['<', '>']));
+    // A leading redirection (`>out`, `2>/dev/null`, `2>&1`) runs the command after it.
+    let runner = first.as_deref().is_some_and(|c| {
+        RUNNERS.contains(&base(c))
+            || c.trim_start_matches(|d: char| d.is_ascii_digit())
+                .starts_with(['<', '>'])
+    });
     let later = || words.iter().enumerate().skip(1);
     // A runner that takes a command line in one word, anywhere a runner puts it in command position.
     let code = |w: &Option<String>| w.as_deref().is_some_and(|w| CODE.contains(&base(w)));
     let runs_code = code(first) || (runner && later().any(|(_, w)| code(w)));
+    // A command line is judged as resolved, or as written when the hub cannot resolve it: the shell
+    // that runs it reads its own quotes and substitutions.
+    let command_line = |w: &str| w.chars().any(char::is_whitespace) && blocked_at(w, depth + 1);
     nested
         || blocked_here(0, first)
         || (runner && later().any(|(i, w)| blocked_here(i, w)))
         || (runs_code
-            && later().any(|(_, w)| {
-                w.as_deref()
-                    .is_some_and(|w| w.chars().any(char::is_whitespace) && blocked_at(w, depth + 1))
+            && later().any(|(i, w)| match w {
+                Some(w) => command_line(w),
+                None => raw.get(i).is_some_and(|r| command_line(&r.text)),
             }))
 }
 
@@ -185,9 +237,9 @@ fn blocked_at(command: &str, depth: usize) -> bool {
         return true;
     }
     let mut vars = HashMap::new();
-    segments(command).iter().any(|words| {
+    words(command).iter().any(|words| {
         let mut at = 0;
-        while let Some((name, value)) = words.get(at).and_then(|w| assignment(w)) {
+        while let Some((name, value)) = words.get(at).and_then(|w| assignment(&w.text)) {
             if let Some(v) = resolve(value, &vars) {
                 vars.insert(name.to_string(), v);
             } else {
@@ -195,9 +247,12 @@ fn blocked_at(command: &str, depth: usize) -> bool {
             }
             at += 1;
         }
-        let resolved: Vec<Option<String>> =
-            words.iter().skip(at).map(|w| resolve(w, &vars)).collect();
-        segment_blocked(words, &resolved, depth)
+        let resolved: Vec<Option<String>> = words
+            .iter()
+            .skip(at)
+            .map(|w| resolve(&w.text, &vars))
+            .collect();
+        segment_blocked(words, at, &resolved, depth)
     })
 }
 
