@@ -310,7 +310,7 @@ params! {
     /// Include closed, retired and inactive ones.
     ALL: "all", Type::Flag, "include closed and inactive ones", [Lead], false;
     /// A message's idempotency key.
-    ID: "id", Type::Text, "work.send: a stable message ID", [Lead], false;
+    ID: "id", Type::Text, "work.send: a stable message ID; answer: only the occurrence ID a timer.fired event names for that message (each occurrence's follow-up posts once)", [Lead], false;
     /// An inbox entry's number.
     INDEX: "index", Type::Int, "inbox.confirm: the entry's number as op inbox lists it", [Lead], false;
     /// A voice reply's subject.
@@ -318,7 +318,7 @@ params! {
     /// The work session's existing thread.
     THREAD: "thread", Type::Text, "the work session's thread", [Lead], false;
     /// The text of the operation.
-    TEXT: "text", Type::Text, "the report or answer text", [Lead, Lane], false;
+    TEXT: "text", Type::Text, "the report or answer text; timer.set: the note handed back when it fires", [Lead, Lane], false;
     /// Another room to answer in.
     ROOM: "room", Type::Text, "answer: another room to post the answer in; relay.recover: the held room as <relay>:<id>", [Lead], false;
     /// Files posted as Discord attachments.
@@ -329,7 +329,13 @@ params! {
     /// Why.
     REASON: "reason", Type::Text, "why", [Lead], false;
     /// A job, integration or worker name.
-    NAME: "name", Type::Text, "a name: the job's, the integration's, the worker's or (persona.set) Cataly's own", [Lead], false;
+    NAME: "name", Type::Text, "a name: the job's, the timer's, the integration's, the worker's or (persona.set) Cataly's own", [Lead], false;
+    /// When a one-shot timer fires.
+    AT: "at", Type::Text, "timer.set: an instant with its offset (2026-12-06T09:00:00+09:00) or a delay from now (20m, 1h30m, 2d)", [Lead], false;
+    /// A repeating timer's schedule.
+    CRON: "cron", Type::Text, "timer.set: five-field cron expression of a repeating timer; with zone", [Lead], false;
+    /// The time zone of a cron timer.
+    ZONE: "zone", Type::Text, "timer.set: the IANA time zone of cron, such as Asia/Seoul", [Lead], false;
     /// A job's command.
     ARGV: "argv", Type::Texts, "the command and its arguments, run without a shell", [Lead], false;
     /// A line filter.
@@ -467,6 +473,7 @@ mod tests {
         "src/hub/owner.rs",
         "src/hub/persona.rs",
         "src/hub/streams.rs",
+        "src/hub/timers.rs",
         "src/hub/updater.rs",
         "src/lanes/board.rs",
         "src/lanes/mod.rs",
@@ -481,6 +488,7 @@ mod tests {
             Tool::Lead => vec![
                 ("src/hub/tool.rs", "call"),
                 ("src/hub/streams.rs", "start"),
+                ("src/hub/timers.rs", "set"),
                 // The hub delegates lane operations across a receiver boundary.
                 ("src/lanes/mod.rs", "call"),
             ],

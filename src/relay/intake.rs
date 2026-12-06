@@ -83,6 +83,9 @@ pub(crate) struct LeadAnswer {
     /// Checked files posted after the text (canonical paths).
     pub(crate) files: Vec<String>,
     pub(crate) restart_result: bool,
+    /// The follow-up's own ID (a timer's occurrence): the same text under another ID is a new
+    /// follow-up, not a repeat.
+    pub(crate) occurrence: Option<String>,
     pub(crate) done: oneshot::Sender<Result<String, String>>,
 }
 
@@ -121,6 +124,7 @@ impl Shared {
 
     /// Hands the lead's answer to `message` in `room` to the relay's handling round and waits for
     /// its outcome. One the round has not taken within [`ANSWER_WAIT`] is taken back unposted.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn answer(
         &self,
         room: &str,
@@ -129,6 +133,7 @@ impl Shared {
         to: Option<&str>,
         files: Vec<String>,
         restart_result: bool,
+        occurrence: Option<&str>,
     ) -> Result<String, String> {
         if self.health().state == "off" {
             return Err("this messenger's intake is off: nothing can be posted there".into());
@@ -143,6 +148,7 @@ impl Shared {
             to: to.map(str::to_string),
             files,
             restart_result,
+            occurrence: occurrence.map(str::to_string),
             done,
         });
         self.answer_wake.notify_one();

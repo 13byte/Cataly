@@ -112,6 +112,30 @@ impl Reads {
         stmt.query_map([limit], event_from_row)?.collect()
     }
 
+    /// Whether a `timer.fired` event of timer `name`, set at `set_ms`, named the answer ID `id` for
+    /// the owner message `reference`. Only events since the timer was set are read.
+    pub(crate) fn timer_occurrence(
+        &self,
+        name: &str,
+        set_ms: i64,
+        id: &str,
+        reference: &str,
+    ) -> rusqlite::Result<bool> {
+        self.0
+            .prepare_cached(
+                "SELECT 1 FROM events WHERE at_ms >= ?1 AND kind = ?2 AND subject = ?3 \
+                 AND CASE WHEN json_valid(fields) THEN json_extract(fields, '$.id') = ?4 \
+                 AND json_extract(fields, '$.answers') = ?5 END LIMIT 1",
+            )?
+            .exists(params![
+                set_ms,
+                crate::jobs::event::EventKind::TimerFired.name(),
+                name,
+                id,
+                reference
+            ])
+    }
+
     pub(crate) fn last_event_id(&self) -> rusqlite::Result<i64> {
         self.0
             .query_row("SELECT COALESCE(MAX(id), 0) FROM events", [], |r| r.get(0))

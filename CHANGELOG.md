@@ -261,6 +261,21 @@
   name your configured model first: `리드: 대기 · claude-opus-5-5 (대체 중: deepseek-v4.1-flash,
   Refusal (cyber))`.
 
+### Timers
+
+- Cataly can leave itself a timer: ask "remind me at 9 tomorrow to check the CI" and it sets one
+  with its tool's `timer.set` (a note, and `at` as an instant with its offset or a delay such as
+  `20m`, or `cron` with `zone` for a repeating one). When it comes due, the note comes back to
+  Cataly as an urgent `timer.fired` event, waking it if it sleeps, and Cataly answers your
+  message with a follow-up. `timers` lists them and `timer.cancel` removes one. Timers are kept
+  in the store, so they survive a restart; one that came due while the hub was down fires once
+  when it starts, saying how late it is. A timer naming your message keeps that message
+  answerable past the usual seven days while the timer lasts.
+  The event says the note is Cataly's own, not your word, and when it was set.
+- Cataly's `answer` takes an optional `id`, only the one a timer's event names for that message:
+  such an answer is a follow-up of its own, so the same text posts again for the timer's next
+  occurrence and once for the same one.
+
 ### Discord
 
 - Typing shows while the lead works on your message, renewed every 8 seconds, and stops when the
