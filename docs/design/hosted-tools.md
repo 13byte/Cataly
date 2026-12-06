@@ -4,6 +4,9 @@ Design proposal, 2026-11-27; **not implementation approval**. Base: Cataly 0.2.5
 Update 2026-12-01 (owner decision): `eval` now defaults to `ask` per role (`[lead] eval`, `[lanes] eval`):
 offered, with every cell held for the owner's approval (`tools.approval.eval: prompt`). The H row below
 is the `deny` setting and look-only lanes; see `docs/config.md` `[sessions]`.
+Update 2026-12-07 (owner decision): `eval` now defaults to `on` (`[cataly] eval`, `[work] eval`):
+offered, with its approval left to the owner's OMP settings like any offered tool; `ask` keeps the
+per-cell approval above as an option.
 PR [#300](https://github.com/vntrevx/Cataly/pull/300), Momentum96 (CLA accepted), identifies a real defect.
 
 ## Evidence and scope

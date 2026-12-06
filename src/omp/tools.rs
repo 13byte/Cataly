@@ -24,26 +24,28 @@ pub(crate) enum Class {
     Hidden,
 }
 
-/// The owner's eval setting for a role (`[cataly] eval`, `[work] eval`). `Ask`, the default, offers
-/// eval with every call held for the owner's approval (`tools.approval.eval: prompt`); `Deny` hides
-/// and denies it. No value runs eval unasked. Look-only lanes always deny, and generic subagents
-/// inherit their lane's overlay, where OMP refuses a prompt that a headless subagent cannot answer.
+/// The owner's eval setting for a role (`[cataly] eval`, `[work] eval`). `On`, the default, offers
+/// eval and leaves its approval to the owner's OMP settings, like any offered tool; `Ask` offers it
+/// with every call held for the owner's approval (`tools.approval.eval: prompt`); `Deny` hides and
+/// denies it. Look-only lanes always deny. Generic subagents inherit their lane's overlay: under
+/// `Ask` OMP refuses their eval calls, since a headless subagent cannot answer a prompt.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub(crate) enum Eval {
     Deny,
-    #[default]
     Ask,
+    #[default]
+    On,
 }
 
 impl Eval {
-    fn asks(self, role: Role) -> bool {
-        self == Self::Ask && role != Role::LookOnly
+    fn offers(self, role: Role) -> bool {
+        self != Self::Deny && role != Role::LookOnly
     }
 }
 
-/// What eval's `ask` sets instead of its hiding: both kernels on (the browser and computer-use
-/// preludes run in either), the archive prelude still off, and every call asked.
-const EVAL_ASKED: &[(&str, SettingValue)] = &[
+/// What an offered eval (`on` or `ask`) sets instead of its hiding: both kernels on (the browser and
+/// computer-use preludes run in either) and the archive prelude still off.
+const EVAL_OFFERED: &[(&str, SettingValue)] = &[
     ("eval.py", SettingValue::Bool(true)),
     ("eval.js", SettingValue::Bool(true)),
     ("archive.enabled", SettingValue::Bool(false)),
@@ -149,15 +151,18 @@ pub(crate) const ENV: &[EnvBinding] = &[
     },
 ];
 
-/// Adds only H settings and H denials, except that `Eval::Ask` offers eval with every call asked
-/// ([`EVAL_ASKED`]). Never enables or approves an offered stock tool, and never allows any call
-/// unasked. A launch pins the completed overlay's bound settings ([`env`]).
+/// Adds only H settings and H denials, except that an offered eval ([`Eval::On`], [`Eval::Ask`])
+/// turns its kernels on ([`EVAL_OFFERED`]), and `Ask` holds every call for the owner. Never approves
+/// any tool: an offered tool's approval is the owner's OMP setting. A launch pins the completed
+/// overlay's bound settings ([`env`]).
 pub(crate) fn apply(root: &mut Map<String, Value>, role: Role, eval: Eval) {
     let mut approval = Map::new();
     for tool in STOCK.iter().filter(|t| t.class(role) == Class::Hidden) {
-        if tool.name == "eval" && eval.asks(role) {
-            set(root, EVAL_ASKED);
-            approval.insert(tool.name.into(), json!("prompt"));
+        if tool.name == "eval" && eval.offers(role) {
+            set(root, EVAL_OFFERED);
+            if eval == Eval::Ask {
+                approval.insert(tool.name.into(), json!("prompt"));
+            }
             continue;
         }
         match tool.hiding {
