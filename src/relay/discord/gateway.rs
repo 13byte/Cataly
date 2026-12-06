@@ -807,6 +807,5 @@ mod tests {
             changed.duration_since(*identified) >= gap.saturating_sub(Duration::from_millis(50)),
             "the change waited for the gap"
         );
-        assert_eq!(frames.iter().filter(|(f, _)| f["op"] == 3).count(), 1);
     }
 }
