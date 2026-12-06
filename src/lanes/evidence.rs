@@ -1,5 +1,8 @@
 //! Report input validation and masked display text.
 
+use std::iter::Peekable;
+use std::str::Chars;
+
 use serde::Deserialize;
 
 const TEXT_MAX: usize = 8000;
@@ -49,15 +52,7 @@ pub(crate) fn display(text: &str) -> String {
     let mut space = false;
     while let Some(c) = chars.next() {
         if c == '\u{1b}' {
-            // ESC [ ... final byte
-            if chars.peek() == Some(&'[') {
-                chars.next();
-                for n in chars.by_ref() {
-                    if ('@'..='~').contains(&n) {
-                        break;
-                    }
-                }
-            }
+            skip_escape(&mut chars);
             continue;
         }
         let blank = c.is_whitespace()
@@ -76,6 +71,54 @@ pub(crate) fn display(text: &str) -> String {
     out
 }
 
+/// Consumes the escape sequence after an ESC (ECMA-48): a CSI (`ESC [`) through its final byte; a
+/// control string (`ESC ]` such as a title or a hyperlink, `ESC P`, `ESC X`, `ESC ^`, `ESC _`)
+/// through BEL or ST (`ESC \`); else intermediate bytes and one final byte. An ESC inside a control
+/// string ends it and starts the next sequence; an ESC that starts no sequence, or a control string
+/// that never ends, goes alone.
+fn skip_escape(chars: &mut Peekable<Chars<'_>>) {
+    loop {
+        match chars.peek() {
+            Some('[') => {
+                chars.next();
+                for n in chars.by_ref() {
+                    if ('@'..='~').contains(&n) {
+                        break;
+                    }
+                }
+                return;
+            }
+            Some(']' | 'P' | 'X' | '^' | '_') => {
+                // A control string that never ends keeps its text, so a stray introducer in tool
+                // output hides nothing after it.
+                let mut ahead = chars.clone();
+                if !ahead.any(|n| matches!(n, '\u{7}' | '\u{1b}')) {
+                    return;
+                }
+                chars.next();
+                loop {
+                    match chars.next() {
+                        None | Some('\u{7}') => return,
+                        Some('\u{1b}') if chars.next_if_eq(&'\\').is_some() => return,
+                        Some('\u{1b}') => break,
+                        Some(_) => {}
+                    }
+                }
+            }
+            Some(' '..='/') => {
+                while chars.next_if(|n| matches!(n, ' '..='/')).is_some() {}
+                chars.next_if(|n| matches!(n, '0'..='~'));
+                return;
+            }
+            Some('0'..='~') => {
+                chars.next();
+                return;
+            }
+            _ => return,
+        }
+    }
+}
+
 /// First `max` characters with "(truncated)" when cut (EVR req. 17).
 pub(crate) fn cut(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
@@ -87,9 +130,9 @@ pub(crate) fn cut(text: &str, max: usize) -> String {
 }
 
 /// Thread text (EVR req. 20, WS req. 15): masked as the hub masks all it shows (secrets, home as
-/// `~`), other absolute paths removed, links reduced to origin and path, backticks as plain quotes.
-/// Punctuation around a word is kept around its replacement, so "/etc/hosts," becomes
-/// "[path removed],".
+/// `~`), other absolute paths removed, links reduced to origin and path (no query, fragment, user
+/// name or password), backticks as plain quotes. Punctuation around a word is kept around its
+/// replacement, so "/etc/hosts," becomes "[path removed],".
 pub(crate) fn thread_text(text: &str) -> String {
     let flat = display(text);
     let flat = crate::sys::secrets::mask(&flat);
@@ -101,8 +144,24 @@ pub(crate) fn thread_text(text: &str) -> String {
         let core = rest.trim_end_matches([',', '.', ';', ':', '!', '?', ')', ']', '"', '\'']);
         let trail = rest.get(core.len()..).unwrap_or_default();
         let cleaned = if core.starts_with("http://") || core.starts_with("https://") {
-            let cut = core.find(['?', '#']).unwrap_or(core.len());
-            core.get(..cut).unwrap_or(core).to_string()
+            let (scheme, rest) = core.split_once("://").unwrap_or(("", core));
+            let authority = rest
+                .get(..rest.find('/').unwrap_or(rest.len()))
+                .unwrap_or(rest);
+            let origin_and_path = |s: &str| {
+                let end = s.find(['?', '#']).unwrap_or(s.len());
+                format!("{scheme}://{}", s.get(..end).unwrap_or(s))
+            };
+            match authority.rfind('@') {
+                // A `?` or `#` before the `@`: a raw one in a password, or an `@` in the query.
+                // Which one cannot be told, so neither is shown.
+                Some(at) if authority.get(..at).is_some_and(|u| u.contains(['?', '#'])) => {
+                    "[link removed]".to_string()
+                }
+                // The user name and password end at the last `@` before the path.
+                Some(at) => origin_and_path(rest.get(at + 1..).unwrap_or_default()),
+                None => origin_and_path(rest),
+            }
         } else if core.starts_with('/') && core.len() > 1 {
             "[path removed]".to_string()
         } else {
@@ -155,5 +214,56 @@ mod tests {
             "([path removed]), ~/a.txt. see https://h.io/p."
         );
         assert_eq!(cut("abcdef", 3), "abc (truncated)");
+    }
+
+    /// An escape sequence goes whole: a CSI to its final byte, a control string such as a title
+    /// (OSC) or a hyperlink (OSC 8) to its BEL or ST, and a two-character escape with its final.
+    #[test]
+    fn display_drops_whole_escape_sequences() {
+        assert_eq!(display("a\u{1b}]0;title\u{7}b"), "ab");
+        assert_eq!(
+            display("see \u{1b}]8;;https://h.io/p?t=1\u{1b}\\the log\u{1b}]8;;\u{1b}\\ now"),
+            "see the log now"
+        );
+        assert_eq!(display("a\u{1b}Pq#0\u{1b}\\b\u{1b}7c\u{1b}(Bd"), "abcd");
+        // An ESC inside a control string ends it and starts the next sequence.
+        assert_eq!(display("a\u{1b}]0;t\u{1b}[31mb"), "ab");
+        // An ESC that starts no sequence goes alone, and so does one that opens a control string
+        // that never ends: the text after it stays.
+        assert_eq!(display("a\u{1b}\nb\u{1b}é"), "a bé");
+        assert_eq!(
+            display("a\u{1b}]0;rest of the report"),
+            "a]0;rest of the report"
+        );
+        assert_eq!(
+            thread_text(
+                "see \u{1b}]8;;https://h.io/p?t=1\u{1b}\\https://h.io/p?t=1\u{1b}]8;;\u{1b}\\"
+            ),
+            "see https://h.io/p"
+        );
+    }
+
+    /// A link keeps its origin and path: a user name and password before the host go too.
+    #[test]
+    fn thread_links_lose_their_credentials() {
+        assert_eq!(
+            thread_text(
+                "clone https://bob:hunter2@example.com/r.git?x=1, then http://ci@h.io:8080"
+            ),
+            "clone https://example.com/r.git, then http://h.io:8080"
+        );
+        assert_eq!(
+            thread_text("see https://h.io/a@b/c#top"),
+            "see https://h.io/a@b/c"
+        );
+        // A `?` or `#` before an `@` may be in a password or the `@` in a query: neither shows.
+        assert_eq!(
+            thread_text("https://bob:p#ss@example.com/r.git, https://h.io?email=a@b.c"),
+            "[link removed], [link removed]"
+        );
+        assert_eq!(
+            thread_text("https://h.io/?email=a@b.c https://h.io#a@b"),
+            "https://h.io/ [link removed]"
+        );
     }
 }
