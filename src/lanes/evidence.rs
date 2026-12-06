@@ -156,4 +156,41 @@ mod tests {
         );
         assert_eq!(cut("abcdef", 3), "abc (truncated)");
     }
+
+    /// An escape sequence goes whole: a CSI to its final byte, a control string such as a title
+    /// (OSC) or a hyperlink (OSC 8) to its BEL or ST, and a two-character escape with its final.
+    #[test]
+    fn display_drops_whole_escape_sequences() {
+        assert_eq!(display("a\u{1b}]0;title\u{7}b"), "ab");
+        assert_eq!(
+            display("see \u{1b}]8;;https://h.io/p?t=1\u{1b}\\the log\u{1b}]8;;\u{1b}\\ now"),
+            "see the log now"
+        );
+        assert_eq!(display("a\u{1b}Pq#0\u{1b}\\b\u{1b}7c\u{1b}(Bd"), "abcd");
+        // An ESC inside a control string ends it and starts the next sequence.
+        assert_eq!(display("a\u{1b}]0;t\u{1b}[31mb"), "ab");
+        // An ESC that starts no sequence goes alone.
+        assert_eq!(display("a\u{1b}\nb\u{1b}é"), "a bé");
+        assert_eq!(
+            thread_text(
+                "see \u{1b}]8;;https://h.io/p?t=1\u{1b}\\https://h.io/p?t=1\u{1b}]8;;\u{1b}\\"
+            ),
+            "see https://h.io/p"
+        );
+    }
+
+    /// A link keeps its origin and path: a user name and password before the host go too.
+    #[test]
+    fn thread_links_lose_their_credentials() {
+        assert_eq!(
+            thread_text(
+                "clone https://bob:hunter2@example.com/r.git?x=1, then http://ci@h.io:8080"
+            ),
+            "clone https://example.com/r.git, then http://h.io:8080"
+        );
+        assert_eq!(
+            thread_text("see https://h.io/a@b/c#top"),
+            "see https://h.io/a@b/c"
+        );
+    }
 }
