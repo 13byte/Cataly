@@ -130,10 +130,16 @@ pub(crate) fn set_rendered(text: &str, section: &str, key: &str, rendered: &str)
             .is_some_and(|rest| rest.trim_start().starts_with('='))
     });
     if let Some(i) = existing {
-        // A value may go on over several lines (an array, a multi-line string): all of them go.
-        let last = value_lines(text, section, key)
-            .and_then(|(first, last)| (first == i).then_some(last))
-            .unwrap_or(i);
+        // A value may go on over several lines (an array, a multi-line string): all of them go,
+        // and a comment after a value that ends on a later line stays.
+        let (last, tail) = value_lines(text, section, key)
+            .filter(|v| v.first == i)
+            .map_or((i, ""), |v| (v.last, v.tail));
+        let line = if last > i && tail.trim_start().starts_with('#') {
+            format!("{line} {}", tail.trim_start())
+        } else {
+            line
+        };
         lines.splice(i..=last, [line]);
     } else {
         let last = (start..end)
@@ -147,9 +153,10 @@ pub(crate) fn set_rendered(text: &str, section: &str, key: &str, rendered: &str)
     out
 }
 
-/// The first and last line (from 0) of `key`'s value in `[section]`, from the parsed document;
-/// `None` when the text does not parse or has no such value.
-fn value_lines(text: &str, section: &str, key: &str) -> Option<(usize, usize)> {
+/// Where `key`'s value in `[section]` lies, from the parsed document: its first and last line
+/// (from 0) and the rest of its last line after it. `None` when the text does not parse or has no
+/// such value.
+fn value_lines<'a>(text: &'a str, section: &str, key: &str) -> Option<ValueLines<'a>> {
     let document = source::document(text).ok()?;
     let mut table = document.get_ref();
     for name in section.split('.') {
@@ -157,7 +164,18 @@ fn value_lines(text: &str, section: &str, key: &str) -> Option<(usize, usize)> {
     }
     let span = table.get(key)?.span();
     let line = |at: usize| text.get(..at).map(|before| before.matches('\n').count());
-    Some((line(span.start)?, line(span.end)?))
+    let after = text.get(span.end..)?;
+    Some(ValueLines {
+        first: line(span.start)?,
+        last: line(span.end)?,
+        tail: after.get(..after.find('\n').unwrap_or(after.len()))?,
+    })
+}
+
+struct ValueLines<'a> {
+    first: usize,
+    last: usize,
+    tail: &'a str,
 }
 
 /// Adds a table already known to be missing from the parsed document.
