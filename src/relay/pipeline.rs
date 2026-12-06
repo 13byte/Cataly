@@ -1619,12 +1619,12 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
             .unwrap_or_else(PoisonError::into_inner)
             .retain(|m, _| still.contains(m.as_str()));
         for h in posting.iter().filter(|h| h.answer == "posting") {
-            if !self.post_parts(h, &h.message).await? {
+            if !self.post_parts(h, &h.message, true).await? {
                 break;
             }
         }
         for (h, source) in restart_results.iter().zip(&restart_sources) {
-            if !self.post_parts(h, source).await? {
+            if !self.post_parts(h, source, true).await? {
                 break;
             }
         }
@@ -1648,7 +1648,9 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
     /// The lead's answer to the owner message `message` in `room`, posted where its auto answer
     /// would go (or in `to`). The first is stored in the outbox like an auto answer, so it is posted
     /// once, in parts, and settles the owed reply; a later one is a follow-up posted at once. Named
-    /// `files` go as one more part after the text: the line naming them (EVR req. 68).
+    /// `files` go as one more part after the text: the line naming them (EVR req. 68). With an
+    /// `occurrence` (a timer's), the answer is a follow-up of its own: the same text under another
+    /// occurrence posts again, under the same one it is a repeat.
     async fn lead_answer(self: &Arc<Self>, answer: &LeadAnswer) -> Result<String, String> {
         let (room, message) = (answer.room.as_str(), answer.message.as_str());
         let tag = Self::tag(room, message);
@@ -1679,11 +1681,20 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
                 R::NAME
             ));
         }
-        if !answer.restart_result && h.answer == "waiting" {
-            return self.first_answer(h, parts, text, to, files).await;
-        }
         if h.answer == "dropped" {
             return Err(format!("{tag} was deleted: nothing posted"));
+        }
+        // An answer with its own occurrence is always a follow-up, kept under that occurrence: the
+        // first call posts it, any later one with the same occurrence is its repeat, whatever its
+        // text (never the request's reply, which a plain answer gives).
+        let occurrence = answer.occurrence.is_some();
+        if !occurrence && !answer.restart_result && h.answer == "waiting" {
+            return self.first_answer(h, parts, text, to, files).await;
+        }
+        if occurrence && h.answer == "posting" {
+            return Err(format!(
+                "the answer to {tag} is still being posted: call again for a follow-up once it is out"
+            ));
         }
         // The answer's own parts: a later turn's (#313, with `answers = "final"`) follow them under
         // the same source and are no part of the answer a repeat is compared with.
@@ -1693,6 +1704,9 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
             .into_iter()
             .filter(|p| p.turn == 0)
             .collect();
+        if occurrence {
+            return self.follow_up(h, &first, &parts, text, answer, files).await;
+        }
         if answer.restart_result {
             let (room, message) = (h.room.clone(), h.message.clone());
             let allowed = self
@@ -1811,7 +1825,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
             answer: "posting".into(),
             ..h
         };
-        self.post_parts(&posting, &posting.message).await?;
+        self.post_parts(&posting, &posting.message, true).await?;
         let now = self.handoff(&posting.room, &posting.message).await?;
         match now.map(|h| h.answer).as_deref() {
             Some("posted") => Ok(format!(
@@ -1830,7 +1844,9 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
     /// A later answer: stored as its own outbox entry (the request's message and a digest of its
     /// text) for the room the answer went to, and posted now. The same text again posts only what
     /// is missing, also after a restart; a room that refuses the bot as such sends it to the
-    /// request's room (DISC-OUT req. 21a).
+    /// request's room (DISC-OUT req. 21a). With an `occurrence` (a timer's) the entry is that
+    /// occurrence's, whatever the text: another occurrence is another follow-up, the same one a
+    /// repeat.
     async fn follow_up(
         self: &Arc<Self>,
         h: HandoffRow,
@@ -1844,10 +1860,13 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
         let suffix = if answer.restart_result {
             RESTART_RESULT_SUFFIX.to_string()
         } else {
-            let digest = ring::digest::digest(
-                &ring::digest::SHA256,
-                format!("{text}{}", files.as_deref().unwrap_or_default()).as_bytes(),
+            // Without an occurrence the digest is the text and files, as before; with one, the
+            // occurrence alone (marked so no text can take its digest).
+            let said = answer.occurrence.as_deref().map_or_else(
+                || format!("{text}{}", files.as_deref().unwrap_or_default()),
+                |occurrence| format!("\u{0}occurrence\u{0}{occurrence}"),
             );
+            let digest = ring::digest::digest(&ring::digest::SHA256, said.as_bytes());
             format!(
                 "~{}",
                 crate::sys::hex(digest.as_ref().get(..6).unwrap_or_default())
@@ -1904,12 +1923,15 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
         } else if stored.iter().any(|p| p.state == "dropped") {
             return Err(Self::unsure(&tag));
         }
+        // An occurrence's follow-up (a timer's) answers no request: it neither marks the message
+        // answered nor settles one let go.
+        let answers = answer.occurrence.is_none();
         let abandoned = h.answer == "abandoned";
         let posting = HandoffRow {
             answer: "posting".into(),
             ..h
         };
-        self.post_parts(&posting, &source).await?;
+        self.post_parts(&posting, &source, answers).await?;
         let now = self.parts_of(&posting.room, &source).await?;
         if now.is_empty() {
             return Err(format!(
@@ -1919,7 +1941,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
         let out = now.iter().filter(|p| p.state == "confirmed").count();
         if out == now.len() {
             // A request let go after an answer of uncertain outcome is answered now.
-            if abandoned {
+            if abandoned && answers {
                 self.store
                     .relay(RelayWrite::Answer {
                         relay: R::NAME.into(),
@@ -2441,8 +2463,14 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
 
     /// Posts the pending parts of one answer to `h` in order: the answer itself (`source` is its
     /// message) or a follow-up (its own source); `false` when it stopped on a failure. The
-    /// answer's last part confirmed adds the done mark.
-    async fn post_parts(self: &Arc<Self>, h: &HandoffRow, source: &str) -> Result<bool, String> {
+    /// answer's last part confirmed adds the done mark, when it `answers` the request (a timer
+    /// occurrence's follow-up does not).
+    async fn post_parts(
+        self: &Arc<Self>,
+        h: &HandoffRow,
+        source: &str,
+        answers: bool,
+    ) -> Result<bool, String> {
         let parts = self.parts_of(&h.room, source).await?;
         if !parts.iter().any(|p| p.state == "pending") {
             return Ok(true);
@@ -2478,7 +2506,8 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
                         })
                         .await
                         .map_err(|e| e.to_string())?;
-                    if !source.ends_with(RESTART_RESULT_SUFFIX)
+                    if answers
+                        && !source.ends_with(RESTART_RESULT_SUFFIX)
                         && !unresolved
                         && answered(&parts, part.idx)
                     {

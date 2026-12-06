@@ -131,10 +131,14 @@ fn parse_field(text: &str, field: &Field) -> Result<u64, String> {
         if lo > hi {
             return Err(format!("{}: range '{range}' runs backwards", field.name));
         }
+        // A step past the field's end ends the walk; it never wraps around to its start.
         let mut v = lo;
         while v <= hi {
             bits |= 1u64 << v;
-            v += step;
+            let Some(next) = v.checked_add(step) else {
+                break;
+            };
+            v = next;
         }
     }
     Ok(bits)
@@ -257,6 +261,9 @@ mod tests {
         assert!(parse("* * * * 1-0").is_err());
         assert!(parse("*/0 * * * *").is_err());
         assert!(parse("@daily").is_err());
+        // A step as large as the number type holds takes its start only, never wrapping around.
+        let huge = parse("1/4294967295 * * * *").unwrap();
+        assert_eq!(huge.minutes, 1 << 1);
     }
 
     #[test]

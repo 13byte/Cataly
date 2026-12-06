@@ -25,7 +25,8 @@ pub(crate) fn definition(name: &str) -> Value {
         "description": "Cataly's records and watches. op is one of: answer (message: the owner message as \
     <relay>:<room>/<message> from its [<relay> <room>/<message>] tag, text, room?: another room such as a thread you \
     opened, not on Slack; attach?: 1 to 10 files, 24 MiB together, from your working directory or an open work session's, \
-    posted after the text as Discord attachments, only on Discord and only when message is the owner's own words): \
+    posted after the text as Discord attachments, only on Discord and only when message is the owner's own words; \
+    id?: only the ID a timer.fired event names for that message, so each occurrence's follow-up posts once): \
     posts your answer to that owner message like an automatic answer (split, into the thread started from \
     it if any) and settles it; later calls for the same message post follow-ups. A repeat with the same text posts \
     only what is missing, where it went (naming another room is refused): after \"still being posted by itself\" it \
@@ -34,6 +35,10 @@ pub(crate) fn definition(name: &str) -> Value {
     attach?): posts the recorded restart follow-up's result once to the original request, with no room override. \
     jobs, job.start (name, argv, \
     filter, restarts?, delay?, silence?, low?), job.stop (name), job.run (name: one dry run of an owner job); \
+    timers, timer.set (name, text: your note to yourself, at: an instant with its offset or a delay such as 20m, \
+    or cron with zone for a repeating one; message?: the owner message it answers, kept answerable while the timer \
+    lasts): at that time text comes back to you as [event timer.fired] and wakes you; act on it, and answer the \
+    owner with op answer on that message with the id the event names; timer.cancel (name); \
     digest (since?); inbox (your inbox, numbered as `cataly chat inbox` lists it), inbox.confirm (index: an \
     entry in doubt; recorded delivered only when your session file shows its batch, never sent again from here); \
     relay.recover (room: <relay>:<room>, no message needed: releases a room held only for a hand-off in doubt or \
@@ -145,6 +150,9 @@ pub(crate) async fn call(hub: &Arc<Hub>, input: &Value) -> Result<String, String
         "jobs" => Ok(hub.streams.list()),
         "job.start" => hub.streams.start(input).await,
         "job.stop" => hub.streams.stop(p::NAME.need(input, 64, true)?).await,
+        "timers" => hub.timers.list().await,
+        "timer.set" => hub.timers.set(input).await,
+        "timer.cancel" => hub.timers.cancel(p::NAME.need(input, 64, true)?).await,
         "job.run" => {
             let name = p::NAME.need(input, 64, true)?.to_string();
             let events = hub.jobs.run_once(&name).await.map_err(|e| e.to_string())?;
@@ -260,6 +268,16 @@ async fn answer(hub: &Hub, input: &Value, restart_result: bool) -> Result<String
     if restart_result && to.is_some() {
         return Err("the restart result uses the acknowledgment's destination: omit room".into());
     }
+    let occurrence = p::ID.text(input);
+    // An id given at all is checked: a blank one makes no plain answer.
+    let id_given = p::ID.raw(input).is_some_and(|id| !id.is_null());
+    if restart_result && id_given {
+        return Err("the restart result is posted once by itself: omit id".into());
+    }
+    if id_given {
+        let reference = format!("{relay}:{room}/{message}");
+        super::timers::answer_id(&hub.store, occurrence.unwrap_or_default(), &reference).await?;
+    }
     let named = p::ATTACH.list(input);
     let files = if named.is_empty() {
         Vec::new()
@@ -281,7 +299,7 @@ async fn answer(hub: &Hub, input: &Value, restart_result: bool) -> Result<String
         _ => &hub.slack,
     };
     shared
-        .answer(room, message, text, to, files, restart_result)
+        .answer(room, message, text, to, files, restart_result, occurrence)
         .await
 }
 
