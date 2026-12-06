@@ -265,6 +265,16 @@ mod tests {
             "while ! omp usage reset; do :; done",
             "o\\mp usage reset",
             "x=1 /opt/bin/omp usage reset",
+            // A leading redirection, with or without a descriptor number, runs what follows.
+            "2>/dev/null omp usage reset",
+            "2>&1 omp usage reset",
+            ">&2 omp usage reset",
+            "x; 2> err omp usage reset",
+            // A substitution in double quotes runs, also inside a quoted command line.
+            "echo \"`omp usage reset`\"",
+            "echo \"a $(omp usage reset) b\"",
+            "sh -c \"echo \\`omp usage reset\\`\"",
+            "sh -c 'echo \"$(omp usage reset)\"'",
         ] {
             assert!(rule_zero(cmd), "{cmd}");
         }
@@ -288,6 +298,12 @@ mod tests {
             "omp usage --json",
             "omp config set theme dark",
             "ls $HOME && $PYTHON -m pip install x",
+            // A backquote or `$(` in single quotes, or after a backslash, is text.
+            "git commit -m 'refuse `omp usage reset` in the shell'",
+            "echo '$(omp usage reset)'",
+            "echo \\`omp usage reset\\`",
+            "echo \"\\`omp usage reset\\`\"",
+            "cargo test 2>&1 | tail -5",
         ] {
             assert!(!rule_zero(cmd), "{cmd}");
         }
