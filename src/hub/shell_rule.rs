@@ -109,18 +109,6 @@ fn words(command: &str) -> Vec<Vec<Word>> {
                 }
                 started = true;
             }
-            // A here-document's body, or `$'…'` quoting, is not tokenised as the shell reads it.
-            (None, '<') if chars.peek() == Some(&'<') => {
-                unsure = true;
-                redirect = true;
-                word.push(c);
-                started = true;
-            }
-            (None, '$') if chars.peek() == Some(&'\'') => {
-                unsure = true;
-                word.push(c);
-                started = true;
-            }
             (None, '&') if after_redirect => {
                 word.push(c);
                 started = true;
@@ -138,6 +126,8 @@ fn words(command: &str) -> Vec<Vec<Word>> {
                 end_word(&mut words, &mut word, &mut subs, &mut started);
             }
             (None, c) => {
+                // A here-document's body, or `$'…'` quoting, is not tokenised as the shell reads it.
+                unsure |= matches!((c, chars.peek()), ('<', Some('<')) | ('$', Some('\'')));
                 redirect = matches!(c, '<' | '>');
                 word.push(c);
                 started = true;
@@ -148,18 +138,22 @@ fn words(command: &str) -> Vec<Vec<Word>> {
     if !words.is_empty() {
         out.push(words);
     }
-    // Quotes here may be literal (a here-document's body), so a substitution is read from wherever
-    // one starts, as well as with the whole word.
     if unsure || quote.is_some() {
-        for w in out.iter_mut().flatten() {
-            let starts = w.text.match_indices("$(").chain(w.text.match_indices('`'));
-            let starts: Vec<usize> = starts.map(|(at, _)| at).collect();
-            if !starts.is_empty() {
-                w.subs = std::iter::once(0).chain(starts).collect();
-            }
-        }
+        read_as_written(&mut out);
     }
     out
+}
+
+/// Every word with a backquote or `$(` is read again whole and from each substitution: its quotes
+/// may be literal (a here-document's body).
+fn read_as_written(out: &mut [Vec<Word>]) {
+    for w in out.iter_mut().flatten() {
+        let starts = w.text.match_indices("$(").chain(w.text.match_indices('`'));
+        let starts: Vec<usize> = starts.map(|(at, _)| at).collect();
+        if !starts.is_empty() {
+            w.subs = std::iter::once(0).chain(starts).collect();
+        }
+    }
 }
 
 /// `NAME=value` as (name, value), when `word` is an assignment.
