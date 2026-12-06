@@ -18,7 +18,7 @@ function subCtx(pi: ReturnType<typeof fakePi>, id: string, parentId: string) {
 	};
 }
 
-test("a lane's subagent connects as sub with its parent session and its shell calls are judged by the hub", async () => {
+test("a lane's subagent connects as sub with its parent session, gets the subagent guidance and its shell calls are judged by the hub", async () => {
 	const lane = fakePi();
 	bridge(lane, laneHub([], {}));
 	await lane.emit("session_start", {}, laneCtx(lane, { provider: "fake", id: "primary" }, { n: 0 }));
@@ -36,6 +36,10 @@ test("a lane's subagent connects as sub with its parent session and its shell ca
 	const denied = await pi.emit("tool_call", { toolName: "bash", toolCallId: "w2", input: { command: "git push" } }, ctx);
 	expect(denied).toEqual({ block: true, reason: "Blocked by shell rule 1 (command sha256 ab)" });
 	expect(sent.filter(m => m.method === "bridge.shell").map(m => m.params.session)).toEqual(["0-Worker-session", "0-Worker-session"]);
+	// The subagent's own prompt gets the subagent guidance once; the parent's bridge adds nothing to it.
+	expect(await pi.emit("before_agent_start", { systemPrompt: ["BASE"] }, ctx)).toEqual({ systemPrompt: ["BASE", "SUB"] });
+	expect(await pi.emit("before_agent_start", { systemPrompt: ["BASE", "SUB"] }, ctx)).toBeUndefined();
+	expect(await lane.emit("before_agent_start", { systemPrompt: ["BASE"] }, ctx)).toBeUndefined();
 });
 
 test("a subagent of an accepted session whose hub gives no verdict runs no shell command", async () => {

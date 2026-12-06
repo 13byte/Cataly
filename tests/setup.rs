@@ -192,8 +192,8 @@ fn first_run_at_a_terminal_then_a_second_run_changes_nothing() {
         "{shown}"
     );
     assert!(
-        shown.contains("browser/computer use: on, each run needs your approval"),
-        "eval is on by default, every run asked:\n{shown}"
+        shown.contains("browser/computer use: on") && !shown.contains("needs your approval"),
+        "eval is on by default, under the owner's own OMP approvals:\n{shown}"
     );
     assert_eq!(fake.app_flags(), (1 << 23) | (1 << 19));
     assert!(

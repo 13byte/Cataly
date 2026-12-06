@@ -250,15 +250,16 @@ time with immediate "busy" refusal; delivery receipts keyed by request ID (HOST-
   cooldown-expiry` (both OMP's defaults, pinned so an owner config cannot silently differ); `retry.fallbackOn`
   and `retry.fallbackChains` only when set in Cataly's `[fallback]` config (9.2).
 - One hosted-tool policy table generates hiding settings and execution denial across hosted roles.
-  `eval` follows `[cataly] eval` and `[work] eval`: `ask` (default) sets `eval.py: true`,
-  `eval.js: true` and `tools.approval.eval: prompt` (every cell asks the owner, in every approval
-  mode); `deny` sets `eval.py: false`, `eval.js: false` and `tools.approval.eval: deny`, without
-  unavailable eval-helper guidance. Look-only work sessions always deny; `archive.enabled: false` (eval's
-  archive prelude) holds either way. OMP ranks a setting's own
+  `eval` follows `[cataly] eval` and `[work] eval`: `on` (default) sets `eval.py: true` and
+  `eval.js: true` and leaves eval's approval to the owner's OMP settings; `ask` also sets
+  `tools.approval.eval: prompt` (every cell asks the owner, in every approval mode); `deny` sets
+  `eval.py: false`, `eval.js: false` and `tools.approval.eval: deny`, without unavailable
+  eval-helper guidance. Look-only work sessions always deny; `archive.enabled: false` (eval's
+  archive prelude) holds each way. OMP ranks a setting's own
   environment variable above `--config` and fills an unset or empty one from `.env` files (the working
   tree's included), so the table also lists every stock variable bound to a pinned setting (`PI_PY`,
   `PI_JS` in 19.1.1 and 19.2.1) and each launch reads it from the overlay file it names and sets it
-  to that value (`1` with `ask`, `0` with `deny`), last: headless environments, the Tern block's `/usr/bin/env` assignments (the tab otherwise
+  to that value (`1` with `on` or `ask`, `0` with `deny`), last: headless environments, the Tern block's `/usr/bin/env` assignments (the tab otherwise
   inherits the terminal's environment) and a worker's spawn. Removing the variable would not do: `.env`
   would refill it. `contract_hosted_env` fails when stock OMP binds a pinned setting the table omits.
   Debug and LSP remain offered when owner-enabled; offered tools retain owner approvals.
@@ -567,8 +568,9 @@ veto, model checks, bridge hellos and a worker's parent lookup read only the wor
 ### 9.1 The owner's word (plan §7)
 
 Two limits remain, and nothing else: the word must really be the owner's, and on its own Cataly does
-nothing dangerous (spend, delete or discard, publish, merge or deploy). When the owner's word names an act,
-Cataly does it in that turn without asking again; worries (red CI, unsent work, cost, what a restart
+nothing dangerous (spend, delete or discard what it did not make itself, publish, merge or deploy). When the
+owner's word names an act, Cataly does it in that turn without asking again, for every target the word names or
+that meets a condition it sets (owner decision of 2026-12-07); worries (red CI, unsent work, cost, what a restart
 interrupts) go into the result. A refusal names what was blocked, why, and what to say instead. Nothing sends
 the owner to a terminal except steps that need his own hands: the Discord Developer Portal, pasting a token,
 inviting the bot.
@@ -583,14 +585,15 @@ inviting the bot.
   one. `owner::once` makes an act single-use per owner message where repeating it would spend or disrupt.
   Timeouts, silence and recommendations never authorise (OPC-05, OPC-09, OPC-51).
 - Owner-bound ops on the `cataly` tool: `update.install`, `hub.restart`, `chat.restart`, `config.reload`,
-  `job.enable`/`job.disable`, `pr.follow`/`pr.unfollow`, `work.stop`, `voice.restart`, `voice.reply`,
+  `job.enable`/`job.disable`, `work.stop`, `voice.restart`, `voice.reply`,
   `model.set` (model), `persona.set` (Cataly's name and personality, into the
   `[cataly] instructions` file; the name must be a word of his message and the text whole sentences or whole lines of it, verbatim, shown back to him after saving), `avatar.set` (the
   bot's avatar and the application icon from the one image attached to the owner's own message: the hub
   reads the message from Discord and downloads the image only from Discord's CDN, every redirect checked,
   under one deadline), `worker.add` (with optional `work` capacity), `omp.reset` (spends a reset only
   when the owner names it, once), and `secret.show` (text unmasked, to the owner alone by Discord
-  direct message).
+  direct message). `pr.follow`/`pr.unfollow` need no `message` (owner decision of 2026-12-07):
+  following a PR only reads it and reports to the owner, and unfollowing undoes it.
 - Work session overrides with `message` use the same `word` and `once`: `work.open` past the session or
   worker cap, `work.close` despite unsent work or open checks, and `work.reopen` of a live work session.
   Worktree preservation, session identity, spending and proven writer-exit boundaries still hold.
@@ -1087,7 +1090,7 @@ numbers are kept from the first draft so references stay stable; decided rows mo
 | A10 | Queued launches (LANE Q4), auto close after 5 min (LANE Q7) | Kept; 5-minute window kept | Config. |
 | A11 | systemd scopes per lane (LANE Q5) | Not in the first release | Linux-only addition in the `sys` module. |
 | A12 | Worktrees without a list (LANE Q6) | No migration exists (IR-43), so unrecorded worktrees are always kept | — |
-| A13 | Hosted tools and approval mode (HOST-05) | Owner decision 19 (`docs/decisions.md`): approvals follow the owner's OMP settings, with no forced `--approval-mode` or `bash.patterns`. One hosted-tool policy table renders `eval` from `[lead] eval` and `[lanes] eval`: `ask` (default) turns both kernels on with `tools.approval.eval: prompt`, so every cell waits for the owner (a lane's on an owner-only card in its thread; the lead may deny but never approve it), and `deny` hides and denies it (both kernels disabled), removing unavailable helper guidance; look-only lanes always deny, and `archive.enabled: false` holds either way. Each launch reads the stock variables bound to those pins (`PI_PY`, `PI_JS`) from the overlay file it names and sets them last in every launch environment, headless, Tern and worker, because they outrank `--config` and `.env` files refill an unset one. Debug and LSP remain offered when owner-enabled, without overriding approvals. Owner-installed MCP and extensions are trusted and their live non-stock tools reported at startup. Cataly's tools remain `loadMode: essential`, `policy: allow`; shell misuse points to direct calls. The shell veto is an accidental-command guard, not a sandbox; `NO_REDEEM` stops only OMP's automatic redemption. Hard no-spend needs credential isolation, which is not built (9.2). Dialogs go to the lead (LANE-31) and, when enabled, owner-only approval cards. Print reviewers keep `always-ask`. Latest-stock-OMP contracts gate PRs and releases alongside the minimum. | Forcing approvals duplicates the owner's OMP configuration; hostile-code containment requires a separate credential and OS boundary, not more tool bans. |
+| A13 | Hosted tools and approval mode (HOST-05) | Owner decision 19 (`docs/decisions.md`): approvals follow the owner's OMP settings, with no forced `--approval-mode` or `bash.patterns`. One hosted-tool policy table renders `eval` from `[cataly] eval` and `[work] eval`: `on` (default) turns both kernels on and leaves eval's approval to the owner's OMP settings, `ask` also sets `tools.approval.eval: prompt`, so every cell waits for the owner (a lane's on an owner-only card in its thread; the lead may deny but never approve it), and `deny` hides and denies it (both kernels disabled), removing unavailable helper guidance; look-only lanes always deny, and `archive.enabled: false` holds each way. Each launch reads the stock variables bound to those pins (`PI_PY`, `PI_JS`) from the overlay file it names and sets them last in every launch environment, headless, Tern and worker, because they outrank `--config` and `.env` files refill an unset one. Debug and LSP remain offered when owner-enabled, without overriding approvals. Owner-installed MCP and extensions are trusted and their live non-stock tools reported at startup. Cataly's tools remain `loadMode: essential`, `policy: allow`; shell misuse points to direct calls. The shell veto is an accidental-command guard, not a sandbox; `NO_REDEEM` stops only OMP's automatic redemption. Hard no-spend needs credential isolation, which is not built (9.2). Dialogs go to the lead (LANE-31) and, when enabled, owner-only approval cards. Print reviewers keep `always-ask`. Latest-stock-OMP contracts gate PRs and releases alongside the minimum. | Forcing approvals duplicates the owner's OMP configuration; hostile-code containment requires a separate credential and OS boundary, not more tool bans. |
 | A14 | OMP's automatic rotation between the owner's own logged-in accounts | Not controlled by Cataly (no documented switch); allowed like a configured fallback | If the owner counts it as "switching account", keep one login per provider. |
 | A15 | Discord: all-channels mode, lookup, auto resend, busy lead, rejected intents (DISC-IN Q1-5) | Dropped; lookup opt-in and off; auto resend when the file is final; a busy lead is steered (its next tool boundary), the turn's final answer covering every request in it; intake stays down | Each is a small switch except REST polling, which stays out. |
 | A16 | Hub posts final answers (DISC-OUT Q1) | Yes, lead and lanes | Model-driven replies need the stop-gate machinery as the main path. |

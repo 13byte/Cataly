@@ -67,7 +67,7 @@ impl Hosted {
         let tern = hub.install_fake("tern");
         hub.env.push(("PI_CODING_AGENT_DIR".into(), agent));
         // The hosted-tool contracts prove the hidden surface, so eval is `deny` here; its default
-        // `ask` (offered, every cell asked) is proved by `contract_session` and `contract_lanes`.
+        // `on` and the `ask` setting are proved by `contract_session` and `contract_lanes`.
         hub.write_config(&format!(
             "[omp]\npath = \"{}\"\n[sessions]\nruntime = \"{runtime}\"\ntern = \"{}\"\n\
              extra_flags = [\"--no-skills\", \"--no-rules\", \"--no-context-files\"]\n\
