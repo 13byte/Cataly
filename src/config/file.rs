@@ -130,9 +130,11 @@ pub(crate) fn set_rendered(text: &str, section: &str, key: &str, rendered: &str)
             .is_some_and(|rest| rest.trim_start().starts_with('='))
     });
     if let Some(i) = existing {
-        if let Some(l) = lines.get_mut(i) {
-            *l = line;
-        }
+        // A value may go on over several lines (an array, a multi-line string): all of them go.
+        let last = value_lines(text, section, key)
+            .and_then(|(first, last)| (first == i).then_some(last))
+            .unwrap_or(i);
+        lines.splice(i..=last, [line]);
     } else {
         let last = (start..end)
             .rev()
@@ -143,6 +145,19 @@ pub(crate) fn set_rendered(text: &str, section: &str, key: &str, rendered: &str)
     let mut out = lines.join("\n");
     out.push('\n');
     out
+}
+
+/// The first and last line (from 0) of `key`'s value in `[section]`, from the parsed document;
+/// `None` when the text does not parse or has no such value.
+fn value_lines(text: &str, section: &str, key: &str) -> Option<(usize, usize)> {
+    let document = source::document(text).ok()?;
+    let mut table = document.get_ref();
+    for name in section.split('.') {
+        table = table.get(name)?.get_ref().as_table()?;
+    }
+    let span = table.get(key)?.span();
+    let line = |at: usize| text.get(..at).map(|before| before.matches('\n').count());
+    Some((line(span.start)?, line(span.end)?))
 }
 
 /// Adds a table already known to be missing from the parsed document.
