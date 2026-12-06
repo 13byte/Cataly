@@ -204,6 +204,10 @@
 
 ### Fixes
 
+- A rate-limit delay too long for a `Duration` (for example `retry_after: 1e20` from a server or
+  proxy) no longer panics the task that made the call: a Discord, Telegram or Slack relay, or a
+  release check against GitHub. Such a delay now counts like any other wait over 60 s: the call
+  reports a rate limit, and a Discord route or global limit holds until it runs out.
 - A subagent's own bridge connection can no longer run its parent's Cataly or lane tool. The hub
   answers its tool calls with "a subagent has no Cataly tool"; its shell and model checks are unchanged.
 - When the owner asks Cataly to check or report something after `hub.restart`, it can keep that

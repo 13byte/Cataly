@@ -130,9 +130,15 @@ impl Response {
                     .or_else(|| v.get("parameters")?.get("retry_after"))?
                     .as_f64()
             })
-            .filter(|s| s.is_finite() && *s >= 0.0)
-            .map(Duration::from_secs_f64)
+            .and_then(server_delay)
     }
+}
+
+/// A delay a server gave in seconds: finite and not negative. One too long for a `Duration` is
+/// the longest `Duration`, so it still reads as longer than may be waited instead of panicking.
+pub(crate) fn server_delay(secs: f64) -> Option<Duration> {
+    (secs.is_finite() && secs >= 0.0)
+        .then(|| Duration::try_from_secs_f64(secs).unwrap_or(Duration::MAX))
 }
 
 /// How a call ended.
@@ -773,6 +779,18 @@ pub(crate) mod tests {
         match call(&base, &req(Kind::Once), FAST, |_| {}).await {
             Outcome::RateLimited(d) => assert_eq!(d, Duration::from_secs(90)),
             other => panic!("{other:?}"),
+        }
+        // A delay too long for a `Duration`, in the header or the body, is reported, not a panic.
+        let (base, _) = canned(vec![
+            "HTTP/1.1 429 X\r\nretry-after: 1e20\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+            "HTTP/1.1 429 X\r\ncontent-length: 20\r\nconnection: close\r\n\r\n{\"retry_after\":1e20}",
+        ])
+        .await;
+        for _ in 0..2 {
+            match call(&base, &req(Kind::Once), FAST, |_| {}).await {
+                Outcome::RateLimited(d) => assert!(d > MAX_RETRY_AFTER, "{d:?}"),
+                other => panic!("{other:?}"),
+            }
         }
         let closed = Base::parse("http://127.0.0.1:1").unwrap();
         let policy = Policy {
