@@ -130,9 +130,15 @@ impl Response {
                     .or_else(|| v.get("parameters")?.get("retry_after"))?
                     .as_f64()
             })
-            .filter(|s| s.is_finite() && *s >= 0.0)
-            .map(Duration::from_secs_f64)
+            .and_then(server_delay)
     }
+}
+
+/// A delay a server gave in seconds: finite and not negative. One too long for a `Duration` is
+/// the longest `Duration`, so it still reads as longer than may be waited instead of panicking.
+pub(crate) fn server_delay(secs: f64) -> Option<Duration> {
+    (secs.is_finite() && secs >= 0.0)
+        .then(|| Duration::try_from_secs_f64(secs).unwrap_or(Duration::MAX))
 }
 
 /// How a call ended.
