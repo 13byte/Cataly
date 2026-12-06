@@ -690,6 +690,9 @@ fn welcome(key: &str, hello: &Hello, lane: Option<&(String, String)>) -> Value {
     }
 }
 
+/// The answer to a subagent's tool call: its parent's role covers shell rules only.
+const SUB_NO_TOOL: &str = "a subagent has no Cataly tool";
+
 /// Answers a request off the read loop, so a slow lane action never stalls the connection. Shell
 /// and spawn calls and the model barrier carry facts the hub judges (EXT req. 32-35, 38-39; the
 /// lead has only rule 0 and no pin); tool calls and the stop gate go to their owners. A `bash` line
@@ -740,6 +743,8 @@ fn answer_later(
                         .await,
                 )
             }
+            // The welcome gives a subagent no tool; the hub runs none for it (EXT req. 9).
+            ("bridge.tool", _) if sub => json!({ "text": SUB_NO_TOOL, "error": true }),
             ("bridge.tool", _) => {
                 let pair = lane.as_ref().map(|(h, s)| (h.as_str(), s.as_str()));
                 // Boxed so this reply's future stays under clippy's large_futures bound next to the
