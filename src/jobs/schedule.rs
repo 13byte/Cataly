@@ -41,7 +41,8 @@ pub(super) struct CronDue {
 
 /// Walks every occurrence from `due` up to `now`: one less than 60 s late runs unless the previous run
 /// is unfinished (then it is skipped as an overlap); 60 s or more late is skipped; at most 1,000 are
-/// counted, after which the walk jumps to the first occurrence after now.
+/// counted, after which the walk jumps to the first occurrence less than 60 s late, so the one due
+/// now still runs.
 pub(super) fn cron_due(cron: &Cron, tz: &TimeZone, due: i64, now: i64, busy: bool) -> CronDue {
     let mut out = CronDue {
         run: None,
@@ -55,6 +56,7 @@ pub(super) fn cron_due(cron: &Cron, tz: &TimeZone, due: i64, now: i64, busy: boo
             .and_then(|t| cron.next_after(tz, t))
             .map(Timestamp::as_millisecond)
     };
+    let capped = |out: &CronDue| out.late + out.overlap >= SKIP_COUNT_MAX;
     // A stored due time that is not an occurrence (computed under an older rule) moves to the first
     // occurrence at or after it.
     let mut occurrence = next_after(due.saturating_sub(1));
@@ -62,12 +64,15 @@ pub(super) fn cron_due(cron: &Cron, tz: &TimeZone, due: i64, now: i64, busy: boo
         if now - at >= LATE_MS {
             out.late += 1;
         } else if busy || out.run.is_some() {
-            out.overlap += 1;
+            if !capped(&out) {
+                out.overlap += 1;
+            }
         } else {
             out.run = Some(at);
         }
-        occurrence = if out.late + out.overlap >= SKIP_COUNT_MAX {
-            next_after(now)
+        // Past the cap, only occurrences less than 60 s late are left to look at.
+        occurrence = if capped(&out) {
+            next_after(at.max(now.saturating_sub(LATE_MS)))
         } else {
             next_after(at)
         };
@@ -568,9 +573,31 @@ mod tests {
         assert_eq!((d.late, d.run.is_some()), (180, true));
         let d = cron_due(&c, &utc, due, due + 10_000, true);
         assert_eq!((d.run, d.overlap), (None, 1), "runs never overlap");
+        // 30 days down: past the 1,000 counted, the 10:00 that is due now still runs.
         let d = cron_due(&c, &utc, due, due + 30 * 86_400_000, false);
-        assert_eq!(d.late, SKIP_COUNT_MAX);
+        assert_eq!(
+            (d.late, d.run),
+            (SKIP_COUNT_MAX, Some(due + 30 * 86_400_000))
+        );
         assert!(d.next.unwrap() > due + 30 * 86_400_000);
+        // Just past the cap: 1,000 late ones are counted, and the one 30 s late runs.
+        let now = due + 1000 * 60_000 + 30_000;
+        let d = cron_due(&c, &utc, due, now, false);
+        assert_eq!(
+            (d.run, d.late, d.overlap, d.next),
+            (
+                Some(due + 1000 * 60_000),
+                SKIP_COUNT_MAX,
+                0,
+                Some(due + 1001 * 60_000)
+            )
+        );
+        let d = cron_due(&c, &utc, due, now, true);
+        assert_eq!(
+            (d.run, d.late + d.overlap),
+            (None, SKIP_COUNT_MAX),
+            "an overlap past the cap is not run and not counted"
+        );
     }
 
     #[test]

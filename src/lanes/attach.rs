@@ -11,6 +11,7 @@ use serde_json::Value;
 
 use super::Lanes;
 use super::record::Record;
+use crate::config::Language;
 use crate::host::Runtime;
 
 /// Files one message carries at most (Discord's limit).
@@ -200,8 +201,9 @@ pub(crate) fn check(
 }
 
 /// The checked files read again for the post, and the note naming those left out (empty when
-/// none is): one that went away, changed its kind or took a secret-shaped string since.
-pub(crate) fn load(paths: &[String]) -> (Vec<File>, String) {
+/// none is), in the owner's language: one that went away, changed its kind or took a
+/// secret-shaped string since.
+pub(crate) fn load(paths: &[String], language: Language) -> (Vec<File>, String) {
     let mut files = Vec::with_capacity(paths.len());
     let mut left_out = Vec::new();
     let mut left = TOTAL_MAX;
@@ -218,7 +220,11 @@ pub(crate) fn load(paths: &[String]) -> (Vec<File>, String) {
     let note = if left_out.is_empty() {
         String::new()
     } else {
-        format!("\n-# not attached: {}", left_out.join("; "))
+        let head = match language {
+            Language::Korean => "첨부하지 못한 파일",
+            Language::English => "not attached",
+        };
+        format!("\n-# {head}: {}", left_out.join("; "))
     };
     (files, note)
 }
@@ -235,6 +241,68 @@ pub(crate) fn of_evidence(evidence: &str) -> Vec<String> {
         .ok()
         .and_then(|mut v| serde_json::from_value(v.get_mut("attach")?.take()).ok())
         .unwrap_or_default()
+}
+
+/// A stable selection from one held report. The private notice can mask its display path without
+/// making the name the lead passes to `answer` unusable (notably under the owner's home).
+const REPORT_FILE: &str = "report-file:";
+
+pub(crate) fn report_file(key: &str, number: i64, index: usize) -> String {
+    format!("{REPORT_FILE}{key}#{number}/{}", index + 1)
+}
+
+fn selection(name: &str) -> Option<(&str, i64, usize)> {
+    let (report, slot) = name.strip_prefix(REPORT_FILE)?.rsplit_once('/')?;
+    let (key, number) = report.rsplit_once('#')?;
+    let number = number.parse::<i64>().ok().filter(|n| *n > 0)?;
+    let slot = slot
+        .parse::<usize>()
+        .ok()?
+        .checked_sub(1)
+        .filter(|n| *n < COUNT_MAX)?;
+    Some((key, number, slot))
+}
+
+/// Resolve only the references Cataly's report notice names. A reference stands for a path, not
+/// permission to send or a saved copy of the bytes: the caller requires the owner's word and the
+/// same current roots and file checks as for a named path.
+pub(crate) async fn check_answer(
+    store: &crate::store::Store,
+    named: &[String],
+    base: Option<&Path>,
+    roots: &[PathBuf],
+) -> Result<Vec<String>, String> {
+    if named.len() > COUNT_MAX || !named.iter().any(|n| n.starts_with(REPORT_FILE)) {
+        return check(named, base, roots);
+    }
+    let mut paths = Vec::with_capacity(named.len());
+    for name in named {
+        let Some((key, number, slot)) = selection(name) else {
+            paths.push(name.clone());
+            continue;
+        };
+        let invalid = "attach: unknown report file; use the reference from the report notice";
+        let key = key.to_string();
+        let row = store
+            .read(move |r| r.report_in_state(&key, number, super::oversight::HELD_FOR_CATALY))
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or(invalid)?;
+        let path = of_evidence(&row.1).into_iter().nth(slot).ok_or(invalid)?;
+        // The report stored the file's real path. One that now leads elsewhere (a folder on it
+        // replaced by a link) is not the file the lead was shown.
+        if std::fs::canonicalize(&path).ok().as_deref() != Some(Path::new(&path)) {
+            return Err("attach: the report file is no longer at the path its report named".into());
+        }
+        if Path::new(&path)
+            .file_name()
+            .is_some_and(|name| crate::sys::secrets::find_rule(name.as_encoded_bytes()).is_some())
+        {
+            return Err("attach: the file name holds a secret-shaped string".into());
+        }
+        paths.push(path);
+    }
+    check(&paths, base, roots).map_err(|why| crate::sys::secrets::mask(&why).into_owned())
 }
 
 impl<R: Runtime> Lanes<R> {
@@ -370,7 +438,7 @@ mod tests {
         )
         .unwrap();
         std::fs::write(root.join("a.txt"), format!("now ghp_{}", "a".repeat(36))).unwrap();
-        let (files, note) = load(&named);
+        let (files, note) = load(&named, Language::English);
         assert_eq!(
             files,
             vec![File {
@@ -382,6 +450,11 @@ mod tests {
         assert_eq!(
             note,
             "\n-# not attached: a.txt (it holds a secret-shaped string (GitHub token))"
+        );
+        let (_, korean) = load(&named, Language::Korean);
+        assert_eq!(
+            korean,
+            "\n-# 첨부하지 못한 파일: a.txt (it holds a secret-shaped string (GitHub token))"
         );
         let evidence = serde_json::json!({ "files": [], "attach": named }).to_string();
         assert_eq!(of_evidence(&evidence), named);

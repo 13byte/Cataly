@@ -354,16 +354,13 @@ impl Rest {
         let seconds = |name: &str| {
             resp.header(name)
                 .and_then(|v| v.parse::<f64>().ok())
-                .filter(|s| s.is_finite() && *s >= 0.0)
-                .map(Duration::from_secs_f64)
+                .and_then(http::server_delay)
         };
         let mut limits = self.limits.lock().unwrap_or_else(PoisonError::into_inner);
         if resp.header("x-ratelimit-remaining") == Some("0")
             && let Some(after) = seconds("x-ratelimit-reset-after")
         {
-            limits
-                .routes
-                .insert(route.to_string(), Instant::now() + after);
+            limits.routes.insert(route.to_string(), deadline(after));
         }
         // Only a 429 sets the global limit: no other answer's body is parsed here.
         if resp.status != 429 {
@@ -376,7 +373,7 @@ impl Rest {
                 == Some(true);
         if global {
             let after = seconds("retry-after").unwrap_or(Duration::from_secs(1));
-            limits.global = Some(Instant::now() + after);
+            limits.global = Some(deadline(after));
         }
     }
 
@@ -554,6 +551,14 @@ impl Rest {
         }
         posted
     }
+}
+
+/// The instant `after` from now. A delay too long to add (a server may send any number) ends about
+/// 30 years from now instead of panicking: still far longer than a request may wait.
+fn deadline(after: Duration) -> Instant {
+    let now = Instant::now();
+    now.checked_add(after)
+        .unwrap_or_else(|| now + Duration::from_hours(30 * 365 * 24))
 }
 
 impl Rest {
@@ -1494,6 +1499,20 @@ mod tests {
             &answer(429, &[("x-ratelimit-global", "true")], "not json"),
         );
         assert!(global());
+        // A delay too long for a `Duration`, or for an instant, limits the route and the hub
+        // instead of panicking.
+        for after in ["1e20", "1e19"] {
+            let huge = [
+                ("x-ratelimit-remaining", "0"),
+                ("x-ratelimit-reset-after", after),
+                ("retry-after", after),
+                ("x-ratelimit-global", "true"),
+            ];
+            rest.observe("huge", &answer(429, &huge, ""));
+            let limits = rest.limits.lock().unwrap();
+            let far = Instant::now() + Duration::from_hours(24);
+            assert!(limits.routes["huge"] > far && limits.global.unwrap() > far);
+        }
     }
 
     #[test]

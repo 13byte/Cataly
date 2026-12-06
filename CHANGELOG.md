@@ -132,7 +132,8 @@
   result in your home room; the lead hears it, and only a card you must answer goes there.
 - With `[cataly] work_threads = "cataly"` a work session's thread is Cataly's: the hub posts none
   of the work session's reports or last words there (the report shows `held: Cataly's thread`);
-  each wakes Cataly, which decides what goes in the thread. Every work session alert, urgent ones
+  each wakes Cataly, which can include the report's local files in its answer or leave them unpublished.
+  Every work session alert, urgent ones
   included, reaches Cataly too. The default (`"work"`) posts as above. (#487)
 - Low memory or disk still raises an alert, but no longer stops the lead or a work session from
   starting. `[sessions] cap` limits session starts; workers keep their own caps. `[lanes] max`
@@ -203,6 +204,49 @@
   extension is updated.
 
 ### Fixes
+
+- A rate-limit delay too long for a `Duration` (for example `retry_after: 1e20` from a server or
+  proxy) no longer panics the task that made the call: a Discord, Telegram or Slack relay, or a
+  release check against GitHub. Such a delay now counts like any other wait over 60 s: the call
+  reports a rate limit, and a Discord route or global limit holds until it runs out.
+- A work session's report shown in its thread, in Cataly's wake line or in status no longer keeps
+  pieces of terminal escape sequences other than colours: a window title, a hyperlink (OSC 8,
+  which `ls`, `git` and `cargo` can print) or a character-set switch now goes whole. Before, only
+  the ESC went, so `\e]0;title\a` read `]0;title`, and a hyperlink's address, query included,
+  reached the thread. A link in a thread post also loses its user name and password:
+  `https://bob:secret@example.com/r.git` is posted as `https://example.com/r.git`. A link with a
+  `?` or `#` before its `@`, where a raw one in a password cannot be told from an `@` in the
+  query, is posted as `[link removed]`.
+- A setting you wrote over several lines in `config.toml`, such as a `[discord] channels` array
+  with one channel per line, is now replaced whole when Cataly writes it (the ops panel's 📡
+  Watched channels, setup's channels step and setup's other writes), on one line that keeps a
+  comment you wrote after its last line. Before, only its first line was replaced and the rest
+  stayed behind, so the file no longer parsed and the change was refused.
+- A cron job whose hub was down long enough to miss 1,000 runs (about 17 hours for a job every
+  minute) now still runs the occurrence due when the hub is back, as it does after a shorter stop.
+  Before, the count of skipped runs stopped at 1,000 and the run due right then was lost too.
+- The shell rule against spending a saved reset now also catches the command behind a leading
+  redirection such as `2>/dev/null` or `2>&1`. It no longer refuses a command that only quotes the
+  refused one in single quotes or escaped backquotes, such as a commit message describing it,
+  except in a value assigned to a variable or a line with a here-document or `$'…'` quoting, which
+  it still reads as written.
+- More of what Cataly tells you is in `[hub] language`: the result of an op it ran on your message
+  (`chat.restart`, `update.install`, also when the update is finished by the next hub), a work
+  session's updates in its thread and their `needs` mark, the files left out of a post, the
+  pass/owner/fail marks on a submission proof card, the note on a message that held a room, and the
+  refusals of question, stop and work-session buttons. Keys, IDs, ops, commands and the system's own
+  error details stay as they are. Job event templates you did not reword stay English.
+- Cataly's own tool calls no longer give up after 5 s. `work.open` took 7 to 14 s on a busy host,
+  so the bridge said "Cataly did not answer in time: nothing was recorded or started" and "Retrying
+  is safe" while the work session kept starting; a retry has a new call ID, so it was not
+  deduplicated. The `cataly` tool now waits 60 s (`answer`, `hub.restart.result` and `avatar.set`
+  keep their longer waits). The hub records every call of its run by its tool call ID, errors
+  included: the same call ID again gets the first answer and runs nothing twice, and the new
+  `call.result` op (`call`: the tool call ID) returns a call's own answer, waiting up to 50 s while
+  it still runs. A call the bridge stops waiting for now says so with its call ID and
+  `call.result`; the work-session tool, which has no such op, says to check before repeating.
+  A stop word or `cataly chat interrupt` during any Cataly or work-session tool call now ends its
+  wait at once instead of waiting for the hub's answer, so the longer wait never holds up a stop.
 
 - A subagent's own bridge connection can no longer run its parent's Cataly or lane tool. The hub
   answers its tool calls with "a subagent has no Cataly tool"; its shell and model checks are unchanged.
