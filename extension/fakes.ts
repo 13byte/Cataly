@@ -62,12 +62,13 @@ export function laneHub(sent: any[], wires: { close?: () => void }): Deps["conne
 				sent.push(msg);
 				const reply = (ok: unknown) => queueMicrotask(() => onLine(JSON.stringify({ v: 1, id: msg.id, ok })));
 				const p = msg.params;
+				// As the hub answers: a subagent gets the subagent guidance and no tool.
 				if (msg.method === "bridge.hello")
 					reply({
 						role: "lane",
 						key: "k2",
-						guidance: "LANE",
-						tools: [{ name: "cataly_work", legacy_name: "cataly_lane", parameters: { type: "object" }, timeout_ms: 10_000 }],
+						guidance: p.agent === "sub" ? "SUB" : "LANE",
+						tools: p.agent === "sub" ? [] : [{ name: "cataly_work", legacy_name: "cataly_lane", parameters: { type: "object" }, timeout_ms: 10_000 }],
 						pin: "fake/primary",
 						shell: true,
 					});

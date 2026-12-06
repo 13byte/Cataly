@@ -195,6 +195,12 @@
   tell you how to turn it on. `cataly setup` shows the setting in its summary.
 - Each launch now reads its `PI_PY`/`PI_JS` pins from the overlay file it names, so the pins always
   match that overlay, also on Tern and workers.
+- Cataly's and work sessions' rules now say that they never spend, merge, deploy, publish or
+  destroy data on their own through any tool, eval included; a work session's rule lists what
+  spending covers (a saved reset, credits, paid overage, another account, provider or model).
+  Their subagents, which OMP gives none of their parent's rules, now get a short rule of their own
+  saying the same. A subagent started by an older Cataly extension does not get it until the
+  extension is updated.
 
 ### Fixes
 
