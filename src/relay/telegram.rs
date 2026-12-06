@@ -573,6 +573,7 @@ fn normalise(raw: &Value, row: &QueueRow) -> Result<Inbound, String> {
         data,
         attachments,
         plain,
+        edited: edit,
         stable,
     })
 }
@@ -1277,5 +1278,8 @@ mod tests {
         assert_eq!(i.attachments, vec!["photo L".to_string()]);
         assert!(i.data.iter().any(|d| d.contains("edits")));
         assert!(!i.plain);
+        assert!(i.edited, "an edit is marked, so it is never a stop word");
+        let new = normalise(&json!({"kind": "new", "message": m}), &row).unwrap();
+        assert!(!new.edited);
     }
 }

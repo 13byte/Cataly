@@ -911,9 +911,11 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
             .await
     }
 
-    /// Whether the message is only one of `[cataly] stop_words`, with no file: a stop, not a request.
+    /// Whether the message is only one of `[cataly] stop_words`, with no file and not an edit of an
+    /// earlier message: a stop, not a request.
     pub(crate) fn stop_word(&self, inbound: &Inbound) -> bool {
         inbound.attachments.is_empty()
+            && !inbound.edited
             && self
                 .config
                 .borrow()

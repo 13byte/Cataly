@@ -227,7 +227,8 @@ operator who configures the daemon (in practice the same person).
 43. A held message keeps the read position where it is; the next handling round retries it. Holds
     are per conversation; other conversations continue.
 43a. (Added in 0.2.11, off by default.) With `[cataly] stop_words`, an owner message with no file
-     whose whole text is one of them (case and surrounding blanks aside, nothing else stripped)
+     whose whole text is one of them (case and surrounding blanks aside, nothing else stripped),
+     and that is not an edit of an earlier message (Telegram queues edits; they go on as before),
      is a stop, not a request, before step (b). It is recorded as a hand-off to no session and
      finished at once, so it is taken once however often it is delivered and never again after a
      restart. It acts only within 60 s of its sending (the platform's own time: the Discord ID,

@@ -35,6 +35,9 @@ pub(crate) struct Inbound {
     pub(crate) attachments: Vec<String>,
     /// No reference, no forward, no attachment (DISC-IN req. 39).
     pub(crate) plain: bool,
+    /// An edit of an earlier message (Telegram queues edits; Discord and Slack drop them). An edit
+    /// is never a stop word (DISC-IN req. 43a).
+    pub(crate) edited: bool,
     /// The same message with expiring URL parts removed, for the hand-off digest (DISC-IN req. 47).
     pub(crate) stable: String,
 }

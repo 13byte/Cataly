@@ -731,6 +731,8 @@ impl Relay for SlackRelay {
             seq: row.seq,
             reply_to: None,
             plain: attachments.is_empty(),
+            // `message_changed` is dropped before this (DISC-IN req. 43a).
+            edited: false,
             stable: format!("{}|{text}|{attachments:?}", row.message),
             text,
             data: Vec::new(),
