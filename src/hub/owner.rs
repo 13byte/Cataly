@@ -327,14 +327,8 @@ async fn restart(hub: &Arc<Hub>, word: Word, follow_up: Option<&str>) -> Result<
     tokio::spawn(async move {
         if let Err(why) = restart_after_reply(&hub, &word, prompt).await {
             hub.ending.clear();
-            record(
-                &hub,
-                "hub.restart",
-                &word,
-                &format!("not done: {why}"),
-                true,
-            )
-            .await;
+            let done = format!("{}{why}", not_done(hub.config().hub.language));
+            record(&hub, "hub.restart", &word, &done, true).await;
         }
     });
     Ok(said)
@@ -342,7 +336,7 @@ async fn restart(hub: &Arc<Hub>, word: Word, follow_up: Option<&str>) -> Result<
 
 async fn restart_after_reply(hub: &Hub, word: &Word, prompt: Option<String>) -> Result<(), String> {
     if !after_reply(hub, word).await || *hub.shutdown.borrow() {
-        return Err("the reply was not posted within 10 minutes, or the hub stopped".into());
+        return Err(no_reply(hub.config().hub.language).into());
     }
     // The restart the owner asked for runs whether or not his follow-up can be recorded.
     let armed = match prompt {
