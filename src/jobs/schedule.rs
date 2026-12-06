@@ -568,9 +568,31 @@ mod tests {
         assert_eq!((d.late, d.run.is_some()), (180, true));
         let d = cron_due(&c, &utc, due, due + 10_000, true);
         assert_eq!((d.run, d.overlap), (None, 1), "runs never overlap");
+        // 30 days down: past the 1,000 counted, the 10:00 that is due now still runs.
         let d = cron_due(&c, &utc, due, due + 30 * 86_400_000, false);
-        assert_eq!(d.late, SKIP_COUNT_MAX);
+        assert_eq!(
+            (d.late, d.run),
+            (SKIP_COUNT_MAX, Some(due + 30 * 86_400_000))
+        );
         assert!(d.next.unwrap() > due + 30 * 86_400_000);
+        // Just past the cap: 1,000 late ones are counted, and the one 30 s late runs.
+        let now = due + 1000 * 60_000 + 30_000;
+        let d = cron_due(&c, &utc, due, now, false);
+        assert_eq!(
+            (d.run, d.late, d.overlap, d.next),
+            (
+                Some(due + 1000 * 60_000),
+                SKIP_COUNT_MAX,
+                0,
+                Some(due + 1001 * 60_000)
+            )
+        );
+        let d = cron_due(&c, &utc, due, now, true);
+        assert_eq!(
+            (d.run, d.late + d.overlap),
+            (None, SKIP_COUNT_MAX),
+            "an overlap past the cap is not run and not counted"
+        );
     }
 
     #[test]
