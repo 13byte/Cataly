@@ -514,6 +514,7 @@ fn spawn_calling(name: &str, args: &Value) -> String {
 
 /// Under the default `[lanes] eval = "on"` eval's approval is the owner's OMP setting: with OMP's
 /// default a lane's own eval cell and its subagent's both run, and neither opens an eval dialog.
+/// The subagent's model requests carry the shipped subagent guidance, the lane's do not.
 #[test]
 fn a_lane_and_its_subagent_run_eval_under_the_owners_omp_settings_in_stock_omp() {
     if !enabled() {
@@ -543,7 +544,28 @@ fn a_lane_and_its_subagent_run_eval_under_the_owners_omp_settings_in_stock_omp()
         !asked.iter().any(|t| t.contains("Allow tool: eval")),
         "{asked:?}"
     );
+    // The subagent's own requests: they hold its task, not the lane's spawn message.
+    let bodies = l.model.bodies();
+    let (sub_bodies, lane_bodies): (Vec<&Value>, Vec<&Value>) = bodies
+        .iter()
+        .filter(|b| b["messages"].to_string().contains("SUB' + '-EVAL"))
+        .partition(|b| !b["messages"].to_string().contains("Spawn a worker."));
+    assert!(!sub_bodies.is_empty() && !lane_bodies.is_empty());
+    let guide = include_str!("../assets/sub.md").trim();
+    assert!(
+        sub_bodies.iter().all(|b| carries(b, guide)),
+        "{sub_bodies:#?}"
+    );
+    assert!(!lane_bodies.iter().any(|b| carries(b, guide)));
     assert!(l.hub.stop().success());
+}
+
+/// Whether a model request carries `text` whole in its messages (the system prompt included).
+fn carries(body: &Value, text: &str) -> bool {
+    let encoded = serde_json::to_string(text).unwrap();
+    body["messages"]
+        .to_string()
+        .contains(&encoded[1..encoded.len() - 1])
 }
 
 /// Stock OMP subagents no longer inherit retired lane deny patterns. Under `[lanes] eval = "ask"`
