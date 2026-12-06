@@ -568,8 +568,9 @@ veto, model checks, bridge hellos and a worker's parent lookup read only the wor
 ### 9.1 The owner's word (plan §7)
 
 Two limits remain, and nothing else: the word must really be the owner's, and on its own Cataly does
-nothing dangerous (spend, delete or discard, publish, merge or deploy). When the owner's word names an act,
-Cataly does it in that turn without asking again; worries (red CI, unsent work, cost, what a restart
+nothing dangerous (spend, delete or discard what it did not make itself, publish, merge or deploy). When the
+owner's word names an act, Cataly does it in that turn without asking again, for every target the word names or
+that meets a condition it sets (owner decision of 2026-12-07); worries (red CI, unsent work, cost, what a restart
 interrupts) go into the result. A refusal names what was blocked, why, and what to say instead. Nothing sends
 the owner to a terminal except steps that need his own hands: the Discord Developer Portal, pasting a token,
 inviting the bot.
@@ -584,14 +585,15 @@ inviting the bot.
   one. `owner::once` makes an act single-use per owner message where repeating it would spend or disrupt.
   Timeouts, silence and recommendations never authorise (OPC-05, OPC-09, OPC-51).
 - Owner-bound ops on the `cataly` tool: `update.install`, `hub.restart`, `chat.restart`, `config.reload`,
-  `job.enable`/`job.disable`, `pr.follow`/`pr.unfollow`, `work.stop`, `voice.restart`, `voice.reply`,
+  `job.enable`/`job.disable`, `work.stop`, `voice.restart`, `voice.reply`,
   `model.set` (model), `persona.set` (Cataly's name and personality, into the
   `[cataly] instructions` file; the name must be a word of his message and the text whole sentences or whole lines of it, verbatim, shown back to him after saving), `avatar.set` (the
   bot's avatar and the application icon from the one image attached to the owner's own message: the hub
   reads the message from Discord and downloads the image only from Discord's CDN, every redirect checked,
   under one deadline), `worker.add` (with optional `work` capacity), `omp.reset` (spends a reset only
   when the owner names it, once), and `secret.show` (text unmasked, to the owner alone by Discord
-  direct message).
+  direct message). `pr.follow`/`pr.unfollow` need no `message` (owner decision of 2026-12-07):
+  following a PR only reads it and reports to the owner, and unfollowing undoes it.
 - Work session overrides with `message` use the same `word` and `once`: `work.open` past the session or
   worker cap, `work.close` despite unsent work or open checks, and `work.reopen` of a live work session.
   Worktree preservation, session identity, spending and proven writer-exit boundaries still hold.
