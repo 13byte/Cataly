@@ -34,31 +34,35 @@ fn segments(command: &str) -> Vec<Vec<String>> {
         .collect()
 }
 
-/// A word of a segment, and whether the shell substitutes a command inside it: a backquote or `$(`
+/// A word of a segment, and where the shell substitutes a command inside it: a backquote or `$(`
 /// in double quotes, or one inside an unquoted `${…}`. One in single quotes or after a backslash is
-/// text.
+/// text. Each is read again from where it starts, so a quote character before it in the same word
+/// (`"don't $(…)"`) cannot hide it.
 struct Word {
     text: String,
-    live: bool,
+    subs: Vec<usize>,
 }
 
-/// [`segments`] with each word's [`Word::live`]. `&` right after an unquoted `<` or `>` belongs to
-/// the redirection (`2>&1`, `>&2`), not a segment break.
+/// [`segments`] with each word's [`Word::subs`]. `&` right after an unquoted `<` or `>` belongs to
+/// the redirection (`2>&1`, `>&2`), not a segment break. Where the shell's quoting cannot be
+/// followed here (a here-document, `$'…'`, a quote left open), every word holding a backquote or
+/// `$(` is read again whole, as written.
 fn words(command: &str) -> Vec<Vec<Word>> {
     let mut out = Vec::new();
     let mut words: Vec<Word> = Vec::new();
     let mut word = String::new();
-    let mut live = false;
+    let mut subs: Vec<usize> = Vec::new();
     let mut started = false;
     let mut redirect = false;
+    let mut unsure = false;
     let mut quote: Option<char> = None;
     let mut chars = command.chars().peekable();
     let end_word =
-        |words: &mut Vec<Word>, word: &mut String, live: &mut bool, started: &mut bool| {
+        |words: &mut Vec<Word>, word: &mut String, subs: &mut Vec<usize>, started: &mut bool| {
             if *started {
                 words.push(Word {
                     text: std::mem::take(word),
-                    live: std::mem::take(live),
+                    subs: std::mem::take(subs),
                 });
                 *started = false;
             }
@@ -75,11 +79,11 @@ fn words(command: &str) -> Vec<Vec<Word>> {
                 word.extend(chars.next());
             }
             (Some('"'), '`') => {
-                live = true;
+                subs.push(word.len());
                 word.push(c);
             }
             (Some('"'), '$') if chars.peek() == Some(&'(') => {
-                live = true;
+                subs.push(word.len());
                 word.push(c);
             }
             (Some(_), c) => word.push(c),
@@ -100,7 +104,21 @@ fn words(command: &str) -> Vec<Vec<Word>> {
                     }
                 }
                 let braced = word.get(at..).unwrap_or_default();
-                live |= braced.contains("$(") || braced.contains('`');
+                if let Some(sub) = braced.find("$(").into_iter().chain(braced.find('`')).min() {
+                    subs.push(at + sub);
+                }
+                started = true;
+            }
+            // A here-document's body, or `$'…'` quoting, is not tokenised as the shell reads it.
+            (None, '<') if chars.peek() == Some(&'<') => {
+                unsure = true;
+                redirect = true;
+                word.push(c);
+                started = true;
+            }
+            (None, '$') if chars.peek() == Some(&'\'') => {
+                unsure = true;
+                word.push(c);
                 started = true;
             }
             (None, '&') if after_redirect => {
@@ -111,13 +129,13 @@ fn words(command: &str) -> Vec<Vec<Word>> {
                 if matches!(c, ';' | '&' | '|' | '(' | ')' | '`' | '\n')
                     || (c == '$' && chars.peek() == Some(&'(')) =>
             {
-                end_word(&mut words, &mut word, &mut live, &mut started);
+                end_word(&mut words, &mut word, &mut subs, &mut started);
                 if !words.is_empty() {
                     out.push(std::mem::take(&mut words));
                 }
             }
             (None, c) if c.is_whitespace() => {
-                end_word(&mut words, &mut word, &mut live, &mut started);
+                end_word(&mut words, &mut word, &mut subs, &mut started);
             }
             (None, c) => {
                 redirect = matches!(c, '<' | '>');
@@ -126,9 +144,20 @@ fn words(command: &str) -> Vec<Vec<Word>> {
             }
         }
     }
-    end_word(&mut words, &mut word, &mut live, &mut started);
+    end_word(&mut words, &mut word, &mut subs, &mut started);
     if !words.is_empty() {
         out.push(words);
+    }
+    // Quotes here may be literal (a here-document's body), so a substitution is read from wherever
+    // one starts, as well as with the whole word.
+    if unsure || quote.is_some() {
+        for w in out.iter_mut().flatten() {
+            let starts = w.text.match_indices("$(").chain(w.text.match_indices('`'));
+            let starts: Vec<usize> = starts.map(|(at, _)| at).collect();
+            if !starts.is_empty() {
+                w.subs = std::iter::once(0).chain(starts).collect();
+            }
+        }
     }
     out
 }
@@ -184,9 +213,15 @@ fn omp_spends(args: &[String]) -> bool {
 fn segment_blocked(raw: &[Word], at: usize, words: &[Option<String>], depth: usize) -> bool {
     // A substitution inside any word runs too, unless the shell reads it as text: in single quotes
     // or after a backslash. A word read again (a substitution, a quoted command line) is split with
-    // its own quotes, as the shell that runs it would.
+    // its own quotes, as the shell that runs it would. A value assigned to a variable may run later
+    // (`eval "$x"`), so it is read again whole, quotes or not.
     let nested = raw.iter().any(|w| {
-        w.live && (w.text.contains("$(") || w.text.contains('`')) && blocked_at(&w.text, depth + 1)
+        w.subs
+            .iter()
+            .any(|&s| blocked_at(w.text.get(s..).unwrap_or_default(), depth + 1))
+            || (assignment(&w.text).is_some()
+                && (w.text.contains("$(") || w.text.contains('`'))
+                && blocked_at(&w.text, depth + 1))
     });
     let start = words
         .iter()
@@ -330,6 +365,27 @@ mod tests {
             "echo \"a $(omp usage reset) b\"",
             "sh -c \"echo \\`omp usage reset\\`\"",
             "sh -c 'echo \"$(omp usage reset)\"'",
+            // A quote character before a substitution in the same word hides nothing.
+            "echo \"Don't run $(omp usage reset)\"",
+            "git commit -m \"it's done: $(omp usage reset)\"",
+            "echo \"it's `omp usage reset`\"",
+            "echo \"$(true) don't $(omp usage reset)\"",
+            "eval \"echo '$(omp usage reset)'\"",
+            "echo \"'$(omp usage reset)'\"",
+            "echo \"${x:-it's} $(omp usage reset)\"",
+            // A value set aside for later runs where the variable is used.
+            "x='$(omp usage reset)'; eval \"$x\"",
+            "x='echo $(omp usage reset)'; sh -c \"$x\"",
+            "x='a $(omp usage reset)'; eval $x",
+            "export x='$(omp usage reset)'; eval \"$x\"",
+            // A here-document, `$'…'` or a quote left open is read as written, its quotes perhaps
+            // literal.
+            "cat <<EOF\nit's\n$(omp usage reset)\nEOF",
+            "sh <<EOF\necho it's $(omp usage reset)\nEOF",
+            "cat <<X\n\"'\"'$(omp usage reset)'\"'\"\nX",
+            "echo $'\\'' $(omp usage reset)",
+            // A substitution inside an unquoted `${…}` runs.
+            "echo ${x:-$(omp usage reset)}",
         ] {
             assert!(rule_zero(cmd), "{cmd}");
         }
@@ -359,6 +415,8 @@ mod tests {
             "echo \\`omp usage reset\\`",
             "echo \"\\`omp usage reset\\`\"",
             "cargo test 2>&1 | tail -5",
+            "echo ${x:-$(date)} \"it's $(date)\"",
+            "cat <<EOF\nit's\n$(date)\nEOF",
         ] {
             assert!(!rule_zero(cmd), "{cmd}");
         }
