@@ -695,6 +695,9 @@ fn welcome(key: &str, hello: &Hello, lane: Option<&(String, String)>) -> Value {
 /// lead has only rule 0 and no pin); tool calls and the stop gate go to their owners. A `bash` line
 /// that runs the session's own tool by name is refused with a pointer to the direct call, the only
 /// form OMP offers; a subagent has no tool, so the name is judged as usual there.
+/// The answer to a subagent's tool call: its parent's role covers shell rules only.
+const SUB_NO_TOOL: &str = "a subagent has no Cataly tool";
+
 fn answer_later(
     hub: &Arc<Hub>,
     tx: &mpsc::Sender<Response>,
@@ -740,6 +743,8 @@ fn answer_later(
                         .await,
                 )
             }
+            // The welcome gives a subagent no tool; the hub runs none for it (EXT req. 9).
+            ("bridge.tool", _) if sub => json!({ "text": SUB_NO_TOOL, "error": true }),
             ("bridge.tool", _) => {
                 let pair = lane.as_ref().map(|(h, s)| (h.as_str(), s.as_str()));
                 // Boxed so this reply's future stays under clippy's large_futures bound next to the

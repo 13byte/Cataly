@@ -226,6 +226,63 @@ fn hello(hub: &TestHub, rec: &Value) -> (Bridge, Value) {
     )
 }
 
+const SUB_NO_TOOL: &str = "a subagent has no Cataly tool";
+
+/// A lead subagent has the lead's role for shell rules only; the hub runs no Cataly op for it.
+#[test]
+fn lead_subagent_cannot_run_the_lead_tool() {
+    let (mut hub, work) = lane_hub("");
+    let config = std::fs::read_to_string(hub.config_path()).unwrap();
+    hub.write_config(&format!(
+        "{config}[lead]\nmodel = \"fake/primary\"\ncwd = \"{}\"\n",
+        work.display()
+    ));
+    start(&mut hub);
+    let (_bridge, meta) = lead_bridge(&hub);
+    let (mut sub, welcome) = Bridge::connect(
+        &hub,
+        json!({ "ext": 1, "session": "sub-session", "agent": "sub", "parent": meta["session"] }),
+    );
+    assert_eq!(welcome["role"], "lead", "{welcome}");
+    assert_eq!(welcome["tools"], json!([]));
+    let refused = lead_tool(
+        &mut sub,
+        &json!("sub-session"),
+        "sub-c1",
+        json!({ "op": "job.start", "name": "fromsub", "argv": ["sleep", "60"] }),
+    );
+    assert_eq!(refused, (SUB_NO_TOOL.to_string(), true));
+    hub.stop();
+}
+
+/// A lane's subagent connection gets the lane's shell rules but cannot run the lane tool.
+#[test]
+fn lane_subagent_cannot_run_the_lane_tool() {
+    let (mut hub, _) = lane_hub("");
+    start(&mut hub);
+    open(&hub, "r-sub", &json!({}));
+    let rec = record(&hub, "r-sub");
+    let (_lane, answer) = hello(&hub, &rec);
+    assert_eq!(answer["role"], "lane", "{answer}");
+    let (mut sub, welcome) = Bridge::connect(
+        &hub,
+        json!({ "ext": 1, "session": "lane-sub", "agent": "sub", "parent": rec["session_id"] }),
+    );
+    assert_eq!(welcome["role"], "lane", "{welcome}");
+    assert_eq!(welcome["tools"], json!([]));
+    let v = sub.lane_tool(
+        "sub-report",
+        &json!("lane-sub"),
+        json!({ "op": "report", "text": "from the subagent" }),
+    );
+    assert_eq!(v, json!({ "text": SUB_NO_TOOL, "error": true }));
+    assert_eq!(
+        lane(&hub, "reports", &json!({ "key": "r-sub" })).unwrap(),
+        json!([])
+    );
+    hub.stop();
+}
+
 /// Bad inputs, including retired open parameters, cannot create a lane; request IDs dedupe opens.
 #[test]
 fn open_refusals_and_dedupe() {
