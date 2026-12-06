@@ -300,6 +300,36 @@ lead's OMP session. The new model: **one Rust daemon, one job table, one typed e
 75. Stream jobs belong to the daemon and survive restarts of the lead's OMP process. They end when stopped, when
     their linked lane closes (10), or when the owner removes them.
 
+### G2. The lead's timers (added in 0.2.11)
+
+75a. The lead may leave itself a timer: a unique name (1 to 64 letters, digits, dot, underscore or hyphen), a note
+     of 1 to 2,000 characters, and exactly one trigger: an instant with an explicit offset, a delay from now in the
+     configuration's duration format (both 1 s to 366 days ahead), or a five-field cron expression of at most
+     100 characters with a required IANA time zone (the rules of 52; an expression that never fires is refused).
+     At most 64 timers are kept. Lanes may not set, list or cancel timers.
+75b. A timer may name the owner message it answers; only a message handed to the lead that the lead may still
+     answer (handed, delivered or in doubt) is accepted. While the timer is kept, that message's hand-off and its
+     answer's parts are exempt from retention, and when the timer fires their retention starts again from then,
+     so the lead can still post a follow-up to it, where the answer went.
+75c. When a timer comes due it becomes an urgent event for the lead carrying its name, due time, lateness (when 60 s
+     or more), next time (cron) and the message it answers, with the note as the body. It wakes a sleeping lead.
+     A one-shot timer is then removed; a cron timer moves to its first occurrence after now.
+75d. Timers are kept in the store and survive restarts of the lead's OMP process and of the daemon. The event is
+     recorded before the timer is removed or moved on, so a stop in between repeats the event after the restart
+     and never loses it. A timer that came due while the daemon was down fires once at start, saying how late it
+     is; a cron timer's missed occurrences in between are not replayed.
+75e. The lead's tool offers set, list (kind, schedule, next time, times fired, message and the note's first 500
+     characters with its length when longer) and cancel. The event of a timer naming a message also names its
+     occurrence (`<name>-<set time>#<n>`, so a timer set again under the same name has its own), which the lead
+     passes as the answer's ID: an answer with an ID is a follow-up kept under it, so the same text posts again
+     for the next occurrence and once for a repeated event of the same one, whatever its words. When the
+     message's retention cannot be restarted, the timer does not fire and is tried again a minute later; a
+     message gone meanwhile (a relay reset) is named as gone in the event instead of offered for an answer.
+     A failed event is tried again a minute later; a fired one-shot timer whose record could not be removed
+     fires no more, stays listed and cancellable, and its removal is tried again a minute later. An event the
+     lead's inbox did not take is offered again, under its once-only identity, after 1, 2 and 4 s. With no timer
+     kept the timer task waits for a new one, not for a clock.
+
 ### H. Start-up summary and health report (WS-33, WS-34, WS-40)
 
 76. After the daemon starts (once lane reconciliation, LANE-27, is done) and on demand, it produces a read-only

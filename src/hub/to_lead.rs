@@ -16,7 +16,7 @@ use crate::store::lead::LeadWrite;
 /// Event kinds the lead hears (WS req. 3, A24, OJ req. 7, 52). A held room is told to the lead once
 /// (DESIGN 9.3, COORD-13), besides the reply the relay posts in the room; intake stops are the
 /// owner's to fix and stay with him.
-const TO_LEAD: [EventKind; 19] = [
+const TO_LEAD: [EventKind; 20] = [
     EventKind::ModelFallback,
     EventKind::ModelRestored,
     EventKind::ModelUnexpected,
@@ -25,6 +25,7 @@ const TO_LEAD: [EventKind; 19] = [
     EventKind::HubResumed,
     EventKind::StreamLine,
     EventKind::StreamEnded,
+    EventKind::TimerFired,
     EventKind::PrFeedback,
     EventKind::PrCheckFailed,
     EventKind::PrMerged,
@@ -39,6 +40,12 @@ const TO_LEAD: [EventKind; 19] = [
 ];
 /// A longer body is read separately from the store (WS req. 5, OJ req. 52).
 const BODY_INLINE: usize = 64 * 1024;
+/// How long the router waits before offering an event the lead's inbox did not take once more.
+const DELIVER_RETRIES: [std::time::Duration; 3] = [
+    std::time::Duration::from_secs(1),
+    std::time::Duration::from_secs(2),
+    std::time::Duration::from_secs(4),
+];
 const PAGE: u32 = 256;
 
 /// The lead's kinds, and a lane alert the owner was not told (`[lanes] owner_alerts = false`).
@@ -178,7 +185,7 @@ pub(crate) async fn route(hub: Arc<Hub>, mut stop: watch::Receiver<bool>) -> Res
         let moved = page.last().map(|e| e.id);
         let cataly_threads = hub.config().lead_takes_lane_threads();
         for e in page.iter().filter(|e| routed(e, cataly_threads) && !e.dry) {
-            let message = Message {
+            let message = || Message {
                 sender: HUB_SENDER.into(),
                 text: text_of(e, &executable),
                 urgent: wakes_lead(e),
@@ -186,11 +193,27 @@ pub(crate) async fn route(hub: Arc<Hub>, mut stop: watch::Receiver<bool>) -> Res
                 identity: Some(identity_of(e)),
                 request_id: None,
             };
-            if let Err(why) = hub.lead.deliver(message).await {
-                log::warn(
-                    "event not handed to the lead",
-                    &[("event", &e.id), ("error", &why)],
-                );
+            // A store write that failed may pass: the event is offered again, under its once-only
+            // identity, before the cursor moves past it.
+            for wait in DELIVER_RETRIES.iter().map(Some).chain([None]) {
+                match hub.lead.deliver(message()).await {
+                    Ok(_) => break,
+                    Err(why) => {
+                        log::warn(
+                            "event not handed to the lead",
+                            &[
+                                ("event", &e.id),
+                                ("error", &why),
+                                ("again", &wait.is_some()),
+                            ],
+                        );
+                        let Some(wait) = wait else { break };
+                        tokio::select! {
+                            () = tokio::time::sleep(*wait) => {}
+                            _ = stop.changed() => return Ok(()),
+                        }
+                    }
+                }
             }
         }
         if let Some(last) = moved {

@@ -134,6 +134,14 @@ pub(crate) enum RelayWrite {
     },
     /// Forgets all state of a relay (the owner's explicit reset).
     Reset { relay: String },
+    /// Restarts the retention of an owner message's hand-off and its answer's parts from now: a
+    /// timer that names it came due, so Cataly's follow-up to it can still be posted where the
+    /// answer went.
+    Keep {
+        relay: String,
+        room: String,
+        message: String,
+    },
     /// A room's first-run position; kept when one exists. Queued messages pull it below themselves.
     Baseline {
         relay: String,
@@ -285,6 +293,8 @@ pub(crate) enum RelayDone {
     Bound(Option<(String, String)>),
     /// Rooms released, as relay and room.
     Released(Vec<(String, String)>),
+    /// [`RelayWrite::Keep`]: whether the hand-off is still there and its request not deleted.
+    Kept(bool),
 }
 
 /// One stored earlier-conversation row.
@@ -542,6 +552,29 @@ pub(super) fn write(
             write_marks(tx, change, now)
         }
         RelayWrite::State { .. } | RelayWrite::Recall { .. } => write_state(tx, change, now),
+        RelayWrite::Keep {
+            relay,
+            room,
+            message,
+        } => {
+            // Only a request Cataly may still answer is kept, as `answer` takes it: handed to it,
+            // not failed, not deleted.
+            let kept = tx.execute(
+                "UPDATE handoffs SET updated_ms = ?4 WHERE relay = ?1 AND room = ?2 AND message = ?3 \
+                 AND target = ?5 AND state IN ('handed', 'delivered', 'in_doubt') \
+                 AND answer <> 'dropped'",
+                params![relay, room, message, now, inbox::LEAD],
+            )?;
+            if kept == 0 {
+                return Ok(RelayDone::Kept(false));
+            }
+            tx.execute(
+                "UPDATE outbox_parts SET updated_ms = ?4 \
+                 WHERE relay = ?1 AND room = ?2 AND source = ?3",
+                params![relay, room, message, now],
+            )?;
+            Ok(RelayDone::Kept(true))
+        }
     }
 }
 
@@ -972,25 +1005,40 @@ fn write_marks(tx: &Transaction<'_>, change: &RelayWrite, now: i64) -> rusqlite:
 
 /// Retention (DISC-IN req. 52, DISC-OUT req. 29, 34).
 pub(super) fn maintain(tx: &Transaction<'_>, now: i64) -> rusqlite::Result<()> {
+    // The messages Cataly's timers name, read once per statement; a timer document that is not
+    // valid JSON names none.
+    const TIMED: &str = "WITH timed(ref) AS (SELECT CASE WHEN json_valid(doc) \
+         THEN json_extract(doc, '$.message') END FROM coord WHERE kind = ?2)";
     let old = now - KEEP_MS;
-    // A lane answers in its own thread, so a lane hand-off's answer stays 'waiting'.
+    // A lane answers in its own thread, so a lane hand-off's answer stays 'waiting'. A hand-off
+    // one of Cataly's timers answers stays while the timer lasts, with its answer's parts (where
+    // the answer went), so the timer's follow-up can be posted there.
     tx.execute(
-        "DELETE FROM handoffs AS h WHERE h.updated_ms < ?1 AND h.state = 'delivered' \
-         AND (h.target <> ?2 OR h.answer NOT IN ('waiting', 'posting')) \
-         AND NOT EXISTS (SELECT 1 FROM arrival_queue q \
-         WHERE q.relay = h.relay AND q.room = h.room AND q.message = h.message) \
-         AND NOT EXISTS (SELECT 1 FROM outbox_parts p WHERE p.relay = h.relay AND p.room = h.room \
-                        AND p.source = h.message || ?3 AND p.state = 'pending') \
-         AND EXISTS (SELECT 1 FROM positions p WHERE p.relay = h.relay AND p.room = h.room \
-         AND p.position >= h.seq)",
-        params![old, inbox::LEAD, RESTART_RESULT_SUFFIX],
+        &format!(
+            "{TIMED} DELETE FROM handoffs AS h WHERE h.updated_ms < ?1 AND h.state = 'delivered' \
+             AND (h.target <> ?3 OR h.answer NOT IN ('waiting', 'posting')) \
+             AND NOT EXISTS (SELECT 1 FROM arrival_queue q \
+             WHERE q.relay = h.relay AND q.room = h.room AND q.message = h.message) \
+             AND NOT EXISTS (SELECT 1 FROM outbox_parts p WHERE p.relay = h.relay AND p.room = h.room \
+                            AND p.source = h.message || ?4 AND p.state = 'pending') \
+             AND EXISTS (SELECT 1 FROM positions p WHERE p.relay = h.relay AND p.room = h.room \
+             AND p.position >= h.seq) \
+             AND h.relay || ':' || h.room || '/' || h.message \
+             NOT IN (SELECT ref FROM timed WHERE ref IS NOT NULL)"
+        ),
+        params![old, super::coord::TIMER, inbox::LEAD, RESTART_RESULT_SUFFIX],
     )?;
     tx.execute(
-        "DELETE FROM outbox_parts AS p WHERE p.updated_ms < ?1 AND NOT EXISTS (SELECT 1 FROM \
-         outbox_parts o WHERE o.relay = p.relay AND o.room = p.room AND o.source = p.source \
-         AND o.state = 'pending') AND NOT EXISTS (SELECT 1 FROM restart_follow_ups f \
-         WHERE f.relay = p.relay AND f.room = p.room AND (p.source = f.message OR p.source = f.message || ?2))",
-        params![old, RESTART_RESULT_SUFFIX],
+        &format!(
+            "{TIMED} DELETE FROM outbox_parts AS p WHERE p.updated_ms < ?1 AND NOT EXISTS \
+             (SELECT 1 FROM outbox_parts o WHERE o.relay = p.relay AND o.room = p.room \
+             AND o.source = p.source AND o.state = 'pending') AND NOT EXISTS (SELECT 1 FROM \
+             restart_follow_ups f WHERE f.relay = p.relay AND f.room = p.room \
+             AND (p.source = f.message OR p.source = f.message || ?3)) \
+             AND p.relay || ':' || p.room || '/' || p.source \
+             NOT IN (SELECT ref FROM timed WHERE ref IS NOT NULL)"
+        ),
+        params![old, super::coord::TIMER, RESTART_RESULT_SUFFIX],
     )?;
     tx.execute("DELETE FROM read_marks WHERE at_ms < ?1", [old])?;
     tx.execute(
@@ -1865,6 +1913,85 @@ mod tests {
         );
         let lead = row("13").await.unwrap().expect("the lead hand-off is kept");
         assert_eq!(lead.answer, "waiting");
+    }
+
+    /// An answered lead hand-off goes with retention, unless one of Cataly's timers names it: then
+    /// it stays while the timer lasts, so the timer's follow-up can still be posted.
+    #[tokio::test]
+    async fn retention_keeps_a_hand_off_a_timer_answers() {
+        use crate::store::coord::{CoordWrite, TIMER};
+        let (store, _w, _dir) = open_temp("relay-keep-timer");
+        let r = |w| store.relay(w);
+        r(RelayWrite::Baseline {
+            relay: "discord".into(),
+            room: "c".into(),
+            position: 10,
+            parent: None,
+        })
+        .await
+        .unwrap();
+        for seq in [12, 13] {
+            r(arrive("c", seq)).await.unwrap();
+            r(RelayWrite::Handed {
+                relay: "discord".into(),
+                room: "c".into(),
+                message: seq.to_string(),
+                seq,
+                target: inbox::LEAD.into(),
+                request_id: format!("discord:c:{seq}"),
+                digest: "d".into(),
+                owed: None,
+            })
+            .await
+            .unwrap();
+            r(RelayWrite::Finish {
+                relay: "discord".into(),
+                room: "c".into(),
+                message: seq.to_string(),
+                state: Some("delivered".into()),
+            })
+            .await
+            .unwrap();
+            r(RelayWrite::Answer {
+                relay: "discord".into(),
+                room: "c".into(),
+                message: seq.to_string(),
+                answer: "posted".into(),
+            })
+            .await
+            .unwrap();
+        }
+        let timer = |message: &str| CoordWrite::Put {
+            kind: TIMER.into(),
+            id: "t".into(),
+            doc: serde_json::json!({ "name": "t", "message": message }).to_string(),
+            expect: None,
+        };
+        store.coord(timer("discord:c/13")).await.unwrap();
+        // A timer document that is not JSON names nothing and stops no retention.
+        store
+            .coord(CoordWrite::Put {
+                kind: TIMER.into(),
+                id: "bad".into(),
+                doc: "{not json".into(),
+                expect: None,
+            })
+            .await
+            .unwrap();
+        let later = crate::sys::now_ms() + KEEP_MS + 1;
+        store.maintain(later).await.unwrap();
+        let row = |m: &'static str| store.read(move |q| q.handoff("discord", "c", m));
+        assert!(row("12").await.unwrap().is_none(), "no timer names 12");
+        assert!(row("13").await.unwrap().is_some(), "the timer keeps 13");
+        store
+            .coord(CoordWrite::Delete {
+                kind: TIMER.into(),
+                id: "t".into(),
+            })
+            .await
+            .unwrap();
+        store.maintain(later).await.unwrap();
+        assert!(row("13").await.unwrap().is_none(), "gone with the timer");
     }
 
     #[tokio::test]
