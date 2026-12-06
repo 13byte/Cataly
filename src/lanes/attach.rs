@@ -283,6 +283,11 @@ pub(crate) async fn check_answer(
             .map_err(|e| e.to_string())?
             .ok_or(invalid)?;
         let path = of_evidence(&row.1).into_iter().nth(slot).ok_or(invalid)?;
+        // The report stored the file's real path. One that now leads elsewhere (a folder on it
+        // replaced by a link) is not the file the lead was shown.
+        if std::fs::canonicalize(&path).ok().as_deref() != Some(Path::new(&path)) {
+            return Err("attach: the report file is no longer at the path its report named".into());
+        }
         if Path::new(&path)
             .file_name()
             .is_some_and(|name| crate::sys::secrets::find_rule(name.as_encoded_bytes()).is_some())
