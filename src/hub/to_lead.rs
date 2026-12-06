@@ -419,7 +419,7 @@ mod tests {
         let paths = attach::check_answer(&store, selected, None, roots)
             .await
             .unwrap();
-        let (files, note) = attach::load(&paths);
+        let (files, note) = attach::load(&paths, crate::config::Language::English);
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].bytes, b"real attachment bytes");
         assert_eq!(files[0].name, "review_notes.txt");
