@@ -5298,6 +5298,49 @@ fn a_dialog_of_a_run_lane_events_woke_goes_to_the_lanes_thread() {
     }
 }
 
+/// With `presence = "auto"` the bot's presence follows Cataly: its state as the custom status,
+/// sent again when it changes, here to working while a turn runs and back once it ends. Without
+/// it the bot shows plain online, as before.
+#[test]
+fn the_presence_follows_cataly_when_asked() {
+    let fake = FakeDiscord::start();
+    let mut hub = relay_hub(&fake, &[], "presence = \"auto\"\n");
+    hub.fixture("omp", "hold", Some("long work"));
+    hub.start();
+    ready(&hub);
+    let shows = |state: &'static str| {
+        move |f: &FakeDiscord| {
+            f.presences()
+                .into_iter()
+                .last()
+                .filter(|p| p["activities"][0]["state"] == state)
+        }
+    };
+    let idle = fake.wait(WAIT, shows("Cataly: 대기"));
+    assert_eq!(idle["status"], "online");
+    fake.say(FakeDiscord::message(
+        CH,
+        800_000_000_000_000_621,
+        OWNER,
+        "long work",
+    ));
+    let working = fake.wait(WAIT, shows("Cataly: 작업 중"));
+    assert_eq!(working["status"], "online");
+    hub.fixture("omp", "release", Some(""));
+    fake.wait(WAIT, shows("Cataly: 대기"));
+    assert!(hub.stop().success());
+
+    let fake = FakeDiscord::start();
+    let mut hub = relay_hub(&fake, &[], "");
+    hub.start();
+    ready(&hub);
+    let presences = fake.presences();
+    assert_eq!(presences.len(), 1, "{presences:?}");
+    assert_eq!(presences[0]["status"], "online");
+    assert_eq!(presences[0]["activities"], json!([]));
+    assert!(hub.stop().success());
+}
+
 /// A hub whose Cataly takes `/stop` and `멈춰` as stop words.
 fn stop_hub(fake: &FakeDiscord) -> TestHub {
     let hub = relay_hub(fake, &[], "");

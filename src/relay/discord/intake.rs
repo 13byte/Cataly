@@ -17,10 +17,11 @@ use super::questions::Cards;
 use super::tap::{DISPATCHES, Seen, Tap};
 use super::types::{self, Gate};
 use super::{DONE, Rest, RestError, SEEN, SEEN_BEFORE, Snowflake, nonce};
-use crate::config::{Config, DiscordSettings};
+use crate::config::{Config, DiscordSettings, Language};
 use crate::host::lead::{Events, Lead};
 use crate::host::{Runtime, SessionEvent, Status};
 use crate::jobs::event::{Emit, EventKind, Severity};
+use crate::jobs::ops::render::LeadState;
 use crate::log;
 pub(crate) use crate::relay::intake::Shared;
 use crate::relay::intake::{Stop, supervise};
@@ -796,11 +797,15 @@ impl<T: Runtime> Intake<T> {
         mut config: watch::Receiver<Arc<Config>>,
     ) -> Stop {
         let _cards = self.cards.running();
+        let mut presence = (self.settings().presence == crate::config::Presence::Auto)
+            .then(|| Presence::new(self.lead.state(), config.borrow().hub.language));
         let gateway = Gateway {
             url: self.gateway_url.clone(),
             token: self.token_intents.0.clone(),
             intents: self.token_intents.1,
             ops: self.active_tap().map(|t| Arc::clone(&t.ops)),
+            presence: presence.as_ref().map(Presence::follow),
+            presence_gap: gateway::PRESENCE_GAP,
         };
         let (fatal_tx, mut fatal_rx) = tokio::sync::oneshot::channel();
         // The connection ends with this run, so a restarted intake never meets an old one.
@@ -823,6 +828,11 @@ impl<T: Runtime> Intake<T> {
                 Some(wait) if !wait.is_zero() => wait.min(tick),
                 _ => tick,
             };
+            // The newest state is published at once; the Gateway paces what it shows.
+            if let Some(p) = presence.as_mut() {
+                let lang = config.borrow().hub.language;
+                p.show(self.lead.state(), lang);
+            }
             // The stop first: a wake-up ready beside it starts no new round.
             tokio::select! {
                 biased;
@@ -1647,9 +1657,65 @@ fn typing_wait(
     (running && !capped).then(|| next.saturating_duration_since(now))
 }
 
+/// The automatic presence (`[discord] presence = "auto"`): Cataly's newest state, published for
+/// the Gateway, which paces what it shows ([`gateway::PRESENCE_GAP`]). It is compared by state,
+/// so a round that finds the same state builds and publishes nothing.
+struct Presence {
+    shown: watch::Sender<Value>,
+    state: (LeadState, Language),
+}
+
+impl Presence {
+    fn new(state: LeadState, lang: Language) -> Self {
+        Self {
+            shown: watch::channel(gateway::presence_of(state, lang)).0,
+            state: (state, lang),
+        }
+    }
+
+    /// What the Gateway shows, following each change.
+    fn follow(&self) -> watch::Receiver<Value> {
+        self.shown.subscribe()
+    }
+
+    /// Publishes `state` when it differs from the last one.
+    fn show(&mut self, state: LeadState, lang: Language) {
+        if self.state != (state, lang) {
+            self.shown.send_replace(gateway::presence_of(state, lang));
+            self.state = (state, lang);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The automatic presence publishes each new state, and nothing for the same state again.
+    #[test]
+    fn the_presence_publishes_only_a_new_state() {
+        let ko = Language::Korean;
+        let mut presence = Presence::new(LeadState::Idle, ko);
+        let mut seen = presence.follow();
+        presence.show(LeadState::Idle, ko);
+        assert!(!seen.has_changed().unwrap(), "the same state sends nothing");
+        presence.show(LeadState::Working, ko);
+        let now = seen.borrow_and_update().clone();
+        assert_eq!(now["status"], "online");
+        assert_eq!(now["activities"][0]["state"], "Cataly: 작업 중");
+        presence.show(LeadState::Held, ko);
+        let now = seen.borrow_and_update().clone();
+        assert_eq!(now["status"], "dnd");
+        assert_eq!(now["activities"][0]["state"], "Cataly: 보류");
+        presence.show(LeadState::Held, Language::English);
+        assert_eq!(
+            seen.borrow_and_update()["activities"][0]["state"],
+            "Cataly: held"
+        );
+        let of = |s| gateway::presence_of(s, ko);
+        assert_eq!(of(LeadState::Asleep)["status"], "idle");
+        assert_eq!(of(LeadState::Off)["activities"], serde_json::json!([]));
+    }
 
     /// Typing is renewed exactly every 8 s while a turn runs, and stops once that turn has run for
     /// 30 minutes or when no turn runs.

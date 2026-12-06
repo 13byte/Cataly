@@ -116,6 +116,8 @@ struct State {
     guild: Option<Value>,
     voice_ops: Vec<Value>,
     intents: Vec<u64>,
+    /// The presence of each identify and each op 3, in order.
+    presences: Vec<Value>,
     /// Setup: the token the fake accepts (any when unset), the application's flags, the servers
     /// the bot is in, and the bot's avatar and banner hashes with the data each was set from.
     token: Option<String>,
@@ -508,6 +510,11 @@ impl FakeDiscord {
         self.state.lock().unwrap().voice_ops.clone()
     }
 
+    /// The presence the bot sent with each identify and op 3, in order.
+    pub fn presences(&self) -> Vec<Value> {
+        self.state.lock().unwrap().presences.clone()
+    }
+
     /// The intents of each identify.
     pub fn intents(&self) -> Vec<u64> {
         self.state.lock().unwrap().intents.clone()
@@ -662,6 +669,7 @@ impl FakeDiscord {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 async fn gateway(stream: tokio::net::TcpStream, state: Arc<Mutex<State>>, port: u16) {
     let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
         return;
@@ -697,6 +705,7 @@ async fn gateway(stream: tokio::net::TcpStream, state: Arc<Mutex<State>>, port: 
                             let mut s = state.lock().unwrap();
                             let intents = frame["d"]["intents"].as_u64().unwrap_or(0);
                             s.intents.push(intents);
+                            s.presences.push(frame["d"]["presence"].clone());
                             s.guild.clone().filter(|_| intents & 1 != 0)
                         };
                         let resume = {
@@ -714,6 +723,7 @@ async fn gateway(stream: tokio::net::TcpStream, state: Arc<Mutex<State>>, port: 
                             let _ = ws.send(Message::text(create.to_string())).await;
                         }
                     }
+                    Some(3) => state.lock().unwrap().presences.push(frame["d"].clone()),
                     Some(4) => {
                         let endpoint = {
                             let mut s = state.lock().unwrap();

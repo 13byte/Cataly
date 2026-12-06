@@ -442,6 +442,13 @@ Totals: KEEP 12, SIMPLIFY 8, MERGE 4, DROP 4.
 
 84. The daemon's single Gateway session identifies with status online, no activity, not AFK, and
     re-sends that presence after a resume. No separate process or connection exists for presence.
+84a. (Added in 0.2.11, off by default.) With `[discord] presence = "auto"` the presence follows the
+     lead's state as the ops panel words it: online while it is live (working, idle, waiting for
+     the owner), idle while it starts, recovers or sleeps, do not disturb while it is held,
+     stopped or failed, with "Cataly: <state>" as the custom status (none when no lead is
+     configured). The newest state is published at once; identify and resume carry it, and each
+     connection then shows a change as one presence update, at most one per 15 s after the last it
+     showed, the newest state winning.
 85. At start-up, if the bot account has no avatar, the daemon uploads the bundled JPEG (must start
     with a JPEG signature and be at most 512 KiB) as a data URI. Failure logs one line and start-up
     continues. An existing avatar is never replaced.
