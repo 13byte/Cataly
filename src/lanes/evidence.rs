@@ -213,8 +213,13 @@ mod tests {
         assert_eq!(display("a\u{1b}Pq#0\u{1b}\\b\u{1b}7c\u{1b}(Bd"), "abcd");
         // An ESC inside a control string ends it and starts the next sequence.
         assert_eq!(display("a\u{1b}]0;t\u{1b}[31mb"), "ab");
-        // An ESC that starts no sequence goes alone.
+        // An ESC that starts no sequence goes alone, and so does one that opens a control string
+        // that never ends: the text after it stays.
         assert_eq!(display("a\u{1b}\nb\u{1b}é"), "a bé");
+        assert_eq!(
+            display("a\u{1b}]0;rest of the report"),
+            "a]0;rest of the report"
+        );
         assert_eq!(
             thread_text(
                 "see \u{1b}]8;;https://h.io/p?t=1\u{1b}\\https://h.io/p?t=1\u{1b}]8;;\u{1b}\\"
@@ -235,6 +240,15 @@ mod tests {
         assert_eq!(
             thread_text("see https://h.io/a@b/c#top"),
             "see https://h.io/a@b/c"
+        );
+        // A `?` or `#` before an `@` may be in a password or the `@` in a query: neither shows.
+        assert_eq!(
+            thread_text("https://bob:p#ss@example.com/r.git, https://h.io?email=a@b.c"),
+            "[link removed], [link removed]"
+        );
+        assert_eq!(
+            thread_text("https://h.io/?email=a@b.c https://h.io#a@b"),
+            "https://h.io/ [link removed]"
         );
     }
 }
