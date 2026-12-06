@@ -205,7 +205,15 @@ pub(crate) struct Gateway {
     pub(crate) token: String,
     pub(crate) intents: u64,
     pub(crate) ops: Option<Ops>,
+    /// The presence to show as it changes (`[discord] presence = "auto"`); `None` shows
+    /// [`presence`] always.
+    pub(crate) presence: Option<watch::Receiver<Value>>,
+    /// The least time between two presences one connection shows ([`PRESENCE_GAP`]).
+    pub(crate) presence_gap: Duration,
 }
+
+/// Discord takes few presence updates: a connection shows at most one per this long, the newest.
+pub(crate) const PRESENCE_GAP: Duration = Duration::from_secs(15);
 
 impl Gateway {
     /// Runs until a fatal close or shutdown; returns the fatal reason (`None` on shutdown).
@@ -267,17 +275,24 @@ impl Gateway {
         http::websocket(url.tls, &url.host, url.port, &url.text(), FRAME_MAX).await
     }
 
-    fn identify(&self) -> Value {
+    fn identify(&self, presence: &Value) -> Value {
         json!({"op": 2, "d": {
             "token": self.token,
             "intents": self.intents,
             "properties": {"os": std::env::consts::OS, "browser": "cataly", "device": "cataly"},
-            "presence": presence(),
+            "presence": presence,
         }})
     }
 
-    /// Reads HELLO and sends identify or resume; the heartbeat interval, or how the connection ended.
-    async fn greet(&self, ws: &mut Socket, session: Option<&Session>) -> Result<Duration, End> {
+    /// Reads HELLO and sends identify (showing the newest `presence`, read once HELLO came, and
+    /// kept in `shown`) or resume; the heartbeat interval, or how the connection ended.
+    async fn greet(
+        &self,
+        ws: &mut Socket,
+        session: Option<&Session>,
+        presence: Option<&mut watch::Receiver<Value>>,
+        shown: &mut Value,
+    ) -> Result<Duration, End> {
         let interval = match timeout(HELLO, ws.next()).await {
             Ok(Some(Ok(Message::Text(text)))) => {
                 match serde_json::from_str::<Frame>(text.as_str()) {
@@ -294,11 +309,11 @@ impl Gateway {
         let Some(interval) = interval.filter(|ms| (100..=120_000).contains(ms)) else {
             return Err(End::Resume("bad HELLO".into()));
         };
-        let hello = match session {
-            Some(s) => {
-                json!({"op": 6, "d": {"token": self.token, "session_id": s.id, "seq": s.seq}})
-            }
-            None => self.identify(),
+        let hello = if let Some(s) = session {
+            json!({"op": 6, "d": {"token": self.token, "session_id": s.id, "seq": s.seq}})
+        } else {
+            *shown = newest(presence);
+            self.identify(shown)
         };
         send(ws, &hello).await.map_err(End::Resume)?;
         Ok(Duration::from_millis(interval))
@@ -334,10 +349,27 @@ impl Gateway {
             Ok(Err(e)) => return End::Resume(e),
             Err(_) => return End::Resume("connect timed out".into()),
         };
-        let interval = match self.greet(&mut ws, session.as_ref()).await {
+        // Each presence shown is the newest, read from this connection's receiver so a change is
+        // never lost between reading it and marking it seen; a change within the gap after the
+        // last one shown waits for the gap's end, and then the newest goes.
+        // A presence equal to the one shown last is not sent again.
+        let mut presence = self.presence.clone();
+        let mut owed = false;
+        let mut shown_value = Value::Null;
+        let interval = match self
+            .greet(
+                &mut ws,
+                session.as_ref(),
+                presence.as_mut(),
+                &mut shown_value,
+            )
+            .await
+        {
             Ok(interval) => interval,
             Err(end) => return end,
         };
+        // The gap counts from the identify just sent (a resume shows its presence at RESUMED).
+        let mut shown = Instant::now();
         let resuming = session.is_some();
         let mut next_beat = Instant::now() + interval.mul_f64(crate::sys::random_fraction());
         let mut awaiting_ack = false;
@@ -353,6 +385,35 @@ impl Gateway {
             tokio::select! {
                 () = sleep_until(handshake), if !ready => {
                     return End::Resume("no READY or RESUMED within 20 s".into());
+                }
+                changed = presence_changed(presence.as_mut()), if ready && !owed => {
+                    if !changed {
+                        presence = None;
+                        continue;
+                    }
+                    if shown.elapsed() < self.presence_gap {
+                        owed = true;
+                        continue;
+                    }
+                    let now = newest(presence.as_mut());
+                    if now != shown_value {
+                        if let Err(e) = send(&mut ws, &json!({"op": 3, "d": now})).await {
+                            return End::Resume(e);
+                        }
+                        shown_value = now;
+                        shown = Instant::now();
+                    }
+                }
+                () = sleep_until(shown + self.presence_gap), if ready && owed => {
+                    owed = false;
+                    let now = newest(presence.as_mut());
+                    if now != shown_value {
+                        if let Err(e) = send(&mut ws, &json!({"op": 3, "d": now})).await {
+                            return End::Resume(e);
+                        }
+                        shown_value = now;
+                        shown = Instant::now();
+                    }
                 }
                 op = next_op(ops.as_deref_mut()), if ready => {
                     let Some(op) = op else {
@@ -408,10 +469,14 @@ impl Gateway {
                                 Some("RESUMED") => {
                                     ready = true;
                                     handler.link(None);
-                                    // Presence is sent again after a resume (DISC-OUT req. 84).
-                                    if let Err(e) = send(&mut ws, &json!({"op": 3, "d": presence()})).await {
+                                    // Presence is sent again after a resume (DISC-OUT req. 84), the
+                                    // newest; a change owed till now goes with it.
+                                    owed = false;
+                                    shown_value = newest(presence.as_mut());
+                                    if let Err(e) = send(&mut ws, &json!({"op": 3, "d": shown_value})).await {
                                         return End::Resume(e);
                                     }
+                                    shown = Instant::now();
                                     handler.established(true).await;
                                 }
                                 Some(kind) if ready || resuming => {
@@ -440,6 +505,41 @@ impl Gateway {
 
 fn presence() -> Value {
     json!({"status": "online", "since": null, "activities": [], "afk": false})
+}
+
+/// The presence that shows Cataly's state (`[discord] presence = "auto"`): online while it runs,
+/// idle while it starts, recovers or sleeps, do not disturb while it is held, stopped or failed,
+/// with its state in the panel's words as the custom status.
+pub(crate) fn presence_of(
+    state: crate::jobs::ops::render::LeadState,
+    lang: crate::config::Language,
+) -> Value {
+    use crate::jobs::ops::render::LeadState;
+    let status = match state {
+        LeadState::Working | LeadState::Idle | LeadState::Blocked | LeadState::Off => "online",
+        LeadState::Starting | LeadState::Recovering | LeadState::Asleep => "idle",
+        LeadState::Error | LeadState::Stopped | LeadState::Held => "dnd",
+    };
+    let activities = if state == LeadState::Off {
+        json!([])
+    } else {
+        json!([{"type": 4, "name": "Custom Status", "state": format!("Cataly: {}", state.word(lang))}])
+    };
+    json!({"status": status, "since": null, "activities": activities, "afk": false})
+}
+
+/// The newest presence to show, marked seen; [`presence`] without a followed one.
+fn newest(followed: Option<&mut watch::Receiver<Value>>) -> Value {
+    followed.map_or_else(presence, |p| p.borrow_and_update().clone())
+}
+
+/// Waits for the followed presence to change: `true` then, `false` once its sender is gone, never
+/// without one. It reads nothing: [`newest`] does, when the change is shown.
+async fn presence_changed(followed: Option<&mut watch::Receiver<Value>>) -> bool {
+    match followed {
+        Some(p) => p.changed().await.is_ok(),
+        None => std::future::pending().await,
+    }
 }
 
 /// The next queued op, or never when there is no queue.
@@ -598,6 +698,8 @@ mod tests {
             token: "t".into(),
             intents: intents(true, false),
             ops: None,
+            presence: None,
+            presence_gap: PRESENCE_GAP,
         };
         let seen = Arc::new(Seen::default());
         let (_tx, rx) = watch::channel(false);
@@ -620,5 +722,91 @@ mod tests {
         );
         // The second identify waited at least 6 s after the first.
         assert!(started.elapsed() >= IDENTIFY_GAP);
+    }
+
+    /// A followed presence goes out with identify as it is then, and later changes as op 3, at
+    /// most one per gap: two changes within the gap after identify go as one, the newest, once
+    /// the gap has passed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_presence_follows_its_changes() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            ws.send(Message::text(
+                json!({"op": 10, "d": {"heartbeat_interval": 30_000}}).to_string(),
+            ))
+            .await
+            .unwrap();
+            let mut frames: Vec<(Value, Instant)> = Vec::new();
+            let mut ready_tx = Some(ready_tx);
+            while let Some(Ok(Message::Text(t))) = ws.next().await {
+                let v: Value = serde_json::from_str(t.as_str()).unwrap();
+                let at = Instant::now();
+                if v["op"] == 2 {
+                    let ready = json!({"op": 0, "s": 1, "t": "READY", "d": {"session_id": "s1",
+                        "resume_gateway_url": format!("ws://127.0.0.1:{port}")}});
+                    ws.send(Message::text(ready.to_string())).await.unwrap();
+                    if let Some(tx) = ready_tx.take() {
+                        let _ = tx.send(());
+                    }
+                }
+                let presence = v["op"] == 3;
+                frames.push((v, at));
+                if presence {
+                    break;
+                }
+            }
+            frames
+        });
+        let gap = Duration::from_millis(600);
+        let (tx, rx) = watch::channel(presence_of(
+            crate::jobs::ops::render::LeadState::Idle,
+            crate::config::Language::English,
+        ));
+        let gateway = Gateway {
+            url: WsUrl::parse(&format!("ws://127.0.0.1:{port}")).unwrap(),
+            token: "t".into(),
+            intents: intents(true, false),
+            ops: None,
+            presence: Some(rx),
+            presence_gap: gap,
+        };
+        let seen = Arc::new(Seen::default());
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let client = tokio::spawn(async move { gateway.run(&seen, stop_rx).await });
+        timeout(Duration::from_secs(10), ready_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        // READY has to reach the client before a change can go out as op 3.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let state = |s| presence_of(s, crate::config::Language::English);
+        tx.send_replace(state(crate::jobs::ops::render::LeadState::Working));
+        tx.send_replace(state(crate::jobs::ops::render::LeadState::Held));
+        let frames = timeout(Duration::from_secs(10), server)
+            .await
+            .unwrap()
+            .unwrap();
+        let _ = stop_tx.send(true);
+        let _ = client.await;
+        let (identify, identified) = &frames[0];
+        assert_eq!(identify["op"], 2);
+        assert_eq!(identify["d"]["presence"]["status"], "online");
+        assert_eq!(
+            identify["d"]["presence"]["activities"][0]["state"],
+            "Cataly: idle"
+        );
+        let (change, changed) = frames.last().unwrap();
+        assert_eq!(change["op"], 3);
+        assert_eq!(change["d"]["status"], "dnd", "only the newest goes");
+        assert_eq!(change["d"]["activities"][0]["state"], "Cataly: held");
+        assert!(
+            changed.duration_since(*identified) >= gap.saturating_sub(Duration::from_millis(50)),
+            "the change waited for the gap"
+        );
+        assert_eq!(frames.iter().filter(|(f, _)| f["op"] == 3).count(), 1);
     }
 }

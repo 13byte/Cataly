@@ -269,6 +269,10 @@
   alerts instead of the embedded artwork (1024×341 banner, 512×512 thumbnail, up to 8 MiB each).
   A file that cannot be used falls back to the embedded image and is logged once; `cataly config
   check` names it. An image changed while the hub runs is uploaded to the panel already posted.
+- `[discord] presence = "auto"` (default `"online"`, unchanged) makes the bot's presence follow
+  Cataly, with its state as the custom status (`Cataly: 작업 중`): online while it runs, idle while
+  it starts or sleeps, do not disturb while it is held or failed. A change shows within about
+  15 seconds.
 
 ### Voice
 

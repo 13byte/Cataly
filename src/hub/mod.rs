@@ -115,7 +115,7 @@ impl Hub {
         let lead = config.lead.as_ref().zip(view.as_ref()).map(|(lead, view)| {
             let phase = match &view.asleep {
                 Some(a) => format!("asleep since {}", crate::jobs::instant_text(a.since_ms)),
-                None => serde_json::to_value(&view.phase)
+                None => serde_json::to_value(view.phase)
                     .ok()
                     .and_then(|v| v.as_str().map(|s| s.replace('_', " ")))
                     .unwrap_or_default(),
@@ -925,8 +925,6 @@ async fn panel_people(
     lanes: &crate::lanes::Lanes<Hosted>,
     workers: Vec<crate::worker::link::View>,
 ) -> crate::jobs::ops::render::People {
-    use crate::host::Status;
-    use crate::host::lead::Phase;
     use crate::jobs::ops::render::{LeadState, People, WorkerLine};
     let counts = lanes.ops_counts().await;
     // A worker's lanes are its open lane records, lost ones included.
@@ -937,21 +935,7 @@ async fn panel_people(
             WorkerLine { view, lanes, lost }
         })
         .collect();
-    let state = match (&view.session, &view.phase) {
-        (Some(s), _) if s.quota_blocked.is_some() => LeadState::Held,
-        (Some(s), _) => match s.status {
-            Status::Working => LeadState::Working,
-            Status::Blocked => LeadState::Blocked,
-            Status::Error => LeadState::Error,
-            Status::Idle | Status::Unknown => LeadState::Idle,
-        },
-        (None, Phase::Starting | Phase::Stopped) if view.recovering => LeadState::Recovering,
-        (None, Phase::Starting) => LeadState::Starting,
-        (None, Phase::Stopped) => LeadState::Stopped,
-        (None, Phase::Held) => LeadState::Held,
-        (None, Phase::Asleep) => LeadState::Asleep,
-        (None, Phase::NotStarted | Phase::Live) => LeadState::Off,
-    };
+    let state = LeadState::of(view.session.as_ref(), view.phase, view.recovering);
     // The lead counts as live exactly as the lanes' session cap counts it.
     let mut models: Vec<String> = view
         .session

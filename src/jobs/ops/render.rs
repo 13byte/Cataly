@@ -104,6 +104,50 @@ pub(crate) enum LeadState {
     Off,
 }
 
+impl LeadState {
+    /// The lead's state from its running session (if any), its phase and whether its start is
+    /// recovering: one rule for the panel, `cataly status` and the Discord presence.
+    pub(crate) fn of(
+        session: Option<&crate::host::Snapshot>,
+        phase: crate::host::lead::Phase,
+        recovering: bool,
+    ) -> Self {
+        use crate::host::Status;
+        use crate::host::lead::Phase;
+        match (session, phase) {
+            (Some(s), _) if s.quota_blocked.is_some() => Self::Held,
+            (Some(s), _) => match s.status {
+                Status::Working => Self::Working,
+                Status::Blocked => Self::Blocked,
+                Status::Error => Self::Error,
+                Status::Idle | Status::Unknown => Self::Idle,
+            },
+            (None, Phase::Starting | Phase::Stopped) if recovering => Self::Recovering,
+            (None, Phase::Starting) => Self::Starting,
+            (None, Phase::Stopped) => Self::Stopped,
+            (None, Phase::Held) => Self::Held,
+            (None, Phase::Asleep) => Self::Asleep,
+            (None, Phase::NotStarted | Phase::Live) => Self::Off,
+        }
+    }
+
+    /// The state in the owner's words, as the panel shows it.
+    pub(crate) fn word(self, lang: Language) -> &'static str {
+        match self {
+            Self::Working => t(lang, "작업 중", "working"),
+            Self::Idle => t(lang, "대기", "idle"),
+            Self::Blocked => t(lang, "답 기다림", "waiting for you"),
+            Self::Error => t(lang, "오류", "error"),
+            Self::Starting => t(lang, "시작 중", "starting"),
+            Self::Recovering => t(lang, "복구 중(대화 보존)", "recovering, conversation kept"),
+            Self::Stopped => t(lang, "멈춤", "stopped"),
+            Self::Held => t(lang, "보류", "held"),
+            Self::Asleep => t(lang, "쉬는 중", "asleep"),
+            Self::Off => t(lang, "꺼짐", "off"),
+        }
+    }
+}
+
 /// The lead and the lanes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct People {
@@ -616,18 +660,7 @@ fn usage_value(limits: Option<&[Limit]>, lang: Language) -> String {
 }
 
 pub(crate) fn people_value(p: &People, unanswered: Option<i64>, lang: Language) -> String {
-    let lead = match p.lead {
-        LeadState::Working => t(lang, "작업 중", "working"),
-        LeadState::Idle => t(lang, "대기", "idle"),
-        LeadState::Blocked => t(lang, "답 기다림", "waiting for you"),
-        LeadState::Error => t(lang, "오류", "error"),
-        LeadState::Starting => t(lang, "시작 중", "starting"),
-        LeadState::Recovering => t(lang, "복구 중(대화 보존)", "recovering, conversation kept"),
-        LeadState::Stopped => t(lang, "멈춤", "stopped"),
-        LeadState::Held => t(lang, "보류", "held"),
-        LeadState::Asleep => t(lang, "쉬는 중", "asleep"),
-        LeadState::Off => t(lang, "꺼짐", "off"),
-    };
+    let lead = p.lead.word(lang);
     let name = |m: &str| plain(m.rsplit('/').next().unwrap_or(m));
     let model = p
         .model

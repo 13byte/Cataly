@@ -79,7 +79,7 @@ pub(crate) struct Env<R: Runtime> {
 }
 
 /// Where the lead stands.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Phase {
     NotStarted,
@@ -2189,6 +2189,16 @@ impl<R: Runtime> Lead<R> {
 
     pub(crate) async fn interrupt(&self) -> Result<String, String> {
         self.live()?.interrupt().await
+    }
+
+    /// The lead's state as the panel words it, read without the store.
+    pub(crate) fn state(&self) -> crate::jobs::ops::render::LeadState {
+        let phase = self.phase().0;
+        crate::jobs::ops::render::LeadState::of(
+            self.snapshot().as_deref(),
+            phase,
+            self.recovering(),
+        )
     }
 
     pub(crate) async fn set_model(&self, selector: &str) -> Result<String, String> {

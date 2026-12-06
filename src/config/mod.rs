@@ -205,6 +205,19 @@ pub(crate) struct DiscordSettings {
     pub(crate) profile: bool,
     /// The owner counts as back when his message comes this long after his previous one (OJ req. 50).
     pub(crate) away: Duration,
+    /// What the bot's presence shows.
+    pub(crate) presence: Presence,
+}
+
+/// `[discord] presence`: what the bot's presence in the member list shows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Presence {
+    /// Always online, with no status text (DISC-OUT req. 84).
+    #[default]
+    Online,
+    /// Follows Cataly: online while it runs, idle while it starts or sleeps, do not disturb while it
+    /// is held or failed, with its state as the status text.
+    Auto,
 }
 
 /// Most watched Discord channels (DISC-IN req. 5).
@@ -224,6 +237,7 @@ impl Default for DiscordSettings {
             form_default_after: None,
             profile: true,
             away: Duration::from_hours(3),
+            presence: Presence::Online,
         }
     }
 }
@@ -1049,6 +1063,11 @@ fn discord_intake(
         Duration::from_hours(720),
     ) {
         out.away = away;
+    }
+    match d.string(errors, "presence") {
+        None | Some("online") => {}
+        Some("auto") => out.presence = Presence::Auto,
+        Some(_) => errors.push(d.error("presence", "expected online or auto")),
     }
     for key in ["others", "others_alert", "others_drop"] {
         d.retired(key, retired);
