@@ -151,6 +151,14 @@ fn text_of(e: &EventRecord, executable: &std::path::Path) -> String {
              what the owner should read."
         );
     }
+    // A timer's answer goes on its own line from the event's fields, so the event line's length
+    // never cuts the ID the answer must carry.
+    if e.kind == EventKind::TimerFired.name()
+        && let Some(on) = field(e.fields.as_deref(), "answers").filter(|m| !m.is_empty())
+        && let Some(id) = field(e.fields.as_deref(), "id").filter(|id| !id.is_empty())
+    {
+        let _ = write!(text, "\nAnswer the owner with op answer on {on}, id {id}");
+    }
     let body = proof.as_deref().or(e.body.as_deref());
     if let Some(body) = body.filter(|b| !b.trim().is_empty()) {
         if body.len() <= BODY_INLINE {
@@ -270,6 +278,26 @@ mod tests {
             dry: false,
             fields: fields.map(str::to_string),
         }
+    }
+
+    /// A timer's answer line comes whole from the event's fields, however long the event line;
+    /// a timer with no message to answer gets none.
+    #[test]
+    fn a_timer_names_its_answer_on_a_line_of_its_own() {
+        let id = format!("{}-1700000000000#12", "n".repeat(64));
+        let fired = record(
+            EventKind::TimerFired,
+            Some(&serde_json::json!({ "answers": "discord:1/2", "id": id }).to_string()),
+        );
+        let text = text_of(&fired, std::path::Path::new("cataly"));
+        assert!(
+            text.ends_with(&format!(
+                "\nAnswer the owner with op answer on discord:1/2, id {id}"
+            )),
+            "{text}"
+        );
+        let plain = record(EventKind::TimerFired, Some(r#"{"answers":"","id":""}"#));
+        assert!(!text_of(&plain, std::path::Path::new("cataly")).contains("Answer"));
     }
 
     /// A lane alert reaches the lead only when the owner was not told, or every one when work

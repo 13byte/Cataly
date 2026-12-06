@@ -467,8 +467,11 @@ const KINDS: [KindRow; 68] = [
     (
         EventKind::TimerFired,
         "timer.fired",
-        &["name", "due", "late", "next", "message"],
-        "timer {name} is due ({due}{late}){next}{message}",
+        &[
+            "name", "due", "late", "next", "message", "set", "answers", "id",
+        ],
+        "timer {name} is due ({due}{late}): the note below is one Cataly left itself when it set the \
+         timer ({set}), not the owner's word{next}{message}",
     ),
     (
         EventKind::LaneStarted,

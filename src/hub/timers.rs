@@ -151,6 +151,29 @@ fn when(ms: i64) -> String {
     )
 }
 
+/// Checks the `id` of Cataly's `answer` on the owner message `reference`
+/// (`<relay>:<room>/<message>`): taken only as the occurrence a `timer.fired` event named for that
+/// message (`<name>-<set time>#<n>`), so no answer can post repeated follow-ups by varying it.
+pub(crate) async fn answer_id(store: &Store, id: &str, reference: &str) -> Result<(), String> {
+    let refused = || {
+        format!(
+            "id: only the id a timer.fired event names for {reference} (such as name-<set time>#1); nothing posted"
+        )
+    };
+    let (name, set_ms) = id
+        .rsplit_once('#')
+        .filter(|(_, n)| n.parse::<u32>().is_ok_and(|n| n > 0))
+        .and_then(|(head, _)| head.rsplit_once('-'))
+        .and_then(|(name, set)| Some((name, set.parse::<i64>().ok()?)))
+        .ok_or_else(refused)?;
+    let (name, id, reference) = (name.to_string(), id.to_string(), reference.to_string());
+    let named = store
+        .read(move |r| r.timer_occurrence(&name, set_ms, &id, &reference))
+        .await
+        .map_err(|e| format!("id: the timer events could not be read now ({e}); nothing posted"))?;
+    if named { Ok(()) } else { Err(refused()) }
+}
+
 /// The timer `timer.set` asks for, checked against `now`.
 fn timer_of(input: &Value, now: i64) -> Result<(Timer, Option<(Cron, TimeZone)>), String> {
     let name = p::NAME.text(input).unwrap_or_default();
@@ -539,6 +562,11 @@ impl Timers {
         let mut emit = Emit::new(EventKind::TimerFired, Severity::Info, true, &timer.name)
             .with("name", &timer.name)
             .with("due", when(timer.due_ms))
+            .with("set", when(timer.set_ms))
+            // The message this occurrence may answer and the ID it names, read back by
+            // `answer_id`: an answer's ID is taken only when such an event named it.
+            .with("answers", answerable.unwrap_or_default())
+            .with("id", answerable.map_or("", |_| occurrence.as_str()))
             .with(
                 "late",
                 if late >= LATE_MS {
@@ -554,9 +582,8 @@ impl Timers {
             .with(
                 "message",
                 match (timer.message.as_deref(), answerable) {
-                    (_, Some(m)) => {
-                        format!("; answer the owner with op answer on {m}, id {occurrence}")
-                    }
+                    // How to answer it reaches Cataly on a line of its own (`to_lead`).
+                    (_, Some(m)) => format!("; it answers {m}"),
                     (Some(m), None) => format!("; the owner message it answers, {m}, is gone"),
                     (None, None) => String::new(),
                 },
@@ -726,7 +753,7 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("exists"), "{err}");
         assert_eq!(kept(&store).await.len(), 1);
-        let due = kept(&store).await[0].due_ms;
+        let (due, set_ms) = (kept(&store).await[0].due_ms, kept(&store).await[0].set_ms);
         // Not yet due: nothing fires, and the sleep ends by the due time.
         let wait = timers.fire_due(due - 5_000).await.unwrap();
         assert!(wait <= Duration::from_secs(5), "{wait:?}");
@@ -742,6 +769,13 @@ mod tests {
             events[0].text
         );
         assert!(!events[0].text.contains("late"), "{}", events[0].text);
+        // The note is told apart from the owner's word, with when it was set.
+        assert!(
+            events[0].text.contains("not the owner's word")
+                && events[0].text.contains(&format!("({})", when(set_ms))),
+            "{}",
+            events[0].text
+        );
         assert_eq!(kept(&store).await.len(), 0);
         // With no timer left the task waits for a new one, not for a clock.
         assert_eq!(timers.fire_due(due + 120_000).await, None);
@@ -851,15 +885,33 @@ mod tests {
         .unwrap();
         timers.fire_due(due).await;
         let events = fired(&store).await;
+        let id = format!("a-{}#1", kept_before[0].set_ms);
         assert!(
-            events[0].text.contains(&format!(
-                "answer the owner with op answer on discord:c/13, id a-{}#1",
-                kept_before[0].set_ms
-            )),
+            events[0].text.contains("; it answers discord:c/13"),
             "{}",
             events[0].text
         );
+        let fields = events[0].fields.as_deref();
+        assert_eq!(
+            crate::jobs::event::field(fields, "answers").as_deref(),
+            Some("discord:c/13")
+        );
+        assert_eq!(crate::jobs::event::field(fields, "id"), Some(id.clone()));
         assert!(updated() > 1, "the fired timer's message is kept from now");
+        // Only the ID the event named, for its message, is taken as an answer's.
+        assert_eq!(answer_id(&store, &id, "discord:c/13").await, Ok(()));
+        for (id, reference) in [
+            (id.as_str(), "discord:c/14"),
+            (&format!("a-{}#2", kept_before[0].set_ms), "discord:c/13"),
+            ("a-1#1", "discord:c/13"),
+            ("a#1", "discord:c/13"),
+        ] {
+            let err = answer_id(&store, id, reference).await.unwrap_err();
+            assert!(
+                err.contains("only the id a timer.fired event names"),
+                "{err}"
+            );
+        }
         // A hand-off that failed is no message Cataly can answer.
         store
             .relay(RelayWrite::Handed {

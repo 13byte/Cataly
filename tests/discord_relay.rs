@@ -4469,10 +4469,28 @@ fn with_tool_answers_only_the_answer_call_posts() {
     assert!(hub.stop().success());
 }
 
-/// An answer with its own ID (a timer's occurrence) is a follow-up of its own: the same text posts
-/// again under another ID, and once under the same one, however often and in whatever words it is
-/// called. On a message not answered yet it is a follow-up too, and the request's own reply stays
-/// to be given.
+/// The answer IDs the hub's `timer.fired` events named so far, oldest first.
+fn timer_ids(hub: &TestHub) -> Vec<String> {
+    let db = rusqlite::Connection::open_with_flags(
+        hub.state().join("cataly.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let mut stmt = db
+        .prepare(
+            "SELECT json_extract(fields, '$.id') FROM events WHERE kind = 'timer.fired' ORDER BY id",
+        )
+        .unwrap();
+    stmt.query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+/// An answer with the ID a timer's occurrence names is a follow-up of its own: the same text posts
+/// again for another occurrence, and once for the same one, however often and in whatever words it
+/// is called. On a message not answered yet it is a follow-up too, and the request's own reply
+/// stays to be given. An ID no timer event named for that message is refused.
 #[test]
 fn an_answer_with_an_id_is_a_follow_up_of_its_own() {
     let fake = FakeDiscord::start();
@@ -4489,24 +4507,50 @@ fn an_answer_with_an_id_is_a_follow_up_of_its_own() {
         }
         lead.tool(&input)
     };
+    // A timer on `message` that fires at once; the ID its event names.
+    let fired = |lead: &mut LeadBridge, name: &str, message: &str| {
+        let before = timer_ids(&hub).len();
+        let (said, error) = lead.tool(&json!({ "op": "timer.set", "name": name,
+            "text": "remind the owner", "at": "1s", "message": format!("discord:{CH}/{message}") }));
+        assert!(!error, "{said}");
+        hub.until(WAIT, || timer_ids(&hub).get(before).cloned())
+    };
     let (said, error) = answer(&mut lead, &source, "set", None);
     assert!(!error && said.contains("posted as its reply"), "{said}");
+    let first = fired(&mut lead, "pills", &source);
+    let second = fired(&mut lead, "pills2", &source);
+    assert_ne!(first, second);
     for (id, text) in [
-        ("pills#1", "time for the pills"),
-        ("pills#1", "time for the pills"),
-        ("pills#2", "time for the pills"),
-        ("pills#2", "pills, now"),
+        (&first, "time for the pills"),
+        (&first, "time for the pills"),
+        (&second, "time for the pills"),
+        (&second, "pills, now"),
     ] {
         let (said, error) = answer(&mut lead, &source, text, Some(id));
         assert!(!error && said.contains("follow-up"), "{said}");
+    }
+    // No ID but one a timer event named for that message is taken: not a made-up one in the same
+    // form, not a blank one, not another message's.
+    for id in ["pills-1#1", "anything", "pills#1", " "] {
+        let (said, error) = answer(&mut lead, &source, "time for the pills", Some(id));
+        assert!(
+            error && said.contains("only the id a timer.fired event names"),
+            "{said}"
+        );
     }
     let posted = fake.bot_messages(CH);
     assert_eq!(posted.len(), 3, "{posted:?}");
     assert_eq!(posted[1]["content"], "time for the pills");
     assert_eq!(posted[2]["content"], "time for the pills");
     let unanswered = ask_tool_lead(&hub, &fake, 800_000_000_000_000_397, "remind me");
+    let (said, error) = answer(&mut lead, &unanswered, "the reminder", Some(&first));
+    assert!(
+        error && said.contains("only the id a timer.fired event names"),
+        "{said}"
+    );
+    let third = fired(&mut lead, "r", &unanswered);
     for _ in 0..2 {
-        let (said, error) = answer(&mut lead, &unanswered, "the reminder", Some("r#1"));
+        let (said, error) = answer(&mut lead, &unanswered, "the reminder", Some(&third));
         assert!(!error && said.contains("follow-up"), "{said}");
     }
     assert_eq!(fake.bot_messages(CH).len(), 4);

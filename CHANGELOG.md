@@ -269,8 +269,10 @@
   in the store, so they survive a restart; one that came due while the hub was down fires once
   when it starts, saying how late it is. A timer naming your message keeps that message
   answerable past the usual seven days while the timer lasts.
-- Cataly's `answer` takes an optional `id`: an answer with one is a follow-up of its own, so the
-  same text posts again under another id (a timer's next occurrence) and once under the same.
+  The event says the note is Cataly's own, not your word, and when it was set.
+- Cataly's `answer` takes an optional `id`, only the one a timer's event names for that message:
+  such an answer is a follow-up of its own, so the same text posts again for the timer's next
+  occurrence and once for the same one.
 
 ### Discord
 

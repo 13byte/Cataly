@@ -312,7 +312,8 @@ lead's OMP session. The new model: **one Rust daemon, one job table, one typed e
      answer's parts are exempt from retention, and when the timer fires their retention starts again from then,
      so the lead can still post a follow-up to it, where the answer went.
 75c. When a timer comes due it becomes an urgent event for the lead carrying its name, due time, lateness (when 60 s
-     or more), next time (cron) and the message it answers, with the note as the body. It wakes a sleeping lead.
+     or more), next time (cron), the time it was set and the message it answers, with the note as the body; its
+     text says the note is one the lead left itself, not the owner's word. It wakes a sleeping lead.
      A one-shot timer is then removed; a cron timer moves to its first occurrence after now.
 75d. Timers are kept in the store and survive restarts of the lead's OMP process and of the daemon. The event is
      recorded before the timer is removed or moved on, so a stop in between repeats the event after the restart
@@ -322,7 +323,9 @@ lead's OMP session. The new model: **one Rust daemon, one job table, one typed e
      characters with its length when longer) and cancel. The event of a timer naming a message also names its
      occurrence (`<name>-<set time>#<n>`, so a timer set again under the same name has its own), which the lead
      passes as the answer's ID: an answer with an ID is a follow-up kept under it, so the same text posts again
-     for the next occurrence and once for a repeated event of the same one, whatever its words. When the
+     for the next occurrence and once for a repeated event of the same one, whatever its words. An answer's ID
+     is taken only while a kept timer event names it for that message (events are kept at least 7 days); any
+     other is refused. When the
      message's retention cannot be restarted, the timer does not fire and is tried again a minute later; a
      message gone meanwhile (a relay reset) is named as gone in the event instead of offered for an answer.
      A failed event is tried again a minute later; a fired one-shot timer whose record could not be removed

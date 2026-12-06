@@ -26,7 +26,7 @@ pub(crate) fn definition(name: &str) -> Value {
     <relay>:<room>/<message> from its [<relay> <room>/<message>] tag, text, room?: another room such as a thread you \
     opened, not on Slack; attach?: 1 to 10 files, 24 MiB together, from your working directory or an open work session's, \
     posted after the text as Discord attachments, only on Discord and only when message is the owner's own words; \
-    id?: the follow-up's own ID, such as the one a timer.fired event names, so the same text posts again under another): \
+    id?: only the ID a timer.fired event names for that message, so each occurrence's follow-up posts once): \
     posts your answer to that owner message like an automatic answer (split, into the thread started from \
     it if any) and settles it; later calls for the same message post follow-ups. A repeat with the same text posts \
     only what is missing, where it went (naming another room is refused): after \"still being posted by itself\" it \
@@ -269,8 +269,14 @@ async fn answer(hub: &Hub, input: &Value, restart_result: bool) -> Result<String
         return Err("the restart result uses the acknowledgment's destination: omit room".into());
     }
     let occurrence = p::ID.text(input);
-    if restart_result && occurrence.is_some() {
+    // An id given at all is checked: a blank one makes no plain answer.
+    let id_given = p::ID.raw(input).is_some_and(|id| !id.is_null());
+    if restart_result && id_given {
         return Err("the restart result is posted once by itself: omit id".into());
+    }
+    if id_given {
+        let reference = format!("{relay}:{room}/{message}");
+        super::timers::answer_id(&hub.store, occurrence.unwrap_or_default(), &reference).await?;
     }
     let named = p::ATTACH.list(input);
     let files = if named.is_empty() {
