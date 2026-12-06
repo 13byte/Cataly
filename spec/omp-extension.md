@@ -166,8 +166,10 @@ logic can move to Rust, leaving the extension as a forwarder.
 9. Subagents: in the same process, a subagent's events carry agent kind "sub"; the extension sends them on the
    parent's connection, tagged with the subagent ID. A subagent running as a separate worker opens its own
    connection and its hello names the parent session ID from the session header; the daemon applies the parent's
-   role for shell rules only. If the parent cannot be determined, the daemon answers "unknown parent" and, when the
-   parent lineage has shell rules, every shell call of the worker is blocked (rule 33).
+   role for shell rules only: its welcome lists no tool, and the daemon answers every tool call on that
+   connection with the error "a subagent has no Cataly tool" without running it. If the parent cannot be
+   determined, the daemon answers "unknown parent" and, when the parent lineage has shell rules, every shell
+   call of the worker is blocked (rule 33).
 10. If the daemon is unreachable at hello time, including a timeout or connection loss before its answer, a
     candidate retains its launch identity and retries with backoff 1, 2, 4, 8, 16, 30, 30 ... seconds and shows one
     warning. An explicit error or role-none reply is a refusal, not an unreachable daemon, and is not retried.
