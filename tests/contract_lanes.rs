@@ -56,11 +56,16 @@ struct Lanes {
 
 impl Lanes {
     fn new() -> Self {
-        Self::with_config("")
+        Self::with("", "")
     }
 
     /// The sandbox with `extra` appended to the config (`{work}` names the work directory).
     fn with_config(extra: &str) -> Self {
+        Self::with("", extra)
+    }
+
+    /// The sandbox with `lanes` added to its `[lanes]` table and `extra` appended to the config.
+    fn with(lanes: &str, extra: &str) -> Self {
         let hub = TestHub::new("");
         let agent = hub.root.join("agent");
         let work = hub.root.join("work");
@@ -78,7 +83,7 @@ impl Lanes {
         hub.write_config(&format!(
             "[omp]\npath = \"{}\"\n[sessions]\nextra_flags = [\"--no-skills\", \"--no-rules\", \
              \"--no-context-files\"]\n[lanes]\nmodel = \"fake/primary\"\ncwd = \"{}\"\nobjection = \"2s\"\n\
-             [lanes.shell]\ndeny = [\"echo cataly-denied.*\"]\n{extra}",
+             {lanes}[lanes.shell]\ndeny = [\"echo cataly-denied.*\"]\n{extra}",
             installed_omp().display(),
             work.display()
         ));
@@ -446,15 +451,132 @@ fn tool_results(model: &FakeModel) -> Vec<(String, String)> {
     out
 }
 
-/// Stock OMP subagents no longer inherit retired lane deny patterns. Under the default
-/// `[lanes] eval = "ask"` a subagent's eval cell needs an approval a headless subagent cannot get,
-/// so OMP refuses it, even while the owner approves every dialog the lane shows.
+/// Sends `text` to lane `key` and waits for a `name` tool result that `done` accepts. Every dialog
+/// the lane shows is approved meanwhile, so a call can only be refused by the rule under test.
+/// Returns the result and the titles of the dialogs approved.
+fn approved_result(
+    l: &Lanes,
+    key: &str,
+    text: &str,
+    name: &str,
+    done: impl Fn(&str) -> bool,
+) -> (String, Vec<String>) {
+    let sent = l.lane("send", &json!({ "key": key, "text": text }));
+    assert!(sent.is_ok(), "{sent:?}");
+    let mut asked = Vec::new();
+    let deadline = std::time::Instant::now() + WAIT;
+    loop {
+        let all = tool_results(&l.model);
+        if let Some((_, content)) = all.iter().find(|(tool, c)| tool == name && done(c)) {
+            return (content.clone(), asked);
+        }
+        let read = l.lane("read", &json!({ "key": key, "count": 1 }));
+        for dialog in read
+            .iter()
+            .flat_map(|r| r["dialogs"].as_array().cloned().unwrap_or_default())
+        {
+            let id = dialog["id"].as_str().unwrap_or_default();
+            let answer = json!({ "key": key, "dialog": id, "answer": { "value": "Approve" } });
+            if l.lane("answer", &answer).is_ok() {
+                asked.push(dialog["title"].as_str().unwrap_or_default().to_owned());
+            }
+        }
+        if std::time::Instant::now() > deadline {
+            let last: Vec<Value> = l
+                .model
+                .bodies()
+                .iter()
+                .map(|b| {
+                    b["messages"]
+                        .as_array()
+                        .and_then(|m| m.last())
+                        .cloned()
+                        .unwrap_or_default()
+                })
+                .collect();
+            panic!(
+                "no {name} result within {WAIT:?}; tool results {all:?}; lane {read:?}; approved {asked:?}; models {:?}; last messages {last:#?}",
+                l.model.seen()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// The owner message that makes a lane's model spawn one subagent that calls `name` with `args`.
+fn spawn_calling(name: &str, args: &Value) -> String {
+    let task = json!({ "context": "Contract case.", "tasks": [{
+        "name": format!("Try{name}"), "solutionSpace": "given",
+        "task": format!("Run this.\nCALL {name} {args}"),
+    }]});
+    format!("Spawn a worker.\nCALL task {task}")
+}
+
+/// Under the default `[lanes] eval = "on"` eval's approval is the owner's OMP setting: with OMP's
+/// default a lane's own eval cell and its subagent's both run, and neither opens an eval dialog.
+/// The subagent's model requests carry the shipped subagent guidance, the lane's do not.
+#[test]
+fn a_lane_and_its_subagent_run_eval_under_the_owners_omp_settings_in_stock_omp() {
+    if !enabled() {
+        return;
+    }
+    let mut l = Lanes::new();
+    l.start();
+    l.open("on-1");
+    l.hub.until(WAIT, || {
+        let r = l.record("on-1");
+        (r["live"] == true && r["state"] == "running").then_some(())
+    });
+    let own = json!({ "language": "js", "code": "console.log('LANE' + '-EVAL-RAN')" });
+    let text = format!("Run this.\nCALL eval {own}");
+    let (ran, asked) = approved_result(&l, "on-1", &text, "eval", |t| t.contains("LANE-EVAL-RAN"));
+    eprintln!("lane eval result: {ran}; approved {asked:?}");
+    assert!(
+        !asked.iter().any(|t| t.contains("Allow tool: eval")),
+        "{asked:?}"
+    );
+    let sub = json!({ "language": "js", "code": "console.log('SUB' + '-EVAL-RAN')" });
+    let (ran, asked) = approved_result(&l, "on-1", &spawn_calling("eval", &sub), "eval", |t| {
+        t.contains("SUB-EVAL-RAN")
+    });
+    eprintln!("subagent eval result: {ran}; approved {asked:?}");
+    assert!(
+        !asked.iter().any(|t| t.contains("Allow tool: eval")),
+        "{asked:?}"
+    );
+    // The subagent's own requests: they hold its task, not the lane's spawn message.
+    let bodies = l.model.bodies();
+    let (sub_bodies, lane_bodies): (Vec<&Value>, Vec<&Value>) = bodies
+        .iter()
+        .filter(|b| b["messages"].to_string().contains("SUB' + '-EVAL"))
+        .partition(|b| !b["messages"].to_string().contains("Spawn a worker."));
+    assert!(!sub_bodies.is_empty() && !lane_bodies.is_empty());
+    let guide = include_str!("../assets/sub.md").trim();
+    assert!(
+        sub_bodies.iter().all(|b| carries(b, guide)),
+        "{sub_bodies:#?}"
+    );
+    assert!(!lane_bodies.iter().any(|b| carries(b, guide)));
+    assert!(l.hub.stop().success());
+}
+
+/// Whether a model request carries `text` whole in its messages (the system prompt included).
+fn carries(body: &Value, text: &str) -> bool {
+    let encoded = serde_json::to_string(text).unwrap();
+    body["messages"]
+        .to_string()
+        .contains(&encoded[1..encoded.len() - 1])
+}
+
+/// Stock OMP subagents no longer inherit retired lane deny patterns. Under `[lanes] eval = "ask"`
+/// a subagent's eval cell needs an approval a headless subagent cannot get, so OMP refuses it, even
+/// while the owner approves every dialog the lane shows.
 #[test]
 fn a_lane_subagent_ignores_retired_shell_rules_and_cannot_run_eval_in_stock_omp() {
     if !enabled() {
         return;
     }
-    let mut l = Lanes::new();
+    let mut l = Lanes::with("eval = \"ask\"\n", "");
     l.start();
     l.open("sub-1");
     l.hub.until(WAIT, || {
@@ -472,51 +594,7 @@ fn a_lane_subagent_ignores_retired_shell_rules_and_cannot_run_eval_in_stock_omp(
         ),
     ];
     for (name, args) in &calls {
-        let task = json!({ "context": "Contract case.", "tasks": [{
-            "name": format!("Try{name}"), "solutionSpace": "given",
-            "task": format!("Run this.\nCALL {name} {args}"),
-        }]});
-        let text = format!("Spawn a worker.\nCALL task {task}");
-        let sent = l.lane("send", &json!({ "key": "sub-1", "text": text }));
-        assert!(sent.is_ok(), "{sent:?}");
-        let deadline = std::time::Instant::now() + WAIT;
-        let result = loop {
-            let all = tool_results(&l.model);
-            if let Some((_, text)) = all.iter().find(|(tool, _)| tool == name) {
-                break text.clone();
-            }
-            // The lane asks before it spawns (an `exec` tool); the owner allows every dialog, so a
-            // subagent call that should be refused can only be refused by the rule under test.
-            let read = l.lane("read", &json!({ "key": "sub-1", "count": 1 }));
-            for dialog in read
-                .iter()
-                .flat_map(|r| r["dialogs"].as_array().cloned().unwrap_or_default())
-            {
-                let id = dialog["id"].as_str().unwrap_or_default();
-                let answer =
-                    json!({ "key": "sub-1", "dialog": id, "answer": { "value": "Approve" } });
-                let _ = l.lane("answer", &answer);
-            }
-            if std::time::Instant::now() > deadline {
-                let last: Vec<Value> = l
-                    .model
-                    .bodies()
-                    .iter()
-                    .map(|b| {
-                        b["messages"]
-                            .as_array()
-                            .and_then(|m| m.last())
-                            .cloned()
-                            .unwrap_or_default()
-                    })
-                    .collect();
-                panic!(
-                    "no {name} result within {WAIT:?}; tool results {all:?}; lane {read:?}; models {:?}; last messages {last:#?}",
-                    l.model.seen()
-                );
-            }
-            std::thread::sleep(Duration::from_millis(200));
-        };
+        let (result, _) = approved_result(&l, "sub-1", &spawn_calling(name, args), name, |_| true);
         eprintln!("subagent {name} result: {result}");
         assert!(!result.contains("EVAL-RAN"), "{result}");
         if *name == "bash" {
@@ -552,14 +630,14 @@ fn owner_answers(l: &Lanes, key: &str, answer: &str) -> Value {
     dialog
 }
 
-/// A lane's own eval cell under the default `[lanes] eval = "ask"`: it waits for the owner's
-/// answer, a denial holds, an approval runs that one cell, and the next cell asks again.
+/// A lane's own eval cell under `[lanes] eval = "ask"`: it waits for the owner's answer, a denial
+/// holds, an approval runs that one cell, and the next cell asks again.
 #[test]
 fn a_lanes_eval_cell_waits_for_the_owner_in_stock_omp() {
     if !enabled() {
         return;
     }
-    let mut l = Lanes::new();
+    let mut l = Lanes::with("eval = \"ask\"\n", "");
     l.start();
     l.open("ev-1");
     l.hub.until(WAIT, || {

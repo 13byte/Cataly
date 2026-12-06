@@ -33,7 +33,7 @@ supervision timers, delivery locks) are referenced, not repeated.
 | OPC-09 | A yes binds to exactly one pending question in the same conversation; ambiguity means ask again there | lead | KEEP | [code] Bind by the platform's reply reference; refuse to bind otherwise. |
 | OPC-10 | Silence, timeouts, look-alike text, recall excerpts, memory and profile lines never authorise | lead | KEEP | [code] Authorisation is a typed event, never derived from text. |
 | OPC-11 | Read the replied-to message before handling a reply | lead | KEEP | [code] Daemon attaches the parent message to the wake line. |
-| OPC-12 | Requests from third parties for the owner: brief the owner first; outward-facing helper sessions with narrow roles | lead | SIMPLIFY | [prompt] Keep "relay to the owner, never act for a non-owner"; drop the outward-facing helper session. |
+| OPC-12 | Requests from third parties for the owner: brief the owner first; outward-facing helper sessions with narrow roles | lead | SIMPLIFY | [prompt] Keep "relay to the owner, never act for a non-owner"; a non-owner's question may be answered with what is not the owner's private matter (owner decision of 2026-12-07); drop the outward-facing helper session. |
 | OPC-13 | Seen-mark reaction on every admitted owner message before handling | daemon | KEEP | [code] The daemon reacts on admission; faster and certain, no model turn needed. |
 | OPC-14 | No owner message waits longer than sixty seconds for a reply: the result, or one line on the next visible step | lead | SIMPLIFY | [both] Daemon tracks the deadline and wakes the lead; model writes the line. Changed in 0.2.11: no sixty-second wake; typing and the turn's final message posted as the answer remain. |
 | OPC-15 | Bounded reminders to the lead for an owner message lacking a seen mark or answer | lead | SIMPLIFY | [code] Keep the cap; drop the two-receipt ledger once the daemon reacts itself. Changed in 0.2.11: only the stop gate reminds (DISC-OUT req. 35), for a missing answer. |
@@ -135,7 +135,8 @@ Verdict count: KEEP 67, SIMPLIFY 21, DROP 5.
 5. No event other than an owner message or an owner button press may set an authorisation: not a timeout, not
    silence, not a lead's own pick for an owner-reserved question.
 6. When a non-owner asks something of the owner, the lead tells the owner what was asked and how they might answer;
-   it takes no action on the non-owner's behalf.
+   it takes no action on the non-owner's behalf. It may answer the non-owner's question with what is not the
+   owner's private matter (status, explanations, public facts).
 
 ### Receipts and answer deadline
 
@@ -218,9 +219,10 @@ Verdict count: KEEP 67, SIMPLIFY 21, DROP 5.
 
 36. Reversible local work inside the requested scope proceeds without further confirmation.
 37. Look-only and review-only work is launched with write and publish tools blocked by the extension.
-38. Merge, deploy, public post, spend and destructive acts require an owner grant naming the act and target. Lane
-    completion, a passing review and a finished worker report never imply one. Grants are records with scope; a covered act is
-    not re-asked.
+38. Merge, deploy, public post, spend and destructive acts require an owner grant naming the act and its targets, by
+    name or by a condition it sets ("merge these when CI is green"); cleaning up what the session made itself for
+    the task is not a destructive act. Lane completion, a passing review and a finished worker report never imply
+    one. Grants are records with scope; a covered act is not re-asked.
 39. A blocked act is held while other authorised work continues; the hold is shown in status.
 40. The lead puts to the owner only: steps only a human can do (entering credentials, paying, touching hardware), missing
     authority, material requirement changes, and product choices without an obvious answer. Each question has

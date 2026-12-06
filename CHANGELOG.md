@@ -82,10 +82,11 @@
   (`CLA.md`) and its pull request check are gone.
 - A lead or lane started by an older Cataly extension refuses a model change from the ops panel
   ("update the extension and restart the session"); restart the session after updating.
-- Browser and computer use are on by default. The lead and lanes now have OMP's `eval` tool
-  (where OMP's `browser` and `computer` helpers run), and every eval run waits for your
-  approval; nothing runs eval without it. Set `eval = "deny"` under `[lead]` or `[lanes]` to turn
-  it off again. The setting takes effect when the hub restarts.
+- Browser and computer use are on by default. Cataly and work sessions now have OMP's `eval` tool
+  (where OMP's `browser` and `computer` helpers run), and it asks you first only when your own OMP
+  approval settings ask (under OMP's default it runs without asking). Set `eval = "ask"` under
+  `[cataly]` or `[work]` to approve every run, or `eval = "deny"` to turn it off again. The
+  setting takes effect when the hub restarts.
 - The lead now does most work itself, with OMP's subagents for parallel parts. It opens a lane
   in its own thread only when you want the work in a thread, when it needs another PC, or for long
   repository work that should outlast a restart. Ask for a thread and you get one as before.
@@ -182,16 +183,24 @@
 
 ### Browser and computer use
 
-- `[lead] eval` and `[lanes] eval` (`ask`, the default, or `deny`). With `ask`, each eval cell
-  asks you first, in every OMP approval mode; no approval covers the next cell. Approval cards
-  show the cell's code in a code block. A lane's eval approval is posted as a card in the lane's
-  thread that only you can press (with `[discord] remote_approvals`; otherwise answer it with
-  `cataly lane answer`). The lead may deny a lane's eval approval but never approve it. A lane's
-  subagents cannot answer an approval, so their eval calls are refused. Look-only lanes never
-  have eval. With `deny`, eval is hidden and refused as before, and the lead and lanes know to
+- `[cataly] eval` and `[work] eval` (`on`, the default, `ask` or `deny`). With `on`, eval's
+  approval is your OMP settings', as for any other tool; a work session's subagents can run it
+  when those settings let them. With `ask`, each eval cell asks you first, in every OMP approval
+  mode; no approval covers the next cell. Approval cards show the cell's code in a code block. A
+  work session's eval approval is posted as a card in its thread that only you can press (with
+  `[discord] remote_approvals`; otherwise answer it with `cataly work answer`). Cataly may deny a
+  work session's eval approval but never approve it. Under `ask`, a work session's subagents
+  cannot answer an approval, so their eval calls are refused. Look-only work sessions never have
+  eval. With `deny`, eval is hidden and refused as before, and Cataly and work sessions know to
   tell you how to turn it on. `cataly setup` shows the setting in its summary.
 - Each launch now reads its `PI_PY`/`PI_JS` pins from the overlay file it names, so the pins always
   match that overlay, also on Tern and workers.
+- Cataly's and work sessions' rules now say that they never spend, merge, deploy, publish or
+  destroy data on their own through any tool, eval included; a work session's rule lists what
+  spending covers (a saved reset, credits, paid overage, another account, provider or model).
+  Their subagents, which OMP gives none of their parent's rules, now get a short rule of their own
+  saying the same. A subagent started by an older Cataly extension does not get it until the
+  extension is updated.
 
 ### Fixes
 
@@ -394,6 +403,15 @@
   download. A change Discord may have made but did not confirm is told as uncertain, with no
   advice to repeat it. The image is recorded in `discord-profile.json` as the owner's choice, so
   `cataly setup` keeps it.
+- Looser rules (owner decision of 2026-12-07). Cataly, work sessions and their subagents may
+  clean up what they made themselves for the task (scratch files, build output, their own
+  branches and worktrees once merged or dropped); anything else still needs your word. One
+  message of yours to merge, deploy or post covers every target it names or that meets a
+  condition it sets ("merge these when CI is green"), never more. Cataly follows and unfollows
+  the PRs it opens or works on by itself (`pr.follow`/`pr.unfollow` no longer need your message),
+  so their feedback and checks reach you. Someone else's question that reaches Cataly (a Slack
+  member you allowed) may be answered with what is not your private matter; Cataly still acts
+  for no one but you.
 
 ### Gemini through the Antigravity CLI (optional)
 

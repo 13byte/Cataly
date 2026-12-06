@@ -25,7 +25,7 @@ model = "anthropic/claude-sonnet-4-5"   # provider/id
 thinking = "medium"
 cwd = "/home/owner/work"
 autostart = true
-eval = "ask"                            # browser/computer use; every run waits for your approval ("deny": off)
+eval = "on"                             # browser/computer use; asks as your OMP approvals do ("ask": every run, "deny": off)
 
 # Retry and fallback use your OMP retry.* settings, not this file.
 
@@ -39,7 +39,7 @@ remote_approvals = false
 # Defaults for work sessions.
 [work]
 model = "anthropic/claude-sonnet-4-5"
-eval = "ask"                            # as [cataly] eval; only you can approve a work session's eval run
+eval = "on"                             # as [cataly] eval; only you can approve a work session's eval run
 
 # Refuse outgoing text that still holds placeholders.
 [outgoing]

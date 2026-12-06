@@ -2447,6 +2447,16 @@ fn owner_bound_ops_run_on_the_owners_word_only() {
             assert!(err, "{op} ran without the owner's word: {why}");
         }
     }
+    // Following a PR needs no word (owner decision of 2026-12-07): it reaches the PR job, which
+    // this hub lacks, instead of asking for the owner's message.
+    for op in ["pr.follow", "pr.unfollow"] {
+        let input = json!({ "op": op, "pr": "o/r#1" });
+        let (why, err) = lead_tool(&mut b, &s, &format!("{op}-free"), input);
+        assert!(
+            err && why.contains("no job of kind pr") && !why.contains("owner's message"),
+            "{op}: {why}"
+        );
+    }
     let now = status(&hub).unwrap();
     assert_eq!(
         now["config_digest"], before["config_digest"],

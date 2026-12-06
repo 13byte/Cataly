@@ -75,6 +75,9 @@ struct Hello {
 
 /// The guidance appended to a lane's system prompt (EXT req. 36-37, OPC lane part).
 pub(crate) const LANE_GUIDANCE: &str = include_str!("../../assets/lane.md");
+/// The guidance appended to a subagent's system prompt, lead's or lane's (EXT req. 36): what it
+/// never does through any tool. Its parent's guidance never reaches it.
+pub(crate) const SUB_GUIDANCE: &str = include_str!("../../assets/sub.md");
 /// The lane's tool (EVR req. 1, 30; LANE req. 53, 61).
 fn lane_tool(name: &str) -> Value {
     json!({
@@ -647,7 +650,7 @@ async fn pump<W: AsyncWrite + Unpin>(mut writer: W, mut rx: mpsc::Receiver<Respo
 }
 
 /// The hello answer: the role with its guidance and tools and, for a lane, its pin and shell rules.
-/// A worker in its own realm gets only the rules, no guidance and no tool.
+/// A subagent, in this realm or a worker's, gets the rules and the subagent guidance, no tool.
 fn welcome(key: &str, hello: &Hello, lane: Option<&(String, String)>) -> Value {
     let sub = hello.agent == "sub";
     let (canonical, legacy) = tool_names(lane.is_some());
@@ -656,12 +659,14 @@ fn welcome(key: &str, hello: &Hello, lane: Option<&(String, String)>) -> Value {
     } else {
         legacy
     };
-    let guidance = if lane.is_some() {
+    let guidance = if sub {
+        SUB_GUIDANCE
+    } else if lane.is_some() {
         LANE_GUIDANCE
     } else {
         LEAD_GUIDANCE
     };
-    let guidance = if hello.renamed_tools {
+    let guidance = if hello.renamed_tools || sub {
         Cow::Borrowed(guidance)
     } else {
         Cow::Owned(guidance.replace(&format!("`{canonical}` tool"), &format!("`{name}` tool")))
@@ -671,7 +676,7 @@ fn welcome(key: &str, hello: &Hello, lane: Option<&(String, String)>) -> Value {
             "role": "lane",
             "key": key,
             "lane": lane_key,
-            "guidance": if sub { "" } else { guidance.as_ref() },
+            "guidance": guidance.as_ref(),
             "tools": if sub { json!([]) } else { json!([lane_tool(name)]) },
             "pin": pin,
             "shell": true,
@@ -681,7 +686,7 @@ fn welcome(key: &str, hello: &Hello, lane: Option<&(String, String)>) -> Value {
         None => json!({
             "role": "lead",
             "key": key,
-            "guidance": if sub { "" } else { guidance.as_ref() },
+            "guidance": guidance.as_ref(),
             "tools": if sub { json!([]) } else { json!([super::tool::definition(name)]) },
             // The hub judges the lead's shell calls by the built-in rule 0 (DESIGN 9.2).
             "shell": true,
@@ -1145,6 +1150,29 @@ mod tests {
         let lane = ("a".to_string(), "pin".to_string());
         let lane = guidance(Some(&lane)).unwrap();
         assert!(lane.contains("Address him as \"주인님\" in Korean and \"Master\" in English."));
+    }
+
+    /// A subagent, lead's or lane's, gets the subagent guidance and no tool, whatever its tool names.
+    #[test]
+    fn a_subagent_gets_the_subagent_guidance_and_no_tool() {
+        let lane = ("a".to_string(), "pin".to_string());
+        for parent in [None, Some(&lane)] {
+            for renamed_tools in [true, false] {
+                let hello = Hello {
+                    agent: "sub".into(),
+                    renamed_tools,
+                    ..Hello::default()
+                };
+                let answer = welcome("k", &hello, parent);
+                assert_eq!(
+                    answer["guidance"], SUB_GUIDANCE,
+                    "{parent:?} {renamed_tools}"
+                );
+                assert_eq!(answer["tools"], json!([]), "{parent:?} {renamed_tools}");
+            }
+            let main = welcome("k", &Hello::default(), parent);
+            assert_ne!(main["guidance"], SUB_GUIDANCE, "{parent:?}");
+        }
     }
 
     #[test]

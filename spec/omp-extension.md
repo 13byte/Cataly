@@ -166,8 +166,9 @@ logic can move to Rust, leaving the extension as a forwarder.
 9. Subagents: in the same process, a subagent's events carry agent kind "sub"; the extension sends them on the
    parent's connection, tagged with the subagent ID. A subagent running as a separate worker opens its own
    connection and its hello names the parent session ID from the session header; the daemon applies the parent's
-   role for shell rules only: its welcome lists no tool, and the daemon answers every tool call on that
-   connection with the error "a subagent has no Cataly tool" without running it. If the parent cannot be
+   role for shell rules only: its welcome lists no tool and carries the subagent guidance (rule 36), and the
+   daemon answers every tool call on that connection with the error "a subagent has no Cataly tool" without
+   running it. If the parent cannot be
    determined, the daemon answers "unknown parent" and, when the parent lineage has shell rules, every shell
    call of the worker is blocked (rule 33).
 10. If the daemon is unreachable at hello time, including a timeout or connection loss before its answer, a
@@ -276,7 +277,9 @@ logic can move to Rust, leaving the extension as a forwarder.
 36. Before each agent start of a root lead or lane session, the extension appends the guidance text received at
     hello to the system prompt OMP passes in, unless an identical block is already present. It appends to the
     prompt it receives so other extensions' changes survive. If OMP passes a prompt that is not a list of text
-    blocks, nothing is changed. Subagents and ordinary sessions get nothing.
+    blocks, nothing is changed. A subagent of an accepted session gets the short subagent guidance on its own
+    connection the same way (changed in 0.2.11: OMP passes no parent guidance to a subagent, so without it a
+    subagent had no rule against spending through eval); ordinary sessions get nothing.
 37. The guidance text is owned by the daemon's configuration, at most 4 KiB, and covers: what the role owns; that
     merging, deploying, publishing, spending money and destroying data each need an explicit grant, which a review
     or a nudge to keep going is not; that work under a paused goal stays stopped until the user says to resume;

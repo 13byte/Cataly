@@ -46,14 +46,13 @@ const CHILD_WAIT: Duration = Duration::from_mins(3);
 const CHILD_OUTPUT: u64 = 8 * 1024;
 
 /// The owner-bound ops besides `update.install` (`hub::updater`), each the owner's CLI verb.
-pub(crate) const OPS: [&str; 14] = [
+/// `pr.follow` and `pr.unfollow` are not among them ([`follow`]).
+pub(crate) const OPS: [&str; 12] = [
     "hub.restart",
     "chat.restart",
     "config.reload",
     "job.enable",
     "job.disable",
-    "pr.follow",
-    "pr.unfollow",
     "voice.restart",
     "voice.reply",
     "model.set",
@@ -225,16 +224,6 @@ pub(crate) async fn act(hub: &Arc<Hub>, op: &str, input: &Value) -> Result<Strin
             };
             call(hub, verb, json!({ "name": name, "ack": true })).await?
         }
-        "pr.follow" | "pr.unfollow" => {
-            let verb = if op == "pr.follow" {
-                method::PR_FOLLOW
-            } else {
-                method::PR_UNFOLLOW
-            };
-            let params =
-                json!({ "target": p::PR.need(input, 200, true)?, "job": p::NAME.text(input) });
-            call(hub, verb, params).await?
-        }
         "voice.restart" => call(hub, method::VOICE_RESTART, json!({})).await?,
         "model.set" => model(hub, input).await?,
         "persona.set" => Box::pin(super::persona::set(hub, &word, input)).await?,
@@ -245,6 +234,18 @@ pub(crate) async fn act(hub: &Arc<Hub>, op: &str, input: &Value) -> Result<Strin
     };
     record(hub, op, &word, &done, false).await;
     Ok(done)
+}
+
+/// `pr.follow` and `pr.unfollow` without the owner's word (owner decision of 2026-12-07): following
+/// a PR only reads it and reports to the owner, and unfollowing undoes it.
+pub(crate) async fn follow(hub: &Hub, op: &str, input: &Value) -> Result<String, String> {
+    let verb = if op == "pr.follow" {
+        method::PR_FOLLOW
+    } else {
+        method::PR_UNFOLLOW
+    };
+    let params = json!({ "target": p::PR.need(input, 200, true)?, "job": p::NAME.text(input) });
+    call(hub, verb, params).await
 }
 
 /// One dispatcher method with the owner's authority, as `cataly <verb>` calls it.

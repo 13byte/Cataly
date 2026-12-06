@@ -610,10 +610,12 @@ export class Bridge {
 		if (!answer?.allow) safe(() => ctx?.abort?.());
 	}
 
-	/** Appends the hub's guidance once to the prompt list OMP passes in (EXT req. 36). */
+	/** Appends the hub's guidance once to the prompt list OMP passes in (EXT req. 36): a root session's to its main
+	 * agent, a subagent bridge's (it has a parent) to that subagent. */
 	guide(e: BeforeAgentStartEvent, ctx: Ctx): BeforeAgentStartEventResult | undefined {
 		const prompt: unknown = e.systemPrompt;
-		if (!this.main(ctx) || !this.guidance || !Array.isArray(prompt) || prompt.includes(this.guidance)) return;
+		const own = this.parent ? this.role !== "none" && ctx?.agent?.kind === "sub" : this.main(ctx);
+		if (!own || !this.guidance || !Array.isArray(prompt) || prompt.includes(this.guidance)) return;
 		return prompt.every(b => typeof b === "string") ? { systemPrompt: [...prompt, this.guidance] } : undefined;
 	}
 
