@@ -195,6 +195,8 @@
 
 ### Fixes
 
+- A subagent's own bridge connection can no longer run its parent's Cataly or lane tool. The hub
+  answers its tool calls with "a subagent has no Cataly tool"; its shell and model checks are unchanged.
 - When the owner asks Cataly to check or report something after `hub.restart`, it can keep that
   follow-up across the restart and post the result back to the original request. The restart
   acknowledgment and the final result have separate delivery records. The restart runs even when
