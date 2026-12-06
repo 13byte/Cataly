@@ -690,14 +690,14 @@ fn welcome(key: &str, hello: &Hello, lane: Option<&(String, String)>) -> Value {
     }
 }
 
+/// The answer to a subagent's tool call: its parent's role covers shell rules only.
+const SUB_NO_TOOL: &str = "a subagent has no Cataly tool";
+
 /// Answers a request off the read loop, so a slow lane action never stalls the connection. Shell
 /// and spawn calls and the model barrier carry facts the hub judges (EXT req. 32-35, 38-39; the
 /// lead has only rule 0 and no pin); tool calls and the stop gate go to their owners. A `bash` line
 /// that runs the session's own tool by name is refused with a pointer to the direct call, the only
 /// form OMP offers; a subagent has no tool, so the name is judged as usual there.
-/// The answer to a subagent's tool call: its parent's role covers shell rules only.
-const SUB_NO_TOOL: &str = "a subagent has no Cataly tool";
-
 fn answer_later(
     hub: &Arc<Hub>,
     tx: &mpsc::Sender<Response>,
