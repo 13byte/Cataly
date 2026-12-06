@@ -209,7 +209,9 @@
   which `ls`, `git` and `cargo` can print) or a character-set switch now goes whole. Before, only
   the ESC went, so `\e]0;title\a` read `]0;title`, and a hyperlink's address, query included,
   reached the thread. A link in a thread post also loses its user name and password:
-  `https://bob:secret@example.com/r.git` is posted as `https://example.com/r.git`.
+  `https://bob:secret@example.com/r.git` is posted as `https://example.com/r.git`. A link with a
+  `?` or `#` before its `@`, where a raw one in a password cannot be told from an `@` in the
+  query, is posted as `[link removed]`.
 - A subagent's own bridge connection can no longer run its parent's Cataly or lane tool. The hub
   answers its tool calls with "a subagent has no Cataly tool"; its shell and model checks are unchanged.
 - When the owner asks Cataly to check or report something after `hub.restart`, it can keep that

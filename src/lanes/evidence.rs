@@ -74,7 +74,8 @@ pub(crate) fn display(text: &str) -> String {
 /// Consumes the escape sequence after an ESC (ECMA-48): a CSI (`ESC [`) through its final byte; a
 /// control string (`ESC ]` such as a title or a hyperlink, `ESC P`, `ESC X`, `ESC ^`, `ESC _`)
 /// through BEL or ST (`ESC \`); else intermediate bytes and one final byte. An ESC inside a control
-/// string ends it and starts the next sequence; an ESC that starts no sequence goes alone.
+/// string ends it and starts the next sequence; an ESC that starts no sequence, or a control string
+/// that never ends, goes alone.
 fn skip_escape(chars: &mut Peekable<Chars<'_>>) {
     loop {
         match chars.peek() {
@@ -88,6 +89,12 @@ fn skip_escape(chars: &mut Peekable<Chars<'_>>) {
                 return;
             }
             Some(']' | 'P' | 'X' | '^' | '_') => {
+                // A control string that never ends keeps its text, so a stray introducer in tool
+                // output hides nothing after it.
+                let mut ahead = chars.clone();
+                if !ahead.any(|n| matches!(n, '\u{7}' | '\u{1b}')) {
+                    return;
+                }
                 chars.next();
                 loop {
                     match chars.next() {
@@ -137,16 +144,24 @@ pub(crate) fn thread_text(text: &str) -> String {
         let core = rest.trim_end_matches([',', '.', ';', ':', '!', '?', ')', ']', '"', '\'']);
         let trail = rest.get(core.len()..).unwrap_or_default();
         let cleaned = if core.starts_with("http://") || core.starts_with("https://") {
-            let link = core
-                .get(..core.find(['?', '#']).unwrap_or(core.len()))
-                .unwrap_or(core);
-            let (scheme, rest) = link.split_once("://").unwrap_or(("", link));
-            // The origin ends at the first `/`; credentials end at the last `@` before it.
+            let (scheme, rest) = core.split_once("://").unwrap_or(("", core));
             let authority = rest
                 .get(..rest.find('/').unwrap_or(rest.len()))
                 .unwrap_or(rest);
-            let host = authority.rfind('@').map_or(0, |at| at + 1);
-            format!("{scheme}://{}", rest.get(host..).unwrap_or(rest))
+            let origin_and_path = |s: &str| {
+                let end = s.find(['?', '#']).unwrap_or(s.len());
+                format!("{scheme}://{}", s.get(..end).unwrap_or(s))
+            };
+            match authority.rfind('@') {
+                // A `?` or `#` before the `@`: a raw one in a password, or an `@` in the query.
+                // Which one cannot be told, so neither is shown.
+                Some(at) if authority.get(..at).is_some_and(|u| u.contains(['?', '#'])) => {
+                    "[link removed]".to_string()
+                }
+                // The user name and password end at the last `@` before the path.
+                Some(at) => origin_and_path(rest.get(at + 1..).unwrap_or_default()),
+                None => origin_and_path(rest),
+            }
         } else if core.starts_with('/') && core.len() > 1 {
             "[path removed]".to_string()
         } else {
