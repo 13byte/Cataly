@@ -10,7 +10,7 @@
 //! fallback chain moves a usage-limited lead to the backup model (acceptance check 9). The bridge
 //! case: inert in an ordinary session (check 11), its start-up cost, and an accepted lead. The lead's
 //! tool and read-only commands run without asking, its tool named in `bash` is refused without a
-//! dialog, a write still asks, and the CLI and `eval` stay refused. An idle lead sleeps and an owner
+//! dialog, a write still asks, the CLI stays refused and `eval` follows `[lead] eval`. An idle lead sleeps and an owner
 //! message wakes it on the same session (debug builds, with the measurements of the lead's sleep).
 
 #![allow(
@@ -1598,6 +1598,15 @@ fn lead_asks(
     (dialog, result)
 }
 
+/// Starts the stopped hub again with the lead's config plus `extra` and waits for a live lead.
+fn restart_lead(hub: &mut TestHub, work: &Path, extra: &str) {
+    hub.write_config(&lead_config("fake/primary", Some(work), extra));
+    hub.start();
+    wait_lead(hub, |v| {
+        v["phase"] == "live" && v["bridge"]["connected"] == true
+    });
+}
+
 /// The owner's lines from the first runs of 0.1.1, where every one asked for approval: the bridge
 /// registers the lead's tool `essential`, so stock OMP 19.1.1 offers it only as a direct call that
 /// runs without asking (its `policy: allow`), and the hub's shell veto refuses a `bash` line that
@@ -1605,8 +1614,9 @@ fn lead_asks(
 /// own OMP settings (decision 19, DESIGN 12.2 A13): under OMP's default a command runs without a
 /// dialog; with the owner's `tools.approvalMode: always-ask` a write asks and the dialog reaches
 /// the hub. Rule 0 still refuses the CLI's `lead send` in the lead's shell. `eval` is offered by
-/// default and every cell asks even under OMP's default, so it never runs before the owner's
-/// answer; with `[lead] eval = "deny"` it is unavailable and never asks.
+/// default and, like any offered tool, runs without a dialog under OMP's default; with
+/// `[lead] eval = "ask"` every cell asks even under OMP's default, so it never runs before the
+/// owner's answer; with `[lead] eval = "deny"` it is unavailable and never asks.
 #[test]
 fn lead_follows_the_owners_omp_approval_settings_in_stock_omp() {
     if !enabled() {
@@ -1662,7 +1672,13 @@ fn lead_follows_the_owners_omp_approval_settings_in_stock_omp() {
         refused.contains("rule 0") && refused.contains("tell the owner"),
         "{refused}"
     );
+    // `eval = "on"` (the default): the owner's OMP default asks nothing, so the cell runs.
     let cell = json!({ "language": "js", "code": "console.log('EVAL' + '-RAN')" });
+    let ran = lead_calls(&hub, model, "eval", &cell);
+    assert!(ran.contains("EVAL-RAN"), "{ran}");
+    // `eval = "ask"`: every cell asks, Deny holds, Approve runs, the next cell asks again.
+    assert!(hub.stop().success());
+    restart_lead(&mut hub, &work, "eval = \"ask\"\n");
     let (dialog, denied) = lead_asks(&hub, model, "eval", &cell, "Deny");
     assert!(
         dialog.to_string().contains("eval") && dialog.to_string().contains("EVAL"),
@@ -1682,15 +1698,7 @@ fn lead_follows_the_owners_omp_approval_settings_in_stock_omp() {
         "tools:\n  approvalMode: always-ask\n",
     )
     .unwrap();
-    hub.write_config(&lead_config(
-        "fake/primary",
-        Some(&work),
-        "eval = \"deny\"\n",
-    ));
-    hub.start();
-    wait_lead(&hub, |v| {
-        v["phase"] == "live" && v["bridge"]["connected"] == true
-    });
+    restart_lead(&mut hub, &work, "eval = \"deny\"\n");
     let echo = json!({ "command": "echo again > again.txt" });
     let (dialog, denied) = lead_asks(&hub, model, "bash", &echo, "Deny");
     assert!(
