@@ -5201,3 +5201,155 @@ fn a_dialog_of_a_run_lane_events_woke_goes_to_the_lanes_thread() {
         assert!(hub.stop().success());
     }
 }
+
+/// A hub whose Cataly takes `/stop` and `멈춰` as stop words.
+fn stop_hub(fake: &FakeDiscord) -> TestHub {
+    let hub = relay_hub(fake, &[], "");
+    let config = std::fs::read_to_string(hub.config_path()).unwrap();
+    hub.write_config(&config.replacen(
+        "[lead]\n",
+        "[lead]\nstop_words = [\"/stop\", \"멈춰\"]\n",
+        1,
+    ));
+    hub
+}
+
+/// The aborts the fake OMP received.
+fn aborts(hub: &TestHub) -> usize {
+    std::fs::read_to_string(hub.root.join("bin/omp-data/aborts")).map_or(0, |t| t.lines().count())
+}
+
+/// A Discord message ID made now (its time is what makes a stop word fresh), `n` apart.
+fn id_now(n: u64) -> u64 {
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
+    ((u64::try_from(ms).unwrap() - 1_420_070_400_000) << 22) + n
+}
+
+/// Discord hand-offs recorded for stop words (`stops`) or for requests.
+fn handed(hub: &TestHub, stops: bool) -> i64 {
+    let db = rusqlite::Connection::open_with_flags(
+        hub.state().join("cataly.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    db.query_row(
+        "SELECT COUNT(*) FROM handoffs WHERE relay = 'discord' AND (target = '#stop') = ?1",
+        [stops],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+/// The bot's reply to the message `id`, once posted.
+fn bot_reply(fake: &FakeDiscord, id: u64) -> String {
+    let id = id.to_string();
+    let reply = fake.wait(WAIT, |f| {
+        f.creates()
+            .into_iter()
+            .find(|c| reference(c).as_deref() == Some(id.as_str()))
+    });
+    reply.body["content"].as_str().unwrap().to_string()
+}
+
+/// A stop word read live stops Cataly's running turn instead of reaching it: OMP gets an abort,
+/// the message is never handed to Cataly, and a reply to it says what was stopped. A stop word
+/// with nothing running says so and aborts nothing.
+#[test]
+fn a_stop_word_stops_the_running_turn_instead_of_reaching_cataly() {
+    let fake = FakeDiscord::start();
+    let mut hub = stop_hub(&fake);
+    hub.fixture("omp", "hold", Some("long work"));
+    hub.start();
+    ready(&hub);
+    let lead_is = |status: &'static str| {
+        hub.until(WAIT, || {
+            (hub.json(&["lead", "status", "--json"])["session"]["status"] == status).then_some(())
+        });
+    };
+    fake.say(FakeDiscord::message(CH, id_now(1), OWNER, "long work"));
+    lead_is("working");
+    let stop = id_now(2);
+    fake.say(FakeDiscord::message(CH, stop, OWNER, " /STOP "));
+    let text = bot_reply(&fake, stop);
+    assert!(text.contains("Cataly의 지금 턴을 멈췄습니다"), "{text}");
+    assert_eq!(aborts(&hub), 1);
+    lead_is("idle");
+    assert_eq!(queued(&hub, stop), 0);
+    assert!(
+        !requests(&hub).iter().any(|r| r.contains("STOP")),
+        "the stop word never reaches Cataly: {:?}",
+        requests(&hub)
+    );
+    assert_eq!(handed(&hub, false), 1, "only the request was handed off");
+    assert_eq!(
+        handed(&hub, true),
+        1,
+        "the stop is recorded, so it is taken once"
+    );
+    // Nothing running: nothing is aborted, and the reply says so.
+    let idle = id_now(3);
+    fake.say(FakeDiscord::message(CH, idle, OWNER, "멈춰"));
+    let text = bot_reply(&fake, idle);
+    assert!(text.contains("멈출 것이 없습니다"), "{text}");
+    assert_eq!(aborts(&hub), 1);
+    // Anything more than the stop word is a request.
+    fake.say(FakeDiscord::message(
+        CH,
+        id_now(4),
+        OWNER,
+        "/stop the build please",
+    ));
+    hub.until(WAIT, || (handed(&hub, false) == 2).then_some(()));
+    // The stop ended only the turn it reached: a later held turn runs to its answer.
+    let again = id_now(5);
+    fake.say(FakeDiscord::message(CH, again, OWNER, "long work again"));
+    lead_is("working");
+    hub.fixture("omp", "release", Some(""));
+    bot_reply(&fake, again);
+    assert_eq!(aborts(&hub), 1);
+    // The release finished only the later turn: the stopped one never answers.
+    std::thread::sleep(Duration::from_millis(500));
+    let answers = std::fs::read_to_string(session_file(&hub))
+        .unwrap()
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|e| e["message"]["role"] == "assistant")
+        .count();
+    assert_eq!(
+        answers, 2,
+        "the request after the stop and the later turn only"
+    );
+    assert!(hub.stop().success());
+}
+
+/// Stop words found by the catch-up read after a restart: one sent over a minute ago stops nothing
+/// and says so; one sent just now meets no turn that was running when it was sent (the hub's
+/// sessions all started after it), so it stops nothing either.
+#[test]
+fn a_stop_word_read_late_stops_nothing() {
+    let fake = FakeDiscord::start();
+    let mut hub = stop_hub(&fake);
+    hub.start();
+    ready(&hub);
+    assert!(hub.stop().success());
+    let old = id_now(11) - (120_000 << 22);
+    let recent = id_now(12);
+    fake.put(FakeDiscord::message(CH, old, OWNER, "/stop"));
+    fake.put(FakeDiscord::message(CH, recent, OWNER, "/stop"));
+    hub.start();
+    ready(&hub);
+    let text = bot_reply(&fake, old);
+    assert!(text.contains("1분이 넘어서야"), "{text}");
+    let text = bot_reply(&fake, recent);
+    assert!(
+        text.contains("멈출 것이 없습니다") || text.contains("이 메시지 뒤에 시작됐습니다"),
+        "{text}"
+    );
+    assert_eq!(aborts(&hub), 0);
+    assert_eq!(handed(&hub, true), 2);
+    assert_eq!(handed(&hub, false), 0);
+    assert!(hub.stop().success());
+}

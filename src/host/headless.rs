@@ -2067,13 +2067,17 @@ impl Control for Session {
         self.deliver_now(delivery).await
     }
 
-    async fn interrupt(&self) -> Result<String, String> {
+    async fn interrupt(&self, turn: Option<i64>) -> Result<String, String> {
         let _busy = self.begin()?;
         let inner = &self.inner;
         inner.readback().await?;
-        let running = inner.lock().latest.as_ref().is_some_and(|s| s.foreground);
+        let running = {
+            let st = inner.lock();
+            st.latest.as_ref().is_some_and(|s| s.foreground)
+                && turn.is_none_or(|t| st.turn_started_ms == Some(t))
+        };
         if !running {
-            return Err("nothing to interrupt".into());
+            return Err(super::NOTHING_TO_INTERRUPT.into());
         }
         // The abort is the hub's own interrupt: a turn it ends that only waits for background work
         // is over, and OMP will not resume it for that work (HOST req. 62).
@@ -3118,7 +3122,7 @@ mod tests {
         fake.set(|s| s.abort_awaits = true);
         assert!(
             session
-                .interrupt()
+                .interrupt(None)
                 .await
                 .unwrap()
                 .starts_with("interrupted")
@@ -3179,13 +3183,13 @@ mod tests {
         fake.wait_for(&session, |s| s.status == Status::Working)
             .await;
         fake.set(|s| s.abort_awaits = true);
-        session.interrupt().await.unwrap();
+        session.interrupt(None).await.unwrap();
         fake.wait_for(&session, |s| {
             s.status == Status::Idle && s.background_pending
         })
         .await;
         assert_eq!(
-            session.interrupt().await.unwrap_err(),
+            session.interrupt(None).await.unwrap_err(),
             "nothing to interrupt",
             "a second interrupt aborts nothing and must not release the work"
         );
@@ -3280,13 +3284,19 @@ mod tests {
         let fake = Fake::start();
         let session = started(&fake).await;
         assert_eq!(
-            session.interrupt().await.unwrap_err(),
+            session.interrupt(None).await.unwrap_err(),
             "nothing to interrupt"
         );
         fake.set(|s| s.streaming = true);
+        // A turn other than the one named is never aborted, checked after the readback.
+        assert_eq!(
+            session.interrupt(Some(1)).await.unwrap_err(),
+            "nothing to interrupt"
+        );
+        assert_eq!(fake.seen("abort").len(), 0);
         assert!(
             session
-                .interrupt()
+                .interrupt(None)
                 .await
                 .unwrap()
                 .starts_with("interrupted")

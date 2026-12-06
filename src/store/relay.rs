@@ -19,6 +19,9 @@ pub(crate) const RESTART_RESULT_SUFFIX: &str = "~restart";
 const OWED_KEEP: i64 = 200;
 /// The relay's recent-reply window, not the lifetime of an outstanding reply.
 pub(crate) const OWED_WINDOW_MS: i64 = 30 * 60 * 1000;
+/// The hand-off target of an owner's stop word (`[cataly] stop_words`): recorded so the message is
+/// never taken again, handed to no session. No lane key or inbox target starts with `#`.
+pub(crate) const STOP_TARGET: &str = "#stop";
 /// Retry eligibility is separate from whether the owner has received a confirmed answer.
 const OWED_OUTSTANDING: &str = "o.settled_ms IS NULL";
 /// A request's done mark is recorded as a read mark under the request's message with this suffix,

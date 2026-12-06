@@ -12,6 +12,7 @@ pub(crate) mod http;
 pub(crate) mod intake;
 pub(crate) mod pipeline;
 pub(crate) mod slack;
+pub(crate) mod stop;
 pub(crate) mod telegram;
 pub(crate) mod text;
 
@@ -93,6 +94,10 @@ pub(crate) trait Relay: Send + Sync + 'static {
 
     /// The queued raw message as the normalised owner message (MSG-01).
     fn normalise(&self, row: &crate::store::relay::QueueRow) -> Result<Inbound, String>;
+
+    /// When the platform says the queued message was first sent, in epoch milliseconds (an edit
+    /// keeps the time of the message it edits); `None` when it does not say.
+    fn sent_ms(&self, row: &crate::store::relay::QueueRow) -> Option<i64>;
 
     /// Another room bound to `source` that takes the whole answer to it instead of a reply in `room`
     /// (Discord: the thread started from that message). `None` keeps the reply in `room`; `Err`

@@ -112,6 +112,12 @@ impl Relay for DiscordRelay {
         types::normalise(&raw, parent)
     }
 
+    /// The time in the message's own ID.
+    fn sent_ms(&self, row: &QueueRow) -> Option<i64> {
+        let raw: Value = serde_json::from_str(&row.raw).ok()?;
+        Snowflake::parse(raw.get("id")?.as_str()?).map(Snowflake::sent_ms)
+    }
+
     /// The thread started from the request, looked up within 5 s (DISC-OUT req. 25).
     async fn answer_room(&self, room: &str, source: &str) -> Result<Option<String>, String> {
         if !self.follow_threads {
@@ -1490,8 +1496,11 @@ impl<T: Runtime> Intake<T> {
             .flatten()
             .and_then(|v| v.parse::<i64>().ok());
         let away = crate::jobs::duration_ms(self.settings().away);
+        // A stop word is no return: it would wake Cataly with a digest right after stopping it.
+        let stop_word = self.pipeline.stop_word(&inbound);
         let step = self.pipeline.hand_off(row, &inbound, read_at, None).await;
         if let Some(previous) = previous
+            && !stop_word
             && now_ms() - previous >= away
         {
             self.digest(previous);

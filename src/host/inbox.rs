@@ -1993,7 +1993,7 @@ mod tests {
         fake.set(|s| s.abort_awaits = true);
         assert!(
             session
-                .interrupt()
+                .interrupt(None)
                 .await
                 .unwrap()
                 .starts_with("interrupted")
@@ -2013,7 +2013,7 @@ mod tests {
         );
         assert_eq!(fake.seen("follow_up").len(), 0);
         assert_eq!(
-            session.interrupt().await.unwrap_err(),
+            session.interrupt(None).await.unwrap_err(),
             "nothing to interrupt"
         );
         assert_eq!(session.snapshot().status, Status::Idle);

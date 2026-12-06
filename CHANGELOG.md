@@ -259,6 +259,16 @@
   name your configured model first: `리드: 대기 · claude-opus-5-5 (대체 중: deepseek-v4.1-flash,
   Refusal (cyber))`.
 
+### Stop words
+
+- `[cataly] stop_words` (off by default), such as `["/stop", "멈춰"]`: send only one of them, on
+  Discord, Telegram or Slack, and the turn under way stops at once instead of the message reaching
+  anyone: in a work session's thread that work session's, elsewhere Cataly's. A reply says what
+  was stopped, or that nothing was running. The conversation stays; only the current turn ends.
+  It stops only a turn that was already running when you sent it, and only when it reaches
+  Cataly within a minute of your sending it; otherwise it stops nothing and asks you to send it
+  again.
+
 ### Discord
 
 - Typing shows while the lead works on your message, renewed every 8 seconds, and stops when the

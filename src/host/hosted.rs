@@ -96,8 +96,8 @@ impl Control for Hosting {
         each!(self, s => s.deliver(delivery).await)
     }
 
-    async fn interrupt(&self) -> Result<String, String> {
-        each!(self, s => s.interrupt().await)
+    async fn interrupt(&self, turn: Option<i64>) -> Result<String, String> {
+        each!(self, s => s.interrupt(turn).await)
     }
 
     async fn resolve_model(

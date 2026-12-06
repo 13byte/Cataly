@@ -76,6 +76,11 @@ impl Snowflake {
         i64::try_from(self.0.get()).unwrap_or(i64::MAX)
     }
 
+    /// When Discord made the ID, in Unix milliseconds.
+    pub(crate) fn sent_ms(self) -> i64 {
+        i64::try_from((self.0.get() >> 22).saturating_add(EPOCH_MS)).unwrap_or(i64::MAX)
+    }
+
     /// The smallest ID made at Unix time `ms`.
     pub(crate) fn at_ms(ms: i64) -> i64 {
         let since = u64::try_from(ms).unwrap_or(0).saturating_sub(EPOCH_MS);

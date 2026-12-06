@@ -20,6 +20,7 @@ use tokio::sync::{Notify, RwLock, watch};
 
 use super::context::{self, Context};
 use super::intake::{LeadAnswer, Shared};
+use super::stop::{self, Aim, Refusal};
 use super::{Inbound, PartOutcome, Relay};
 use crate::config::Config;
 use crate::host::inbox::{self, Message, Receipt, ReceiptState};
@@ -31,7 +32,7 @@ use crate::omp::transcript::{self, Reply};
 use crate::store::Store;
 use crate::store::relay::{
     Arrived, HandoffRow, OWED_WINDOW_MS, PartRow, QueueKey, QueueRow, RESTART_RESULT_SUFFIX,
-    RelayDone, RelayWrite, done_mark,
+    RelayDone, RelayWrite, STOP_TARGET, done_mark,
 };
 use crate::sys::latency::Latency;
 use crate::sys::{now_ms, secrets};
@@ -845,6 +846,11 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
                 return Ok(Step::Held("an earlier hand-off failed".into()));
             }
         }
+        // A message once taken as a stop stays one, whatever the stop words are now.
+        let taken_as_stop = found.is_some_and(|h| h.target == STOP_TARGET);
+        if taken_as_stop || (found.is_none() && self.stop_word(inbound)) {
+            return self.stop(row, inbound, read_at).await;
+        }
         let mut text = self.spill(inbound, self.text_for(inbound).await);
         self.remember(&inbound.room, &inbound.message, "owner", &inbound.text)
             .await;
@@ -903,6 +909,120 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
         let text = self.answer_notice(row, text);
         self.lead_hand_off(row, handed, text, request_id, read_at)
             .await
+    }
+
+    /// Whether the message is only one of `[cataly] stop_words`, with no file: a stop, not a request.
+    pub(crate) fn stop_word(&self, inbound: &Inbound) -> bool {
+        inbound.attachments.is_empty()
+            && self
+                .config
+                .borrow()
+                .lead
+                .as_ref()
+                .is_some_and(|l| l.is_stop_word(&inbound.text))
+    }
+
+    /// A stop word stops the current turn of the room's session (the work session whose thread it
+    /// is, else Cataly) instead of reaching it, and the reply says what came of it. Its record goes
+    /// first, so it is taken once however often it is delivered, and a restart never applies it
+    /// again. It acts only when [`stop::fresh`] (sent within a minute) and only on a turn already
+    /// running when it was sent ([`stop::meant`]): a stop sent long ago, a turn that started after
+    /// it or one that ended meanwhile is not stopped. The interrupt and the reply run beside the
+    /// round.
+    async fn stop(
+        self: &Arc<Self>,
+        row: &QueueRow,
+        inbound: &Inbound,
+        read_at: Option<Instant>,
+    ) -> Result<Step, String> {
+        let taken = RelayWrite::Handed {
+            relay: R::NAME.into(),
+            room: row.room.clone(),
+            message: row.message.clone(),
+            seq: row.seq,
+            target: STOP_TARGET.into(),
+            request_id: Self::request_id(&row.room, &row.message),
+            digest: inbox::digest("relay", &inbound.stable),
+            owed: None,
+        };
+        self.store.relay(taken).await.map_err(|e| e.to_string())?;
+        self.finish(&row.room, &row.message, Some("delivered"))
+            .await?;
+        // A sending time after the hub had the message is the platform's clock running ahead: the
+        // hub's reading (live), else its queueing (found again later), bounds it, so a turn begun
+        // after the stop arrived is never its aim.
+        let now = now_ms();
+        let had_ms = read_at.map_or(row.created_ms, |at| {
+            now - i64::try_from(at.elapsed().as_millis()).unwrap_or(i64::MAX)
+        });
+        let sent = self.relay.sent_ms(row).map(|sent| sent.min(had_ms));
+        let aim = match sent.filter(|_| stop::fresh(sent, now)) {
+            None => Aim::None(None, Refusal::Late),
+            Some(sent) => match self.lanes.owner(R::NAME, &row.room).await {
+                Err(why) => Aim::None(
+                    None,
+                    Refusal::Session(format!("this room's work session could not be read: {why}")),
+                ),
+                Ok(Some(Err(why))) => Aim::None(None, Refusal::Session(why)),
+                Ok(Some(Ok(key))) => match stop::meant(self.lanes.running_turn(&key), sent) {
+                    Ok(turn) => Aim::Work(key, turn),
+                    Err(why) => Aim::None(Some(key), why),
+                },
+                Ok(None) => match stop::meant(self.lead.running_turn(), sent) {
+                    Ok(turn) => Aim::Lead(turn),
+                    Err(why) => Aim::None(None, why),
+                },
+            },
+        };
+        let me = Arc::clone(self);
+        let (room, message) = (row.room.clone(), row.message.clone());
+        tokio::spawn(async move {
+            let english = me.config.borrow().hub.language == crate::config::Language::English;
+            let (what, outcome) = match aim {
+                Aim::Lead(turn) => (None, stop::outcome(me.lead.interrupt_turn(turn).await)),
+                Aim::Work(key, turn) => {
+                    let done = stop::outcome(me.lanes.interrupt_turn(&key, turn).await);
+                    (Some(key), done)
+                }
+                Aim::None(what, why) => (what, Err(why)),
+            };
+            log::info(
+                "stop word",
+                &[
+                    ("relay", &R::NAME),
+                    ("room", &room),
+                    ("work", &what.as_deref().unwrap_or("Cataly")),
+                    (
+                        "outcome",
+                        &match &outcome {
+                            Ok(()) => "stopped".to_string(),
+                            Err(e) => e.why(),
+                        },
+                    ),
+                ],
+            );
+            let text = stop::reply(what.as_deref(), &outcome, english);
+            let parts = match me.relay.parts(&text) {
+                Ok(parts) => parts,
+                Err(why) => {
+                    log::warn(
+                        "stop reply refused",
+                        &[("relay", &R::NAME), ("error", &why)],
+                    );
+                    return;
+                }
+            };
+            let Some(first) = parts.first() else { return };
+            let nonce = me.relay.nonce(&room, &format!("{message}~stop"), 0);
+            match me.relay.post(&room, Some(&message), first, &nonce).await {
+                PartOutcome::Posted { .. } | PartOutcome::SourceGone => {}
+                outcome => log::warn(
+                    "stop reply not posted",
+                    &[("relay", &R::NAME), ("outcome", &format!("{outcome:?}"))],
+                ),
+            }
+        });
+        Ok(Step::Done)
     }
 
     /// A queued message whose hand-off is in doubt is never handed again. It is still queued after

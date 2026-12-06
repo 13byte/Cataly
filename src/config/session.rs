@@ -136,6 +136,55 @@ pub(crate) struct LeadSettings {
     pub(crate) lane_threads: LaneThreads,
     /// The lead's eval setting: `ask` (default) holds every cell for the owner, `deny` hides eval.
     pub(crate) eval: Eval,
+    /// Owner messages that stop the current turn of the room's session instead of reaching it,
+    /// lowercased; empty (the default) turns the stop off.
+    pub(crate) stop_words: Vec<String>,
+}
+
+/// `[cataly] stop_words`: at most this many, each at most this many characters.
+const STOP_WORDS_MAX: usize = 16;
+const STOP_WORD_CHARS: usize = 32;
+
+/// `[cataly] stop_words`: one-line words or short phrases, kept lowercased and trimmed.
+fn stop_words(errors: &mut Vec<ConfigError>, l: &mut Section<'_>) -> Vec<String> {
+    let words = l.strings(errors, "stop_words").unwrap_or_default();
+    if words.len() > STOP_WORDS_MAX {
+        errors.push(l.error(
+            "stop_words",
+            &format!("at most {STOP_WORDS_MAX} stop words"),
+        ));
+        return Vec::new();
+    }
+    let mut kept = Vec::new();
+    for word in words {
+        let word = word.trim().to_lowercase();
+        if word.is_empty()
+            || word.chars().count() > STOP_WORD_CHARS
+            || word.chars().any(char::is_control)
+        {
+            errors.push(l.error(
+                "stop_words",
+                &format!("each stop word is 1 to {STOP_WORD_CHARS} characters on one line"),
+            ));
+            return Vec::new();
+        }
+        if !kept.contains(&word) {
+            kept.push(word);
+        }
+    }
+    kept
+}
+
+impl LeadSettings {
+    /// Whether the owner's `text` is exactly one of the stop words, case and surrounding blanks
+    /// aside. Nothing else is stripped: `/stop@some_bot` is addressed to a bot, maybe another.
+    pub(crate) fn is_stop_word(&self, text: &str) -> bool {
+        if self.stop_words.is_empty() {
+            return false;
+        }
+        let text = text.trim().to_lowercase();
+        self.stop_words.contains(&text)
+    }
 }
 
 /// `[cataly] answers`: who posts Cataly's answer to an owner message.
@@ -373,6 +422,7 @@ fn lead_section(
     let answers = answers(errors, &mut l);
     let lane_threads = lane_threads(errors, &mut l, warnings);
     let eval = eval(errors, &mut l);
+    let stop_words = stop_words(errors, &mut l);
     l.finish(errors);
     let model = model.filter(|m| model_selector(m))?;
     Some(LeadSettings {
@@ -386,6 +436,7 @@ fn lead_section(
         answers,
         lane_threads,
         eval,
+        stop_words,
     })
 }
 
@@ -529,6 +580,51 @@ mod tests {
             let errors = lead(&format!("idle_sleep = {bad}")).unwrap_err();
             assert!(
                 errors.iter().any(|e| e.path == "lead.idle_sleep"),
+                "{bad}: {errors:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn stop_words_are_off_by_default_and_match_whole_messages() {
+        let lead = |extra: &str| {
+            crate::config::parse(&format!("[cataly]\nmodel = \"p/m\"\n{extra}"))
+                .map(|c| c.lead.unwrap())
+        };
+        let none = lead("").unwrap();
+        assert_eq!(none.stop_words.len(), 0);
+        assert!(!none.is_stop_word("/stop"));
+        let some = lead("stop_words = [\" /Stop \", \"멈춰\", \"/stop\"]").unwrap();
+        assert_eq!(some.stop_words, ["/stop", "멈춰"]);
+        for yes in ["/stop", " /STOP\n", "멈춰"] {
+            assert!(some.is_stop_word(yes), "{yes:?}");
+        }
+        for no in [
+            "/stop now",
+            "please /stop",
+            "멈춰 줘",
+            "/stop@other_bot",
+            "stop",
+        ] {
+            assert!(!some.is_stop_word(no), "{no:?}");
+        }
+        let many = format!(
+            "stop_words = [{}]",
+            (0..17)
+                .map(|n| format!("\"w{n}\""))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        for bad in [
+            "stop_words = [\"\"]",
+            "stop_words = [\"a\\nb\"]",
+            "stop_words = [\"123456789012345678901234567890123\"]",
+            "stop_words = \"/stop\"",
+            many.as_str(),
+        ] {
+            let errors = lead(bad).unwrap_err();
+            assert!(
+                errors.iter().any(|e| e.path == "cataly.stop_words"),
                 "{bad}: {errors:?}"
             );
         }
