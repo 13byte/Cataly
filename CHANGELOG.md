@@ -224,6 +224,11 @@
 - A cron job whose hub was down long enough to miss 1,000 runs (about 17 hours for a job every
   minute) now still runs the occurrence due when the hub is back, as it does after a shorter stop.
   Before, the count of skipped runs stopped at 1,000 and the run due right then was lost too.
+- The shell rule against spending a saved reset now also catches the command behind a leading
+  redirection such as `2>/dev/null` or `2>&1`. It no longer refuses a command that only quotes the
+  refused one in single quotes or escaped backquotes, such as a commit message describing it,
+  except in a value assigned to a variable or a line with a here-document or `$'…'` quoting, which
+  it still reads as written.
 - A subagent's own bridge connection can no longer run its parent's Cataly or lane tool. The hub
   answers its tool calls with "a subagent has no Cataly tool"; its shell and model checks are unchanged.
 - When the owner asks Cataly to check or report something after `hub.restart`, it can keep that

@@ -28,19 +28,47 @@ const NESTING: usize = 4;
 /// `(`, `)`, backquotes, `$(` and line breaks end a segment; quotes are removed and backslash
 /// escapes applied; `${…}` stays in its word. A quoted word keeps its spaces.
 fn segments(command: &str) -> Vec<Vec<String>> {
+    words(command)
+        .into_iter()
+        .map(|segment| segment.into_iter().map(|w| w.text).collect())
+        .collect()
+}
+
+/// A word of a segment, and where the shell substitutes a command inside it: a backquote or `$(`
+/// in double quotes, or one inside an unquoted `${…}`. One in single quotes or after a backslash is
+/// text. Each is read again from where it starts, so a quote character before it in the same word
+/// (`"don't $(…)"`) cannot hide it.
+struct Word {
+    text: String,
+    subs: Vec<usize>,
+}
+
+/// [`segments`] with each word's [`Word::subs`]. `&` right after an unquoted `<` or `>` belongs to
+/// the redirection (`2>&1`, `>&2`), not a segment break. Where the shell's quoting cannot be
+/// followed here (a here-document, `$'…'`, a quote left open), every word holding a backquote or
+/// `$(` is read again whole, as written.
+fn words(command: &str) -> Vec<Vec<Word>> {
     let mut out = Vec::new();
-    let mut words: Vec<String> = Vec::new();
+    let mut words: Vec<Word> = Vec::new();
     let mut word = String::new();
+    let mut subs: Vec<usize> = Vec::new();
     let mut started = false;
+    let mut redirect = false;
+    let mut unsure = false;
     let mut quote: Option<char> = None;
     let mut chars = command.chars().peekable();
-    let end_word = |words: &mut Vec<String>, word: &mut String, started: &mut bool| {
-        if *started {
-            words.push(std::mem::take(word));
-            *started = false;
-        }
-    };
+    let end_word =
+        |words: &mut Vec<Word>, word: &mut String, subs: &mut Vec<usize>, started: &mut bool| {
+            if *started {
+                words.push(Word {
+                    text: std::mem::take(word),
+                    subs: std::mem::take(subs),
+                });
+                *started = false;
+            }
+        };
     while let Some(c) = chars.next() {
+        let after_redirect = std::mem::take(&mut redirect);
         match (quote, c) {
             (Some(q), c) if c == q => quote = None,
             (Some('"'), '\\')
@@ -49,6 +77,14 @@ fn segments(command: &str) -> Vec<Vec<String>> {
                     .is_some_and(|n| matches!(n, '"' | '\\' | '$' | '`')) =>
             {
                 word.extend(chars.next());
+            }
+            (Some('"'), '`') => {
+                subs.push(word.len());
+                word.push(c);
+            }
+            (Some('"'), '$') if chars.peek() == Some(&'(') => {
+                subs.push(word.len());
+                word.push(c);
             }
             (Some(_), c) => word.push(c),
             (None, '\'' | '"') => (quote, started) = (Some(c), true),
@@ -59,6 +95,7 @@ fn segments(command: &str) -> Vec<Vec<String>> {
                 }
             }
             (None, '$') if chars.peek() == Some(&'{') => {
+                let at = word.len();
                 word.push('$');
                 for inner in chars.by_ref() {
                     word.push(inner);
@@ -66,29 +103,57 @@ fn segments(command: &str) -> Vec<Vec<String>> {
                         break;
                     }
                 }
+                let braced = word.get(at..).unwrap_or_default();
+                if let Some(sub) = braced.find("$(").into_iter().chain(braced.find('`')).min() {
+                    subs.push(at + sub);
+                }
+                started = true;
+            }
+            (None, '&') if after_redirect => {
+                word.push(c);
                 started = true;
             }
             (None, c)
                 if matches!(c, ';' | '&' | '|' | '(' | ')' | '`' | '\n')
                     || (c == '$' && chars.peek() == Some(&'(')) =>
             {
-                end_word(&mut words, &mut word, &mut started);
+                end_word(&mut words, &mut word, &mut subs, &mut started);
                 if !words.is_empty() {
                     out.push(std::mem::take(&mut words));
                 }
             }
-            (None, c) if c.is_whitespace() => end_word(&mut words, &mut word, &mut started),
+            (None, c) if c.is_whitespace() => {
+                end_word(&mut words, &mut word, &mut subs, &mut started);
+            }
             (None, c) => {
+                // A here-document's body, or `$'…'` quoting, is not tokenised as the shell reads it.
+                unsure |= matches!((c, chars.peek()), ('<', Some('<')) | ('$', Some('\'')));
+                redirect = matches!(c, '<' | '>');
                 word.push(c);
                 started = true;
             }
         }
     }
-    end_word(&mut words, &mut word, &mut started);
+    end_word(&mut words, &mut word, &mut subs, &mut started);
     if !words.is_empty() {
         out.push(words);
     }
+    if unsure || quote.is_some() {
+        read_as_written(&mut out);
+    }
     out
+}
+
+/// Every word with a backquote or `$(` is read again whole and from each substitution: its quotes
+/// may be literal (a here-document's body).
+fn read_as_written(out: &mut [Vec<Word>]) {
+    for w in out.iter_mut().flatten() {
+        let starts = w.text.match_indices("$(").chain(w.text.match_indices('`'));
+        let starts: Vec<usize> = starts.map(|(at, _)| at).collect();
+        if !starts.is_empty() {
+            w.subs = std::iter::once(0).chain(starts).collect();
+        }
+    }
 }
 
 /// `NAME=value` as (name, value), when `word` is an assignment.
@@ -137,17 +202,27 @@ fn omp_spends(args: &[String]) -> bool {
         || (has("config") && has("set") && args.iter().any(|a| a.to_lowercase().contains("resets")))
 }
 
-/// Rule 0 for one segment whose words are already resolved where they can be.
-fn segment_blocked(raw: &[String], words: &[Option<String>], depth: usize) -> bool {
-    // A substitution inside any word runs too.
-    let nested = raw
-        .iter()
-        .any(|w| (w.contains("$(") || w.contains('`')) && blocked_at(w, depth + 1));
+/// Rule 0 for one segment whose words after `at` leading assignments are already resolved where
+/// they can be.
+fn segment_blocked(raw: &[Word], at: usize, words: &[Option<String>], depth: usize) -> bool {
+    // A substitution inside any word runs too, unless the shell reads it as text: in single quotes
+    // or after a backslash. A word read again (a substitution, a quoted command line) is split with
+    // its own quotes, as the shell that runs it would. A value assigned to a variable may run later
+    // (`eval "$x"`), so it is read again whole, quotes or not.
+    let nested = raw.iter().any(|w| {
+        w.subs
+            .iter()
+            .any(|&s| blocked_at(w.text.get(s..).unwrap_or_default(), depth + 1))
+            || (assignment(&w.text).is_some()
+                && (w.text.contains("$(") || w.text.contains('`'))
+                && blocked_at(&w.text, depth + 1))
+    });
     let start = words
         .iter()
         .take_while(|w| w.as_deref().is_some_and(|w| KEYWORDS.contains(&w)))
         .count();
     let words = words.get(start..).unwrap_or_default();
+    let raw = raw.get(at + start..).unwrap_or_default();
     let Some(first) = words.first() else {
         return nested;
     };
@@ -163,20 +238,26 @@ fn segment_blocked(raw: &[String], words: &[Option<String>], depth: usize) -> bo
         Some(w) => base(w) == "omp" && omp_spends(&rest(i + 1)),
         None => omp_spends(&rest(i + 1)),
     };
-    let runner = first
-        .as_deref()
-        .is_some_and(|c| RUNNERS.contains(&base(c)) || c.starts_with(['<', '>']));
+    // A leading redirection (`>out`, `2>/dev/null`, `2>&1`) runs the command after it.
+    let runner = first.as_deref().is_some_and(|c| {
+        RUNNERS.contains(&base(c))
+            || c.trim_start_matches(|d: char| d.is_ascii_digit())
+                .starts_with(['<', '>'])
+    });
     let later = || words.iter().enumerate().skip(1);
     // A runner that takes a command line in one word, anywhere a runner puts it in command position.
     let code = |w: &Option<String>| w.as_deref().is_some_and(|w| CODE.contains(&base(w)));
     let runs_code = code(first) || (runner && later().any(|(_, w)| code(w)));
+    // A command line is judged as resolved, or as written when the hub cannot resolve it: the shell
+    // that runs it reads its own quotes and substitutions.
+    let command_line = |w: &str| w.chars().any(char::is_whitespace) && blocked_at(w, depth + 1);
     nested
         || blocked_here(0, first)
         || (runner && later().any(|(i, w)| blocked_here(i, w)))
         || (runs_code
-            && later().any(|(_, w)| {
-                w.as_deref()
-                    .is_some_and(|w| w.chars().any(char::is_whitespace) && blocked_at(w, depth + 1))
+            && later().any(|(i, w)| match w {
+                Some(w) => command_line(w),
+                None => raw.get(i).is_some_and(|r| command_line(&r.text)),
             }))
 }
 
@@ -185,9 +266,9 @@ fn blocked_at(command: &str, depth: usize) -> bool {
         return true;
     }
     let mut vars = HashMap::new();
-    segments(command).iter().any(|words| {
+    words(command).iter().any(|words| {
         let mut at = 0;
-        while let Some((name, value)) = words.get(at).and_then(|w| assignment(w)) {
+        while let Some((name, value)) = words.get(at).and_then(|w| assignment(&w.text)) {
             if let Some(v) = resolve(value, &vars) {
                 vars.insert(name.to_string(), v);
             } else {
@@ -195,9 +276,12 @@ fn blocked_at(command: &str, depth: usize) -> bool {
             }
             at += 1;
         }
-        let resolved: Vec<Option<String>> =
-            words.iter().skip(at).map(|w| resolve(w, &vars)).collect();
-        segment_blocked(words, &resolved, depth)
+        let resolved: Vec<Option<String>> = words
+            .iter()
+            .skip(at)
+            .map(|w| resolve(&w.text, &vars))
+            .collect();
+        segment_blocked(words, at, &resolved, depth)
     })
 }
 
@@ -265,6 +349,37 @@ mod tests {
             "while ! omp usage reset; do :; done",
             "o\\mp usage reset",
             "x=1 /opt/bin/omp usage reset",
+            // A leading redirection, with or without a descriptor number, runs what follows.
+            "2>/dev/null omp usage reset",
+            "2>&1 omp usage reset",
+            ">&2 omp usage reset",
+            "x; 2> err omp usage reset",
+            // A substitution in double quotes runs, also inside a quoted command line.
+            "echo \"`omp usage reset`\"",
+            "echo \"a $(omp usage reset) b\"",
+            "sh -c \"echo \\`omp usage reset\\`\"",
+            "sh -c 'echo \"$(omp usage reset)\"'",
+            // A quote character before a substitution in the same word hides nothing.
+            "echo \"Don't run $(omp usage reset)\"",
+            "git commit -m \"it's done: $(omp usage reset)\"",
+            "echo \"it's `omp usage reset`\"",
+            "echo \"$(true) don't $(omp usage reset)\"",
+            "eval \"echo '$(omp usage reset)'\"",
+            "echo \"'$(omp usage reset)'\"",
+            "echo \"${x:-it's} $(omp usage reset)\"",
+            // A value set aside for later runs where the variable is used.
+            "x='$(omp usage reset)'; eval \"$x\"",
+            "x='echo $(omp usage reset)'; sh -c \"$x\"",
+            "x='a $(omp usage reset)'; eval $x",
+            "export x='$(omp usage reset)'; eval \"$x\"",
+            // A here-document, `$'…'` or a quote left open is read as written, its quotes perhaps
+            // literal.
+            "cat <<EOF\nit's\n$(omp usage reset)\nEOF",
+            "sh <<EOF\necho it's $(omp usage reset)\nEOF",
+            "cat <<X\n\"'\"'$(omp usage reset)'\"'\"\nX",
+            "echo $'\\'' $(omp usage reset)",
+            // A substitution inside an unquoted `${…}` runs.
+            "echo ${x:-$(omp usage reset)}",
         ] {
             assert!(rule_zero(cmd), "{cmd}");
         }
@@ -288,6 +403,14 @@ mod tests {
             "omp usage --json",
             "omp config set theme dark",
             "ls $HOME && $PYTHON -m pip install x",
+            // A backquote or `$(` in single quotes, or after a backslash, is text.
+            "git commit -m 'refuse `omp usage reset` in the shell'",
+            "echo '$(omp usage reset)'",
+            "echo \\`omp usage reset\\`",
+            "echo \"\\`omp usage reset\\`\"",
+            "cargo test 2>&1 | tail -5",
+            "echo ${x:-$(date)} \"it's $(date)\"",
+            "cat <<EOF\nit's\n$(date)\nEOF",
         ] {
             assert!(!rule_zero(cmd), "{cmd}");
         }
