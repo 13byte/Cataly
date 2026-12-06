@@ -697,6 +697,12 @@ impl Relay for SlackRelay {
         format!("{room}/{source}/{index}")
     }
 
+    /// The message's `ts`.
+    fn sent_ms(&self, row: &QueueRow) -> Option<i64> {
+        let m: Value = serde_json::from_str(&row.raw).ok()?;
+        ts_seq(m.get("ts")?.as_str()?).map(|micros| micros / 1000)
+    }
+
     fn normalise(&self, row: &QueueRow) -> Result<Inbound, String> {
         let m: Value = serde_json::from_str(&row.raw).map_err(|e| e.to_string())?;
         let text = m
@@ -725,6 +731,8 @@ impl Relay for SlackRelay {
             seq: row.seq,
             reply_to: None,
             plain: attachments.is_empty(),
+            // `message_changed` is dropped before this (DISC-IN req. 43a).
+            edited: false,
             stable: format!("{}|{text}|{attachments:?}", row.message),
             text,
             data: Vec::new(),

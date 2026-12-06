@@ -2188,7 +2188,18 @@ impl<R: Runtime> Lead<R> {
     }
 
     pub(crate) async fn interrupt(&self) -> Result<String, String> {
-        self.live()?.interrupt().await
+        self.live()?.interrupt(None).await
+    }
+
+    /// The turn the lead runs now ([`super::running_turn`]); `None` when it runs none.
+    pub(crate) fn running_turn(&self) -> Option<i64> {
+        super::running_turn(&*self.snapshot()?)
+    }
+
+    /// Interrupts the lead's turn only while it is still the one [`Self::running_turn`] named, so
+    /// a stop never lands on a later turn.
+    pub(crate) async fn interrupt_turn(&self, turn: i64) -> Result<String, String> {
+        self.live()?.interrupt(Some(turn)).await
     }
 
     /// The lead's state as the panel words it, read without the store.

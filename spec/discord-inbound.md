@@ -226,6 +226,27 @@ operator who configures the daemon (in practice the same person).
     stopped and waking stopped sessions is enabled, the daemon starts it and then delivers.
 43. A held message keeps the read position where it is; the next handling round retries it. Holds
     are per conversation; other conversations continue.
+43a. (Added in 0.2.11, off by default.) With `[cataly] stop_words`, an owner message with no file
+     whose whole text is one of them (case and surrounding blanks aside, nothing else stripped),
+     and that is not an edit of an earlier message (Telegram queues edits; they go on as before),
+     is a stop, not a request, before step (b). It is recorded as a hand-off to no session and
+     finished at once, so it is taken once however often it is delivered and never again after a
+     restart. It acts only within 60 s of its sending (the platform's own time: the Discord ID,
+     Telegram `date`, Slack `ts`), however it arrives (live, caught up, replayed, behind a held
+     message): then the turn the conversation's session (the lane whose thread it is, whatever
+     `lane_threads` says, else the lead) runs, a turn waiting on a dialog included, is interrupted
+     if it started before the stop was sent (no slack for the clocks: a turn that began just as
+     it was sent may be refused, a later one never stopped; a sending time after the hub read or
+     queued the message counts as that time), checked once more by the runtime
+     after its state readback, right before the abort. A stop sent over 60 s before, a turn that
+     started after it was sent (every turn after a restart) or ended meanwhile, a lane owner that
+     could not be read, or a terminal (Tern) session, whose bridge cannot hold a command to a
+     turn, stops nothing. A turn and the next one
+     with no idle readback between them count as one turn, the session busy throughout; and
+     OMP's abort names no turn, so a turn changing in the instant between that last check and the
+     abort is not told apart. A reply to the message says what was stopped or why nothing was
+     (sent too long ago, nothing running, a newer turn, stop unconfirmed, refused).
+     A stop is not the owner's return for the away digest. Applies on every relay.
 44. After a successful hand-off to step (a) or (b), the daemon adds a ⏳ reaction to the owner's
     message. A failed reaction is logged and never causes a second hand-off. The lead's own read
     mark, and the ✅ that replaces the ⏳ once the answer is posted, are part of the outbound spec

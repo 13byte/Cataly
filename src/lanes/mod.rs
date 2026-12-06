@@ -744,7 +744,7 @@ impl<R: Runtime> Lanes<R> {
                 let key = key()?;
                 let _turn = self.turn(key).await?;
                 let (_, _, session) = self.control_session(key, p::REVISION.text(input)).await?;
-                text(session.interrupt().await?)
+                text(session.interrupt(None).await?)
             }
             "model" => {
                 let model = p::MODEL.some(input)?;
@@ -2057,21 +2057,54 @@ impl<R: Runtime> Lanes<R> {
     /// Owner messages in a thread go to the one open lane that names it (DISC-IN req. 41-42).
     /// `None`: no lane owns it; `Some(Err)`: held (two lanes claim it).
     pub(crate) async fn route(&self, relay: &str, room: &str) -> Option<Result<String, String>> {
+        self.owner(relay, room).await.ok().flatten()
+    }
+
+    /// [`Self::route`] with a failed read told apart (`Err`), for a caller that must not take a
+    /// read it could not make for "no lane owns it".
+    pub(crate) async fn owner(
+        &self,
+        relay: &str,
+        room: &str,
+    ) -> Result<Option<Result<String, String>>, String> {
         let thread = format!("{relay}:{room}");
-        let rows = self.env.store.read(|r| r.lanes(true)).await.ok()?;
+        let rows = self
+            .env
+            .store
+            .read(|r| r.lanes(true))
+            .await
+            .map_err(|e| e.to_string())?;
         let owners: Vec<String> = rows
             .into_iter()
             .filter(|r| r.thread.as_deref() == Some(thread.as_str()))
             .map(|r| r.key)
             .collect();
-        match owners.as_slice() {
+        Ok(match owners.as_slice() {
             [] => None,
             [one] => Some(Ok(one.clone())),
             _ => Some(Err(format!(
                 "work sessions {} all claim this thread",
                 owners.join(", ")
             ))),
-        }
+        })
+    }
+
+    /// The turn the work session runs now ([`crate::host::running_turn`]); `None` when it runs
+    /// none.
+    pub(crate) fn running_turn(&self, key: &str) -> Option<i64> {
+        crate::host::running_turn(&self.session(key)?.snapshot())
+    }
+
+    /// Interrupts the work session's turn only while it is still the one [`Self::running_turn`]
+    /// named, so a stop never lands on a later turn.
+    pub(crate) async fn interrupt_turn(
+        self: &Arc<Self>,
+        key: &str,
+        turn: i64,
+    ) -> Result<String, String> {
+        let _turn = self.turn(key).await?;
+        let (_, _, session) = self.control_session(key, None).await?;
+        session.interrupt(Some(turn)).await
     }
 
     /// Whether thread `room` of `relay`, started from the message `source` in `parent`, is a

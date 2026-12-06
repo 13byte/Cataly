@@ -373,7 +373,15 @@ async fn interrupt_model_goal_and_shutdown_are_bridge_commands() {
         _ => json!({}),
     })
     .await;
-    assert_eq!(session.interrupt().await.unwrap(), "idle");
+    assert_eq!(session.interrupt(None).await.unwrap(), "idle");
+    // A named turn is refused before anything is sent: the bridge cannot hold a command to it.
+    assert!(
+        session
+            .interrupt(Some(1))
+            .await
+            .unwrap_err()
+            .contains("cannot be named")
+    );
     assert_eq!(
         session.set_model("fake/second:high").await.unwrap().model(),
         "fake/second"
@@ -421,7 +429,7 @@ async fn an_interrupted_turn_awaiting_background_work_is_idle() {
     .await;
     session.port.event(&json!({ "kind": "agent_start" }));
     assert_eq!(session.snapshot().status, Status::Working);
-    assert_eq!(session.interrupt().await.unwrap(), "interrupted");
+    assert_eq!(session.interrupt(None).await.unwrap(), "interrupted");
     session.port.event(&json!({
         "kind": "agent_end", "will_continue": true, "awaiting": true
     }));
@@ -475,7 +483,7 @@ async fn an_interrupt_that_finds_the_bridge_idle_clears_the_working_state() {
     // The hub saw a turn start and never read its end.
     session.port.event(&json!({ "kind": "agent_start" }));
     assert_eq!(session.snapshot().status, Status::Working);
-    assert_eq!(session.interrupt().await.unwrap(), "idle");
+    assert_eq!(session.interrupt(None).await.unwrap(), "idle");
     assert_eq!(session.snapshot().status, Status::Idle);
 }
 
@@ -492,7 +500,7 @@ async fn an_interrupted_turn_awaiting_background_work_settles_when_the_bridge_re
     })
     .await;
     session.port.event(&json!({ "kind": "agent_start" }));
-    session.interrupt().await.unwrap();
+    session.interrupt(None).await.unwrap();
     session.port.event(&json!({
         "kind": "agent_end", "will_continue": true, "awaiting": true
     }));
@@ -519,7 +527,7 @@ async fn an_interrupted_turn_awaiting_background_work_settles_when_the_bridge_re
 async fn a_reconnect_keeps_the_wait_until_the_hello_says_the_work_is_gone() {
     let (session, _seen) = bound(|_| json!({})).await;
     session.port.event(&json!({ "kind": "agent_start" }));
-    session.interrupt().await.unwrap();
+    session.interrupt(None).await.unwrap();
     session.port.event(&json!({
         "kind": "agent_end", "will_continue": true, "awaiting": true
     }));
@@ -567,11 +575,11 @@ async fn a_second_interrupt_answered_idle_keeps_the_first_ones_mark() {
     })
     .await;
     session.port.event(&json!({ "kind": "agent_start" }));
-    assert_eq!(session.interrupt().await.unwrap(), "interrupted");
+    assert_eq!(session.interrupt(None).await.unwrap(), "interrupted");
     session.port.event(&json!({
         "kind": "agent_end", "will_continue": true, "awaiting": true
     }));
-    assert_eq!(session.interrupt().await.unwrap(), "idle");
+    assert_eq!(session.interrupt(None).await.unwrap(), "idle");
     let after = session.snapshot();
     assert_eq!(after.status, Status::Idle, "{after:?}");
     assert!(after.background_pending, "{after:?}");
@@ -598,7 +606,7 @@ async fn an_interrupt_answered_idle_keeps_an_awaiting_turn_working() {
         "kind": "agent_end", "will_continue": true, "awaiting": true
     }));
     assert_eq!(session.snapshot().status, Status::Working);
-    assert_eq!(session.interrupt().await.unwrap(), "idle");
+    assert_eq!(session.interrupt(None).await.unwrap(), "idle");
     assert_eq!(
         session.snapshot().status,
         Status::Working,

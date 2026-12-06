@@ -332,7 +332,10 @@ Each relay (Discord, Telegram, Slack) implements one trait; everything after nor
 
 Shared pipeline, one implementation: normalise → gate → durable arrival queue → route (open question answer,
 then the room's owning session, then Cataly; DISC-IN-13) → hand-off through the target's inbox → confirm
-in the session file → commit. One HTTP client and policy for all relays (MSG-06, DISC-OUT-23): 5 s connect,
+in the session file → commit. With `[cataly] stop_words` (off by default), a message that is only a stop
+word is recorded as a hand-off to no session and interrupts the room's session's turn instead, only one
+that was running when the stop was sent (DISC-IN req. 43a), and only within 60 s of its sending, so a stop
+caught up or redelivered can meet only the turn the owner saw, and never one after a restart. One HTTP client and policy for all relays (MSG-06, DISC-OUT-23): 5 s connect,
 10 s per ordinary call (15 s for Telegram and Slack per MSG requirement 9), no redirects, 2 MiB body cap,
 reads retried with backoff, writes never retried after an uncertain outcome. Tokens never appear in logs.
 
