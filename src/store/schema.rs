@@ -14,7 +14,7 @@ struct Migration {
     additive: bool,
 }
 
-const MIGRATIONS: [Migration; 16] = [
+const MIGRATIONS: [Migration; 17] = [
     Migration {
         sql: include_str!("migrations/0001_init.sql"),
         additive: false,
@@ -83,6 +83,10 @@ const MIGRATIONS: [Migration; 16] = [
     },
     Migration {
         sql: include_str!("migrations/0016_delivery_retry.sql"),
+        additive: true,
+    },
+    Migration {
+        sql: include_str!("migrations/0017_restart_follow_ups.sql"),
         additive: true,
     },
 ];
@@ -186,7 +190,7 @@ mod tests {
                 r.get(0)
             })
             .unwrap();
-        assert_eq!((latest(), floor.as_str()), (16, "11"));
+        assert_eq!((latest(), floor.as_str()), (17, "11"));
     }
 
     #[test]

@@ -566,7 +566,7 @@ fn trim_receipts(
     .map(drop)
 }
 
-fn admit(tx: &Transaction<'_>, a: &Admit, now: i64) -> rusqlite::Result<Admitted> {
+pub(super) fn admit(tx: &Transaction<'_>, a: &Admit, now: i64) -> rusqlite::Result<Admitted> {
     if let Some(rid) = &a.request_id {
         let earlier: Option<(String, Option<i64>)> = tx
             .query_row(

@@ -207,7 +207,7 @@ impl<R: Runtime> Lanes<R> {
         };
         let mut body = format!(
             "Open requests from before the update ({}), from the old request log that nothing \
-             reads any more. Carry on the ones the owner still wants and tell him which you dropped:",
+             reads any more. This list is for reference. Wait for the owner to ask before resuming any of them:",
             open.len()
         );
         for r in open {

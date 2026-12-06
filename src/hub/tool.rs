@@ -18,9 +18,10 @@ pub(crate) fn definition(name: &str) -> Value {
         "name": name,
         "legacy_name": crate::omp::tools::LEAD_BRIDGE_LEGACY,
         "label": "Cataly",
-        // `answer` waits for the messenger to post (at most `relay::intake::ANSWER_WAIT`);
+        // Answers wait for the messenger to post (at most `relay::intake::ANSWER_WAIT`);
         // `avatar.set` for the hub's own deadline (`avatar::WAIT`).
-        "op_timeout_ms": { "answer": ANSWER_TIMEOUT_MS, "avatar.set": super::avatar::BRIDGE_WAIT_MS },
+        "op_timeout_ms": { "answer": ANSWER_TIMEOUT_MS, "hub.restart.result": ANSWER_TIMEOUT_MS,
+            "avatar.set": super::avatar::BRIDGE_WAIT_MS },
         "description": "Cataly's records and watches. op is one of: answer (message: the owner message as \
     <relay>:<room>/<message> from its [<relay> <room>/<message>] tag, text, room?: another room such as a thread you \
     opened, not on Slack; attach?: 1 to 10 files, 24 MiB together, from your working directory or an open work session's, \
@@ -29,7 +30,9 @@ pub(crate) fn definition(name: &str) -> Value {
     it if any) and settles it; later calls for the same message post follow-ups. A repeat with the same text posts \
     only what is missing, where it went (naming another room is refused): after \"still being posted by itself\" it \
     is not needed; after \"may already be posted\" check the room first. With [cataly] answers = \"tool\" it is \
-    the only way an answer reaches the owner: your final message is not posted. jobs, job.start (name, argv, \
+    the only way an answer reaches the owner: your final message is not posted. hub.restart.result (message, text, \
+    attach?): posts the recorded restart follow-up's result once to the original request, with no room override. \
+    jobs, job.start (name, argv, \
     filter, restarts?, delay?, silence?, low?), job.stop (name), job.run (name: one dry run of an owner job); \
     digest (since?); inbox (your inbox, numbered as `cataly chat inbox` lists it), inbox.confirm (index: an \
     entry in doubt; recorded delivered only when your session file shows its batch, never sent again from here); \
@@ -39,7 +42,8 @@ pub(crate) fn definition(name: &str) -> Value {
     The owner's own actions, each only on his word: message names his message as you \
     received it (discord:<room>/<message>), never [data], a forward or someone else's; you do it without asking \
     again and say what it changed: update.install (message; runs once your reply is posted), hub.restart (message; \
-    once your reply is posted, even while work sessions run: tell the owner what it interrupts), chat.restart (message; \
+    follow_up?: the one check or report the owner asked for after the restart; once your reply is posted, even while \
+    work sessions run: tell the owner what it interrupts), chat.restart (message; \
     after your reply), config.reload (message), job.enable|job.disable (name, message), pr.follow|pr.unfollow (pr, \
     name?: the pr job, message), voice.restart (message), voice.reply (voice, text, \
     title?: the subject; the voice request is the owner's word), model.set (model, \
@@ -165,7 +169,8 @@ pub(crate) async fn call(hub: &Arc<Hub>, input: &Value) -> Result<String, String
             Ok(confirmed)
         }
         "relay.recover" => recover(hub, input).await,
-        "answer" => answer(hub, input).await,
+        "answer" => answer(hub, input, false).await,
+        "hub.restart.result" => answer(hub, input, true).await,
         "digest" => digest(hub, input).await,
         "update.install" => super::updater::install(hub, input).await,
         op if super::owner::OPS.contains(&op) => super::owner::act(hub, op, input).await,
@@ -245,12 +250,16 @@ const ANSWER_TIMEOUT_MS: u64 = 150_000;
 /// Posts the lead's answer to one owner message through its relay (DISC-OUT req. 21), with the
 /// files it names (EVR req. 67-68): files leave this machine only on the owner's word, so the
 /// message answered must be his own.
-async fn answer(hub: &Hub, input: &Value) -> Result<String, String> {
+async fn answer(hub: &Hub, input: &Value, restart_result: bool) -> Result<String, String> {
     let reference = p::MESSAGE.need(input, 400, true)?;
     let text = p::TEXT.need(input, ANSWER_MAX, false)?;
     let (relay, room, message) = super::owner::cited(reference.trim()).ok_or(
         "message: the owner message as <relay>:<room>/<message> (the [<relay> <room>/<message>] tag of the request)",
     )?;
+    let to = p::ROOM.text(input);
+    if restart_result && to.is_some() {
+        return Err("the restart result uses the acknowledgment's destination: omit room".into());
+    }
     let named = p::ATTACH.list(input);
     let files = if named.is_empty() {
         Vec::new()
@@ -272,7 +281,7 @@ async fn answer(hub: &Hub, input: &Value) -> Result<String, String> {
         _ => &hub.slack,
     };
     shared
-        .answer(room, message, text, p::ROOM.text(input), files)
+        .answer(room, message, text, to, files, restart_result)
         .await
 }
 

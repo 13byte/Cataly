@@ -875,7 +875,17 @@ model, a worker or a reset he names, are `cataly` ops bound to his message. `hub
 authenticated hand-off to Cataly in the owner's own words; the op then uses the same dispatcher method
 or CLI command with the owner's authority. A restart or reset runs once per owner message. A hub restart
 restarts the service that runs the hub (`systemctl --user restart`, `launchctl kickstart -k`; in place with
-no service), even while work sessions run, once Cataly's reply is posted;
+no service), even while work sessions run, once Cataly's reply is posted. `hub.restart` can record one
+owner-requested check or report in `follow_up`. After verifying the acknowledgment as its own posted
+reply, the hub arms that follow-up; when it cannot (the acknowledgment was joined with a later reply,
+let go or in doubt), the hub restarts all the same and tells the owner the follow-up will not run.
+Startup admits one lead inbox entry for it. The lead posts its result with `hub.restart.result`
+on the original message, using the acknowledgment's destination and one stable
+outbox key. Until that result is stored, the stop gate reminds the lead of it (three reminders, even
+after a final message, which never posts it). Startup does not repeat an owner operation or take work
+from the archived request list.
+
+The bridge also supplies
 fingerprints and background-job completion facts from the live branch; hooks that exist only inside OMP
 (shell veto, subagent-spawn veto, system-prompt append, model barrier, stop gate, tern form interception);
 session marker and resumed-transcript ownership; tern control commands. It holds no records, no credentials,

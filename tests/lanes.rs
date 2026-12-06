@@ -2443,6 +2443,223 @@ fn owner_bound_ops_run_on_the_owners_word_only() {
 }
 
 #[test]
+fn hub_restart_delivers_the_explicit_follow_up_to_its_original_request() {
+    let (fake, mut hub, work) = discord_lane_hub();
+    let volume = work.join("volume-probe.txt");
+    std::fs::write(&volume, "The isolated Work volume is readable").unwrap();
+    open(&hub, "parked", &json!({}));
+    lane(
+        &hub,
+        "stop",
+        &json!({ "key": "parked", "reason": "paused by the owner" }),
+    )
+    .unwrap();
+    let parked = record(&hub, "parked");
+    let (mut bridge, meta) = lead_bridge(&hub);
+    let session = &meta["session"];
+    let source = 800_000_000_000_000_581;
+    let source_id = source.to_string();
+    let reference = format!("discord:{CH}/{source}");
+    let follow_up = "Read the isolated Work volume and report the result";
+    let status = |hub: &TestHub| {
+        let out = hub.cli(&["status", "--json"]);
+        out.status
+            .success()
+            .then(|| serde_json::from_slice::<Value>(&out.stdout).unwrap())
+    };
+    let old_start = status(&hub).unwrap()["started_ms"].clone();
+    let pid = hub.pid();
+    std::fs::write(data(&hub).join("hold"), &source_id).unwrap();
+    fake.say(FakeDiscord::message(
+        CH,
+        source,
+        OWNER,
+        "Restart the hub, then check the isolated Work volume",
+    ));
+    hub.until(WAIT, || handed(&hub, source).then_some(()));
+    let answer =
+        |text: &str| json!({ "op": "hub.restart.result", "message": reference, "text": text });
+    let restart = json!({ "op": "hub.restart", "message": reference, "follow_up": follow_up });
+    let (accepted, err) = lead_tool(&mut bridge, session, "restart-follow-up", restart.clone());
+    assert!(!err, "{accepted}");
+    let (refused, err) = lead_tool(
+        &mut bridge,
+        session,
+        "premature-result",
+        answer("too early"),
+    );
+    assert!(
+        err && refused.contains("no dispatched restart follow-up"),
+        "{refused}"
+    );
+    assert_eq!(status(&hub).unwrap()["started_ms"], old_start);
+    std::fs::write(data(&hub).join("release"), "").unwrap();
+    fake.wait(WAIT, |f| {
+        f.bot_messages(CH)
+            .into_iter()
+            .find(|m| m["message_reference"]["message_id"] == source_id && m["content"] == "ok")
+    });
+    let again = hub.until(WAIT, || {
+        status(&hub).filter(|v| v["started_ms"] != old_start)
+    });
+    assert_eq!(again["pid"], pid, "the hub restarted in place");
+    drop(bridge);
+
+    let (mut bridge, resumed) = lead_bridge(&hub);
+    assert_eq!(resumed["session"], *session);
+    let file = hub.json(&["lead", "status", "--json"])["session"]["session_file"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let prompt = hub.until(WAIT, || {
+        let text = std::fs::read_to_string(&file).ok()?;
+        text.lines()
+            .find(|line| line.contains(follow_up))
+            .map(str::to_string)
+    });
+    assert!(prompt.contains(&reference), "{prompt}");
+    assert_eq!(prompt.matches(follow_up).count(), 1);
+    let after = record(&hub, "parked");
+    assert_eq!(after["live"], false, "{after}");
+    assert_eq!(after["state"], parked["state"], "{after}");
+    assert_eq!(after["session_id"], parked["session_id"], "{after}");
+    let (refused, err) = lead_tool(&mut bridge, session, "repeat-restart", restart);
+    assert!(
+        err && refused.contains("once per owner message"),
+        "{refused}"
+    );
+
+    let result = std::fs::read_to_string(volume).unwrap();
+    recover_lost_restart_result_receipt(&fake, &mut hub, bridge, session, source, answer(&result));
+    let transcript = std::fs::read_to_string(file).unwrap();
+    assert_eq!(transcript.matches(follow_up).count(), 1, "{transcript}");
+    let replies: Vec<Value> = fake
+        .bot_messages(CH)
+        .into_iter()
+        .filter(|m| m["message_reference"]["message_id"] == source_id)
+        .collect();
+    assert_eq!(replies.len(), 2, "{replies:?}");
+    assert!(hub.stop().success());
+}
+
+/// The restart request is answered together with a later owner message, so its acknowledgment
+/// is not its own confirmed reply: the hub still restarts, records no follow-up, and tells the
+/// owner the follow-up will not run.
+#[test]
+fn hub_restart_runs_when_its_follow_up_cannot_be_recorded() {
+    let (fake, mut hub, _work) = discord_lane_hub();
+    let (mut bridge, meta) = lead_bridge(&hub);
+    let session = &meta["session"];
+    let source = 800_000_000_000_000_591;
+    let later = 800_000_000_000_000_592;
+    let reference = format!("discord:{CH}/{source}");
+    let status = |hub: &TestHub| {
+        let out = hub.cli(&["status", "--json"]);
+        out.status
+            .success()
+            .then(|| serde_json::from_slice::<Value>(&out.stdout).unwrap())
+    };
+    let old_start = status(&hub).unwrap()["started_ms"].clone();
+    std::fs::write(data(&hub).join("hold"), source.to_string()).unwrap();
+    fake.say(FakeDiscord::message(
+        CH,
+        source,
+        OWNER,
+        "Restart the hub, then check the volume",
+    ));
+    hub.until(WAIT, || handed(&hub, source).then_some(()));
+    let restart =
+        json!({ "op": "hub.restart", "message": reference, "follow_up": "Check the volume" });
+    let (accepted, err) = lead_tool(&mut bridge, session, "restart-joined", restart);
+    assert!(!err && accepted.contains("still restarts"), "{accepted}");
+    fake.say(FakeDiscord::message(CH, later, OWNER, "Also say hello"));
+    let file = hub.json(&["lead", "status", "--json"])["session"]["session_file"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    hub.until(WAIT, || {
+        std::fs::read_to_string(&file)
+            .ok()?
+            .contains("Also say hello")
+            .then_some(())
+    });
+    std::fs::write(data(&hub).join("release"), "").unwrap();
+    let reply = fake.wait(WAIT, |f| {
+        f.bot_messages(CH)
+            .into_iter()
+            .find(|m| m["content"] == "ok")
+    });
+    assert_eq!(reply["message_reference"]["message_id"], later.to_string());
+    hub.until(WAIT, || {
+        status(&hub).filter(|v| v["started_ms"] != old_start)
+    });
+    drop(bridge);
+    let db = recovery::db(&hub);
+    let told: String = db
+        .query_row(
+            "SELECT json_extract(fields, '$.result') FROM events WHERE kind = 'owner.op' \
+             AND json_extract(fields, '$.result') LIKE 'restarting;%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        told.contains("follow-up was not recorded and will not run"),
+        "{told}"
+    );
+    let armed: i64 = db
+        .query_row("SELECT COUNT(*) FROM restart_follow_ups", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(armed, 0);
+    assert!(hub.stop().success());
+}
+
+/// Discord accepts the final result while withholding its receipt. The next hub confirms the
+/// same outbox delivery without another owner message or lead call. A further boot preserves it.
+fn recover_lost_restart_result_receipt(
+    fake: &FakeDiscord,
+    hub: &mut TestHub,
+    mut bridge: Bridge,
+    session: &Value,
+    source: u64,
+    mut answer: Value,
+) {
+    let receipt = fake.hold_create(CH);
+    let request = json!({ "v": 1, "id": bridge.next, "method": "bridge.tool", "params": {
+        "call": "cut-result-receipt", "tool": "cataly_lead", "session": session, "input": answer
+    }});
+    writeln!(bridge.writer, "{request}").unwrap();
+    let source_id = source.to_string();
+    fake.wait(WAIT, |f| {
+        f.bot_messages(CH).into_iter().find(|m| {
+            m["message_reference"]["message_id"] == source_id && m["content"] == answer["text"]
+        })
+    });
+    hub.crash();
+    drop(receipt);
+    drop(bridge);
+    start(hub);
+    hub.until(WAIT, || {
+        let state: String = recovery::db(hub)
+            .query_row(
+                "SELECT state FROM outbox_parts WHERE relay = 'discord' AND room = ?1 \
+                 AND source = ?2 AND idx = 0",
+                (CH, format!("{source}~restart")),
+                |r| r.get(0),
+            )
+            .unwrap();
+        (state == "confirmed").then_some(())
+    });
+    assert!(hub.stop().success());
+    start(hub);
+    let (mut bridge, resumed) = lead_bridge(hub);
+    assert_eq!(resumed["session"], *session);
+    answer["text"] = "A rephrased result must not post again".into();
+    let (posted, err) = lead_tool(&mut bridge, session, "repeat-result", answer);
+    assert!(!err && posted.contains("already posted"), "{posted}");
+}
+
+#[test]
 fn model_setting_requires_owner_authority_and_preserves_the_live_model() {
     let (fake, mut hub, _) = discord_lane_hub();
     std::fs::set_permissions(
