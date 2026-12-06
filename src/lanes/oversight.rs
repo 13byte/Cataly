@@ -23,7 +23,7 @@ use crate::sys::now_ms;
 const BACKSTOP: Duration = Duration::from_mins(1);
 
 /// The relay state of a report held because its thread is Cataly's (EVR req. 21, 24).
-const HELD_FOR_CATALY: &str = "held: Cataly's thread";
+pub(crate) const HELD_FOR_CATALY: &str = "held: Cataly's thread";
 
 impl<R: Runtime> Lanes<R> {
     /// Stores a lane's message, then tells the lead and posts it to the thread. In a thread that is
@@ -71,7 +71,7 @@ impl<R: Runtime> Lanes<R> {
         let id = format!("{}#{number}", rec.key);
         // In Cataly's thread the report is its only way to the owner, so it wakes Cataly.
         let event = if cataly {
-            to_cataly(&rec.key, text)
+            report_to_cataly(&rec.key, text, number, !uploads.is_empty())
         } else {
             let shown = evidence::cut(
                 &evidence::display(&crate::sys::secrets::mask(text)),
@@ -107,10 +107,9 @@ impl<R: Runtime> Lanes<R> {
             (0, false) => String::new(),
             (n, false) => format!("; {n} file(s) attached for the thread post"),
             (0, true) => "; not posted: Cataly posts in this thread".to_string(),
-            (n, true) => format!(
-                "; not posted: Cataly posts in this thread, so the {n} attached file(s) are not \
-                 posted"
-            ),
+            (n, true) => {
+                format!("; {n} attachment(s) available to Cataly; not posted to the thread")
+            }
         };
         if !cataly {
             // The post can outlast the tool's answer deadline (Discord retries, uploads): it goes
@@ -178,8 +177,19 @@ impl<R: Runtime> Lanes<R> {
                     number: row.number,
                     relay: HELD_FOR_CATALY.into(),
                 };
-                let _ = self.env.store.lanes(held).await;
-                self.emit(to_cataly(&rec.key, &row.text));
+                if let Err(why) = self.env.store.lanes(held).await {
+                    log::warn(
+                        "report not held for Cataly",
+                        &[("lane", &rec.key), ("error", &why)],
+                    );
+                    return;
+                }
+                self.emit(report_to_cataly(
+                    &rec.key,
+                    &row.text,
+                    row.number,
+                    !attach::of_evidence(&row.evidence).is_empty(),
+                ));
             } else {
                 self.relay(&rec, &row, None).await;
             }
@@ -428,6 +438,16 @@ fn to_cataly(key: &str, text: &str) -> Emit {
         .with("thread", "cataly");
     event.body = Some(masked.into_owned());
     event
+}
+
+// Carry only the report identity. The lead reads its validated paths from the report row.
+fn report_to_cataly(key: &str, text: &str, number: i64, has_attachments: bool) -> Emit {
+    let event = to_cataly(key, text);
+    if has_attachments {
+        event.with("report_number", number)
+    } else {
+        event
+    }
 }
 
 /// The next change of the workers' connections; never, without a worker table.

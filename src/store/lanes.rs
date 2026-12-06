@@ -458,6 +458,20 @@ impl Reads {
             .collect()
     }
 
+    /// The run and evidence of exactly the named report, while it is in the given relay state.
+    pub(crate) fn report_in_state(
+        &self,
+        key: &str,
+        number: i64,
+        relay: &str,
+    ) -> rusqlite::Result<Option<(String, String)>> {
+        self.0.query_row(
+            "SELECT run_id, evidence FROM reports WHERE key = ?1 AND number = ?2 AND relay = ?3",
+            params![key, number, relay],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        ).optional()
+    }
+
     /// Whether the lane recorded a report in `run` after `after` and no later than `until`.
     pub(crate) fn reported_between(
         &self,
