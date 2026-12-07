@@ -20,7 +20,7 @@ mod model;
 pub(crate) mod oversight;
 mod preservation;
 mod proof;
-pub(crate) use proof::{ProofCard, ProofReceipt, ProofRender};
+pub(crate) use proof::{ProofCard, ProofReceipt, ProofRender, ProofStatus};
 mod queue;
 pub(crate) mod record;
 mod recovery;

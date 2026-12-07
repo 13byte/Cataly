@@ -7,7 +7,7 @@ use super::{
     Card, DISCORD_LIMIT, Intake, Kind, Language, NAME, Press, Runtime, Snowflake, State, buttons,
     neutral, nonce,
 };
-use crate::lanes::{ProofCard, ProofReceipt, ProofRender};
+use crate::lanes::{ProofCard, ProofReceipt, ProofRender, ProofStatus};
 use crate::log;
 
 const PAGE: u8 = 100;
@@ -57,34 +57,36 @@ impl View {
     fn new(proof: &ProofCard, bot: Snowflake, language: Language, interactive: bool) -> Self {
         let stamp = nonce(&format!("proof:{bot}:{}", proof.id), 0);
         let marker = format!("-# `{stamp}`");
-        let render = match (proof.actionable, interactive) {
-            (true, true) => ProofRender::Review,
-            (true, false) => ProofRender::Waiting,
-            (false, _) if proof.closing => ProofRender::Closing,
-            (false, _) => ProofRender::Result,
+        let render = match (proof.status, interactive) {
+            (ProofStatus::Review, true) => ProofRender::Review,
+            (ProofStatus::Review, false) => ProofRender::Waiting,
+            (ProofStatus::Closing, _) => ProofRender::Closing,
+            (ProofStatus::Finished | ProofStatus::Progress | ProofStatus::Superseded, _) => {
+                ProofRender::Result
+            }
         };
-        let (title, [review, done, progress], unavailable, finish, again) = match language {
-            Language::Korean => (
-                "제출 증명",
-                ["확인 필요", "끝남", "진행"],
-                "Discord 버튼을 켜면 여기에서 확인할 수 있습니다.",
-                "정리",
-                "계속",
-            ),
-            Language::English => (
-                "Submission proof",
-                ["Needs review", "Done", "In progress"],
-                "Review is available when Discord buttons are enabled.",
-                "Finish",
-                "Continue",
-            ),
-        };
-        let status = if proof.actionable {
-            review
-        } else if proof.finished {
-            done
-        } else {
-            progress
+        let (title, [review, done, progress, superseded], unavailable, finish, again) =
+            match language {
+                Language::Korean => (
+                    "제출 증명",
+                    ["확인 필요", "끝남", "진행", "대체됨"],
+                    "Discord 버튼을 켜면 여기에서 확인할 수 있습니다.",
+                    "정리",
+                    "계속",
+                ),
+                Language::English => (
+                    "Submission proof",
+                    ["Needs review", "Done", "In progress", "Superseded"],
+                    "Review is available when Discord buttons are enabled.",
+                    "Finish",
+                    "Continue",
+                ),
+            };
+        let status = match proof.status {
+            ProofStatus::Superseded => superseded,
+            ProofStatus::Review => review,
+            ProofStatus::Finished => done,
+            ProofStatus::Closing | ProofStatus::Progress => progress,
         };
         let body = format!("**{title} · {status}**\n{}", neutral(&proof.body));
         let tail = if render == ProofRender::Waiting {
@@ -109,8 +111,9 @@ impl View {
             attachment,
             choices,
             render,
-            stop: (interactive && (proof.actionable || proof.closing))
-                .then(|| crate::jobs::ops::render::work::stop(&proof.key, &proof.run, language)),
+            stop: (interactive
+                && matches!(proof.status, ProofStatus::Review | ProofStatus::Closing))
+            .then(|| crate::jobs::ops::render::work::stop(&proof.key, &proof.run, language)),
         }
     }
 
@@ -168,7 +171,7 @@ impl<T: Runtime> Intake<T> {
         }
         for proof in self.lanes.proof_cards().await {
             if let Some(receipt) = &proof.receipt
-                && proof.actionable
+                && proof.status == ProofStatus::Review
                 && receipt.render == ProofRender::Review
                 && let Some(at) = address(receipt)
             {
