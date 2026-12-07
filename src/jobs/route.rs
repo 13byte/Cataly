@@ -7,6 +7,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures_util::future::Either;
 use tokio::time::timeout;
 
 use crate::config::Destination;
@@ -48,9 +49,14 @@ async fn deliver_waiting(ctx: &Arc<Ctx>) -> Result<(), JobsError> {
     let full_page = waiting.len() == PAGE as usize;
     let config = ctx.config();
     let mut shutdown = ctx.shutdown.clone();
-    for pending in waiting {
+    let mut waiting = waiting.into_iter().peekable();
+    let mut cached: Option<(i64, Option<Arc<EventRecord>>)> = None;
+    while let Some(pending) = waiting.next() {
         let event_id = pending.event_id;
         let destination = pending.destination;
+        if cached.as_ref().is_some_and(|(id, _)| *id != event_id) {
+            cached = None;
+        }
         let Some(dest) = config.destination(&destination) else {
             let detail = Some("destination no longer configured".to_string());
             ctx.store
@@ -76,7 +82,21 @@ async fn deliver_waiting(ctx: &Arc<Ctx>) -> Result<(), JobsError> {
                 continue;
             }
         }
-        let Some(event) = ctx.store.read(move |r| r.event(event_id)).await? else {
+        // Waiting deliveries are ordered by event ID. Share a record only when another
+        // destination for it remains in this page; singleton records move straight into the task.
+        let event = if let Some((_, event)) = &cached {
+            event.clone().map(Either::Right)
+        } else {
+            let event = ctx.store.read(move |r| r.event(event_id)).await?;
+            if waiting.peek().is_some_and(|next| next.event_id == event_id) {
+                let event = event.map(Arc::new);
+                cached = Some((event_id, event.clone()));
+                event.map(Either::Right)
+            } else {
+                event.map(Either::Left)
+            }
+        };
+        let Some(event) = event else {
             continue;
         };
         let slot = tokio::select! {
@@ -93,7 +113,11 @@ async fn deliver_waiting(ctx: &Arc<Ctx>) -> Result<(), JobsError> {
         let task_ctx = Arc::clone(ctx);
         tokio::spawn(async move {
             let _slot = slot;
-            let (state, detail) = attempt(&task_ctx, &destination, &dest, &event).await;
+            let event = match &event {
+                Either::Left(event) => event,
+                Either::Right(event) => event.as_ref(),
+            };
+            let (state, detail) = attempt(&task_ctx, &destination, &dest, event).await;
             if let Err(e) = task_ctx
                 .store
                 .delivery(event_id, destination.clone(), state, detail)
@@ -528,5 +552,62 @@ mod tests {
         assert_eq!(delivered["kind"], "run.done");
         stop.send(true).unwrap();
         task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn command_fanout_delivers_the_body_of_each_event() {
+        let output = crate::sys::fs::tests::scratch("route-fanout-output");
+        let script = r#"case "$CATALY_EVENT" in *first-job*) job=first-job;; *second-job*) job=second-job;; *solo-job*) job=solo-job;; *) exit 4;; esac; printf %s "$CATALY_EVENT" > "$1/$0-$job""#;
+        let cfg = format!(
+            r#"
+[destinations.left]
+kind = "command"
+argv = ["sh", "-c", '{script}', "left", "{dir}"]
+[destinations.right]
+kind = "command"
+argv = ["sh", "-c", '{script}', "right", "{dir}"]
+"#,
+            dir = output.display(),
+        );
+        let (ctx, _stop, _dir) = ctx_with(&cfg, "route-fanout");
+        let mut first = event("first-job", "run.done", &["left", "right"]);
+        first.body = Some("first output\n".into());
+        let mut second = event("second-job", "run.done", &["left", "right"]);
+        second.body = Some("second output\n".into());
+        let mut solo = event("solo-job", "run.done", &["left"]);
+        solo.body = Some("solo output\n".into());
+        let records = ctx.stream.append(vec![first, second, solo]).await.unwrap();
+        let slots = u32::try_from(ctx.destination_slots.available_permits()).unwrap();
+        deliver_waiting(&ctx).await.unwrap();
+        // A receipt is stored before its task releases the slot.
+        let _slots = timeout(
+            Duration::from_secs(4),
+            ctx.destination_slots.acquire_many(slots),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        for record in records {
+            let names: &[&str] = if record.job == "solo-job" {
+                &["left"]
+            } else {
+                &["left", "right"]
+            };
+            let id = record.id;
+            let rows = ctx.store.read(move |r| r.deliveries(id)).await.unwrap();
+            assert_eq!(rows.len(), names.len());
+            for &name in names {
+                assert!(
+                    rows.iter()
+                        .any(|(d, state, _)| d == name && state == "sent")
+                );
+                let delivered: serde_json::Value = serde_json::from_str(
+                    &std::fs::read_to_string(output.join(format!("{name}-{}", record.job)))
+                        .unwrap(),
+                )
+                .unwrap();
+                assert_eq!(delivered, serde_json::to_value(&record).unwrap());
+            }
+        }
     }
 }

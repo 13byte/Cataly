@@ -297,6 +297,8 @@
 - Voice shows only reports from the current run of a work session, not stale reports after reopen.
 - Work-session status no longer shows a startup model mismatch after a live model change is
   confirmed.
+- Delivering a job event to several destinations now reads its stored output once per batch,
+  reducing database work and memory use.
 - A rate-limit delay too long for a `Duration` (for example `retry_after: 1e20` from a server or
   proxy) no longer panics the task that made the call: a Discord, Telegram or Slack relay, or a
   release check against GitHub. Such a delay now counts like any other wait over 60 s: the call
