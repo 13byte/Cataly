@@ -286,6 +286,8 @@
 - Routing incoming messages to work sessions no longer loads unrelated work-session records.
 - `cataly events --follow` now exits cleanly when its output pipe closes, including with `--json`.
 - A saved timer that no longer parses after a restart can now be cancelled, freeing its name for reuse.
+- The worker-disconnect test for an unconfirmed delivery now waits for the fake OMP to skip the
+  session entry before dropping the connection, avoiding spurious CI failures.
 - A rate-limit delay too long for a `Duration` (for example `retry_after: 1e20` from a server or
   proxy) no longer panics the task that made the call: a Discord, Telegram or Slack relay, or a
   release check against GitHub. Such a delay now counts like any other wait over 60 s: the call

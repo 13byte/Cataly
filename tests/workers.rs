@@ -1570,7 +1570,7 @@ fn a_delivery_in_flight_at_a_drop_ends_in_doubt() {
     });
     // The worker's OMP takes the message, and the drop comes before its entry is written.
     let data = w.root.join("bin/omp-data");
-    std::fs::write(data.join("noentry"), "").unwrap();
+    std::fs::write(data.join("noentry-once"), "").unwrap();
     lane(
         &hub,
         "send",
@@ -1584,9 +1584,12 @@ fn a_delivery_in_flight_at_a_drop_ends_in_doubt() {
             .filter(|l| l.contains("in flight"))
             .count()
     };
-    hub.until(WAIT, || (written() == 1).then_some(()));
+    // The prompt log precedes the fake OMP's decision to skip the session entry.
+    // Wait until that decision is made; killing serve alone does not stop OMP at once.
+    hub.until(WAIT, || {
+        (written() == 1 && data.join("noentry-once.used").is_file()).then_some(())
+    });
     rustix_kill(w.serve_pid(&hub_id).unwrap());
-    std::fs::remove_file(data.join("noentry")).unwrap();
     // Back on the same session, the file without the entry: in doubt, told once, not resent.
     let doubt = hub.until(WAIT, || {
         hub.events()
