@@ -237,6 +237,7 @@
 - A PR follower with no watched pull requests no longer fails when it cannot read the `gh` login.
 - Closing a worker connection immediately after it starts no longer loses the close notification.
 - Worker connections now queue at most 16 channels waiting to be accepted, rather than up to 33.
+- Discord away digests now identify capped room and event listings instead of implying complete counts.
 - The away digest lists Cataly's chat status changes under Sessions again, with older session
   records still shown and no duplicate chat warnings.
 - Jobs with many remembered items do less work when looking up and listing their saved conditions.
