@@ -1238,6 +1238,53 @@ fn lead_tool(b: &mut Bridge, session: &Value, call: &str, input: Value) -> (Stri
     )
 }
 
+#[test]
+fn worker_open_warns_when_local_git_status_fails() {
+    let (mut hub, repo) = lane_hub("");
+    let w = WorkerBox::new(&hub, "box", 22);
+    enrol(&hub, &w, "dev@box", &[]);
+    std::fs::write(repo.join("a.txt"), "edited here").unwrap();
+    let git_bin = Command::new("which").arg("git").output().unwrap();
+    assert!(git_bin.status.success(), "{git_bin:?}");
+    let git_bin = String::from_utf8(git_bin.stdout).unwrap();
+    let wrapper = hub.root.join("bin/git");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nif [ \"$1 $2\" = 'status --porcelain' ]; then exit 1; fi\nexec \"{}\" \"$@\"\n",
+            git_bin.trim()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    start(&mut hub);
+    let opened = lane(
+        &hub,
+        "open",
+        &json!({
+            "key": "status-failed", "title": "Work on box", "brief": "Work.",
+            "checks": [{"kind": "command", "argv": ["true"]}],
+            "cwd": repo, "worker": "box"
+        }),
+    )
+    .unwrap();
+    assert_eq!(opened["outcome"], "started", "{opened}");
+    assert!(
+        opened["worker"].as_str().unwrap().contains(
+            "could not inspect local edits on the hub; uncommitted edits are never carried"
+        ),
+        "{opened}"
+    );
+    let rec = record(&hub, "status-failed");
+    let tree = Path::new(rec["cwd"].as_str().unwrap());
+    assert_eq!(std::fs::read_to_string(tree.join("a.txt")).unwrap(), "1");
+    assert_eq!(
+        std::fs::read_to_string(repo.join("a.txt")).unwrap(),
+        "edited here"
+    );
+    hub.stop();
+}
+
 /// A worker lane opened by the lead from the owner's message: its thread with the kickoff saying
 /// where it runs, its session in the worker's own worktree at the pushed commit, a report through
 /// the worker's bridge socket reaching the thread, an owner reply in the thread reaching the lane,
@@ -1768,6 +1815,13 @@ fn mixed_runtime_unknown_worker_and_worker_cap_are_enforced() {
     assert!(record(&hub, "missing-target").is_null());
     let opened = lane(&hub, "open", &open("cap-one", "box")).unwrap();
     assert_eq!(opened["outcome"], "started", "{opened}");
+    assert!(
+        opened["worker"]
+            .as_str()
+            .unwrap()
+            .ends_with("uncommitted edits on the hub are never carried"),
+        "{opened}"
+    );
     assert_eq!(stored_lane(&hub, "cap-one")["runtime"], "headless");
     assert_worker_headless_launch(&w, "cap-one");
     let rec = record(&hub, "cap-one");
