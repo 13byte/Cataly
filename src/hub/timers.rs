@@ -390,7 +390,16 @@ impl Timers {
     pub(crate) async fn cancel(&self, name: &str) -> Result<String, String> {
         let mut state = self.loaded().await?;
         if !state.timers.contains_key(name) {
-            return Err(format!("no timer named {name}"));
+            // A damaged timer is not restored into memory, but may still be cancelled by name.
+            let id = name.to_string();
+            let doc = self
+                .store
+                .read(move |r| r.coord(TIMER, &id))
+                .await
+                .map_err(|e| format!("timer {name} not cancelled: {e}"))?;
+            if doc.is_none() {
+                return Err(format!("no timer named {name}"));
+            }
         }
         self.store
             .coord(CoordWrite::Delete {
@@ -831,6 +840,46 @@ mod tests {
         let events = fired(&store).await;
         assert_eq!(events.len(), 1);
         assert!(events[0].text.contains("10m late"), "{}", events[0].text);
+    }
+
+    #[tokio::test]
+    async fn a_damaged_timer_can_be_cancelled_after_restart() {
+        use crate::lanes::docs::BOARD;
+
+        let (timers, store, _dir) = timers("timers-damaged");
+        let input = json!({"name": "a", "text": "one", "at": "1h"});
+        timers.set(&input).await.unwrap();
+        // The saved timer no longer parses, but a document of another kind shares its name.
+        for (kind, expect) in [(TIMER, Some(1)), (BOARD, Some(0))] {
+            store
+                .coord(CoordWrite::Put {
+                    kind: kind.into(),
+                    id: "a".into(),
+                    doc: "{}".into(),
+                    expect,
+                })
+                .await
+                .unwrap();
+        }
+        let again = Timers::new(timers.jobs.clone(), store.clone());
+        assert_eq!(again.list().await.unwrap(), "no timers");
+        assert_eq!(
+            again.set(&input).await.unwrap_err(),
+            "a timer named a exists; cancel it first"
+        );
+        let damaged = store.read(|r| r.coord(TIMER, "a")).await.unwrap().unwrap();
+        assert_eq!(damaged.body, "{}");
+        let board = store.read(|r| r.coord(BOARD, "a")).await.unwrap().unwrap();
+
+        assert_eq!(again.cancel("a").await.unwrap(), "timer a cancelled");
+        assert!(store.read(|r| r.coord(TIMER, "a")).await.unwrap().is_none());
+        assert_eq!(again.cancel("a").await.unwrap_err(), "no timer named a");
+        again.set(&input).await.unwrap();
+        assert_eq!(kept(&store).await[0].text, "one");
+        assert_eq!(
+            store.read(|r| r.coord(BOARD, "a")).await.unwrap(),
+            Some(board)
+        );
     }
 
     #[tokio::test]
