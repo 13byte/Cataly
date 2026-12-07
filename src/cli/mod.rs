@@ -160,10 +160,11 @@ fn decode<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, Failure> {
 fn execute(p: &Parsed, paths: &Paths) -> Result<(), Failure> {
     let as_json = p.flag("--json");
     if p.is(&["config", "check"]) {
-        let file = p
-            .value("--file")
-            .map_or(paths.config_file.as_path(), Path::new);
-        return config_check(file, as_json);
+        return config_check(
+            p.value("--file").map(Path::new),
+            &paths.config_file,
+            as_json,
+        );
     }
     if p.is(&["setup"]) {
         owner_only(paths)?;
@@ -409,8 +410,12 @@ fn since_ms(text: &str) -> Option<i64> {
         .map(jiff::Timestamp::as_millisecond)
 }
 
-fn config_check(path: &Path, as_json: bool) -> Result<(), Failure> {
-    match config::load(path) {
+fn config_check(file: Option<&Path>, default_file: &Path, as_json: bool) -> Result<(), Failure> {
+    let (path, result) = match file {
+        Some(path) => (path, config::load_required(path)),
+        None => (default_file, config::load(default_file)),
+    };
+    match result {
         Ok(c) => {
             let mut soon: Vec<String> = c
                 .jobs

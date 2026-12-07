@@ -1,7 +1,7 @@
 //! The owner's TOML configuration (WS req. 79-82, OJ req. 2): `[hub]`, `[omp]`, `[discord]`,
 //! `[outgoing]`, `[health]`, `[destinations.<name>]` and `[jobs.<name>]`. Validation is
-//! strict and every error names its setting path. A missing file means built-in defaults; an invalid
-//! file is never applied.
+//! strict and every error names its setting path. A missing implicit file means built-in defaults;
+//! an invalid file is never applied.
 
 pub(crate) mod coord;
 pub(crate) mod file;
@@ -474,6 +474,15 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
 
 /// Reads and validates the file; a missing file yields the defaults.
 pub(crate) fn load(path: &Path) -> Result<Config, Vec<ConfigError>> {
+    load_file(path, false)
+}
+
+/// Reads and validates an explicitly named file, which must exist.
+pub(crate) fn load_required(path: &Path) -> Result<Config, Vec<ConfigError>> {
+    load_file(path, true)
+}
+
+fn load_file(path: &Path, required: bool) -> Result<Config, Vec<ConfigError>> {
     let file_error = |message: String| {
         vec![ConfigError {
             path: path.display().to_string(),
@@ -481,6 +490,7 @@ pub(crate) fn load(path: &Path) -> Result<Config, Vec<ConfigError>> {
         }]
     };
     match crate::sys::fs::read_private(path, FILE_MAX) {
+        Ok(None) if required => Err(file_error("file does not exist".into())),
         Ok(None) => Ok(Config::default()),
         Ok(Some(bytes)) => {
             let text = String::from_utf8(bytes).map_err(|_| file_error("not UTF-8".into()))?;
