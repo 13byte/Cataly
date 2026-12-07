@@ -686,6 +686,21 @@ mod tests {
     }
 
     #[test]
+    fn text_lengths_and_initial_values_are_read_without_discord_limits() {
+        for (min, max) in [(0, 0), (3, 2), (4001, 5000)] {
+            let html = format!(
+                r#"<form><input name="note" minlength="{min}" maxlength="{max}" value="hello"><textarea name="details" minlength="{min}" maxlength="{max}">world</textarea></form>"#
+            );
+            let form = read(&html).unwrap();
+            for (field, value) in form.fields.iter().zip(["hello", "world"]) {
+                assert_eq!(field.limits.min_len, Some(min));
+                assert_eq!(field.limits.max_len, Some(max));
+                assert_eq!(field.value, value);
+            }
+        }
+    }
+
+    #[test]
     fn reads_omp_ask_forms_and_refuses_the_rest() {
         let html = r#"<form><fieldset><legend>Pick a color</legend><label><input type="radio" name="color" value="Red"> Red</label><label><input type="radio" name="color" value="Blue" checked> Blue</label></fieldset></form>"#;
         let f = read(html).unwrap();
