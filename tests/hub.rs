@@ -232,6 +232,10 @@ fn invalid_config_is_refused_with_its_path_and_the_previous_stays() {
             format!("{good}templates = {{ \"probe.fired\" = \"{{job}} {{colour}}\" }}\n"),
             "jobs.watch.templates.probe.fired: unknown field '{colour}'",
         ),
+        (
+            format!("{good}templates = {{ \"probe.fired\" = \"{{job\" }}\n"),
+            "jobs.watch.templates.probe.fired: unmatched '{'",
+        ),
     ];
     for (text, path_error) in &cases {
         hub.write_config(text);
@@ -259,12 +263,12 @@ fn invalid_config_is_refused_with_its_path_and_the_previous_stays() {
         assert_eq!(status["jobs"], 2, "the previous config stays in force");
         assert_eq!(hub.job("watch")["trigger"], "probe every 3600s");
     }
-    // Four distinct errors, each reported once; the fix is reported once.
+    // Five distinct errors, each reported once; the fix is reported once.
     hub.write_config(&good);
     assert!(hub.cli(&["config", "reload"]).status.success());
     assert!(hub.json(&["status", "--json"])["config_error"].is_null());
     let kinds = hub.event_kinds();
-    assert_eq!(kinds.iter().filter(|k| *k == "config.invalid").count(), 4);
+    assert_eq!(kinds.iter().filter(|k| *k == "config.invalid").count(), 5);
     assert_eq!(kinds.iter().filter(|k| *k == "config.valid").count(), 1);
     // A hub refuses to start on an invalid file.
     hub.stop();

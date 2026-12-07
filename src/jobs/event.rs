@@ -637,7 +637,19 @@ impl Template {
                     literal.push('}');
                 }
                 '{' => {
-                    let name: String = chars.by_ref().take_while(|c| *c != '}').collect();
+                    let mut name = String::new();
+                    loop {
+                        match chars.next() {
+                            Some('}') => break,
+                            Some(c) => name.push(c),
+                            None => {
+                                return Err(
+                                    "unmatched '{' (close the field with '}' or write '{{' for a literal brace)"
+                                        .into(),
+                                );
+                            }
+                        }
+                    }
                     let field = kind.fields().iter().find(|f| **f == name).ok_or_else(|| {
                         format!(
                             "unknown field '{{{name}}}' for {} (known: {})",
@@ -888,13 +900,20 @@ mod tests {
 
     #[test]
     fn templates_render_and_refuse_unknown_fields() {
-        let t = Template::parse("{{{job}}} exit={exit}", EventKind::RunDone).unwrap();
+        let t = Template::parse("작업 {{{job}}} exit={exit}", EventKind::RunDone).unwrap();
         assert_eq!(
             t.render(&[("job", "a".into()), ("exit", "0".into())]),
-            "{a} exit=0"
+            "작업 {a} exit=0"
         );
+        let literal = Template::parse("{{", EventKind::RunDone).unwrap();
+        assert_eq!(literal.render(&[]), "{");
         let err = Template::parse("{nope}", EventKind::RunDone).unwrap_err();
         assert!(err.contains("unknown field '{nope}'"));
+        for text in ["{job", "{nope", "{", "작업 {job"] {
+            let err = Template::parse(text, EventKind::RunDone).unwrap_err();
+            assert!(err.contains("unmatched '{'"), "{text}: {err}");
+            assert!(err.contains("close the field with '}'"), "{err}");
+        }
         assert!(Template::parse("x}", EventKind::RunDone).is_err());
     }
 
