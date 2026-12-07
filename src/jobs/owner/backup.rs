@@ -197,10 +197,7 @@ pub(super) async fn tick(t: &mut Tick<'_>, b: &Backup) -> Result<(), String> {
 async fn cataly_files(t: &Tick<'_>, b: &Backup) -> Result<(), String> {
     let config = b.dir.join("config");
     std::fs::create_dir_all(&config).map_err(|e| format!("config copy: {}", e.kind()))?;
-    if let Ok(Some(bytes)) = crate::sys::fs::read_private(&t.ctx.config_file, 1024 * 1024) {
-        crate::sys::fs::write_atomic(&config.join("cataly.toml"), &bytes)
-            .map_err(|e| e.to_string())?;
-    }
+    copy_config(&t.ctx.config_file, &config.join("cataly.toml"))?;
     let store = b.dir.join("store");
     std::fs::create_dir_all(&store).map_err(|e| format!("store snapshot: {}", e.kind()))?;
     let tmp = store.join(".cataly.db.tmp");
@@ -213,6 +210,22 @@ async fn cataly_files(t: &Tick<'_>, b: &Backup) -> Result<(), String> {
         .map_err(|e| format!("store snapshot: {e}"))?;
     std::fs::rename(&tmp, store.join("cataly.db"))
         .map_err(|e| format!("store snapshot: {}", e.kind()))
+}
+
+/// Mirror an absent config, but never mistake a read failure for a deletion.
+fn copy_config(source: &Path, copy: &Path) -> Result<(), String> {
+    match crate::sys::fs::read_private(source, 1024 * 1024)
+        .map_err(|e| format!("config copy: {e}"))?
+    {
+        Some(bytes) => {
+            crate::sys::fs::write_atomic(copy, &bytes).map_err(|e| format!("config copy: {e}"))
+        }
+        None => match std::fs::remove_file(copy) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("config copy: {e}")),
+        },
+    }
 }
 
 /// What a tick found, applied to memory and events after git is done.
@@ -523,6 +536,28 @@ mod tests {
 
     use super::{Place, place, private, valid_repo};
     use serde_json::json;
+
+    #[test]
+    fn config_copy_distinguishes_a_missing_source_from_a_failed_read() {
+        let root = crate::sys::fs::tests::scratch("config-copy");
+        let source = root.join("live");
+        let copy = root.join("copy");
+        crate::sys::fs::write_atomic(&source, b"current").unwrap();
+        super::copy_config(&source, &copy).unwrap();
+        assert_eq!(std::fs::read(&copy).unwrap(), b"current");
+        std::fs::remove_file(&source).unwrap();
+        std::fs::create_dir(&source).unwrap();
+        assert!(
+            super::copy_config(&source, &copy)
+                .unwrap_err()
+                .contains("config copy")
+        );
+        assert_eq!(std::fs::read(&copy).unwrap(), b"current");
+        std::fs::remove_dir(source.as_path()).unwrap();
+        super::copy_config(&source, &copy).unwrap();
+        assert!(!copy.exists());
+        super::copy_config(&source, &copy).unwrap();
+    }
 
     #[test]
     fn repository_names() {
