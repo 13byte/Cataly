@@ -255,6 +255,8 @@
   and explains how to write a literal brace.
 - Discord files whose attachment names would collide now get distinct names, also in captions and
   notices about files that could not be attached.
+- Opening a work session on a worker now warns when the hub checkout's local edits cannot be
+  inspected. The worker still starts from the pushed commit.
 - A rate-limit delay too long for a `Duration` (for example `retry_after: 1e20` from a server or
   proxy) no longer panics the task that made the call: a Discord, Telegram or Slack relay, or a
   release check against GitHub. Such a delay now counts like any other wait over 60 s: the call

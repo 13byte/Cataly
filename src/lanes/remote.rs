@@ -32,8 +32,8 @@ pub(super) struct Prepared {
     /// The worktree on the worker, resolved there.
     pub(super) cwd: String,
     pub(super) commit: String,
-    /// The hub checkout had uncommitted edits or untracked files, which stay behind.
-    pub(super) dirty: bool,
+    /// Whether the hub checkout had uncommitted edits or untracked files; `None` when unreadable.
+    pub(super) dirty: Option<bool>,
     /// `linux-box (Linux x64)`.
     pub(super) machine: String,
 }
@@ -42,10 +42,10 @@ impl Prepared {
     /// The line the thread and the open reply carry (design 3, "스레드에 보이는 것").
     pub(super) fn note(&self) -> String {
         let short = self.commit.get(..7).unwrap_or(&self.commit);
-        let edits = if self.dirty {
-            "the hub checkout's uncommitted edits are not on the worker"
-        } else {
-            "uncommitted edits on the hub are never carried"
+        let edits = match self.dirty {
+            Some(true) => "the hub checkout's uncommitted edits are not on the worker",
+            Some(false) => "uncommitted edits on the hub are never carried",
+            None => "could not inspect local edits on the hub; uncommitted edits are never carried",
         };
         format!(
             "🖥️ {} · {short} · worktree and session file are on the worker; {edits}",
@@ -199,7 +199,7 @@ impl<R: Runtime> Lanes<R> {
                 checkout.cwd.display()
             ));
         }
-        let (_, status) = local(&["status", "--porcelain"]).await?;
+        let (ok, status) = local(&["status", "--porcelain"]).await?;
         let link = self.worker_up(worker).await?;
         let root = PathBuf::from(&link.hello.root);
         let clone = root.join("repos").join(format!("{origin}.git"));
@@ -286,7 +286,7 @@ impl<R: Runtime> Lanes<R> {
         Ok(Prepared {
             cwd,
             commit,
-            dirty: !status.trim().is_empty(),
+            dirty: ok.then(|| !status.trim().is_empty()),
             machine,
         })
     }
