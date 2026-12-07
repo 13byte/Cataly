@@ -80,6 +80,8 @@ pub struct Script {
     pub idle_audio: bool,
     /// When set, the fake backend (client delegation) answers only once this is notified.
     pub backend_gate: Option<Arc<tokio::sync::Notify>>,
+    /// When set, the fake summary answers only once this is notified.
+    pub summary_gate: Option<Arc<tokio::sync::Notify>>,
     /// The fake backend's usage report (default: 1000 input, 200 cached, 100 output tokens).
     pub backend_usage: Option<Value>,
 }
@@ -455,6 +457,9 @@ async fn post(mut stream: TcpStream, script: Arc<Script>, log: Arc<Mutex<Log>>) 
     }
     if head.starts_with("POST /v1/responses") {
         lock(&log).summaries.push(body);
+        if let Some(gate) = script.summary_gate.clone() {
+            gate.notified().await;
+        }
         let answer = json!({"output": [{"type": "message", "content": [
             {"type": "output_text", "text": "Owner asked for the build status.\nThe lead got it."}]}],
             "usage": {"input_tokens": 100, "output_tokens": 20}});

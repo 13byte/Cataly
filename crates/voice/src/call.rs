@@ -245,14 +245,18 @@ async fn recv<H: VoiceHost>(session: &mut Option<Session<H>>) -> crate::link::Li
 
 impl<H: VoiceHost> Core<H> {
     fn status(&self) -> VoiceStatus {
+        let state = if let Some(s) = &self.session {
+            s.state().name()
+        } else if self.finishing.is_some() {
+            // No new session may start while the previous one's summary is still running.
+            State::Closing.name()
+        } else if self.present {
+            "idle"
+        } else {
+            "waiting"
+        };
         VoiceStatus {
-            state: self
-                .session
-                .as_ref()
-                .map_or(if self.present { "idle" } else { "waiting" }, |s| {
-                    s.state().name()
-                })
-                .to_string(),
+            state: state.to_string(),
             held: self.held.clone(),
             provider: self.settings.provider.name().to_string(),
             transport: self.settings.transport.name().to_string(),
