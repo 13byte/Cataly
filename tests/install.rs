@@ -629,7 +629,7 @@ fn rollback_config_keeps_absent_config_absent() {
         std::fs::symlink_metadata(&config).unwrap_err().kind(),
         std::io::ErrorKind::NotFound
     );
-    assert!(rollback_backups(&hub).is_empty());
+    assert_eq!(rollback_backups(&hub), Vec::<PathBuf>::new());
     assert_eq!(
         std::fs::read_dir(root(&hub).join("staging"))
             .unwrap()
