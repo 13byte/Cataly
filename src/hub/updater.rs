@@ -252,14 +252,15 @@ fn last_line(log: &Path) -> String {
         f.read_to_end(&mut bytes)?;
         Ok(String::from_utf8_lossy(&bytes).into_owned())
     });
-    tail.ok()
-        .and_then(|t| {
-            t.lines()
-                .rev()
-                .find(|l| !l.trim().is_empty())
-                .map(str::to_string)
-        })
-        .unwrap_or_else(|| "the log is empty".into())
+    match tail {
+        Ok(text) => text
+            .lines()
+            .rev()
+            .find(|line| !line.trim().is_empty())
+            .unwrap_or("the log is empty")
+            .into(),
+        Err(error) => format!("could not read {}: {error}", log.display()),
+    }
 }
 
 #[cfg(test)]
@@ -297,6 +298,8 @@ mod tests {
     fn the_last_log_line_is_reported() {
         let dir = crate::sys::fs::tests::scratch("update-log");
         let log = dir.join("update.log");
+        assert!(last_line(&log).starts_with(&format!("could not read {}:", log.display())));
+        std::fs::write(&log, "\n \n").unwrap();
         assert_eq!(last_line(&log), "the log is empty");
         std::fs::write(&log, "started\nheld: lane a is working\n\n").unwrap();
         assert_eq!(last_line(&log), "held: lane a is working");
