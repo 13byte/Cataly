@@ -121,6 +121,9 @@ impl<R: Runtime> Lanes<R> {
                 };
             }
         }
+        if rec.state == State::Running && rec.lost.is_some() && rec.intent.is_none() {
+            return (Some("reopen"), None);
+        }
         (continue_with(rec.state), None)
     }
 
@@ -149,8 +152,8 @@ fn mark_empty(entry: &mut Value, rec: &Record, queue_error: Option<String>) {
     }
 }
 
-/// How the owner continues a lane in `state`: a held or closed one is reopened (U09: stop and
-/// reopen replaced pause and resume); a running one needs nothing.
+/// The usual next step, after record-specific close, retry and loss cases: a held or closed lane
+/// is reopened (U09: stop and reopen replaced pause and resume); a healthy running one needs nothing.
 fn continue_with(state: State) -> Option<&'static str> {
     matches!(state, State::Held | State::Closed).then_some("reopen")
 }

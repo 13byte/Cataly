@@ -159,14 +159,21 @@ fn a_reopen_on_another_model_ends_its_episode_and_a_later_exit_recovers() {
     lane(&hub, "reopen", &json!({"key":"fenced"})).unwrap();
     let (_, began) = episode(&hub);
     let running = record(&hub, "fenced");
+    assert_eq!(running["state"], "running", "{running}");
+    assert!(running["lost"].is_null(), "{running}");
+    assert!(running["continue_with"].is_null(), "{running}");
     let status = Command::new("kill")
         .args(["-KILL", &running["pid"].to_string()])
         .status()
         .unwrap();
     assert!(status.success());
-    hub.until(WAIT, || {
-        (!record(&hub, "fenced")["lost"].is_null()).then_some(())
+    let lost = hub.until(WAIT, || {
+        let rec = record(&hub, "fenced");
+        (!rec["lost"].is_null()).then_some(rec)
     });
+    assert_eq!(lost["state"], "running", "{lost}");
+    assert_eq!(lost["live"], false, "{lost}");
+    assert_eq!(lost["continue_with"], "reopen", "{lost}");
     hub.stop();
     // Four minutes into that window: one minute left, less than an attempt and its cleanup. The
     // start time stays, since the pending reopen names its episode by it.
