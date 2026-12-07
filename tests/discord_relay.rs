@@ -3402,6 +3402,72 @@ fn several_fields_use_a_select_a_modal_and_submit() {
     assert!(hub.stop().success());
 }
 
+/// Unsupported Discord controls never open a remote card; the form remains answerable locally.
+#[test]
+fn unrepresentable_form_controls_stay_local() {
+    let fake = FakeDiscord::start();
+    let mut hub = relay_hub(&fake, &["ask"], "");
+    hub.start();
+    ready(&hub);
+    for (n, (control, answer)) in [
+        (
+            r#"<select name="pick"><option disabled>Unavailable</option></select>"#,
+            r#"{"data":{"note":"hello"}}"#,
+        ),
+        (
+            r#"<select name="pick" multiple><option disabled selected>Unavailable</option></select>"#,
+            r#"{"data":{"pick":[],"note":"hello"}}"#,
+        ),
+        (
+            r#"<input name="empty" maxlength="0">"#,
+            r#"{"data":{"empty":"","note":"hello"}}"#,
+        ),
+        (
+            r#"<textarea name="details" minlength="3" maxlength="2"></textarea>"#,
+            r#"{"cancelled":true}"#,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = format!("local-form-{n}");
+        let html = format!(r#"<form><p>{id}</p>{control}<input name="note"></form>"#);
+        let dialog = json!({
+            "type": "extension_ui_request", "id": id, "method": "form", "html": html
+        });
+        hub.fixture("omp", "ask.json", Some(&dialog.to_string()));
+        let source = 800_000_000_000_000_071 + n as u64;
+        fake.say(FakeDiscord::message(CH, source, OWNER, "please ASK me"));
+        let notice = fake.wait(WAIT, |f| {
+            f.creates().into_iter().find(|c| {
+                c.body["content"].as_str().is_some_and(|s| {
+                    s.contains("Waiting on the machine") && s.contains(&id)
+                })
+            })
+        });
+        assert_eq!(reference(&notice), Some(source.to_string()));
+        assert!(notice.body["components"].is_null(), "{notice:?}");
+        assert_eq!(
+            hub.json(&["lead", "status", "--json"])["session"]["dialogs"][0]["id"],
+            id
+        );
+        let local = hub.cli(&["lead", "answer", &id, answer]);
+        assert!(local.status.success(), "{local:?}");
+        fake.wait(WAIT, |f| {
+            f.creates().into_iter().find(|c| {
+                reference(c) == Some(source.to_string()) && c.body["content"] == "picked cancelled"
+            })
+        });
+    }
+    assert!(
+        fake.seen()
+            .iter()
+            .all(|c| !c.body["components"].to_string().contains("\"cy:")),
+        "an unsupported form attempted to publish question controls"
+    );
+    assert!(hub.stop().success());
+}
+
 /// Acceptance check 10: the owner's first message after the away time brings a digest to the lead
 /// as one urgent event.
 #[test]
