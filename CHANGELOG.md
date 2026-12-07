@@ -290,6 +290,7 @@
   session entry before dropping the connection, avoiding spurious CI failures.
 - Refreshing or reloading settings while a scheduled probe or periodic job is running no longer
   counts that same run as a skipped overlap.
+- Home backups no longer pair a stale config with a fresh store snapshot when the live config is missing or unreadable.
 - A rate-limit delay too long for a `Duration` (for example `retry_after: 1e20` from a server or
   proxy) no longer panics the task that made the call: a Discord, Telegram or Slack relay, or a
   release check against GitHub. Such a delay now counts like any other wait over 60 s: the call
