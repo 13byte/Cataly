@@ -933,8 +933,9 @@ link (IR requirement 20). One atomic rename of `current` switches the command li
 the managed hub's verified executable is installed at its stable path by a separate atomic rename.
 Running processes keep their executable and the extension they loaded; the hello catches skew.
 
-**npm and Bun installs.** The npm package `cataly` holds only a launcher (`bin/cataly.js`, Node 18+ or Bun)
-that runs the binary of the platform package `cataly-<target>` (an optional dependency with `os`/`cpu` set,
+**npm and Bun installs.** Either package manager installs the same launcher (`bin/cataly.js`).
+The `cataly` command requires Node.js 18 or newer on `PATH` and runs the binary of the
+platform package `cataly-<target>` (an optional dependency with `os`/`cpu` set,
 so only the matching one installs; no install scripts). That package holds `cataly` and `cataly.ts` side by
 side. A binary whose real path is `…/node_modules/cataly-<target>/cataly` is a package install: the hub links
 OMP's extension to the package's `cataly.ts` when it starts, the user service runs the package's binary
