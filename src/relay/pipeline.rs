@@ -624,15 +624,12 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
         if !settings.lookup {
             return;
         }
-        let space = {
-            let room = room.to_string();
-            self.store
-                .read(move |r| r.positions(R::NAME))
-                .await
-                .ok()
-                .and_then(|p| p.into_iter().find(|p| p.room == room)?.parent)
-                .unwrap_or_else(|| room.clone())
-        };
+        let room_key = room.to_string();
+        let space = self
+            .store
+            .read(move |r| r.recall_space(R::NAME, &room_key))
+            .await
+            .unwrap_or_else(|_| room.to_string());
         let write = RelayWrite::Recall {
             relay: R::NAME.into(),
             space,
