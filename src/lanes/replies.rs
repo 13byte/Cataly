@@ -17,8 +17,20 @@ pub(super) struct Reply {
 }
 
 impl Reply {
+    pub(super) fn new(first: oneshot::Sender<String>) -> Self {
+        Self {
+            first: Some(first),
+            ..Self::default()
+        }
+    }
+
     pub(super) fn pending(&self) -> bool {
         self.first.is_some()
+    }
+
+    /// A separate terminal result is owed only until an ordinary hold notice carries it.
+    pub(super) fn take_recovery_result(&mut self) -> bool {
+        std::mem::take(&mut self.continuing)
     }
 
     fn send(&mut self, text: String) -> bool {
@@ -44,6 +56,33 @@ impl Reply {
         self.send(text);
         Ok(())
     }
+
+    pub(super) async fn finish<R: Runtime>(
+        &mut self,
+        lanes: &Lanes<R>,
+        key: &str,
+        result: Result<String, String>,
+    ) {
+        let text = match result {
+            Ok(text) => text,
+            Err(why) => {
+                if self.begun
+                    && !lanes
+                        .starts
+                        .stopping
+                        .load(std::sync::atomic::Ordering::Acquire)
+                {
+                    lanes.reopen_refused(key, &why, self).await;
+                }
+                format!("held: {why}; the work and worktree are kept")
+            }
+        };
+        if self.continuing {
+            lanes.reopen_finished(key, &text).await;
+        } else if self.pending() {
+            self.send(text);
+        }
+    }
 }
 
 impl<R: Runtime> Lanes<R> {
@@ -54,11 +93,7 @@ impl<R: Runtime> Lanes<R> {
         owner: Option<crate::hub::owner::Word>,
     ) -> Result<String, String> {
         let (first, answer) = oneshot::channel();
-        let mut reply = Reply {
-            first: Some(first),
-            continuing: false,
-            begun: false,
-        };
+        let mut reply = Reply::new(first);
         let lanes = Arc::clone(self);
         let key = key.to_string();
         let note = match &owner {
@@ -74,25 +109,7 @@ impl<R: Runtime> Lanes<R> {
             let result = lanes
                 .reopen_task(&key, note.as_deref(), owner, &mut reply)
                 .await;
-            let text = match result {
-                Ok(text) => text,
-                Err(why) => {
-                    if reply.begun
-                        && !lanes
-                            .starts
-                            .stopping
-                            .load(std::sync::atomic::Ordering::Acquire)
-                    {
-                        lanes.reopen_refused(&key, &why).await;
-                    }
-                    format!("held: {why}; the work and worktree are kept")
-                }
-            };
-            if reply.continuing {
-                lanes.reopen_finished(&key, &text).await;
-            } else {
-                reply.send(text);
-            }
+            reply.finish(&lanes, &key, result).await;
             lanes.prune_attempts().await;
         });
         answer
@@ -100,14 +117,18 @@ impl<R: Runtime> Lanes<R> {
             .map_err(|_| "the lifecycle request ended without an answer; work is retained".into())
     }
 
-    async fn reopen_refused(&self, key: &str, why: &str) {
+    async fn reopen_refused(&self, key: &str, why: &str, reply: &mut Reply) {
         let Ok(_turn) = self.turn(key).await else {
             return;
         };
-        self.reopen_failed_locked(key, why).await;
+        self.hold_reopen_locked(key, why, Some(reply)).await;
     }
 
     pub(super) async fn reopen_failed_locked(&self, key: &str, why: &str) {
+        self.hold_reopen_locked(key, why, None).await;
+    }
+
+    async fn hold_reopen_locked(&self, key: &str, why: &str, reply: Option<&mut Reply>) {
         let Ok((mut rec, rev)) = self.load(key).await else {
             return;
         };
@@ -152,7 +173,11 @@ impl<R: Runtime> Lanes<R> {
                 .push(format!("recovery hold not recorded: {error}"));
         }
         super::cleanup::hold_failed(&mut rec, why);
-        self.announce_hold(&rec, rev, why).await;
+        let reply = reply.filter(|_| {
+            rec.startup_cleanup
+                .is_some_and(crate::host::startup::Cleanup::confirmed)
+        });
+        self.announce_hold_result(&rec, rev, why, reply).await;
     }
 
     async fn reopen_finished(&self, key: &str, text: &str) {
