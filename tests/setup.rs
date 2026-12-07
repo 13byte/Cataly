@@ -602,6 +602,8 @@ fn a_script_sets_up_with_yes_and_flags() {
 
 #[test]
 fn setup_preview_reports_jobs_blocked_by_occupied_names() {
+    use std::fmt::Write as _;
+
     let base = "[cataly]\nmodel = \"fake/model\"\n[telegram]\nowner = 7\n\
                 [setup]\nservice = false\nbackup = false\n";
     let hub = TestHub::new(base);
@@ -626,10 +628,12 @@ fn setup_preview_reports_jobs_blocked_by_occupied_names() {
     ] {
         let mut text = base.to_string();
         for name in names {
-            text.push_str(&format!(
+            writeln!(
+                text,
                 "\n[jobs.{name}]\nkind = \"cron\"\ncron = \"0 3 * * *\"\nzone = \"UTC\"\n\
-                 argv = [\"/bin/true\"]\ncwd = \"/\"\n"
-            ));
+                 argv = [\"/bin/true\"]\ncwd = \"/\""
+            )
+            .unwrap();
         }
         // Write exactly these jobs, without the default pressure fixture that would mask a collision.
         std::fs::write(hub.config_path(), &text).unwrap();
