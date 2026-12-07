@@ -272,16 +272,7 @@ impl Mux {
         let control = mux.attach(CONTROL);
         tokio::spawn(writer(write, out_rx, Arc::clone(&mux.shared), timing.ping));
         tokio::spawn(reader(read, Arc::clone(&mux.shared), timing.silent));
-        let (tx, rx) = mpsc::channel(ACCEPT_QUEUE);
-        let mut incoming = accept_rx;
-        tokio::spawn(async move {
-            while let Some(accepted) = incoming.recv().await {
-                if tx.send(accepted).await.is_err() {
-                    break;
-                }
-            }
-        });
-        (mux, control, rx)
+        (mux, control, accept_rx)
     }
 
     /// Opens a channel with a header naming what it carries.
@@ -683,6 +674,50 @@ mod tests {
         let mut back = String::new();
         got.stream.read_to_string(&mut back).await.unwrap();
         assert_eq!(back, "pong");
+    }
+
+    #[tokio::test]
+    async fn pending_accepts_are_bounded() {
+        let (a, mut peer) = tokio::io::duplex(1024);
+        let (read, write) = tokio::io::split(a);
+        let (_mux, _control, mut accepted) = Mux::start(read, write, Timing::STANDARD);
+        let last = u32::try_from(ACCEPT_QUEUE).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut bytes = Vec::new();
+            for channel in 1..=last {
+                encode(&Frame::new(channel, Kind::Open, b"{}".to_vec()), &mut bytes).unwrap();
+            }
+            peer.write_all(&bytes).await.unwrap();
+            // Let every pending channel reach the receiver without taking any.
+            while accepted.len() < ACCEPT_QUEUE {
+                tokio::task::yield_now().await;
+            }
+
+            let rejected = last + 1;
+            bytes.clear();
+            encode(
+                &Frame::new(rejected, Kind::Open, b"{}".to_vec()),
+                &mut bytes,
+            )
+            .unwrap();
+            // A credit reply for this data follows the rejection, so the peer can distinguish
+            // a dropped open from one that was silently queued.
+            encode(&Frame::new(CONTROL, Kind::Data, vec![1]), &mut bytes).unwrap();
+            peer.write_all(&bytes).await.unwrap();
+            assert_eq!(
+                read_frame(&mut peer).await.unwrap().unwrap(),
+                Frame::new(rejected, Kind::Close, Vec::new())
+            );
+            for channel in 1..=last {
+                assert_eq!(accepted.try_recv().unwrap().channel, channel);
+            }
+            assert!(matches!(
+                accepted.try_recv(),
+                Err(mpsc::error::TryRecvError::Empty)
+            ));
+        })
+        .await
+        .unwrap();
     }
 
     /// The exit frame reaches the accepted channel once, after its bytes and even after its
