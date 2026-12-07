@@ -730,24 +730,38 @@ fn backup(
     Ok((text, None))
 }
 
-/// The health and pressure jobs, each named after its kind, added when no job of that kind exists.
+/// The health and pressure jobs, added when no job of that kind exists and the name is free.
 fn jobs(planned: &Config, mut text: String, notices: bool, items: &mut Vec<Item>) -> String {
     let mut added = false;
+    let mut blocked = false;
+    let mut details = Vec::new();
     for kind in JOBS {
-        if planned.jobs.values().any(|j| j.kind() == kind) || planned.jobs.contains_key(kind) {
-            continue;
+        if !planned.jobs.values().any(|j| j.kind() == kind) {
+            if let Some(job) = planned.jobs.get(kind) {
+                details.push(format!(
+                    "{kind} not added: name {kind} is used by a {} job",
+                    job.kind()
+                ));
+                blocked = true;
+                continue;
+            }
+            let section = format!("jobs.{kind}");
+            text = set_key(&text, &section, "kind", kind);
+            if notices {
+                let ops = toml_string(discord::OPS);
+                text = set_rendered(&text, &section, "destinations", &format!("[{ops}]"));
+            }
+            added = true;
         }
-        let section = format!("jobs.{kind}");
-        text = set_key(&text, &section, "kind", kind);
-        if notices {
-            let ops = toml_string(discord::OPS);
-            text = set_rendered(&text, &section, "destinations", &format!("[{ops}]"));
-        }
-        added = true;
+        details.push(format!("{kind} with its defaults"));
     }
     items.push(Item::new(
         "jobs",
-        format!("{} with their defaults", JOBS.join(", ")),
+        if blocked {
+            details.join("; ")
+        } else {
+            format!("{} with their defaults", JOBS.join(", "))
+        },
         added,
     ));
     text

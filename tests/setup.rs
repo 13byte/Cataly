@@ -601,6 +601,49 @@ fn a_script_sets_up_with_yes_and_flags() {
 }
 
 #[test]
+fn setup_preview_reports_jobs_blocked_by_occupied_names() {
+    let base = "[cataly]\nmodel = \"fake/model\"\n[telegram]\nowner = 7\n\
+                [setup]\nservice = false\nbackup = false\n";
+    let hub = TestHub::new(base);
+    for (names, expected, change) in [
+        (
+            &["health"][..],
+            "health not added: name health is used by a cron job; pressure with its defaults",
+            true,
+        ),
+        (
+            &["pressure"][..],
+            "health with its defaults; pressure not added: name pressure is used by a cron job",
+            true,
+        ),
+        (
+            &["health", "pressure"][..],
+            "health not added: name health is used by a cron job; \
+             pressure not added: name pressure is used by a cron job",
+            false,
+        ),
+        (&[][..], "health, pressure with their defaults", true),
+    ] {
+        let mut text = base.to_string();
+        for name in names {
+            text.push_str(&format!(
+                "\n[jobs.{name}]\nkind = \"cron\"\ncron = \"0 3 * * *\"\nzone = \"UTC\"\n\
+                 argv = [\"/bin/true\"]\ncwd = \"/\"\n"
+            ));
+        }
+        // Write exactly these jobs, without the default pressure fixture that would mask a collision.
+        std::fs::write(hub.config_path(), &text).unwrap();
+        let (ok, preview, stderr) = json_run(&hub, &[]);
+        assert!(ok, "{stderr}\n{preview}");
+        assert_eq!(preview["valid"], true);
+        assert_eq!(preview["applied"], false);
+        assert_eq!(item(&preview, "jobs")["value"], expected);
+        assert_eq!(item(&preview, "jobs")["change"], change);
+        assert_eq!(read(&hub.config_path()), text);
+    }
+}
+
+#[test]
 fn legacy_setup_flags_update_the_existing_chat_section() {
     let hub = TestHub::new(
         "# keep this\n[lead] # existing chat settings\nmodel = \"fake/old\"\ncwd = \"/srv/old\"\n\
