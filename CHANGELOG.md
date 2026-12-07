@@ -216,6 +216,7 @@
   and runtime paths containing multibyte characters near the Unix socket length limit.
 - A full service-manager notification queue no longer hangs the hub at startup, shutdown or
   during watchdog pings.
+- GitHub watches no longer scan the full list for each followed PR when checking closed or expired entries.
 - The OMP extension's offline event buffer now stays within 1 MiB even for messages with multibyte text.
 - Long Discord, Telegram and Slack posts no longer repeatedly scan the whole unsent text while
   splitting it into parts.

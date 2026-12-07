@@ -210,6 +210,11 @@ fn github_skips_only_prs_still_closed_in_this_list() {
     gh_json(&hub, "pr-list", &json!(listed));
     hub.start();
     assert!(hub.tick("gh").is_empty(), "establish each closed cursor");
+    // Overlapping lists can disagree; any CLOSED row suffices, in either order.
+    let mut duplicates = listed.clone();
+    duplicates.insert(0, pr_row(1, "me"));
+    duplicates.push(pr_row(2, "me"));
+    gh_json(&hub, "pr-list", &json!(duplicates));
     hub.fixture("gh", "calls.log", None);
     assert_eq!(hub.tick("gh"), Vec::<String>::new());
     let calls = std::fs::read_to_string(hub.root.join("bin/gh-data/calls.log")).unwrap();

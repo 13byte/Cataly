@@ -4,6 +4,8 @@
 //! notifications are read before anything changes; a failure of either leaves the tick's state as
 //! it was.
 
+use std::collections::HashMap;
+
 use serde_json::Value;
 
 use super::Tick;
@@ -90,17 +92,22 @@ pub(super) async fn tick(t: &mut Tick<'_>, g: &Github) -> Result<(), String> {
                 .ok_or("gh api /notifications printed no list")?;
         }
     }
-    discover(t, &listed);
+    // A key can appear in several lists. Remember whether any row listed it as closed.
+    let mut listed_closed = HashMap::with_capacity(listed.len());
+    for pr in &listed {
+        *listed_closed.entry(pr.key.as_str()).or_insert(false) |= pr.state == "closed";
+    }
+    discover(t, &listed, &listed_closed);
     notify(t, g, &notices);
-    // Only this tick's list can save the closed PR's individual read. Open entries, first
-    // reads and followed PRs outside the list still go through the full follower.
+    // Only this tick's list can save the closed PR's individual read. First reads and PRs
+    // without a closed row in this tick still go through the full follower.
     pr::follow_all(t, &g.gh, &g.own, false, |key| {
-        listed.iter().any(|p| p.key == key && p.state == "closed")
+        listed_closed.get(key).copied().unwrap_or(false)
     })
     .await
 }
 
-fn discover(t: &mut Tick<'_>, listed: &[Listed]) {
+fn discover(t: &mut Tick<'_>, listed: &[Listed], listed_closed: &HashMap<&str, bool>) {
     let now = t.now.to_string();
     for pr in listed {
         if t.memory.get(&pr.key, FOLLOW).is_some() {
@@ -143,7 +150,7 @@ fn discover(t: &mut Tick<'_>, listed: &[Listed]) {
             .get(&key, "cursor")
             .and_then(|v| serde_json::from_str::<pr::Cursor>(v).ok())
             .is_some_and(|c| c.state != "open");
-        if finished && !listed.iter().any(|p| p.key == key) {
+        if finished && !listed_closed.contains_key(key.as_str()) {
             t.memory.clear(&key, FOLLOW);
             t.memory.clear(&key, "cursor");
         }
