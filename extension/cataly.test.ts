@@ -467,9 +467,9 @@ test("the offline event budget counts UTF-8 bytes and replays the newest suffix"
 	await pi.emit("session_start", {}, ctx);
 	b.closed();
 	sent.length = 0;
-	const text = "한글".repeat(1_000); // Within the message text cap, but 6,000 bytes in UTF-8.
+	const text = "한글".repeat(300); // 1,800 UTF-8 bytes, within the 2 KiB message preview cap.
 	const fields = { role: "assistant", text, truncated: false, stop: "stop" };
-	const total = 200, limit = 1 << 20;
+	const total = 600, limit = 1 << 20;
 	for (let i = 0; i < total; i++)
 		await pi.emit("message_end", { message: { role: "assistant", content: [{ type: "text", text }], stopReason: "stop" } }, ctx);
 
