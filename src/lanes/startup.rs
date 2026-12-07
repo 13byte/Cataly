@@ -78,46 +78,38 @@ impl<R: Runtime> Lanes<R> {
         reply: &mut super::replies::Reply,
     ) -> String {
         let began = Instant::now();
-        let (_starting, cancel) = match self.starts.enter(&rec.key, &rec.run_id) {
-            Ok(starting) => starting,
-            Err(why) => {
-                return self
-                    .start_failed(
-                        rec,
-                        rev,
-                        &ownership,
-                        StartError::Startup {
-                            stage: crate::host::startup::StartupStage::Prepare,
-                            outcome: crate::host::startup::StartupOutcome::Rejected,
-                            cleanup: crate::host::startup::Cleanup::NotSpawned,
-                            detail: why,
-                        },
-                    )
-                    .await;
-            }
-        };
-        let spec = match self.start_spec(&rec, crate::host::random_hex(8), ownership.identity()) {
-            Ok(spec) => spec,
-            Err(e) => {
-                return self
-                    .start_failed(rec, rev, &ownership, StartError::Refused(e.to_string()))
-                    .await;
-            }
-        };
-        let runtime = (self.env.make)(config, &exe, rec.runtime);
+        let starting = self.starts.enter(&rec.key, &rec.run_id);
+        let launched = async {
+            let (_, cancel) = starting.as_ref().map_err(|why| StartError::Startup {
+                stage: crate::host::startup::StartupStage::Prepare,
+                outcome: crate::host::startup::StartupOutcome::Rejected,
+                cleanup: crate::host::startup::Cleanup::NotSpawned,
+                detail: why.clone(),
+            })?;
+            let spec = self
+                .start_spec(&rec, crate::host::random_hex(8), ownership.identity())
+                .map_err(|e| StartError::Refused(e.to_string()))?;
+            let runtime = (self.env.make)(config, &exe, rec.runtime);
+            let launch = supervisor::Launch {
+                record: &mut rec,
+                revision: &mut rev,
+                spec,
+                reply,
+            };
+            self.supervise(&runtime, launch, cancel.clone()).await
+        }
+        .await;
         // The start and the kickoff's confirmation share the lead's start rule: one attempt's time
         // and its cleanup.
         let budget =
             crate::host::startup::STARTUP_BUDGET + crate::host::startup::STARTUP_CLEANUP_BUDGET;
-        let launch = supervisor::Launch {
-            record: &mut rec,
-            revision: &mut rev,
-            spec,
-            reply,
-        };
-        let (session, started) = match self.supervise(&runtime, launch, cancel).await {
+        let (session, started) = match launched {
             Ok(pair) => pair,
-            Err(failure) => return self.start_failed(rec, rev, &ownership, failure).await,
+            Err(failure) => {
+                return self
+                    .start_failed(rec, rev, &ownership, failure, reply)
+                    .await;
+            }
         };
         self.live_map()
             .insert(rec.key.clone(), Arc::clone(&session));
@@ -162,6 +154,7 @@ impl<R: Runtime> Lanes<R> {
                         detail: format!("{e}; cleanup: {}", stopped.detail),
                         cleanup: stopped.cleanup,
                     },
+                    reply,
                 )
                 .await;
         }

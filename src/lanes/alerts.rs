@@ -2,7 +2,10 @@
 //! An alert the owner should see posts in the lane's own thread, else in the Discord room the lane
 //! started from, where he follows the lane; his home room gets it only when the lane has neither
 //! or that post fails, so the owner still hears of a held lane while no lead runs. Detailed facts
-//! stay in the event log; the owner sees plain words in the configured language.
+//! stay in the event log; the owner sees plain words in the configured language, plus the
+//! terminal result when an acknowledged reopen owes one.
+
+use std::fmt::Write as _;
 
 use super::{Lanes, Posted};
 use crate::config::Language;
@@ -45,6 +48,8 @@ struct Alert<'a> {
     urgent: bool,
     /// Off for an alert about a post to the lane's thread that failed: it goes to the home room.
     thread: bool,
+    /// An acknowledged reopen owes the reason for its terminal outcome, not just a heading.
+    recovery_result: bool,
 }
 
 impl<'a> Alert<'a> {
@@ -54,6 +59,7 @@ impl<'a> Alert<'a> {
             detail,
             urgent,
             thread: true,
+            recovery_result: false,
         }
     }
 }
@@ -154,6 +160,14 @@ impl<R: Runtime> Lanes<R> {
         self.raise(key, Alert::new(what, detail, urgent)).await;
     }
 
+    pub(super) async fn alert_reopen_held(&self, key: &str, detail: &str) {
+        let alert = Alert {
+            recovery_result: true,
+            ..Alert::new("start held", detail, true)
+        };
+        self.raise(key, alert).await;
+    }
+
     /// [`Lanes::alert`] for a post to the lane's thread that failed: the owner hears it in his home
     /// room, never in that thread.
     pub(super) async fn alert_home(&self, key: &str, what: &str, detail: &str, urgent: bool) {
@@ -169,7 +183,14 @@ impl<R: Runtime> Lanes<R> {
     /// not told (`owner_alerts` off, not urgent) goes to the lead, so someone hears it.
     async fn raise(&self, key: &str, alert: Alert<'_>) {
         let config = self.cfg();
-        let words = said(key, alert.what).into_words(config.hub.language);
+        let mut words = said(key, alert.what).into_words(config.hub.language);
+        if alert.recovery_result {
+            let _ = write!(
+                words,
+                "\nheld: {}; the work and worktree are kept",
+                alert.detail
+            );
+        }
         let tell_owner = alert.urgent || config.lanes.owner_alerts;
         let emit = Emit::new(EventKind::LaneAlert, Severity::Warning, alert.urgent, key)
             .with("lane", key)
@@ -353,6 +374,80 @@ mod tests {
             let emitted = self.emitted.lock().unwrap();
             assert_eq!(emitted.len(), 1, "one event per alert");
             hub_post(emitted[0].clone(), &self.config, 5)
+        }
+    }
+
+    #[tokio::test]
+    async fn recovering_reopen_failure_posts_one_terminal_notice() {
+        use super::super::replies::Reply;
+        use super::super::startup::Ownership;
+        use crate::host::StartError;
+        use crate::host::startup::{Begin, Cleanup, Recovery, StartupOutcome, StartupStage};
+
+        // The same terminal dispatch is used for failed startup and later failed reopen
+        // completion. Begin at the acknowledged retry without waiting for OMP to time out.
+        for startup in [true, false] {
+            let (rig, _keep) = lane(
+                "alert-reopen-failure",
+                EN,
+                Some(THREAD),
+                None,
+                Posted::Confirmed,
+            )
+            .await;
+            let (mut rec, rev) = rig.lanes.load("a-1").await.unwrap();
+            rec.startup_cleanup = Some(Cleanup::LocalReaped);
+            let rev = rig.lanes.save(&rec, Some(rev), None).await.unwrap();
+            let recovery = Recovery {
+                store: &rig.lanes.env.store,
+                target: "lane:a-1",
+            };
+            recovery.begin("session-id", Begin::Reset).await.unwrap();
+            let delay = recovery
+                .retry(&StartError::Startup {
+                    stage: StartupStage::Ready,
+                    outcome: StartupOutcome::Timeout,
+                    cleanup: Cleanup::LocalReaped,
+                    detail: "first resume timed out".into(),
+                })
+                .await
+                .unwrap()
+                .unwrap();
+            let episode = recovery.read().await.unwrap().unwrap();
+            let (first, answer) = tokio::sync::oneshot::channel();
+            let mut reply = Reply::new(first);
+            reply.begun = true;
+            reply.recovering("a-1", &episode, delay).unwrap();
+            assert!(answer.await.unwrap().starts_with("recovering:"));
+
+            let reason = "resume refused";
+            let why = if startup {
+                let ownership =
+                    Ownership::ResumeExisting(("session-id".into(), "session-file".into()));
+                rig.lanes
+                    .start_failed(
+                        rec,
+                        rev,
+                        &ownership,
+                        StartError::Refused(reason.into()),
+                        &mut reply,
+                    )
+                    .await
+            } else {
+                reason.to_string()
+            };
+            reply.finish(&rig.lanes, "a-1", Err(why)).await;
+            let posts = rig.posts();
+            assert_eq!(posts.len(), 1, "{posts:?}");
+            assert_eq!(posts[0].0, THREAD);
+            assert!(posts[0].1.contains("Its start is on hold."), "{posts:?}");
+            assert!(posts[0].1.contains(reason), "{posts:?}");
+            assert!(
+                posts[0].1.contains("the work and worktree are kept"),
+                "{posts:?}"
+            );
+            assert_eq!(rig.event().destinations, NOWHERE);
+            assert_eq!(rig.lanes.load("a-1").await.unwrap().0.state, State::Held);
         }
     }
 
