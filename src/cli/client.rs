@@ -107,10 +107,13 @@ impl Client {
     /// Reads one response line; `None` at end of stream. `timeout: None` waits without a bound (only
     /// for following events, which the owner ends).
     fn receive(&mut self, timeout: Option<Duration>) -> Result<Option<Response>, ClientError> {
-        self.reader
-            .get_ref()
-            .set_read_timeout(timeout)
-            .map_err(closed_or_io)?;
+        if let Err(e) = self.reader.get_ref().set_read_timeout(timeout) {
+            // macOS refuses socket options with EINVAL once the hub has closed its end. The read
+            // below still returns what the hub sent before closing, then the end of the stream.
+            if rustix::io::Errno::from_io_error(&e) != Some(rustix::io::Errno::INVAL) {
+                return Err(closed_or_io(e));
+            }
+        }
         let mut line = Vec::new();
         let limit = u64::try_from(MAX_LINE).unwrap_or(u64::MAX) + 1;
         let read = (&mut self.reader)
