@@ -226,6 +226,7 @@
 - A local OMP that closes its output early now gets the full 15 s to finish saving its
   conversation after its input closes, instead of being sent TERM after 1 s.
 - npm can install the static Linux binaries on musl systems as well as on glibc systems.
+- Voice status stays closing until the session summary is finished, instead of showing idle early.
 - When an account usage refresh fails, the ops panel keeps the newest successful reading,
   including one from another refresh that finished in the meantime.
 - `cataly events --follow --since` no longer replays older events when none match the requested

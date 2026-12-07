@@ -659,8 +659,10 @@ both!(check3_barge_in, barge_in);
 /// Checks 4 and 8: pass-to-lead through the real lead reports exactly one of three outcomes and
 /// never resends; both transports give the same outcomes, ledger counts and lead deliveries.
 fn pass_outcomes(t: &str) -> Vec<String> {
+    let summary_gate = std::sync::Arc::new(tokio::sync::Notify::new());
     let script = Script {
         reply_ms: 200,
+        summary_gate: Some(summary_gate.clone()),
         tools: vec![(
             "pass_to_lead".into(),
             r#"{"request":"check the `build` $now","high_risk":false}"#.into(),
@@ -680,9 +682,15 @@ fn pass_outcomes(t: &str) -> Vec<String> {
             .filter(|o| o.contains("delivered"))
             .collect()
     };
+    // Waiting for the lead may already have let the empty presence session close. Start
+    // both transports' three owner turns from idle so their session counts agree.
     assert!(
-        call.until(WAIT, |c| c.sessions() == 1),
-        "presence opens a session"
+        call.until(WAIT, |c| {
+            c.sessions() == 1
+                && c.events("session.close").len() == 1
+                && c.status()["call"] == "idle"
+        }),
+        "presence session opens and closes before the first owner turn"
     );
     let session_file = call.hub.json(&["lead", "status", "--json"])["session"]["session_file"]
         .as_str()
@@ -718,8 +726,20 @@ fn pass_outcomes(t: &str) -> Vec<String> {
         );
         done = outputs(&call);
         call.say(OWNER_SSRC, 500, false);
+        // The close event only requests closure. While the summary is in flight, voice must
+        // still report closing, and the next owner turn must wait until it really is idle.
+        let close_wait = Instant::now();
         assert!(
-            call.until(WAIT, |c| c.events("session.close").len() == c.sessions()),
+            call.until(WAIT, |c| c.server.log.lock().unwrap().summaries.len()
+                > step),
+            "summary started after step {step}"
+        );
+        assert_eq!(call.status()["call"], "closing");
+        summary_gate.notify_one();
+        assert!(
+            call.until(WAIT.saturating_sub(close_wait.elapsed()), |c| {
+                c.events("session.close").len() == c.sessions() && c.status()["call"] == "idle"
+            }),
             "idle close after step {step}"
         );
     }
