@@ -299,70 +299,7 @@ fn events(p: &Parsed, hub: &mut Client, as_json: bool) -> Result<(), Failure> {
         }
     };
     if p.flag("--follow") {
-        let history = if params.after.is_none()
-            && let Some(since) = params.since_ms
-        {
-            // Fix the end of history before querying the time range. Anything committed
-            // after that ID must come through the follow cursor, even if its timestamp
-            // does not match `since`.
-            let latest: Events = decode(
-                hub.call(
-                    method::EVENTS_SINCE,
-                    serde_json::to_value(proto::EventsParams {
-                        limit: Some(1),
-                        ..Default::default()
-                    })
-                    .unwrap_or_default(),
-                    CALL_TIMEOUT,
-                )?,
-            )?;
-            let through = latest.events.last().map_or_else(
-                // A byte-limited latest page with limit=1 can omit its only event.
-                || latest.more.map_or(0, |after| after.saturating_add(1)),
-                |e| e.id,
-            );
-            // Following has no total limit. Find just the first matching ID and let the
-            // stream print the whole range, including anything committed during these calls.
-            params.limit = Some(1);
-            let past: Events = decode(hub.call(
-                method::EVENTS_SINCE,
-                serde_json::to_value(&params).unwrap_or_default(),
-                CALL_TIMEOUT,
-            )?)?;
-            params.after = Some(
-                past.events
-                    .first()
-                    .map_or(through, |e| (e.id - 1).min(through)),
-            );
-            Some((through, since))
-        } else {
-            None
-        };
-        let follow = proto::EventsParams {
-            after: params.after,
-            since_ms: None,
-            limit: None,
-        };
-        hub.follow(
-            method::EVENTS_FOLLOW,
-            serde_json::to_value(&follow).unwrap_or_default(),
-            |value| {
-                if let Some((through, since)) = history
-                    && value
-                        .get("id")
-                        .and_then(Value::as_i64)
-                        .is_some_and(|id| id <= through)
-                    && value
-                        .get("at_ms")
-                        .and_then(Value::as_i64)
-                        .is_some_and(|at| at < since)
-                {
-                    return;
-                }
-                print(value);
-            },
-        )?;
-        return Ok(());
+        return follow_events(hub, params, print);
     }
     let reply = hub.call(
         method::EVENTS_SINCE,
@@ -380,6 +317,77 @@ fn events(p: &Parsed, hub: &mut Client, as_json: bool) -> Result<(), Failure> {
         .into_iter()
         .filter_map(|e| serde_json::to_value(e).ok())
         .for_each(print);
+    Ok(())
+}
+
+fn follow_events(
+    hub: &mut Client,
+    mut params: proto::EventsParams,
+    mut print: impl FnMut(Value),
+) -> Result<(), Failure> {
+    let history = if params.after.is_none()
+        && let Some(since) = params.since_ms
+    {
+        // Fix the end of history before querying the time range. Anything committed
+        // after that ID must come through the follow cursor, even if its timestamp
+        // does not match `since`.
+        let latest: Events = decode(
+            hub.call(
+                method::EVENTS_SINCE,
+                serde_json::to_value(proto::EventsParams {
+                    limit: Some(1),
+                    ..Default::default()
+                })
+                .unwrap_or_default(),
+                CALL_TIMEOUT,
+            )?,
+        )?;
+        let through = latest.events.last().map_or_else(
+            // A byte-limited latest page with limit=1 can omit its only event.
+            || latest.more.map_or(0, |after| after.saturating_add(1)),
+            |e| e.id,
+        );
+        // Following has no total limit. Find just the first matching ID and let the
+        // stream print the whole range, including anything committed during these calls.
+        params.limit = Some(1);
+        let past: Events = decode(hub.call(
+            method::EVENTS_SINCE,
+            serde_json::to_value(&params).unwrap_or_default(),
+            CALL_TIMEOUT,
+        )?)?;
+        params.after = Some(
+            past.events
+                .first()
+                .map_or(through, |e| (e.id - 1).min(through)),
+        );
+        Some((through, since))
+    } else {
+        None
+    };
+    let follow = proto::EventsParams {
+        after: params.after,
+        since_ms: None,
+        limit: None,
+    };
+    hub.follow(
+        method::EVENTS_FOLLOW,
+        serde_json::to_value(&follow).unwrap_or_default(),
+        |value| {
+            if let Some((through, since)) = history
+                && value
+                    .get("id")
+                    .and_then(Value::as_i64)
+                    .is_some_and(|id| id <= through)
+                && value
+                    .get("at_ms")
+                    .and_then(Value::as_i64)
+                    .is_some_and(|at| at < since)
+            {
+                return;
+            }
+            print(value);
+        },
+    )?;
     Ok(())
 }
 
