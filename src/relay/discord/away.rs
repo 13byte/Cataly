@@ -117,12 +117,18 @@ pub(crate) async fn build(
     rest: Option<Arc<Rest>>,
     config: &Config,
     since_ms: i64,
-) -> (String, usize, usize) {
+) -> (String, usize, Option<usize>) {
     let mut out = format!("[digest] Since {}:\n", local(since_ms));
     let owner = config.discord.owner;
     let mut rooms = 0;
     for channel in &config.discord.channels {
-        let Some(rest) = rest.as_deref() else { break };
+        let Some(rest) = rest.as_deref() else {
+            let _ = writeln!(
+                out,
+                "Room {channel}: could not be read (Discord unavailable)"
+            );
+            continue;
+        };
         match room(rest, *channel, since_ms).await {
             Ok(messages) => {
                 rooms += 1;
@@ -151,10 +157,13 @@ pub(crate) async fn build(
             }
         }
     }
-    let events: Vec<EventRecord> = store
-        .read(move |r| r.events_since(since_ms, 2000))
-        .await
-        .unwrap_or_default();
+    let events = match store.read(move |r| r.events_since(since_ms, 2000)).await {
+        Ok(events) => events,
+        Err(e) => {
+            let _ = writeln!(out, "Event log: could not be read ({e})");
+            return (out, rooms, None);
+        }
+    };
     let mut count = 0;
     let sections: [Section; 3] = [
         ("GitHub", |e| {
@@ -176,7 +185,7 @@ pub(crate) async fn build(
         }
         count += picked.len();
     }
-    (out, rooms, count)
+    (out, rooms, Some(count))
 }
 
 impl<T: crate::host::Runtime> super::intake::Intake<T> {
@@ -200,9 +209,40 @@ impl<T: crate::host::Runtime> super::intake::Intake<T> {
             let mut emit = Emit::new(EventKind::Digest, Severity::Info, true, "owner")
                 .with("since", crate::jobs::instant_text(since_ms))
                 .with("rooms", rooms)
-                .with("events", events);
+                .with(
+                    "events",
+                    events.map_or_else(|| "unknown".into(), |n| n.to_string()),
+                );
             emit.body = Some(text);
             (me.events)(emit);
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn missing_inputs_are_not_rendered_as_empty_history() {
+        let mut config = Config::default();
+        let room = Snowflake::parse("100000000000001234").unwrap();
+        config.discord.channels.push(room);
+        let (store, writer, dir) = crate::store::tests::open_temp("away-inputs");
+        let (text, rooms, events) = build(store, None, &config, 0).await;
+        assert!(
+            text.contains(&format!("Room {room}: could not be read")),
+            "{text}"
+        );
+        assert!(text.contains("GitHub: 0"), "{text}");
+        assert_eq!((rooms, events), (0, Some(0)));
+        writer.join().unwrap().unwrap();
+        let (store, writer) = Store::open(&dir.join("cataly.db"), &dir.join("backup")).unwrap();
+        std::fs::rename(dir.join("cataly.db"), dir.join("offline.db")).unwrap();
+        let (text, _, events) = build(store, None, &config, 0).await;
+        assert!(text.contains("Event log: could not be read"), "{text}");
+        assert!(!text.contains("GitHub: 0"), "{text}");
+        assert_eq!(events, None);
+        writer.join().unwrap().unwrap();
     }
 }
