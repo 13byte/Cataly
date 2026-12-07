@@ -278,6 +278,8 @@
 - An acknowledged work-session reopen that retries and then fails posts one hold notice with
   its reason, rather than two notices in the work session's thread.
 - Removed an unused internal work-session reopen flag; reopening still preserves the session history.
+- Reopening or switching to a known work session in the terminal no longer reads every open work
+  session's record to find it.
 - A rate-limit delay too long for a `Duration` (for example `retry_after: 1e20` from a server or
   proxy) no longer panics the task that made the call: a Discord, Telegram or Slack relay, or a
   release check against GitHub. Such a delay now counts like any other wait over 60 s: the call
