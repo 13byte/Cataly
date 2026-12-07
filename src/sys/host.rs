@@ -195,7 +195,11 @@ pub(crate) fn headroom() -> Result<Option<f64>, HostError> {
     if rel.split('/').any(|p| p == "..") {
         return Err(HostError::Parse("cgroup path"));
     }
-    let root = std::path::PathBuf::from(root);
+    cgroup_headroom(Path::new(&root), &rel, v2)
+}
+
+#[cfg(target_os = "linux")]
+fn cgroup_headroom(root: &Path, rel: &str, v2: bool) -> Result<Option<f64>, HostError> {
     let (limits, usage_file): (&[&str], &str) = if v2 {
         (&["memory.max", "memory.high"], "memory.current")
     } else {
@@ -211,17 +215,24 @@ pub(crate) fn headroom() -> Result<Option<f64>, HostError> {
     };
     let mut dir = Some(root.join(rel.trim_start_matches('/')));
     let mut lowest: Option<f64> = None;
-    while let Some(d) = dir.filter(|d| d.starts_with(&root)) {
+    while let Some(d) = dir.filter(|d| d.starts_with(root)) {
+        // Only read usage and stat for a finite limit, then share that sample at this level.
+        let mut sample = None;
         for name in limits {
             let Some(limit) = read(&d.join(name))?.as_deref().and_then(limit_value) else {
                 continue;
             };
-            let usage = read(&d.join(usage_file))?
-                .and_then(|t| t.trim().parse::<u64>().ok())
-                .ok_or(HostError::Parse("cgroup usage"))?;
-            let stat =
-                read(&d.join("memory.stat"))?.ok_or(HostError::Parse("cgroup memory.stat"))?;
-            let share = headroom_percent(limit, usage, &stat, v2);
+            let (usage, stat) = if let Some(value) = &sample {
+                value
+            } else {
+                let usage = read(&d.join(usage_file))?
+                    .and_then(|t| t.trim().parse::<u64>().ok())
+                    .ok_or(HostError::Parse("cgroup usage"))?;
+                let stat =
+                    read(&d.join("memory.stat"))?.ok_or(HostError::Parse("cgroup memory.stat"))?;
+                &*sample.insert((usage, stat))
+            };
+            let share = headroom_percent(limit, *usage, stat, v2);
             lowest = Some(lowest.map_or(share, |l: f64| l.min(share)));
         }
         dir = d.parent().map(std::path::Path::to_path_buf);
@@ -424,6 +435,68 @@ mod tests {
         );
         assert_eq!(parse_cgroup_limit("max\n"), None);
         assert_eq!(parse_cgroup_limit("1048576\n"), Some(1_048_576));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cgroup_headroom_checks_each_limit_and_level() {
+        use std::fs;
+
+        for (v2, hard, soft, usage, cache, unlimited) in [
+            (
+                true,
+                "memory.max",
+                "memory.high",
+                "memory.current",
+                "file",
+                "max",
+            ),
+            (
+                false,
+                "memory.limit_in_bytes",
+                "memory.soft_limit_in_bytes",
+                "memory.usage_in_bytes",
+                "cache",
+                "9223372036854771712",
+            ),
+        ] {
+            let root = crate::sys::fs::tests::scratch("headroom");
+            let child = root.join("child");
+            fs::create_dir(&child).unwrap();
+            let headroom = || cgroup_headroom(&root, "/child", v2);
+            fs::write(child.join(hard), unlimited).unwrap();
+            fs::write(child.join(soft), unlimited).unwrap();
+            assert_eq!(headroom().unwrap(), None);
+
+            fs::write(child.join(hard), "1000").unwrap();
+            fs::remove_file(child.join(soft)).unwrap();
+            fs::create_dir(child.join(soft)).unwrap();
+            // The hard limit requires a sample before the unreadable soft limit is encountered.
+            assert!(matches!(headroom(), Err(HostError::Parse("cgroup usage"))));
+            fs::write(child.join(usage), "1200").unwrap();
+            assert!(matches!(
+                headroom(),
+                Err(HostError::Parse("cgroup memory.stat"))
+            ));
+            fs::write(child.join("memory.stat"), format!("{cache} 250\n")).unwrap();
+            assert!(matches!(headroom(), Err(HostError::Read(_))));
+
+            fs::remove_dir(child.join(soft)).unwrap();
+            fs::write(child.join(soft), "500").unwrap();
+            fs::write(child.join(usage), "400").unwrap();
+            assert_eq!(headroom().unwrap(), Some(70.0));
+            fs::write(child.join(usage), "500").unwrap();
+            fs::write(child.join("memory.stat"), format!("{cache} 0\n")).unwrap();
+            assert_eq!(headroom().unwrap(), Some(0.0));
+
+            fs::write(child.join(hard), unlimited).unwrap();
+            fs::write(child.join(usage), "250").unwrap();
+            assert_eq!(headroom().unwrap(), Some(50.0));
+            fs::write(root.join(hard), "1000").unwrap();
+            fs::write(root.join(usage), "1000").unwrap();
+            fs::write(root.join("memory.stat"), format!("{cache} 0\n")).unwrap();
+            assert_eq!(headroom().unwrap(), Some(0.0));
+        }
     }
 
     #[cfg(target_os = "linux")]
