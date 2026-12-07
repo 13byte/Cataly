@@ -24,7 +24,7 @@ use super::setup::{Item, in_file, switch};
 use super::setup_discord::Discord;
 use super::{Failure, setup_discord};
 use crate::config;
-use crate::config::file::{remove_key, remove_section, set_rendered, toml_string};
+use crate::config::file::{remove_voice_setting, set_voice_setting, toml_string};
 use crate::relay::discord::Snowflake;
 use crate::sys::paths::Paths;
 
@@ -147,7 +147,7 @@ pub(super) fn decide(
         Some(false) => {
             let change = on || !in_file(&text, SECTION, "enabled");
             if change {
-                text = set_rendered(&text, SECTION, "enabled", "false");
+                text = set_voice_setting(&text, "enabled", "false").map_err(Failure::Refused)?;
             }
             items.push(Item::new(
                 "voice",
@@ -202,7 +202,7 @@ fn turn_on(
     let before = text.clone();
     let key = key_file(p, paths, &text, fill, gemini)?;
     if fill && !enabled(&text) {
-        text = set_rendered(&text, SECTION, "enabled", "true");
+        text = set_voice_setting(&text, "enabled", "true").map_err(Failure::Refused)?;
     }
     let chosen = channel(p, &text, d, fill)?;
     // The bot must be able to join before voice is turned on or moved to another channel.
@@ -223,44 +223,39 @@ fn turn_on(
     let create = match chosen {
         Channel::Keep => None,
         Channel::Found(id) => {
-            text = set_rendered(
-                &text,
-                SECTION,
-                "voice_channel",
-                &toml_string(&id.to_string()),
-            );
+            text = set_voice_setting(&text, "voice_channel", &toml_string(&id.to_string()))
+                .map_err(Failure::Refused)?;
             None
         }
         Channel::Create(name) => Some(name),
     };
     if switching {
-        text = switched(text, gemini, &starting);
+        text = switched(text, gemini, &starting).map_err(Failure::Refused)?;
     }
     if fill {
         for (k, v) in starting {
             if !in_file(&text, SECTION, k) {
-                text = set_rendered(&text, SECTION, k, &v);
+                text = set_voice_setting(&text, k, &v).map_err(Failure::Refused)?;
             }
         }
         if !in_file(&text, SECTION, "zone") {
-            text = set_rendered(&text, SECTION, "zone", &toml_string(&zone()));
+            text = set_voice_setting(&text, "zone", &toml_string(&zone()))
+                .map_err(Failure::Refused)?;
         }
     }
     // The caps the flags name replace whatever the file says.
     let (minutes, usd) = caps(p)?;
     if let Some(minutes) = minutes {
-        text = set_rendered(&text, SECTION, "daily_minutes", &minutes.to_string());
+        text = set_voice_setting(&text, "daily_minutes", &minutes.to_string())
+            .map_err(Failure::Refused)?;
     }
     if let Some(usd) = usd {
-        text = set_rendered(&text, SECTION, "spending_cap_usd", &format!("{usd:?}"));
+        text = set_voice_setting(&text, "spending_cap_usd", &format!("{usd:?}"))
+            .map_err(Failure::Refused)?;
     }
     if let Some(path) = key {
-        text = set_rendered(
-            &text,
-            SECTION,
-            "key_file",
-            &toml_string(&path.display().to_string()),
-        );
+        text = set_voice_setting(&text, "key_file", &toml_string(&path.display().to_string()))
+            .map_err(Failure::Refused)?;
     }
     let text_channel = !in_file(&text, SECTION, "text_channel");
     let fills = text != before || create.is_some() || text_channel;
@@ -395,35 +390,25 @@ fn gemini_in(text: &str) -> bool {
 /// Moves the file's voice to the other provider: its models, voice and prices become that
 /// provider's starting values, and what only the old provider takes goes, its API address and a
 /// transport Gemini cannot use included. Caps, channels and the key file stay. A key may be
-/// written in `[voice]` or as its own `[voice.<key>]` table; either form is replaced.
-fn switched(mut text: String, gemini: bool, starting: &[(&'static str, String)]) -> String {
+/// written in `[voice]` or as its own `[voice.<key>]` table; its source spelling is respected.
+fn switched(
+    mut text: String,
+    gemini: bool,
+    starting: &[(&'static str, String)],
+) -> Result<String, String> {
     let name = if gemini { "gemini" } else { "openai" };
-    text = set_rendered(&text, SECTION, "provider", &toml_string(name));
+    text = set_voice_setting(&text, "provider", &toml_string(name))?;
     let old: &[&str] = if gemini { &OPENAI_ONLY } else { &GEMINI_ONLY };
     for key in old.iter().chain(&["api_base"]) {
-        text = without_table(&remove_key(&text, SECTION, key), key);
+        text = remove_voice_setting(&text, key)?;
     }
     if gemini && table(&text).get("transport").and_then(toml::Value::as_str) == Some("webrtc") {
-        text = remove_key(&text, SECTION, "transport");
+        text = remove_voice_setting(&text, "transport")?;
     }
     for (k, v) in starting.iter().filter(|(k, _)| !CAPS.contains(k)) {
-        text = set_rendered(&without_table(&text, k), SECTION, k, v);
+        text = set_voice_setting(&text, k, v)?;
     }
-    text
-}
-
-/// The text without a `[voice.<key>]` table, if it has one.
-fn without_table(text: &str, key: &str) -> String {
-    let sub = format!("{SECTION}.{key}");
-    let header = format!("[{sub}]");
-    let has = text
-        .lines()
-        .any(|l| l.split('#').next().unwrap_or_default().trim() == header);
-    if has {
-        remove_section(text, &sub)
-    } else {
-        text.to_string()
-    }
+    Ok(text)
 }
 
 /// After the owner's yes and once the Discord channels are settled: creates the voice channel if
@@ -432,12 +417,7 @@ fn without_table(text: &str, key: &str) -> String {
 pub(super) fn apply(pending: &Pending, d: &Discord, mut text: String) -> Result<String, String> {
     if let Some(name) = &pending.create {
         let id = block_on(d.create_voice(name))?;
-        text = set_rendered(
-            &text,
-            SECTION,
-            "voice_channel",
-            &toml_string(&id.to_string()),
-        );
+        text = set_voice_setting(&text, "voice_channel", &toml_string(&id.to_string()))?;
     }
     let config = config::parse(&text).map_err(|e| config::describe(&e))?;
     if pending.text_channel {
@@ -445,12 +425,7 @@ pub(super) fn apply(pending: &Pending, d: &Discord, mut text: String) -> Result<
             .discord
             .home()
             .ok_or("Cataly has no home channel for the call's text; run setup again")?;
-        text = set_rendered(
-            &text,
-            SECTION,
-            "text_channel",
-            &toml_string(&home.to_string()),
-        );
+        text = set_voice_setting(&text, "text_channel", &toml_string(&home.to_string()))?;
     }
     let config = config::parse(&text).map_err(|e| config::describe(&e))?;
     if let config::voice::VoiceConfig::Refused(errors) = &config.voice {
@@ -690,7 +665,7 @@ mod tests {
         let Ok(values) = starting(true) else {
             panic!("a voice build has starting values");
         };
-        let out = switched(text.to_string(), true, &values);
+        let out = switched(text.to_string(), true, &values).unwrap();
         let parsed: toml::Table = toml::from_str(&out).expect("valid TOML");
         let v = parsed["voice"].as_table().unwrap();
         assert_eq!(v["provider"].as_str(), Some("gemini"));
@@ -708,5 +683,77 @@ mod tests {
         assert!(v.contains_key("live_prices"));
         assert_eq!(v["daily_minutes"].as_integer(), Some(10));
         assert_eq!(parsed["other"]["x"].as_integer(), Some(1));
+    }
+
+    #[test]
+    fn a_switch_preserves_quoted_voice_source() {
+        for (text, kept) in [
+            (
+                "[\"vo\\u0069ce\"] # voice settings\n'enabled' = true\n'provider' = 'openai'\n\
+                 \"backend_model\" = '''old-model\n[other]\n''' # old model\n\
+                 'api_base' = 'https://example.com'\n\"transport\" = 'webrtc'\n\
+                 'daily_minutes' = 10 # cap\npreferences = '''hello\n[voice]\nworld'''\n\
+                 [\"voice\" . 'backend_prices'] # old prices\ninput = 1.0\n\
+                 [\"voice\" . 'summary_prices'] # summary prices\noutput = 1.0\n\
+                 [other] # other settings\nbackend_model = 'unrelated'\n",
+                "'daily_minutes' = 10 # cap",
+            ),
+            (
+                "'voice' = {\n    'enabled' = true,\n    'provider' = 'openai',\n\
+                 \"backend_model\" = '''old-model\nline two''' # old model\n    ,\n\
+                 'api_base' = 'https://example.com',\n\"transport\" = 'webrtc',\n\
+                 'backend_prices' = { input = 1.0 },\n'summary_prices' = { output = 1.0 },\n\
+                 'daily_minutes' = 10, # cap\npreferences = '''hello\n[voice]\nworld''',\n\
+                 } # voice settings\n[other] # other settings\nbackend_model = 'unrelated'\n",
+                "'daily_minutes' = 10, # cap",
+            ),
+            (
+                "'voice'.enabled = true # voice settings\n'voice'.'provider' = 'openai'\n\
+                 'voice'.\"backend_model\" = '''old-model\nline two''' # old model\n\
+                 'voice'.'api_base' = 'https://example.com'\n'voice'.\"transport\" = 'webrtc'\n\
+                 'voice'.'backend_prices'.input = 1.0\n'voice'.'summary_prices'.output = 1.0\n\
+                 'voice'.'daily_minutes' = 10 # cap\n'voice'.preferences = '''hello\n[voice]\nworld'''\n\
+                 [other] # other settings\nbackend_model = 'unrelated'\n",
+                "'voice'.'daily_minutes' = 10 # cap",
+            ),
+        ] {
+            let header = text.contains("[\"vo\\u0069ce\"]");
+            let text = text.replace('\n', "\r\n");
+            let gemini = switched(text, true, &starting(true).ok().unwrap()).unwrap();
+            let openai = switched(gemini.clone(), false, &starting(false).ok().unwrap()).unwrap();
+            for (out, provider, absent) in [
+                (&gemini, "gemini", OPENAI_ONLY.as_slice()),
+                (&openai, "openai", GEMINI_ONLY.as_slice()),
+            ] {
+                let v = table(out);
+                assert_eq!(v["provider"].as_str(), Some(provider));
+                for key in absent.iter().chain(&["api_base", "transport"]) {
+                    assert!(!v.contains_key(*key), "{key} left in:\n{out}");
+                }
+                assert_eq!(v["daily_minutes"].as_integer(), Some(10));
+                assert!(out.contains(kept), "{out}");
+                assert!(out.contains("# old model\r\n"), "{out}");
+                assert!(out.contains("'''hello\r\n[voice]\r\nworld'''"), "{out}");
+                assert!(
+                    out.ends_with("[other] # other settings\r\nbackend_model = 'unrelated'\r\n"),
+                    "{out}"
+                );
+                if header {
+                    assert!(
+                        out.contains("[\"vo\\u0069ce\"] # voice settings\r\n"),
+                        "{out}"
+                    );
+                    assert!(out.contains("# old prices\r\n"), "{out}");
+                    assert!(out.contains("# summary prices\r\n"), "{out}");
+                }
+                assert!(!out.replace("\r\n", "").contains('\n'), "{out}");
+            }
+            assert_eq!(
+                table(&gemini)["summary_prices"]["output"].as_float(),
+                Some(2.5)
+            );
+            assert!(table(&gemini).contains_key("live_prices"));
+            assert!(table(&openai).contains_key("backend_prices"));
+        }
     }
 }
