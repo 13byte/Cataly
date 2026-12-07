@@ -424,7 +424,6 @@ impl<R: Runtime> Lanes<R> {
             record: serde_json::to_string(rec).map_err(|e| e.to_string())?,
             expect,
             note,
-            reopen: false,
             owner,
         };
         match self
