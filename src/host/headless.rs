@@ -1981,8 +1981,8 @@ fn ready_for(st: &State, expected: &str) -> Result<(), String> {
     }
 }
 
-/// Applies every event in order. When OMP's output ends without a close request, the child exited
-/// by itself: it is reaped and the stop record says so (HOST req. 70).
+/// Applies every event in order. When OMP's output ends without a close request, the child is
+/// reaped and the stop record reports an exit (HOST req. 70). It may still be finishing its session.
 async fn event_loop(inner: Arc<Inner>, mut events: mpsc::Receiver<Value>) {
     while let Some(frame) = events.recv().await {
         inner.on_frame(&frame).await;
@@ -1994,7 +1994,8 @@ async fn event_loop(inner: Arc<Inner>, mut events: mpsc::Receiver<Value>) {
     let proc = inner.proc.lock().await.take();
     let (detail, cleanup) = match proc {
         Some(Proc::Child(child)) => {
-            let (exit, _) = child.close(Duration::from_secs(1), KILL_GRACE).await;
+            inner.rpc.end_input().await;
+            let (exit, _) = child.close(CLOSE_WAIT, KILL_GRACE).await;
             (
                 format!("{exit:?}"),
                 if exit == Exit::Unknown {
