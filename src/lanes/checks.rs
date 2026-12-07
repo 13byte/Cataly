@@ -182,33 +182,41 @@ async fn command_check(
 
     let stdout = String::from_utf8_lossy(&done.stdout);
     let complete = !done.pipes_held && u64::try_from(done.stdout.len()) == Ok(done.stdout_bytes);
-    let (pass, status) = if done.timed_out {
-        (false, format!("no answer within {timeout} s"))
+    let (pass, status, prefer_stderr) = if done.timed_out {
+        (false, format!("no answer within {timeout} s"), true)
     } else if done.cancelled {
-        (false, "command cancelled".into())
+        (false, "command cancelled".into(), false)
     } else {
         match done.exit {
-            Exit::Code(actual) if actual != i32::from(expected_exit) => {
-                (false, format!("exit {actual}, expected {expected_exit}"))
-            }
-            Exit::Code(_) if pattern.is_some() && !complete => {
-                (false, "stdout incomplete; cannot verify pattern".into())
-            }
+            Exit::Code(actual) if actual != i32::from(expected_exit) => (
+                false,
+                format!("exit {actual}, expected {expected_exit}"),
+                true,
+            ),
+            Exit::Code(_) if pattern.is_some() && !complete => (
+                false,
+                "stdout incomplete; cannot verify pattern".into(),
+                false,
+            ),
             Exit::Code(_) if pattern.is_some_and(|p| !p.is_match(&stdout)) => {
-                (false, "output does not match".into())
+                (false, "output does not match".into(), false)
             }
-            Exit::Code(actual) => (true, format!("exit {actual}")),
-            Exit::Signal(signal) => (false, format!("ended by signal {signal}")),
-            Exit::Unknown => (false, "exit status unknown".into()),
+            Exit::Code(actual) => (true, format!("exit {actual}"), false),
+            Exit::Signal(signal) => (false, format!("ended by signal {signal}"), true),
+            Exit::Unknown => (false, "exit status unknown".into(), false),
         }
     };
     // An incomplete stream may end in the middle of a secret that the masker cannot recognize.
     let detail = if !complete {
         status
+    } else if !pass
+        && !done.truncated
+        && !done.stderr.is_empty()
+        && (prefer_stderr || stdout.is_empty())
+    {
+        format!("{status}: {}", String::from_utf8_lossy(&done.stderr))
     } else if !stdout.is_empty() {
         format!("{status}: {stdout}")
-    } else if !pass && !done.truncated && !done.stderr.is_empty() {
-        format!("{status}: {}", String::from_utf8_lossy(&done.stderr))
     } else {
         status
     };
@@ -388,6 +396,57 @@ mod tests {
         assert!(out[1].detail.contains("exit 7, expected 0"));
         assert!(out[2].detail.contains("output does not match"));
         assert_eq!(out[3].detail, "Review the screenshot");
+    }
+
+    #[tokio::test]
+    async fn command_failures_prefer_stderr_without_changing_stdout_checks() {
+        let dir = scratch("proof-stderr");
+        let signals = parse(&json!([
+            {"kind": "command", "argv": ["/bin/sh", "-c", "printf progress; printf error >&2; exit 7"]},
+            {"kind": "command", "argv": ["/bin/sh", "-c", "printf progress; printf error >&2; kill -TERM $$"]},
+            {"kind": "command", "argv": ["/bin/sh", "-c", "printf progress; printf error >&2; exec sleep 10"], "timeout": 1},
+            {"kind": "command", "argv": ["/bin/sh", "-c", "printf progress; printf warning >&2"], "pattern": "^ready$"},
+            {"kind": "command", "argv": ["/bin/sh", "-c", "printf progress; printf warning >&2; exit 7"], "expected_exit": 7}
+        ]))
+        .unwrap();
+        let out = run_all(&signals, &Place::Local, &dir, None).await;
+        assert_eq!(
+            out.iter()
+                .map(|o| (o.pass, o.detail.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                (false, "exit 7, expected 0: error"),
+                (false, "ended by signal 15: error"),
+                (false, "no answer within 1 s: error"),
+                (false, "output does not match: progress"),
+                (true, "exit 7: progress"),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn command_diagnostics_omit_incomplete_streams() {
+        let dir = scratch("proof-incomplete");
+        let oversized = OUTPUT_CAP + 1;
+        let signals = parse(&json!([
+            {"kind": "command", "argv": ["/bin/sh", "-c", format!("head -c {oversized} /dev/zero; printf error >&2; exit 7")]},
+            {"kind": "command", "argv": ["/bin/sh", "-c", format!("head -c {oversized} /dev/zero; printf warning >&2")], "pattern": "^ready$"},
+            {"kind": "command", "argv": ["/bin/sh", "-c", format!("printf progress; head -c {oversized} /dev/zero >&2; exit 7")]},
+            {"kind": "command", "argv": ["/bin/sh", "-c", format!("head -c {oversized} /dev/zero >&2; exit 7")]}
+        ]))
+        .unwrap();
+        let out = run_all(&signals, &Place::Local, &dir, None).await;
+        assert_eq!(
+            out.iter()
+                .map(|o| (o.pass, o.detail.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                (false, "exit 7, expected 0"),
+                (false, "stdout incomplete; cannot verify pattern"),
+                (false, "exit 7, expected 0: progress"),
+                (false, "exit 7, expected 0"),
+            ]
+        );
     }
 
     #[tokio::test]
