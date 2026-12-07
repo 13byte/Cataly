@@ -345,76 +345,82 @@ pub(crate) fn remove_worker_section(text: &str, name: &str) -> Result<String, St
     }
 }
 
-/// Removes the one-line `key = …` from `[section]`; every other byte is kept. The text comes back
-/// unchanged when the section does not set the key.
-pub(crate) fn remove_key(text: &str, section: &str, key: &str) -> String {
-    let header = format!("[{section}]");
-    let mut inside = false;
-    let mut out = String::with_capacity(text.len());
-    for line in text.split_inclusive('\n') {
-        let bare = line.split('#').next().unwrap_or_default().trim();
-        if bare.starts_with('[') {
-            inside = bare == header;
+/// Removes a voice setting, including a price table defined with a header or dotted keys.
+pub(crate) fn remove_voice_setting(text: &str, key: &str) -> Result<String, String> {
+    let mut output = text.to_owned();
+    loop {
+        let document = source::document(&output)?;
+        let Some(voice) = document.get_ref().get("voice") else {
+            return Ok(output);
+        };
+        let settings = voice
+            .get_ref()
+            .as_table()
+            .ok_or("[voice] must be a table")?;
+        let Some((name, value)) = settings.get_key_value(key) else {
+            return Ok(output);
+        };
+        let span = value.span();
+        let form = output
+            .get(span.clone())
+            .ok_or("invalid voice setting span")?;
+        if let Some(fields) = value.get_ref().as_table()
+            && !form.starts_with('{')
+        {
+            let explicit = form.starts_with('[');
+            if let Some((field, entry)) = fields.iter().next() {
+                // Voice price tables have direct numeric fields. Do not remove arbitrary nested
+                // tables, whose declarations can be separated by unrelated settings.
+                if entry.get_ref().as_table().is_some() {
+                    return Err(format!("cannot remove voice.{key}: nested table"));
+                }
+                let layout = if explicit { span } else { voice.span() };
+                output = source::remove_assignment(
+                    &output,
+                    layout,
+                    field.span().start,
+                    entry.span().end,
+                )?;
+                continue;
+            }
+            if explicit {
+                // At this point only the header remains. Keep its comment, if any.
+                output.replace_range(span, "");
+                return Ok(output);
+            }
+            return Err(format!("cannot remove voice.{key}: no assignment"));
         }
-        let names_key = line
-            .trim_start()
-            .strip_prefix(key)
-            .is_some_and(|rest| rest.trim_start().starts_with('='));
-        if !(inside && names_key) {
-            out.push_str(line);
-        }
+        return source::remove_assignment(&output, voice.span(), name.span().start, span.end);
     }
-    out
 }
 
-/// Removes the `[section]` table with its lines; every other byte is kept, except that trailing
-/// blank lines are trimmed to one newline.
-pub(crate) fn remove_section(text: &str, section: &str) -> String {
-    let header = format!("[{section}]");
-    let mut inside = false;
-    let mut out = String::with_capacity(text.len());
-    for line in text.split_inclusive('\n') {
-        let bare = line.split('#').next().unwrap_or_default().trim();
-        if bare.starts_with('[') {
-            inside = bare == header;
-        }
-        if !inside {
-            out.push_str(line);
-        }
+/// Sets a voice key without changing the spelling of its table or keys. Non-inline price tables
+/// are removed before their replacement is written as a value.
+pub(crate) fn set_voice_setting(text: &str, key: &str, rendered: &str) -> Result<String, String> {
+    let document = source::document(text)?;
+    let Some(voice) = document.get_ref().get("voice") else {
+        return Ok(append_setting(text, "voice", key, rendered));
+    };
+    let settings = voice
+        .get_ref()
+        .as_table()
+        .ok_or("[voice] must be a table")?;
+    if let Some(value) = settings.get(key)
+        && value.get_ref().as_table().is_some()
+        && !text
+            .get(value.span())
+            .ok_or("invalid voice setting span")?
+            .starts_with('{')
+    {
+        return set_voice_setting(&remove_voice_setting(text, key)?, key, rendered);
     }
-    let trimmed = out.trim_end();
-    if trimmed.is_empty() {
-        String::new()
-    } else {
-        format!("{trimmed}\n")
-    }
+    source::set_table_setting(text, settings, voice.span(), key, rendered, "enabled")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config;
-
-    #[test]
-    fn remove_key_drops_one_line_of_one_section() {
-        let text = "[a]\nx = 1\nxy = 2\n[voice]\n# keep\nx = 3\nx_more = 4\n";
-        assert_eq!(
-            remove_key(text, "voice", "x"),
-            "[a]\nx = 1\nxy = 2\n[voice]\n# keep\nx_more = 4\n"
-        );
-        assert_eq!(remove_key(text, "voice", "absent"), text);
-    }
-
-    #[test]
-    fn remove_section_takes_out_one_table() {
-        let text = "[hub]\nlog_level = \"info\"\n\n[voice.live_prices]\ntext_input = 1\n\n[voice]\nenabled = true\n";
-        assert_eq!(
-            remove_section(text, "voice.live_prices"),
-            "[hub]\nlog_level = \"info\"\n\n[voice]\nenabled = true\n"
-        );
-        assert_eq!(remove_section(text, "voice.absent"), text);
-        assert_eq!(remove_section("[voice.x]\na = 1\n", "voice.x"), "");
-    }
 
     /// A 0.2.3 config with the retired `hold` still loads; the key is named for one notice.
     #[test]

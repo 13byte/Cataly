@@ -216,6 +216,7 @@
   and runtime paths containing multibyte characters near the Unix socket length limit.
 - A full service-manager notification queue no longer hangs the hub at startup, shutdown or
   during watchdog pings.
+- GitHub watches no longer scan the full list for each followed PR when checking closed or expired entries.
 - The OMP extension's offline event buffer now stays within 1 MiB even for messages with multibyte text.
 - Long Discord, Telegram and Slack posts no longer repeatedly scan the whole unsent text while
   splitting it into parts.
@@ -226,6 +227,7 @@
 - A local OMP that closes its output early now gets the full 15 s to finish saving its
   conversation after its input closes, instead of being sent TERM after 1 s.
 - npm can install the static Linux binaries on musl systems as well as on glibc systems.
+- Voice status stays closing until the session summary is finished, instead of showing idle early.
 - When an account usage refresh fails, the ops panel keeps the newest successful reading,
   including one from another refresh that finished in the meantime.
 - `cataly events --follow --since` no longer replays older events when none match the requested
@@ -237,6 +239,7 @@
 - A PR follower with no watched pull requests no longer fails when it cannot read the `gh` login.
 - Closing a worker connection immediately after it starts no longer loses the close notification.
 - Worker connections now queue at most 16 channels waiting to be accepted, rather than up to 33.
+- Discord away digests now identify capped room and event listings instead of implying complete counts.
 - The away digest lists Cataly's chat status changes under Sessions again, with older session
   records still shown and no duplicate chat warnings.
 - Jobs with many remembered items do less work when looking up and listing their saved conditions.
@@ -252,6 +255,7 @@
 - The ops panel now shows when cached usage was last read if refreshing it fails.
 - `cataly setup` now says when a health or pressure job cannot be added because another job
   already uses its name, and keeps that job unchanged.
+- Captionless Telegram stickers now reach Cataly as file attachments instead of blank messages.
 - `cataly setup` now rejects `--approvals` and `--profile` for Telegram- or Slack-only setups
   instead of silently ignoring these Discord-only flags.
 - Forms whose choices or text limits cannot be shown in Discord now stay local, with the command
@@ -262,6 +266,8 @@
   and explains how to write a literal brace.
 - Discord files whose attachment names would collide now get distinct names, also in captions and
   notices about files that could not be attached.
+- Worker registration reports read errors without overwriting existing `known_hosts` or
+  `authorized_keys` files.
 - Opening a work session on a worker now warns when the hub checkout's local edits cannot be
   inspected. The worker still starts from the pushed commit.
 - The follow-up session recovery notice after a rollback no longer calls it an update; if
@@ -295,6 +301,7 @@
 - On macOS, `cataly events --follow` now ends cleanly when the hub closes the stream, instead of
   reporting that the hub closed the connection.
 - A saved timer that no longer parses after a restart can now be cancelled, freeing its name for reuse.
+- Linux container memory headroom uses one usage and cache sample per cgroup level for both limits.
 - The worker-disconnect test for an unconfirmed delivery now waits for the fake OMP to skip the
   session entry before dropping the connection, avoiding spurious CI failures.
 - Refreshing or reloading settings while a scheduled probe or periodic job is running no longer
@@ -319,6 +326,8 @@
   when Cataly tells you about a hold or slow start.
 - Rollback refusals now name the rejected settings in both your original config and the
   rewritten compatibility copy if the previous version rejects both.
+- Setup now switches voice providers in configs with quoted TOML keys without rewriting
+  unrelated settings.
 - First Discord setup still sets up text chat when voice tuning flags are given but the default
   key is missing, unless `--voice on` explicitly enables voice.
 - Cataly now recognizes `rc.10` as newer than `rc.2` when checking or installing a prerelease.
