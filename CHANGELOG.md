@@ -293,6 +293,7 @@
 - Routing incoming messages to work sessions no longer loads unrelated work-session records.
 - `cataly events --follow` now exits cleanly when its output pipe closes, including with `--json`.
 - A saved timer that no longer parses after a restart can now be cancelled, freeing its name for reuse.
+- Linux container memory headroom uses one usage and cache sample per cgroup level for both limits.
 - The worker-disconnect test for an unconfirmed delivery now waits for the fake OMP to skip the
   session entry before dropping the connection, avoiding spurious CI failures.
 - Refreshing or reloading settings while a scheduled probe or periodic job is running no longer
