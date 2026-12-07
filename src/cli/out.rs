@@ -16,15 +16,24 @@ pub(crate) fn prompt(s: &str) {
 
 /// Writes one line to stdout.
 pub(crate) fn line(s: &str) {
-    let mut out = std::io::stdout().lock();
-    let _ = out.write_all(s.as_bytes());
-    let _ = out.write_all(b"\n");
-    let _ = out.flush();
+    let _ = write_line(&mut std::io::stdout().lock(), s);
+}
+
+/// Writes and flushes one line, reporting failures to the caller.
+pub(super) fn write_line(out: &mut impl Write, s: &str) -> std::io::Result<()> {
+    out.write_all(s.as_bytes())?;
+    out.write_all(b"\n")?;
+    out.flush()
 }
 
 /// Writes one JSON value as a line to stdout.
 pub(crate) fn json(value: &serde_json::Value) {
-    line(&serde_json::to_string(value).unwrap_or_default());
+    let _ = write_json(&mut std::io::stdout().lock(), value);
+}
+
+/// Writes and flushes one JSON line, reporting failures to the caller.
+pub(super) fn write_json(out: &mut impl Write, value: &serde_json::Value) -> std::io::Result<()> {
+    write_line(out, &serde_json::to_string(value).unwrap_or_default())
 }
 
 /// Writes one line to stderr.

@@ -291,6 +291,9 @@ fn events(p: &Parsed, hub: &mut Client, as_json: bool) -> Result<(), Failure> {
                 .map_err(|_| Failure::Usage(format!("--limit: '{limit}' is not a number")))?,
         );
     }
+    if p.flag("--follow") {
+        return follow_events(hub, params, as_json, &mut std::io::stdout().lock());
+    }
     let print = |value: Value| {
         if as_json {
             out::json(&value);
@@ -298,33 +301,6 @@ fn events(p: &Parsed, hub: &mut Client, as_json: bool) -> Result<(), Failure> {
             print_event(&e);
         }
     };
-    if p.flag("--follow") {
-        if params.after.is_none() && params.since_ms.is_some() {
-            // Show what happened since then, then keep following from the newest shown.
-            let reply = hub.call(
-                method::EVENTS_SINCE,
-                serde_json::to_value(&params).unwrap_or_default(),
-                CALL_TIMEOUT,
-            )?;
-            let past: Events = decode(reply)?;
-            params.after = Some(past.events.last().map_or(0, |e| e.id));
-            past.events
-                .into_iter()
-                .filter_map(|e| serde_json::to_value(e).ok())
-                .for_each(print);
-        }
-        let follow = proto::EventsParams {
-            after: params.after,
-            since_ms: None,
-            limit: None,
-        };
-        hub.follow(
-            method::EVENTS_FOLLOW,
-            serde_json::to_value(&follow).unwrap_or_default(),
-            print,
-        )?;
-        return Ok(());
-    }
     let reply = hub.call(
         method::EVENTS_SINCE,
         serde_json::to_value(&params).unwrap_or_default(),
@@ -342,6 +318,57 @@ fn events(p: &Parsed, hub: &mut Client, as_json: bool) -> Result<(), Failure> {
         .filter_map(|e| serde_json::to_value(e).ok())
         .for_each(print);
     Ok(())
+}
+
+fn follow_events(
+    hub: &mut Client,
+    mut params: proto::EventsParams,
+    as_json: bool,
+    output: &mut impl std::io::Write,
+) -> Result<(), Failure> {
+    let mut print = |value: Value| {
+        let written = if as_json {
+            out::write_json(output, &value)
+        } else if let Ok(e) = serde_json::from_value::<EventRecord>(value) {
+            write_event(output, &e)
+        } else {
+            Ok(())
+        };
+        match written {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(false),
+            Err(e) => Err(Failure::Refused(format!("stdout: {e}"))),
+        }
+    };
+    if params.after.is_none() && params.since_ms.is_some() {
+        // Show what happened since then, then keep following from the newest shown.
+        let reply = hub.call(
+            method::EVENTS_SINCE,
+            serde_json::to_value(&params).unwrap_or_default(),
+            CALL_TIMEOUT,
+        )?;
+        let past: Events = decode(reply)?;
+        params.after = Some(past.events.last().map_or(0, |e| e.id));
+        for item in past
+            .events
+            .into_iter()
+            .filter_map(|e| serde_json::to_value(e).ok())
+        {
+            if !print(item)? {
+                return Ok(());
+            }
+        }
+    }
+    let follow = proto::EventsParams {
+        after: params.after,
+        since_ms: None,
+        limit: None,
+    };
+    hub.follow(
+        method::EVENTS_FOLLOW,
+        serde_json::to_value(&follow).unwrap_or_default(),
+        print,
+    )
 }
 
 fn event_body(p: &Parsed, hub: &mut Client, id: &str) -> Result<(), Failure> {
@@ -1007,6 +1034,10 @@ fn print_jobs(list: &JobList) {
 }
 
 fn print_event(e: &EventRecord) {
+    let _ = write_event(&mut std::io::stdout().lock(), e);
+}
+
+fn write_event(output: &mut impl std::io::Write, e: &EventRecord) -> std::io::Result<()> {
     let mut marks = String::new();
     if e.urgent {
         marks.push_str(" urgent");
@@ -1014,16 +1045,20 @@ fn print_event(e: &EventRecord) {
     if e.dry {
         marks.push_str(" dry");
     }
-    out::line(&format!(
-        "#{} {} {:<9}{marks} {}",
-        e.id,
-        instant_text(e.at_ms),
-        e.severity,
-        e.text
-    ));
+    out::write_line(
+        output,
+        &format!(
+            "#{} {} {:<9}{marks} {}",
+            e.id,
+            instant_text(e.at_ms),
+            e.severity,
+            e.text
+        ),
+    )?;
     if e.body.is_some() || crate::jobs::event::submitted_proof(e).is_some() {
-        out::line(&format!("    body: cataly events --body {}", e.id));
+        out::write_line(output, &format!("    body: cataly events --body {}", e.id))?;
     } else if let Some(path) = &e.body_path {
-        out::line(&format!("    body: {path}"));
+        out::write_line(output, &format!("    body: {path}"))?;
     }
+    Ok(())
 }
