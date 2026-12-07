@@ -32,7 +32,6 @@ impl<R: Runtime> Lanes<R> {
             record: serde_json::to_string(rec).map_err(|e| e.to_string())?,
             expect: Some(rev),
             note: Some(format!("reopened with run {}", rec.run_id)),
-            reopen: true,
             owner: None,
         };
         match self

@@ -1202,7 +1202,6 @@ mod receipt_cap {
                 record: "{\"doubt\":null}".into(),
                 expect: None,
                 note: None,
-                reopen: false,
                 owner: None,
             })
             .await
