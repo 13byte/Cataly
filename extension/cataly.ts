@@ -73,9 +73,11 @@ export function privateDir(dir: string, uid: number): boolean {
 /** The hub socket: the launch's `CATALY_SOCKET`, else the per-user default (EXT-33). */
 export function socketPath(deps: Deps): string {
 	const { CATALY_SOCKET: given, XDG_RUNTIME_DIR: run } = deps.env;
-	if (given) return given;
-	const candidate = run ? `${run}/cataly/hub.sock` : "";
-	if (candidate && candidate.length < (process.platform === "darwin" ? 104 : 108)) return candidate;
+	if (given?.startsWith("/") && /[^/]/.test(given)) return given;
+	if (run?.startsWith("/")) {
+		const candidate = `${run}${run.endsWith("/") ? "" : "/"}cataly/hub.sock`;
+		if (Buffer.byteLength(candidate) <= (process.platform === "darwin" ? 103 : 107)) return candidate;
+	}
 	return `/tmp/cataly-${deps.uid()}/hub.sock`;
 }
 

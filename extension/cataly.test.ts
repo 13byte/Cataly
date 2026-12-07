@@ -461,10 +461,17 @@ test("events are buffered while disconnected, oldest dropped first", () => {
 });
 
 test("the socket path follows the hub's rule", () => {
-	expect(socketPath({ env: { XDG_RUNTIME_DIR: "/run/user/1" }, connect: fakeHub("x", [], { n: 0 }), uid: () => 7 })).toBe(
-		"/run/user/1/cataly/hub.sock",
-	);
-	expect(socketPath({ env: {}, connect: fakeHub("x", [], { n: 0 }), uid: () => 7 })).toBe("/tmp/cataly-7/hub.sock");
+	const path = (env: Deps["env"]) => socketPath({ env, connect: fakeHub("x", [], { n: 0 }), uid: () => 7 });
+	const fallback = "/tmp/cataly-7/hub.sock";
+	expect(path({})).toBe(fallback);
+	expect(path({ XDG_RUNTIME_DIR: "relative" })).toBe(fallback);
+	expect(path({ CATALY_SOCKET: "relative", XDG_RUNTIME_DIR: "/run/user/1/" })).toBe("/run/user/1/cataly/hub.sock");
+	expect(path({ CATALY_SOCKET: "/explicit.sock", XDG_RUNTIME_DIR: "/run" })).toBe("/explicit.sock");
+	const max = process.platform === "darwin" ? 103 : 107;
+	const prefix = "/한";
+	const dir = prefix + "a".repeat(max - Buffer.byteLength(`${prefix}/cataly/hub.sock`));
+	expect(path({ XDG_RUNTIME_DIR: dir })).toBe(`${dir}/cataly/hub.sock`);
+	expect(path({ XDG_RUNTIME_DIR: dir + "a" })).toBe(fallback);
 });
 
 test("a lane gets its tool, its shell veto fails closed, and the model barrier allows only the pin or the announced fallback", async () => {
