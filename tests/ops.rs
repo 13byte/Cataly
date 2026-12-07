@@ -1115,6 +1115,13 @@ fn stopping_from_the_work_list_keeps_the_conversation_and_rejects_old_buttons() 
     let stopped = stored_lane(&hub);
     assert_eq!(stopped["session_file"], before["session_file"]);
     assert!(std::path::Path::new(before["session_file"].as_str().unwrap()).exists());
+    let repeated = callback(&fake, || fake.press(OWNER, OPS, message, &stop));
+    let token = repeated.path.rsplit('/').nth(1).unwrap();
+    let result = fake.wait(WAIT, |f| {
+        f.original(token)
+            .filter(|v| v["content"] == "This work session has already ended.")
+    });
+    assert_private(&result);
     hub.call("lane", json!({"op": "reopen", "key": LANE}))
         .unwrap();
     let reopened = stored_lane(&hub);
