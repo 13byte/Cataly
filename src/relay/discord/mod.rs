@@ -14,6 +14,7 @@ use hyper::Method;
 use hyper::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
 use ring::digest;
 use serde_json::{Value, json};
+use tokio::sync::OnceCell;
 use tokio::time::Instant;
 
 pub(crate) mod away;
@@ -235,6 +236,7 @@ pub(crate) struct Rest {
     /// For the Gateway identify; never logged.
     token: String,
     guild: Option<Snowflake>,
+    bot_id: OnceCell<Snowflake>,
     limits: Mutex<Limits>,
     channel_types: Mutex<HashMap<Snowflake, u64>>,
 }
@@ -275,6 +277,7 @@ impl Rest {
             auth,
             token: token.trim().to_string(),
             guild,
+            bot_id: OnceCell::new(),
             limits: Mutex::default(),
             channel_types: Mutex::default(),
         })
@@ -599,6 +602,23 @@ impl Rest {
     pub(crate) async fn me(&self) -> Result<Value, RestError> {
         self.call("GET users/@me", Method::GET, "/users/@me", None, Kind::Read)
             .await
+    }
+
+    /// The immutable bot ID for history matching, cached only on this client after a successful
+    /// read. Account checks and profile reads still use `me` for the current facts.
+    pub(crate) async fn bot_id(&self) -> Result<Snowflake, String> {
+        self.bot_id
+            .get_or_try_init(|| async {
+                self.me()
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .and_then(Snowflake::parse)
+                    .ok_or_else(|| "Discord did not identify the bot".to_string())
+            })
+            .await
+            .copied()
     }
 
     /// The direct-message channel with `user`; Discord answers the same channel every time.

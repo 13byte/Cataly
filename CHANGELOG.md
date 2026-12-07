@@ -207,6 +207,7 @@
 
 - `cataly status --install` now reads the install records only once to report the current
   and previous versions.
+- Ops panel recovery no longer looks up the bot's ID again for every page of Discord history.
 - The OMP extension now selects the same hub socket as the CLI for relative environment paths
   and runtime paths containing multibyte characters near the Unix socket length limit.
 - A full service-manager notification queue no longer hangs the hub at startup, shutdown or
