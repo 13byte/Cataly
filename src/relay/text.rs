@@ -17,12 +17,34 @@ const CLOSE: &str = "\n```";
 
 /// `text` on one line: whitespace runs become one space, cut to `max` characters with no marker.
 pub(crate) fn one_line(text: &str, max: usize) -> String {
-    text.split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .take(max)
-        .collect()
+    if max == 0 {
+        return String::new();
+    }
+    let text = text.trim_start();
+    let mut out = String::with_capacity(text.len().min(max.saturating_mul(4)));
+    let mut remaining = max;
+    let mut separator = false;
+    for c in text.chars() {
+        if c.is_whitespace() {
+            separator = true;
+            continue;
+        }
+        // A space belongs to the joined text only if another word follows.
+        if separator {
+            out.push(' ');
+            remaining -= 1;
+            if remaining == 0 {
+                break;
+            }
+            separator = false;
+        }
+        out.push(c);
+        remaining -= 1;
+        if remaining == 0 {
+            break;
+        }
+    }
+    out
 }
 
 /// Length in UTF-16 code units, the unit Discord counts in.
@@ -730,6 +752,31 @@ mod tests {
 
     fn joined(parts: &[String]) -> String {
         parts.concat()
+    }
+
+    #[test]
+    fn one_line_collapses_whitespace_and_cuts_by_character() {
+        let text = " \n\u{2003}é😀\t\u{00a0}한字  z\u{3000}";
+        for (max, expected) in [
+            "",
+            "é",
+            "é😀",
+            "é😀 ",
+            "é😀 한",
+            "é😀 한字",
+            "é😀 한字 ",
+            "é😀 한字 z",
+            "é😀 한字 z",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(one_line(text, max), expected);
+        }
+        assert_eq!(one_line("hi \t\u{2003}\n", 3), "hi");
+        assert_eq!(one_line(" \n\u{3000}\t", 10), "");
+        assert_eq!(one_line("", 10), "");
+        assert_eq!(one_line("e\u{0301}", 1), "e");
     }
 
     #[test]
