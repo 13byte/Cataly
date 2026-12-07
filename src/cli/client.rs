@@ -271,7 +271,6 @@ mod tests {
         peer.write_all(replies.as_bytes()).unwrap();
         peer.shutdown(std::net::Shutdown::Write).unwrap();
         let client = Client {
-            writer: stream.try_clone().unwrap(),
             reader: BufReader::new(stream),
             next_id: 1,
             launch: None,
@@ -300,8 +299,13 @@ mod tests {
         use crate::proto::EventsParams;
         let event = event_value();
         let stream = Response::item(1, event.clone()).to_line() + "not a reply\n";
-        let history =
-            Response::ok(1, serde_json::json!({ "events": [event] })).to_line() + "not a reply\n";
+        // With --since, the client first fixes the newest event and the first matching one,
+        // then the follow stream delivers the range.
+        let page = serde_json::json!({ "events": [event] });
+        let history = Response::ok(1, page.clone()).to_line()
+            + &Response::ok(2, page).to_line()
+            + &Response::item(3, event.clone()).to_line()
+            + "not a reply\n";
         for as_json in [false, true] {
             for (replies, params) in [
                 (&stream, EventsParams::default()),
@@ -317,7 +321,7 @@ mod tests {
                 let (consumer, mut output) = std::io::pipe().unwrap();
                 drop(consumer);
                 // A valid event hits the closed pipe; the following invalid frame must not
-                // be consumed. This also covers replay before subscribing with --since.
+                // be consumed. This also covers a --since range delivered by the stream.
                 assert!(follow_events(&mut client, params.clone(), as_json, &mut output).is_ok());
 
                 // Buffered output may fail only on flush, rather than on write.
