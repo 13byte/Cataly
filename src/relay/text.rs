@@ -147,7 +147,7 @@ pub(crate) fn split(text: &str, limit: usize) -> Option<Vec<String>> {
     if text.trim().is_empty() {
         return None;
     }
-    if utf16_len(text) <= limit {
+    if byte_index_for(text, limit) == text.len() {
         return Some(vec![text.to_string()]);
     }
     let mut parts = Vec::new();
@@ -155,7 +155,8 @@ pub(crate) fn split(text: &str, limit: usize) -> Option<Vec<String>> {
     let mut rest = text;
     while !rest.is_empty() {
         let fixed = utf16_len(&prefix);
-        if fixed + utf16_len(rest) <= limit {
+        // Check only as far as the surviving text could fit in this part.
+        if byte_index_for(rest, limit.saturating_sub(fixed)) == rest.len() {
             parts.push(format!("{prefix}{rest}"));
             break;
         }
@@ -761,6 +762,28 @@ mod tests {
         let parts = split(&text, 11).unwrap();
         assert!(parts.iter().all(|p| utf16_len(p) <= 11));
         assert_eq!(joined(&parts), text);
+    }
+
+    #[test]
+    fn final_part_accounts_for_reopened_fence_and_utf16_width() {
+        let first = "😀".repeat(7);
+        let last = "😀".repeat(6);
+        let text = format!("```rs\n{first}\n{last}\n```\n ");
+        assert_eq!(
+            split(&text, 24).unwrap(),
+            [
+                format!("```rs\n{first}\n```"),
+                format!("```rs\n{last}\n```\n "),
+            ]
+        );
+        assert_eq!(
+            split(&format!("{text}x"), 24).unwrap(),
+            [
+                format!("```rs\n{first}\n```"),
+                format!("```rs\n{last}\n```"),
+                "\n x".to_string(),
+            ]
+        );
     }
 
     #[test]
