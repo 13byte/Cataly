@@ -510,8 +510,12 @@ pub(super) async fn follow_all(
     announce: bool,
     listed_closed: impl Fn(&str) -> bool,
 ) -> Result<(), String> {
+    let followed = t.memory.with_condition(FOLLOW);
+    if followed.is_empty() {
+        return Ok(());
+    }
     let login = own_login(t, gh, own).await?;
-    for (pr, _) in t.memory.with_condition(FOLLOW) {
+    for (pr, _) in followed {
         let closed = listed_closed(&pr);
         let Err(reason) = follow_one(t, gh, &login, own, &pr, announce, closed).await else {
             t.memory.clear(&pr, FAILURES);

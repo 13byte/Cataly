@@ -90,6 +90,19 @@ fn comment(id: u64, login: &str, body: &str) -> Value {
             "html_url": format!("https://github.com/o/r/pull/1#c{id}") })
 }
 
+#[test]
+fn pr_follower_without_refs_does_not_require_gh() {
+    let mut hub = hub_with_fake_omp(|hub| {
+        format!(
+            "[jobs.pr]\nkind = \"pr\"\nenabled = false\ngh = \"{}\"\n",
+            hub.root.join("missing-gh").display()
+        )
+    });
+    hub.start();
+    assert!(hub.tick("pr").is_empty(), "nothing to follow");
+    assert!(hub.stop().success());
+}
+
 /// Check 7: baseline reports nothing old; a new PR, a review by someone else and a failed check
 /// each produce one event; own and bot comments do not.
 #[test]
@@ -98,11 +111,12 @@ fn github_watch_reports_each_new_thing_once() {
     let gh = hub.install_fake("gh");
     let omp = hub.install_fake("omp");
     hub.write_config(&format!(
-        "[omp]\npath = \"{}\"\n\n[jobs.gh]\nkind = \"github\"\nenabled = false\ngh = \"{}\"\nnotifications = false\nlogin = \"me\"\nbots = [\"ci-bot[bot]\"]\nrepos = [{{ repo = \"o/r\", authors = [\"me\"] }}]\n",
+        "[omp]\npath = \"{}\"\n\n[jobs.gh]\nkind = \"github\"\nenabled = false\ngh = \"{}\"\nnotifications = false\nbots = [\"ci-bot[bot]\"]\nrepos = [{{ repo = \"o/r\", authors = [\"me\"] }}]\n",
         omp.display(),
         gh.display()
     ));
     // Before the baseline: one PR with an old comment by someone else and an old failed check.
+    gh_json(&hub, "user", &json!({"login": "me"}));
     gh_json(&hub, "pr-list", &json!([pr_row(1, "me")]));
     quiet_pr(&hub, 1);
     gh_json(
