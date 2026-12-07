@@ -295,9 +295,14 @@ fn a_failed_probe_is_retried_and_the_lead_starts() {
     assert_eq!(report["retry"]["attempt"], 2, "{status}");
     assert_eq!(report["retry"]["after_s"], 5, "{status}");
     let refused = status["sessions_refused"].as_str().unwrap();
+    let prefix = format!("OMP probe failed: {}; ", report["error"].as_str().unwrap());
+    let retry = refused
+        .strip_prefix(prefix.as_str())
+        .unwrap_or_else(|| panic!("{refused}"));
+    // The scheduled wait stays 5 s, but the status may be read later in that wait.
     assert!(
-        refused.starts_with("OMP probe failed: ")
-            && refused.ends_with("; probing again in 5 s (attempt 2)"),
+        retry == "probing again now (attempt 2)"
+            || (1..=5).any(|secs| retry == format!("probing again in {secs} s (attempt 2)")),
         "{refused}"
     );
     let health = String::from_utf8(hub.cli(&["health"]).stdout).unwrap();
