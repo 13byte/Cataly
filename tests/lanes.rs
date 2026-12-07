@@ -471,6 +471,7 @@ fn steer_request_id_survives_uncertainty_without_blocking_later_input() {
     start(&mut hub);
     open(&hub, "steer-a", &json!({}));
     working_for_steering(&hub, "steer-a");
+    let before = record(&hub, "steer-a");
     hub.fixture("omp", "steer-result", Some("unknown"));
     let request = json!({ "key": "steer-a", "text": "change direction", "steer": true, "id": "uncertain-id" });
     let uncertain = lane(&hub, "send", &request).unwrap();
@@ -485,13 +486,47 @@ fn steer_request_id_survives_uncertainty_without_blocking_later_input() {
             .contains("uncertain-id")
     );
     assert!(has_steering_receipt(&hub, "steer-a", "uncertain-id"));
+    // The broken RPC frame ends the stream. Wait for the exit to be recorded rather than
+    // racing a send against the dying process.
+    let lost = hub.until(WAIT, || {
+        let rec = record(&hub, "steer-a");
+        (rec["live"] == false && rec["lost"].is_string()).then_some(rec)
+    });
+    assert_eq!(lost["run_id"], before["run_id"]);
+    let mut repeat = request.clone();
+    repeat["revision"] = before["revision"].clone();
+    let stale = lane(&hub, "send", &repeat).unwrap_err();
+    assert!(stale.contains("moved on"), "{stale}");
+    repeat["revision"] = lost["revision"].clone();
+    let earlier = lane(&hub, "send", &repeat).unwrap();
+    assert!(earlier.as_str().unwrap().contains("earlier"), "{earlier}");
+    repeat["text"] = json!("different instruction");
+    let mismatch = lane(&hub, "send", &repeat).unwrap_err();
+    assert!(mismatch.contains("different text"), "{mismatch}");
+    let next = json!({ "key": "steer-a", "text": "next instruction", "id": "new-id" });
+    let offline = lane(&hub, "send", &next).unwrap_err();
+    assert!(offline.contains("not confirmed live"), "{offline}");
+    assert_eq!(steering_commands(&hub).len(), 1);
+
+    // Resume the same run. Its uncertain receipt must not block a new message.
+    hub.stop();
     hub.fixture("omp", "steer-result", None);
-    lane(
-        &hub,
-        "send",
-        &json!({ "key": "steer-a", "text": "next instruction", "id": "new-id" }),
-    )
-    .unwrap();
+    hub.fixture("omp", "busy", None);
+    start(&mut hub);
+    let resumed = hub.until(WAIT, || {
+        let rec = record(&hub, "steer-a");
+        (rec["live"] == true).then_some(rec)
+    });
+    assert_eq!(resumed["run_id"], before["run_id"]);
+    assert_eq!(resumed["session_id"], before["session_id"]);
+    lane(&hub, "send", &next).unwrap();
+    let file = PathBuf::from(resumed["session_file"].as_str().unwrap());
+    hub.until(WAIT, || {
+        std::fs::read_to_string(&file)
+            .unwrap()
+            .contains("next instruction")
+            .then_some(())
+    });
     let again = lane(&hub, "send", &request).unwrap();
     assert!(again.as_str().unwrap().contains("earlier"), "{again}");
     assert_eq!(steering_commands(&hub).len(), 1);
