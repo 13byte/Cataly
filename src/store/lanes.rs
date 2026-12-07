@@ -492,6 +492,18 @@ impl Reads {
             .collect()
     }
 
+    /// One newest current-run report per open lane, newest first, with ties in lane listing order.
+    pub(crate) fn newest_open_reports(&self) -> rusqlite::Result<Vec<ReportRow>> {
+        let mut stmt = self.0.prepare(&format!(
+            "SELECT {REPORT_COLUMNS} FROM lanes l JOIN reports USING (key) \
+             WHERE l.state != 'closed' AND number = (SELECT number FROM reports \
+             WHERE key = l.key AND run_id = CASE WHEN json_valid(l.record) \
+             THEN json_extract(l.record, '$.run_id') END ORDER BY number DESC LIMIT 1) \
+             ORDER BY at_ms DESC, COALESCE(l.thread, ''), l.key"
+        ))?;
+        stmt.query_map([], report_row)?.collect()
+    }
+
     /// The run and evidence of exactly the named report, while it is in the given relay state.
     pub(crate) fn report_in_state(
         &self,

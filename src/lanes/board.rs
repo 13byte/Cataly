@@ -397,28 +397,16 @@ impl<R: Runtime> Lanes<R> {
         Ok(text.trim_end().to_string())
     }
 
-    /// Voice's report read (VOICE req. 69): the newest report of up to `count` lanes, newest
-    /// first, each cut to `each` characters.
+    /// Voice's report read (VOICE req. 69): the newest current-run report of up to `count` open
+    /// lanes, newest first, each cut to `each` characters.
     #[cfg_attr(not(feature = "voice"), allow(dead_code))]
     pub(crate) async fn newest_reports(&self, count: usize, each: usize) -> Result<String, String> {
-        let rows = self
+        let newest = self
             .env
             .store
-            .read(|r| r.lanes(true))
+            .read(crate::store::Reads::newest_open_reports)
             .await
             .map_err(|e| e.to_string())?;
-        let mut newest = Vec::new();
-        for row in rows {
-            let key = row.key.clone();
-            let last = self
-                .env
-                .store
-                .read(move |r| r.reports(&key, None, 1))
-                .await
-                .map_err(|e| e.to_string())?;
-            newest.extend(last);
-        }
-        newest.sort_by_key(|r| std::cmp::Reverse(r.at_ms));
         let lines: Vec<String> = newest
             .iter()
             .take(count)
