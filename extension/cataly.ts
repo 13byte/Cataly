@@ -125,30 +125,6 @@ function upstreamOf(model: Model | undefined): string | undefined {
 
 const lastThinking = (ctx: Ctx) => safe(() => ctx.sessionManager.getEntries().findLast(entry => entry.type === "thinking_level_change"));
 
-/** The visible text prefix, at most TEXT_CUT UTF-8 bytes (EXT req. 12). */
-function visibleText(content: unknown): { text: string; truncated: boolean } {
-	const blocks = typeof content === "string" ? [{ type: "text", text: content }]
-		: Array.isArray(content) ? content as Json[] : [];
-	const bytes = new Uint8Array(TEXT_CUT);
-	const encoder = new TextEncoder();
-	let used = 0, first = true, truncated = false;
-	for (const block of blocks) {
-		if (block?.type !== "text" || typeof block.text !== "string") continue;
-		if (!first) {
-			if (used === bytes.length) { truncated = true; break; }
-			bytes[used++] = 10; // newline between text blocks, even empty ones
-		}
-		first = false;
-		// Still inspect only a bounded prefix of a large block. Each UTF-16 unit costs at least
-		// one UTF-8 byte; one extra unit keeps a surrogate pair together at the slice boundary.
-		const prefix = block.text.slice(0, bytes.length - used + 1);
-		const { read, written } = encoder.encodeInto(prefix, bytes.subarray(used));
-		used += written;
-		if (read < block.text.length) { truncated = true; break; }
-	}
-	return { text: new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes.subarray(0, used)), truncated };
-}
-
 /** Agent registry IDs of this realm's accepted sessions and subagents, with the session the hub knows. */
 const owners = new Map<string, string>();
 
@@ -650,7 +626,12 @@ export class Bridge {
 		const m = (ev.message ?? ev) as Json;
 		const role = String(m.role ?? "");
 		if (role !== "user" && role !== "assistant" && !(role === "custom" && m.display)) return;
-		const visible = visibleText(m.content);
+		const content = m.content;
+		const all = typeof content === "string" ? content : (Array.isArray(content) ? content as Json[] : [])
+			.flatMap(b => (b?.type === "text" && typeof b.text === "string" ? [b.text] : [])).join("\n");
+		// A UTF-16 unit needs at least one UTF-8 byte; encodeInto stops before splitting a scalar.
+		const { read } = new TextEncoder().encodeInto(all.slice(0, TEXT_CUT + 1), new Uint8Array(TEXT_CUT));
+		const visible = { text: all.slice(0, read).toWellFormed(), truncated: read < all.length };
 		const stop = m.stopReason as string | undefined;
 		if (role === "assistant") this.lastAnswer = visible.text.trim() !== "" && stop === "stop";
 		const delivery = (m.details as Json | undefined)?.delivery;
