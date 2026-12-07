@@ -157,20 +157,22 @@ impl Client {
         }
     }
 
-    /// Streams items of `method` to `each` until the hub closes the stream.
-    pub(crate) fn follow(
+    /// Streams items of `method` to `each` until the hub closes the stream or `each` returns false.
+    pub(crate) fn follow<E: From<ClientError>>(
         &mut self,
         method: &str,
         params: Value,
-        mut each: impl FnMut(Value),
-    ) -> Result<(), ClientError> {
+        mut each: impl FnMut(Value) -> Result<bool, E>,
+    ) -> Result<(), E> {
         self.send(method, params)?;
         while let Some(response) = self.receive(None)? {
             if let Some(err) = response.err {
-                return Err(ClientError::Remote(err));
+                return Err(ClientError::Remote(err).into());
             }
-            if let Some(item) = response.item {
-                each(item);
+            if let Some(item) = response.item
+                && !each(item)?
+            {
+                return Ok(());
             }
         }
         Ok(())
@@ -260,5 +262,132 @@ mod tests {
         // std's own refusal, not the socket's, is never taken for a close.
         let own = std::io::Error::new(ErrorKind::InvalidInput, "zero duration");
         assert!(matches!(closed_or_io(own), ClientError::Io(_)));
+    }
+
+    // Queue the hub's replies before following, with EOF after them. Its reading half
+    // stays open so the client's request can still be sent.
+    fn scripted_hub(replies: &str) -> (Client, UnixStream) {
+        let (stream, mut peer) = UnixStream::pair().unwrap();
+        peer.write_all(replies.as_bytes()).unwrap();
+        peer.shutdown(std::net::Shutdown::Write).unwrap();
+        let client = Client {
+            reader: BufReader::new(stream),
+            next_id: 1,
+            launch: None,
+        };
+        (client, peer)
+    }
+
+    fn event_value() -> Value {
+        serde_json::json!({
+            "id": 7,
+            "at_ms": 0,
+            "job": "p",
+            "subject": "",
+            "kind": "probe.fired",
+            "severity": "info",
+            "text": "condition met",
+            "body": "details",
+            "urgent": false,
+            "dry": false
+        })
+    }
+
+    #[test]
+    fn events_follow_exits_on_closed_output_pipe() {
+        use super::super::follow_events;
+        use crate::proto::EventsParams;
+        let event = event_value();
+        let stream = Response::item(1, event.clone()).to_line() + "not a reply\n";
+        // With --since, the client first fixes the newest event and the first matching one,
+        // then the follow stream delivers the range.
+        let page = serde_json::json!({ "events": [event] });
+        let history = Response::ok(1, page.clone()).to_line()
+            + &Response::ok(2, page).to_line()
+            + &Response::item(3, event.clone()).to_line()
+            + "not a reply\n";
+        for as_json in [false, true] {
+            for (replies, params) in [
+                (&stream, EventsParams::default()),
+                (
+                    &history,
+                    EventsParams {
+                        since_ms: Some(0),
+                        ..EventsParams::default()
+                    },
+                ),
+            ] {
+                let (mut client, _peer) = scripted_hub(replies);
+                let (consumer, mut output) = std::io::pipe().unwrap();
+                drop(consumer);
+                // A valid event hits the closed pipe; the following invalid frame must not
+                // be consumed. This also covers a --since range delivered by the stream.
+                assert!(follow_events(&mut client, params.clone(), as_json, &mut output).is_ok());
+
+                // Buffered output may fail only on flush, rather than on write.
+                let (mut client, _peer) = scripted_hub(replies);
+                let (consumer, output) = std::io::pipe().unwrap();
+                drop(consumer);
+                let mut output = std::io::BufWriter::new(output);
+                assert!(follow_events(&mut client, params, as_json, &mut output).is_ok());
+            }
+        }
+    }
+
+    #[test]
+    fn events_follow_preserves_stream_end_and_faults() {
+        use super::super::{Failure, follow_events};
+        use crate::proto::EventsParams;
+        let event = event_value();
+        let first = Response::item(1, event.clone()).to_line();
+        for as_json in [false, true] {
+            for tail in [
+                String::new(),
+                "not a reply\n".into(),
+                Response::err(1, proto::code::BAD_REQUEST, "cannot follow").to_line(),
+            ] {
+                let (mut client, _peer) = scripted_hub(&(first.clone() + &tail));
+                let mut output = Vec::new();
+                let result =
+                    follow_events(&mut client, EventsParams::default(), as_json, &mut output);
+                if tail.is_empty() {
+                    assert!(result.is_ok());
+                } else if tail == "not a reply\n" {
+                    assert!(matches!(
+                        result,
+                        Err(Failure::Client(ClientError::Protocol(message))) if message.starts_with("bad reply:")
+                    ));
+                } else {
+                    assert!(matches!(
+                        result,
+                        Err(Failure::Client(ClientError::Remote(body))) if body.message == "cannot follow"
+                    ));
+                }
+                if as_json {
+                    assert_eq!(serde_json::from_slice::<Value>(&output).unwrap(), event);
+                } else {
+                    assert_eq!(
+                        String::from_utf8(output).unwrap(),
+                        "#7 1970-01-01T00:00:00Z info      condition met\n    body: cataly events --body 7\n"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn events_follow_reports_other_output_errors() {
+        use super::super::{Failure, follow_events};
+        use crate::proto::EventsParams;
+        let replies = Response::item(1, event_value()).to_line();
+        for as_json in [false, true] {
+            let (mut client, _peer) = scripted_hub(&replies);
+            let mut output = std::fs::File::open("/dev/null").unwrap();
+            let result = follow_events(&mut client, EventsParams::default(), as_json, &mut output);
+            assert!(matches!(
+                result,
+                Err(Failure::Refused(message)) if message.starts_with("stdout:")
+            ));
+        }
     }
 }

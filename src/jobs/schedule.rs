@@ -104,6 +104,8 @@ struct Slot {
     job: Arc<Job>,
     row: JobRow,
     generation: u64,
+    /// Interval occurrence awaiting its finish; the durable due time is kept for crash replay.
+    in_flight: Option<i64>,
 }
 
 #[derive(Default)]
@@ -163,12 +165,24 @@ impl Sched {
         slot.job.enabled && !slot.row.held && !slot.row.consumed && slot.row.next_due_ms.is_some()
     }
 
-    fn put(&mut self, name: &str, job: Arc<Job>, row: JobRow) {
+    fn put(&mut self, name: &str, job: Arc<Job>, mut row: JobRow) {
+        let in_flight = self.slots.get(name).and_then(|slot| {
+            slot.in_flight.filter(|&due| {
+                row.next_due_ms == Some(due)
+                    && row.kind == slot.row.kind
+                    && row.trigger == slot.row.trigger
+            })
+        });
+        // A refresh or reload must not queue the same occurrence again while awaiting its finish.
+        if in_flight.is_some() {
+            row.next_due_ms = None;
+        }
         self.generation += 1;
         let slot = Slot {
             job,
             row,
             generation: self.generation,
+            in_flight,
         };
         if Self::schedulable(&slot)
             && let Some(due) = slot.row.next_due_ms
@@ -185,8 +199,8 @@ impl Sched {
         }
     }
 
-    /// Registers every configured job; with `previous`, a job switched from disabled to enabled restarts
-    /// its schedule from now, and a job going live discards its dry-run state.
+    /// Registers every configured job; with `previous`, an unconsumed recurring job switched from
+    /// disabled to enabled restarts its schedule from now, and a job going live discards its dry-run state.
     async fn reconcile(
         &mut self,
         ctx: &Ctx,
@@ -208,7 +222,11 @@ impl Sched {
                 })
                 .await?;
             if let Some(old) = previous.and_then(|p| p.get(name)) {
-                if !old.enabled && job.enabled && !matches!(job.trigger, Trigger::Once { .. }) {
+                if !row.consumed
+                    && !old.enabled
+                    && job.enabled
+                    && !matches!(job.trigger, Trigger::Once { .. })
+                {
                     let patch = JobPatch {
                         next_due_ms: Some(fresh),
                         ..JobPatch::default()
@@ -336,7 +354,13 @@ impl Sched {
             }
         }
         if let Some(scheduled) = run_at {
-            start_run(ctx, job, scheduled, consume);
+            let started = start_run(ctx, job, scheduled, consume);
+            if started
+                && probe
+                && let Some(slot) = self.slots.get_mut(name)
+            {
+                slot.in_flight = Some(scheduled);
+            }
         }
         Ok(())
     }
@@ -384,10 +408,10 @@ pub(super) async fn record_skips(
     Ok((events, row))
 }
 
-/// Starts a run task; the registry keeps runs of one job from overlapping.
-fn start_run(ctx: &Arc<Ctx>, job: &Arc<Job>, scheduled_ms: i64, consume: bool) {
+/// Starts a run task if it can claim the job; the registry keeps runs from overlapping.
+fn start_run(ctx: &Arc<Ctx>, job: &Arc<Job>, scheduled_ms: i64, consume: bool) -> bool {
     if !ctx.claim(&job.name) {
-        return;
+        return false;
     }
     let ctx = Arc::clone(ctx);
     let job = Arc::clone(job);
@@ -413,6 +437,7 @@ fn start_run(ctx: &Arc<Ctx>, job: &Arc<Job>, scheduled_ms: i64, consume: bool) {
             let _ = ctx.commands_tx.send(finished).await;
         }
     });
+    true
 }
 
 #[cfg(test)]
@@ -420,6 +445,59 @@ mod tests {
     use super::*;
     use crate::jobs::cron::parse;
     use crate::jobs::tests::ctx_with;
+
+    #[tokio::test]
+    async fn interval_run_is_not_requeued_by_refresh_or_reload() {
+        for kind in ["probe", "items"] {
+            let cfg = format!(
+                "[jobs.p]\nkind = \"{kind}\"\nevery = \"1h\"\nargv = [\"true\"]\ncwd = \"/\"\n"
+            );
+            let (ctx, _stop, _dir) = ctx_with(&cfg, "sched-refresh");
+            // Keep the scheduled run in flight until refresh and reload have both completed.
+            let slots = ctx
+                .command_slots
+                .acquire_many(u32::try_from(super::super::COMMAND_SLOTS).unwrap())
+                .await
+                .unwrap();
+            let config = ctx.config();
+            let mut sched = Sched::default();
+            sched.reconcile(&ctx, &config, None).await.unwrap();
+            let due = sched.slots["p"].row.next_due_ms.unwrap();
+            sched.fire_due(&ctx, due).await.unwrap();
+            assert!(ctx.is_running("p"));
+            sched.refresh(&ctx, "p").await.unwrap();
+            sched.fire_due(&ctx, due).await.unwrap();
+            let previous = HashMap::from([("p".into(), Arc::clone(&config.jobs["p"]))]);
+            sched
+                .reconcile(&ctx, &config, Some(&previous))
+                .await
+                .unwrap();
+            sched.fire_due(&ctx, due).await.unwrap();
+            let row = ctx.store.read(|r| r.job("p")).await.unwrap().unwrap();
+            assert_eq!(row.next_due_ms, Some(due));
+            assert_eq!(row.skipped, 0);
+
+            drop(slots);
+            let command =
+                tokio::time::timeout(Duration::from_secs(5), ctx.commands.lock().await.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            sched.command(&ctx, command).await.unwrap();
+            let row = ctx.store.read(|r| r.job("p")).await.unwrap().unwrap();
+            let next = row.next_due_ms.unwrap();
+            assert!(next >= due + 3_600_000);
+            assert_eq!(row.skipped, 0);
+
+            // A manual run does not own the scheduled occurrence, so its overlap still counts.
+            assert!(ctx.claim("p"));
+            sched.fire_due(&ctx, next).await.unwrap();
+            ctx.release("p");
+            let row = ctx.store.read(|r| r.job("p")).await.unwrap().unwrap();
+            assert_eq!(row.next_due_ms, Some(next + 3_600_000));
+            assert_eq!(row.skipped, 1);
+        }
+    }
 
     /// An owner tick records its state and next due time with one durable commit.
     #[tokio::test]
@@ -654,6 +732,70 @@ mod tests {
         assert!(seen_running);
         stop.send(true).unwrap();
         task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn consumed_one_shot_stays_consumed_across_edits() {
+        let job = |name: &str, trigger: &str| {
+            format!("[jobs.{name}]\n{trigger}\nargv = [\"true\"]\ncwd = \"/\"\n")
+        };
+        let missed = "kind = \"once\"\nat = \"2020-01-01T00:00:00Z\"";
+        let pending = "kind = \"once\"\nat = \"2030-01-01T00:00:00Z\"";
+        let edited = "kind = \"once\"\nat = \"2031-01-01T00:00:00Z\"";
+        let cron = "kind = \"cron\"\ncron = \"0 0 * * *\"\nzone = \"UTC\"";
+        let cfg = job("o", missed) + &job("held", cron) + &job("waiting", pending);
+        let (ctx, _stop, _dir) = ctx_with(&cfg, "sched-once-edit");
+        let jobs = crate::jobs::tests::jobs_of(&ctx);
+        let mut sched = Sched::default();
+        sched.reconcile(&ctx, &ctx.config(), None).await.unwrap();
+        jobs.hold("held").await.unwrap();
+        sched.refresh(&ctx, "held").await.unwrap();
+        sched
+            .fire_due(&ctx, ms("2020-01-01T00:00:00Z") + LATE_MS)
+            .await
+            .unwrap();
+
+        for trigger in [
+            edited.to_string(),
+            format!("{cron}\nenabled = false"),
+            "kind = \"probe\"\nevery = \"1h\"".to_string(),
+            edited.to_string(),
+        ] {
+            let previous = sched
+                .slots
+                .iter()
+                .map(|(name, slot)| (name.clone(), Arc::clone(&slot.job)))
+                .collect();
+            let cfg = job("o", &trigger)
+                + &job("held", edited)
+                + &job("waiting", edited)
+                + &job("fresh", edited);
+            let config = Arc::new(crate::config::parse(&cfg).unwrap());
+            ctx.config_tx.send_replace(Arc::clone(&config));
+            sched
+                .reconcile(&ctx, &config, Some(&previous))
+                .await
+                .unwrap();
+            let row = ctx.store.read(|r| r.job("o")).await.unwrap().unwrap();
+            assert_eq!(row.kind, config.jobs["o"].kind());
+            assert_eq!(row.trigger, config.jobs["o"].trigger.canonical());
+            assert!(row.consumed && row.held);
+            assert_eq!(row.skipped, 1);
+            assert_eq!(row.next_due_ms, None);
+            assert!(!Sched::schedulable(&sched.slots["o"]));
+            assert!(matches!(
+                jobs.resume("o", true).await,
+                Err(JobsError::Refused(_))
+            ));
+
+            for name in ["held", "waiting", "fresh"] {
+                let slot = &sched.slots[name];
+                assert!(!slot.row.consumed);
+                assert_eq!(slot.row.held, name == "held");
+                assert_eq!(slot.row.next_due_ms, Some(ms("2031-01-01T00:00:00Z")));
+                assert_eq!(Sched::schedulable(slot), name != "held");
+            }
+        }
     }
 
     #[tokio::test]

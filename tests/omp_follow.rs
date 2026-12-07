@@ -110,6 +110,9 @@ impl Fake {
             }
         }
         for (n, target) in (200..).zip(ALL) {
+            if minimum == "missing" {
+                break;
+            }
             jobs.push(json!({
                 "id": n, "name": format!("contract against OMP ({target})"),
                 "conclusion": minimum, "html_url": format!("{RUN_URL}/job/{n}"), "steps": []
@@ -376,6 +379,21 @@ fn a_newer_release_failing_on_a_target_opens_one_issue() {
         "{out}"
     );
     assert!(!out.contains("'create'"), "{out}");
+}
+
+#[test]
+fn incomplete_minimum_does_not_establish_a_new_regression() {
+    for minimum in ["cancelled", "skipped", "timed_out", "missing"] {
+        let fake = Fake::new();
+        fake.ci_run("schedule", "main", "v99.0.0", &passing("failure"), minimum);
+        let (action, _, body) = fake.decide();
+        assert_eq!(action, "report");
+        assert!(
+            body.contains("No completed minimum OMP comparison on: linux-x64"),
+            "{body}"
+        );
+        assert!(!body.contains("failures below are new"), "{body}");
+    }
 }
 
 #[test]

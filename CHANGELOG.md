@@ -280,6 +280,16 @@
 - Removed an unused internal work-session reopen flag; reopening still preserves the session history.
 - Reopening or switching to a known work session in the terminal no longer reads every open work
   session's record to find it.
+- Checking whether a session's mailbox needs attention is faster and uses less memory: wake and
+  delivery-confirmation checks no longer load queued message texts.
+- Short event and log previews are produced without scanning the full text of long messages.
+- Routing incoming messages to work sessions no longer loads unrelated work-session records.
+- `cataly events --follow` now exits cleanly when its output pipe closes, including with `--json`.
+- A saved timer that no longer parses after a restart can now be cancelled, freeing its name for reuse.
+- The worker-disconnect test for an unconfirmed delivery now waits for the fake OMP to skip the
+  session entry before dropping the connection, avoiding spurious CI failures.
+- Refreshing or reloading settings while a scheduled probe or periodic job is running no longer
+  counts that same run as a skipped overlap.
 - A rate-limit delay too long for a `Duration` (for example `retry_after: 1e20` from a server or
   proxy) no longer panics the task that made the call: a Discord, Telegram or Slack relay, or a
   release check against GitHub. Such a delay now counts like any other wait over 60 s: the call
@@ -300,6 +310,8 @@
 - A cron job whose hub was down long enough to miss 1,000 runs (about 17 hours for a job every
   minute) now still runs the occurrence due when the hub is back, as it does after a shorter stop.
   Before, the count of skipped runs stopped at 1,000 and the run due right then was lost too.
+- A consumed one-shot job stays on hold after edits, including changes to its time or kind. To
+  schedule another run, use a new job name.
 - The shell rule against spending a saved reset now also catches the command behind a leading
   redirection such as `2>/dev/null` or `2>&1`. It no longer refuses a command that only quotes the
   refused one in single quotes or escaped backquotes, such as a commit message describing it,
