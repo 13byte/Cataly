@@ -34,11 +34,11 @@ cargo test --locked --no-run --message-format=json-render-diagnostics "$@" > "$w
 # `--doc` when there is a library.
 jq -r 'select(.reason == "compiler-artifact" and .profile.test) | .target
 	| if .kind == ["bin"] then "bins"
-	elif .kind == ["test"] then "test \(.src_path) \(.name)"
+	elif .kind == ["test"] then "test \(.name) \(.src_path)"
 	else "lib" end' "$work/build.json" | awk '!seen[$0]++' > "$work/all"
 {
 	if grep -qx lib "$work/all"; then echo --lib; fi
-	grep '^test ' "$work/all" | while read -r _ src name; do
+	grep '^test ' "$work/all" | while read -r _ name src; do
 		echo "$(wc -c < "$src") $name"
 	done | sort -rn | while read -r _ name; do echo "--test $name"; done | awk '!seen[$0]++'
 	if grep -qx bins "$work/all"; then echo --bins; fi

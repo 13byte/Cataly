@@ -180,12 +180,8 @@ impl<R: Runtime> Lanes<R> {
     }
 
     pub(super) async fn delivery_doubt(&self, rec: &Record) -> Option<String> {
-        match self.mailbox(&rec.key).list().await {
-            Ok(rows) => {
-                let count = rows
-                    .iter()
-                    .filter(|(row, _)| row.state == "in_doubt")
-                    .count();
+        match self.mailbox(&rec.key).in_doubt_count().await {
+            Ok(count) => {
                 if count == 0 && rec.doubt.is_none() {
                     None
                 } else {

@@ -290,6 +290,7 @@ fn empty_workspace_close_holds_until_worker_exit_can_be_proven() {
     assert!(why.contains("writer's exit is unconfirmed"), "{why}");
     let held = record(&hub, key);
     assert_eq!(held["state"], "closing", "{held}");
+    assert!(held["continue_with"].is_null(), "{held}");
     assert_eq!(held["session_id"], before["session_id"]);
     let reopened = lane(&hub, "reopen", &json!({ "key": key })).unwrap();
     assert!(
@@ -337,6 +338,7 @@ fn empty_workspace_reopen_preserves_a_stop_with_unconfirmed_exit() {
     let refused = lane(&hub, "reopen", &reopen).unwrap();
     let held = record(&hub, key);
     assert_eq!(held["state"], "held", "{held}");
+    assert_eq!(held["continue_with"], "close", "{held}");
     assert_eq!(held["reason"], reason, "{held}");
     assert_eq!(held["resume_condition"], "explicit reopen", "{held}");
     assert_eq!(held["run_id"], before["run_id"], "{held}");

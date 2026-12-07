@@ -159,14 +159,21 @@ fn a_reopen_on_another_model_ends_its_episode_and_a_later_exit_recovers() {
     lane(&hub, "reopen", &json!({"key":"fenced"})).unwrap();
     let (_, began) = episode(&hub);
     let running = record(&hub, "fenced");
+    assert_eq!(running["state"], "running", "{running}");
+    assert!(running["lost"].is_null(), "{running}");
+    assert!(running["continue_with"].is_null(), "{running}");
     let status = Command::new("kill")
         .args(["-KILL", &running["pid"].to_string()])
         .status()
         .unwrap();
     assert!(status.success());
-    hub.until(WAIT, || {
-        (!record(&hub, "fenced")["lost"].is_null()).then_some(())
+    let lost = hub.until(WAIT, || {
+        let rec = record(&hub, "fenced");
+        (!rec["lost"].is_null()).then_some(rec)
     });
+    assert_eq!(lost["state"], "running", "{lost}");
+    assert_eq!(lost["live"], false, "{lost}");
+    assert_eq!(lost["continue_with"], "reopen", "{lost}");
     hub.stop();
     // Four minutes into that window: one minute left, less than an attempt and its cleanup. The
     // start time stays, since the pending reopen names its episode by it.
@@ -325,6 +332,71 @@ fn in_doubt_deliveries_allow_lifecycle_settlement_but_keep_worktrees() {
             )
             .unwrap();
         assert_eq!(count, 1);
+    }
+    hub.stop();
+}
+
+#[test]
+fn delivery_doubt_status_counts_only_target_in_doubt_and_keeps_retained_reason() {
+    let (mut hub, _) = lane_hub("");
+    start(&mut hub);
+    // Park the sessions so the mailbox rows remain unchanged while status reads them.
+    for key in ["mixed", "retained", "clear"] {
+        open(&hub, key, &json!({}));
+        lane(&hub, "stop", &json!({"key":key,"reason":"later"})).unwrap();
+    }
+    let conn = db(&hub);
+    for key in ["mixed", "retained", "clear"] {
+        for state in ["pending", "sent", "delivered", "failed"] {
+            conn.execute(
+                "INSERT INTO inbox(target,sender,text,urgent,owner,state,created_ms,updated_ms) \
+                 VALUES (?1,'owner','instruction',0,0,?2,unixepoch()*1000,unixepoch()*1000)",
+                [key, state],
+            )
+            .unwrap();
+        }
+    }
+    for (key, identity) in [
+        ("mixed", None),
+        ("mixed", Some("in-doubt:notice")),
+        ("lane:clear", None),
+    ] {
+        conn.execute(
+            "INSERT INTO inbox(target,sender,text,urgent,owner,identity,state,created_ms,updated_ms) \
+             VALUES (?1,'owner','uncertain instruction',1,1,?2,'in_doubt',unixepoch()*1000,unixepoch()*1000)",
+            rusqlite::params![key, identity],
+        )
+        .unwrap();
+    }
+    conn.execute(
+        "UPDATE lanes SET record=json_set(record, '$.doubt', 'retained steering uncertainty') \
+         WHERE key='retained'",
+        [],
+    )
+    .unwrap();
+
+    let expected = [
+        (
+            "mixed",
+            json!("2 delivery(s) in doubt; worktrees kept; delivery outcome is unknown"),
+        ),
+        (
+            "retained",
+            json!("0 delivery(s) in doubt; worktrees kept; retained steering uncertainty"),
+        ),
+        ("clear", Value::Null),
+    ];
+    let all = hub.json(&["status", "work", "--all", "--json"]);
+    for (key, doubt) in expected {
+        let status = hub.json(&["status", "work", key, "--json"]);
+        assert_eq!(status[0]["delivery_doubt"], doubt, "{status}");
+        let row = all
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["key"] == key)
+            .unwrap();
+        assert_eq!(row["delivery_doubt"], doubt, "{row}");
     }
     hub.stop();
 }

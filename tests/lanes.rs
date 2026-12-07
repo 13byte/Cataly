@@ -674,6 +674,63 @@ fn model_mismatch_is_reported_and_the_lane_keeps_working() {
     hub.stop();
 }
 
+/// A verified live model change supersedes a binding's mismatch, but a failed readback does not.
+#[test]
+fn confirmed_model_change_clears_the_binding_model_check() {
+    let (mut hub, _) = lane_hub("");
+    hub.fixture("omp", "model", Some("fake/other"));
+    start(&mut hub);
+    assert_eq!(open(&hub, "m-1", &json!({}))["outcome"], "started");
+    let status = || record(&hub, "m-1");
+    hub.until(WAIT, || (status()["agent"] == "idle").then_some(()));
+    let finding = status()["model_check"].clone();
+    assert!(
+        finding
+            .as_str()
+            .is_some_and(|f| f.starts_with("model mismatch")),
+        "{finding}"
+    );
+    hub.fixture("omp", "clamp", Some("medium"));
+    let refused = lane(
+        &hub,
+        "model",
+        &json!({ "key": "m-1", "model": "fake/other:high" }),
+    )
+    .unwrap_err();
+    assert!(refused.contains("model readback"), "{refused}");
+    assert_eq!(status()["model_check"], finding);
+    hub.fixture("omp", "clamp", None);
+    assert_eq!(
+        lane(
+            &hub,
+            "model",
+            &json!({ "key": "m-1", "model": "fake/primary:low" }),
+        )
+        .unwrap(),
+        "fake/primary"
+    );
+    assert_eq!(status()["model_check"], Value::Null);
+    let pin = stored_record(&hub, "m-1");
+    assert_eq!(pin["model"], "fake/primary");
+    assert_eq!(pin["thinking"], "low");
+
+    let (mut bridge, _) = hello(&hub, &status());
+    let verdict = bridge.call("bridge.model", json!({ "model": "fake/other" }));
+    assert_eq!(verdict["allow"], true);
+    assert!(
+        status()["model_check"]
+            .as_str()
+            .is_some_and(|f| f.contains("pinned fake/primary:low; OMP is on fake/other"))
+    );
+    let verdict = bridge.call(
+        "bridge.model",
+        json!({ "model": "fake/primary", "thinking": "low" }),
+    );
+    assert_eq!(verdict["allow"], true);
+    assert_eq!(status()["model_check"], Value::Null);
+    hub.stop();
+}
+
 /// Plan §7: OMP refusing the lane's goal warns the owner and the lane runs without one (before
 /// 0.2.9 the start was held "unconfirmed").
 #[test]
