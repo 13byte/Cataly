@@ -23,28 +23,35 @@ impl Drop for ConfigCheck {
 
 impl ConfigCheck {
     async fn refusal(&self, binary: &Path, bytes: Option<&[u8]>) -> Result<Option<String>, String> {
-        let path = self.0.join("config.toml");
-        if let Some(bytes) = bytes {
-            fs::write_atomic(&path, bytes).map_err(|e| e.to_string())?;
-        }
         let home = self.0.to_str().ok_or("config staging path is not UTF-8")?;
-        let argv = [
+        let mut argv = vec![
             binary
                 .to_str()
                 .ok_or("candidate binary path is not UTF-8")?
                 .into(),
             "config".into(),
             "check".into(),
-            "--file".into(),
-            path.to_str()
-                .ok_or("config check path is not UTF-8")?
-                .into(),
-            "--json".into(),
         ];
+        if let Some(bytes) = bytes {
+            let path = self.0.join("config.toml");
+            fs::write_atomic(&path, bytes).map_err(|e| e.to_string())?;
+            argv.push("--file".into());
+            argv.push(
+                path.to_str()
+                    .ok_or("config check path is not UTF-8")?
+                    .into(),
+            );
+        }
+        argv.push("--json".into());
+        // With no original file, the candidate checks its implicit defaults in this private root.
         let done = command::run(&Spec {
             argv: &argv,
             cwd: Some(&self.0),
-            env: &[("HOME", home), ("XDG_RUNTIME_DIR", home)],
+            env: &[
+                ("HOME", home),
+                ("XDG_CONFIG_HOME", home),
+                ("XDG_RUNTIME_DIR", home),
+            ],
             timeout: Duration::from_secs(5),
             kill_grace: KILL_GRACE,
             output_cap: 64 * 1024,

@@ -223,6 +223,7 @@
   including one from another refresh that finished in the meantime.
 - `cataly events --follow --since` no longer replays older events when none match the requested
   time range, and keeps following new events.
+- `cataly config check --file` reports an error for a missing file instead of validating defaults.
 - A rate-limit delay too long for a `Duration` (for example `retry_after: 1e20` from a server or
   proxy) no longer panics the task that made the call: a Discord, Telegram or Slack relay, or a
   release check against GitHub. Such a delay now counts like any other wait over 60 s: the call

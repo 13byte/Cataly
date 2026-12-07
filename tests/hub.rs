@@ -277,24 +277,51 @@ fn invalid_config_is_refused_with_its_path_and_the_previous_stays() {
 #[test]
 fn config_check_reads_a_given_file() {
     let hub = TestHub::new("");
+    let default_file = hub.config_path();
+    std::fs::remove_file(&default_file).unwrap();
+    let defaults = hub.json(&["config", "check", "--json"]);
+    assert_eq!(defaults["valid"], true);
+    assert_eq!(defaults["file"].as_str(), default_file.to_str());
+    assert_eq!(defaults["jobs"], 0);
+
     let file = hub.root.join("candidate.toml");
+    let file_arg = file.to_str().unwrap();
+    let missing = hub.cli(&["config", "check", "--file", file_arg, "--json"]);
+    assert_eq!(missing.status.code(), Some(1));
+    let v: serde_json::Value = serde_json::from_slice(&missing.stdout).unwrap();
+    assert_eq!(v["valid"], false);
+    assert_eq!(v["file"], file_arg);
+    assert_eq!(
+        v["errors"],
+        serde_json::json!([{"path": file_arg, "message": "file does not exist"}])
+    );
+    let missing = hub.cli(&["config", "check", "--file", file_arg]);
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&missing.stderr)
+            .contains(&format!("{file_arg}: file does not exist"))
+    );
+
     std::fs::write(&file, "[jobs.x]\nkind = \"cron\"\ncron = \"0 9 * * mon\"\nzone = \"Europe/Berlin\"\nargv = [\"true\"]\ncwd = \"/\"\n").unwrap();
     std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
-    let v = hub.json(&[
-        "config",
-        "check",
-        "--file",
-        file.to_str().unwrap(),
-        "--json",
-    ]);
+    let v = hub.json(&["config", "check", "--file", file_arg, "--json"]);
     assert_eq!(
         (v["valid"].as_bool(), v["jobs"].as_u64()),
         (Some(true), Some(1))
     );
     std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o644)).unwrap();
-    let loose = hub.cli(&["config", "check", "--file", file.to_str().unwrap()]);
+    let loose = hub.cli(&["config", "check", "--file", file_arg]);
     assert_eq!(loose.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&loose.stderr).contains("group or other users have access"));
+
+    std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    std::fs::write(&file, "[hub]\nlog_level = \"loud\"\n").unwrap();
+    let invalid = hub.cli(&["config", "check", "--file", file_arg, "--json"]);
+    assert_eq!(invalid.status.code(), Some(1));
+    let v: serde_json::Value = serde_json::from_slice(&invalid.stdout).unwrap();
+    assert_eq!(v["valid"], false);
+    assert_eq!(v["file"], file_arg);
+    assert_eq!(v["errors"][0]["path"], "hub.log_level");
 }
 
 /// The owner's 0.2.6 config, copied with identities, paths and names replaced (it holds no secret:
