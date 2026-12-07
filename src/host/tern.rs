@@ -736,6 +736,8 @@ impl Port {
         });
         st.generation += 1;
         st.last_rx = Some(Instant::now());
+        // A new link needs its own state facts, even if it replaces a link that has not closed yet.
+        st.known = false;
         let version = model_version(hello);
         st.unresolvable = version
             .is_none()
@@ -799,6 +801,7 @@ impl Port {
                 return;
             }
             st.wire = None;
+            st.known = false;
             for (_, waiter) in st.pending.drain() {
                 drop(waiter);
             }
