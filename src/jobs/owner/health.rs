@@ -212,29 +212,19 @@ async fn checks_and_host(ctx: &Ctx) -> Result<(Vec<Check>, Low), JobsError> {
     let config = ctx.config();
     let now = crate::sys::now_ms();
     let mut out = hub_checks(ctx, &config);
-    let last_runs = ctx.store.read(crate::store::Reads::last_runs).await?;
     let rows = ctx.store.read(crate::store::Reads::jobs).await?;
     for (name, job) in &config.jobs {
         let Some(every) = job.trigger.every().filter(|_| job.enabled) else {
             continue;
         };
         let key = name.clone();
-        let memory = ctx.store.read(move |r| r.memory(&key, false)).await?;
         let last_good = match &job.work {
-            Work::Owner(_) => memory
-                .iter()
-                .find(|(s, c, _)| s == TICK && c == "last_good")
-                .and_then(|(_, _, v)| v.parse::<i64>().ok()),
-            Work::Command { .. } => last_runs
-                .iter()
-                .find(|r| {
-                    &r.job == name
-                        && !r.dry
-                        && r.outcome
-                            .as_deref()
-                            .is_some_and(|o| !o.starts_with("error"))
-                })
-                .and_then(|r| r.ended_ms),
+            Work::Owner(_) => ctx
+                .store
+                .read(move |r| r.memory_value(&key, TICK, "last_good", false))
+                .await?
+                .and_then(|v| v.parse::<i64>().ok()),
+            Work::Command { .. } => ctx.store.read(move |r| r.last_good_run(&key)).await?,
         };
         let since = last_good
             .or_else(|| rows.iter().find(|r| &r.name == name).map(|r| r.created_ms))
@@ -289,11 +279,11 @@ async fn host_low(ctx: &Ctx, config: &Config) -> Result<Option<(Low, Pressure)>,
     else {
         return Ok(None);
     };
-    let memory = ctx.store.read(move |r| r.memory(&name, false)).await?;
-    let low = memory
-        .iter()
-        .find(|(s, c, _)| s == "host" && c == "low")
-        .map_or_default(|(_, _, v)| Low::parse(v));
+    let value = ctx
+        .store
+        .read(move |r| r.memory_value(&name, "host", "low", false))
+        .await?;
+    let low = value.as_deref().map_or_default(Low::parse);
     Ok(Some((low, p)))
 }
 
@@ -401,6 +391,145 @@ pub(super) async fn tick(t: &mut Tick<'_>, h: &Health) -> Result<(), String> {
 mod tests {
     use crate::jobs::owner::tests::live_tick;
     use crate::jobs::tests::ctx_with;
+
+    #[tokio::test]
+    async fn command_staleness_uses_the_last_good_live_run() {
+        use std::fmt::Write as _;
+
+        use crate::store::{JobRegistration, RunEnd, RunStart};
+
+        let now = crate::sys::now_ms();
+        let old = now - 3 * 3_600_000;
+        let recent = now - 60_000;
+        let cases = [
+            ("dry", recent, true, Some("succeeded"), "ok"),
+            ("error", recent, false, Some("error: time limit"), "ok"),
+            ("running", recent, false, None, "ok"),
+            ("stale_dry", old, true, Some("succeeded"), "warn"),
+            ("stale_error", old, false, Some("error: time limit"), "warn"),
+            ("nonzero", old, false, Some("failed"), "ok"),
+        ];
+        let mut cfg = String::new();
+        for (name, ..) in cases {
+            writeln!(
+                cfg,
+                "[jobs.{name}]\nkind = \"probe\"\nevery = \"1h\"\nargv = [\"true\"]\ncwd = \"/\""
+            )
+            .unwrap();
+        }
+        let (ctx, _stop, _dir) = ctx_with(&cfg, "health-command-staleness");
+        for (name, success_end, dry, latest_outcome, _) in cases {
+            let job = ctx.config().jobs[name].clone();
+            ctx.store
+                .register_job(JobRegistration {
+                    name: name.into(),
+                    kind: job.kind(),
+                    trigger: job.trigger.canonical(),
+                    next_due_ms: Some(now),
+                    now_ms: old,
+                })
+                .await
+                .unwrap();
+            for (dry, end, outcome) in [
+                (false, success_end, Some("succeeded")),
+                (dry, now, latest_outcome),
+            ] {
+                let run = ctx
+                    .store
+                    .run_started(RunStart {
+                        job: name.into(),
+                        dry,
+                        scheduled_ms: end - 1000,
+                        started_ms: end - 1000,
+                        stdout_path: "/runs/test.out".into(),
+                        stderr_path: None,
+                        consume: false,
+                    })
+                    .await
+                    .unwrap();
+                if let Some(outcome) = outcome {
+                    ctx.store
+                        .run_ended(RunEnd {
+                            run,
+                            ended_ms: end,
+                            exit_code: match outcome {
+                                "succeeded" => Some(0),
+                                "failed" => Some(1),
+                                _ => None,
+                            },
+                            signal: None,
+                            timed_out: outcome == "error: time limit",
+                            bytes: 0,
+                            output_hash: None,
+                            outcome: outcome.into(),
+                            broken: false,
+                        })
+                        .await
+                        .unwrap();
+                }
+            }
+        }
+        let checks = super::checks(&ctx).await.unwrap();
+        for (name, _, _, _, level) in cases {
+            let label = format!("job.{name}");
+            let c = checks.iter().find(|c| c.name == label).unwrap();
+            assert_eq!(c.level, level, "{}: {}", c.name, c.detail);
+        }
+    }
+
+    #[tokio::test]
+    async fn owner_staleness_and_host_use_live_memory() {
+        use crate::store::{Apply, JobRegistration, MemoryWrite};
+
+        let (ctx, _stop, _dir) = ctx_with(
+            "[jobs.p]\nkind = \"pressure\"\nevery = \"1h\"\n",
+            "health-live-memory",
+        );
+        let now = crate::sys::now_ms();
+        let old = now - 3 * 3_600_000;
+        let job = ctx.config().jobs["p"].clone();
+        ctx.store
+            .register_job(JobRegistration {
+                name: job.name.clone(),
+                kind: job.kind(),
+                trigger: job.trigger.canonical(),
+                next_due_ms: Some(now),
+                now_ms: old,
+            })
+            .await
+            .unwrap();
+        for (live, level) in [(old, "warn"), (now, "ok")] {
+            let memory = [(false, live), (true, now)]
+                .into_iter()
+                .map(|(dry, at)| MemoryWrite {
+                    job: "p".into(),
+                    subject: super::TICK.into(),
+                    condition: "last_good".into(),
+                    dry,
+                    value: Some(at.to_string()),
+                })
+                .chain(std::iter::once(MemoryWrite {
+                    job: "p".into(),
+                    subject: "host".into(),
+                    condition: "low".into(),
+                    dry: true,
+                    value: Some("disk".into()),
+                }))
+                .collect();
+            ctx.store
+                .apply(Apply {
+                    memory,
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            let checks = super::checks(&ctx).await.unwrap();
+            let p = checks.iter().find(|c| c.name == "job.p").unwrap();
+            assert_eq!(p.level, level, "{}", p.detail);
+            let host = checks.iter().find(|c| c.name == super::HOST).unwrap();
+            assert_eq!(host.level, "ok", "dry pressure must not affect the host");
+        }
+    }
 
     /// What the pressure job keeps as low is told once as `host.low`, with its cause and the
     /// floors, and its end once as `host.cleared`; nothing is said while it stays low.
