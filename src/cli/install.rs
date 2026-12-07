@@ -1448,8 +1448,9 @@ fn status(p: &Parsed) -> Result<(), Failure> {
             ));
         }
     };
-    let current = layout_ops::role(&l, "current");
-    let previous = layout_ops::role(&l, "previous");
+    let records = l.read_records();
+    let current = records.iter().find(|r| r.role == "current");
+    let previous = records.iter().find(|r| r.role == "previous");
     if p.flag("--json") {
         out::json(&json!({
             "root": l.root.display().to_string(),
@@ -1461,7 +1462,7 @@ fn status(p: &Parsed) -> Result<(), Failure> {
         }));
     } else {
         out::line(&format!("program folder {}", l.root.display()));
-        for (name, r) in [("current", &current), ("previous", &previous)] {
+        for (name, r) in [("current", current), ("previous", previous)] {
             match r {
                 Some(r) => out::line(&format!(
                     "{name:<9}{} (commit {}, from {}, installed {})",
