@@ -648,6 +648,66 @@ fn setup_preview_reports_jobs_blocked_by_occupied_names() {
 }
 
 #[test]
+fn telegram_and_slack_only_setup_rejects_discord_flags() {
+    for (config, owner_flag) in [
+        ("[telegram]\nowner = 7\n", ["--telegram-owner", "7"]),
+        (
+            "[slack]\nowner = \"U0123ABCD\"\n",
+            ["--slack-owner", "U0123ABCD"],
+        ),
+    ] {
+        for existing in [true, false] {
+            let hub = TestHub::new(if existing { config } else { "" });
+            let dir = config_dir(&hub);
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o775)).unwrap();
+            let before = read(&hub.config_path());
+            let mut base = vec![
+                "--yes",
+                "--model",
+                "fake/new",
+                "--backup",
+                "off",
+                "--service",
+                "off",
+            ];
+            if !existing {
+                base.extend(owner_flag);
+            }
+
+            for flags in [
+                &["--approvals", "on"][..],
+                &["--approvals", "off"],
+                &["--profile"],
+            ] {
+                let mut args = vec!["setup", "--json"];
+                args.extend_from_slice(&base);
+                args.extend_from_slice(flags);
+                let out = hub.cli(&args);
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                assert_eq!(out.status.code(), Some(2), "{stderr}");
+                assert!(
+                    stderr.contains(flags[0]) && stderr.contains("requires Discord"),
+                    "{stderr}"
+                );
+                assert!(stderr.contains("--discord-token-file"), "{stderr}");
+                assert_eq!(read(&hub.config_path()), before);
+                assert_eq!(mode(&dir), 0o775);
+                assert!(!dir.join("secrets").exists());
+                assert!(!hub.state().exists());
+            }
+
+            let (ok, done, stderr) = json_run(&hub, &base);
+            assert!(ok, "{stderr}");
+            assert_eq!(done["applied"], true, "{done}");
+            assert!(done["discord"].is_null(), "{done}");
+            let text = read(&hub.config_path());
+            assert!(text.contains("model = \"fake/new\""), "{text}");
+            assert!(!text.contains("[discord]"), "{text}");
+        }
+    }
+}
+
+#[test]
 fn legacy_setup_flags_update_the_existing_chat_section() {
     let hub = TestHub::new(
         "# keep this\n[lead] # existing chat settings\nmodel = \"fake/old\"\ncwd = \"/srv/old\"\n\

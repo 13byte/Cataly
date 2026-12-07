@@ -56,7 +56,7 @@ const LANE_TARGET: &str = "lane:";
 /// install records. First, once per version change, the owner hears that the hub now runs a newer
 /// (or, after a rollback, an older) version than its previous run, and which sessions it resumed.
 /// Sessions still recovering after a minute are said to be recovering, never as final, and the
-/// final result follows in a second message.
+/// second message reports the result or the last known state when the final wait runs out.
 pub(crate) async fn run(
     jobs: Jobs,
     layout: Option<Layout>,
@@ -77,7 +77,7 @@ pub(crate) async fn run(
             return Ok(());
         };
         let config = Arc::clone(&jobs.ctx().config.borrow());
-        let text = sessions_text(config.hub.language, sessions.as_ref());
+        let text = sessions_text(config.hub.language, sessions.as_ref(), false);
         if let Some(event) = updated(&previous, &text, &config) {
             jobs.ctx()
                 .stream
@@ -96,7 +96,7 @@ pub(crate) async fn run(
             return Ok(());
         };
         let config = Arc::clone(&jobs.ctx().config.borrow());
-        let text = sessions_text(config.hub.language, sessions.as_ref());
+        let text = sessions_text(config.hub.language, sessions.as_ref(), true);
         jobs.ctx()
             .stream
             .append(vec![final_result(&text, &config)])
@@ -324,20 +324,34 @@ async fn sessions(
     Some(r)
 }
 
-/// The sessions part of the update messages; while the hub has not said, that they are still
-/// coming back.
-fn sessions_text(language: Language, sessions: Option<&Resumed>) -> String {
-    match (sessions, language) {
-        (Some(r), _) => resumed_text(language, Some(r.clone())),
-        (None, Language::Korean) => {
-            "세션을 아직 되살리는 중입니다(대화와 작업은 보존됨). 최종 결과는 확정되면 따로 알려드립니다."
-                .into()
-        }
+/// The sessions part of the version-change messages. Only the preliminary message promises
+/// another report; the terminal one points the owner to status if recovery is still unresolved.
+fn sessions_text(language: Language, sessions: Option<&Resumed>, terminal: bool) -> String {
+    let mut text = match (sessions, language) {
+        (Some(r), _) => resumed_summary(language, r),
+        (None, Language::Korean) => "세션을 아직 되살리는 중입니다(대화와 작업은 보존됨).".into(),
         (None, Language::English) => {
-            "The sessions are still coming back (conversations and work are kept). The final result follows when it is known."
-                .into()
+            "The sessions are still coming back (conversations and work are kept).".into()
         }
+    };
+    if !sessions.is_some_and(Resumed::settled) {
+        if !text.is_empty() {
+            text.push(' ');
+        }
+        text.push_str(match (language, terminal) {
+            (Language::Korean, false) => "최종 결과는 확정되면 따로 알려드립니다.",
+            (Language::English, false) => "The final result follows when it is known.",
+            (Language::Korean, true) => {
+                "대기 시간 안에 복구 완료를 확인하지 못했습니다. \
+                 현재 상태는 `cataly status chat` 또는 `cataly status work`에서 확인하세요."
+            }
+            (Language::English, true) => {
+                "Recovery could not be confirmed within the wait. \
+                 Check `cataly status chat` or `cataly status work` for the current status."
+            }
+        });
     }
+    text
 }
 
 /// The message after an update or a rollback from `previous`, with the sessions text.
@@ -366,12 +380,12 @@ fn updated(previous: &str, sessions: &str, config: &Config) -> Option<NewEvent> 
     Some(post(emit, &template, config))
 }
 
-/// The second message, once the sessions the first one said were recovering settled.
+/// The second message after a version change: settled sessions or their last known state.
 fn final_result(sessions: &str, config: &Config) -> NewEvent {
     let kind = EventKind::UpdateSessions;
     let wording = match config.hub.language {
-        Language::Korean => "{latest} 업데이트 후 세션 최종 결과: {sessions}",
-        Language::English => "After the update to {latest}: {sessions}",
+        Language::Korean => "{latest} 버전으로 전환한 후 세션 복구 결과: {sessions}",
+        Language::English => "Session recovery after switching to {latest}: {sessions}",
     };
     let template = Template::parse(wording, kind).unwrap_or_else(|_| kind.default_wording());
     let emit = Emit::new(kind, Severity::Info, false, "hub")
@@ -380,15 +394,15 @@ fn final_result(sessions: &str, config: &Config) -> NewEvent {
     post(emit, &template, config)
 }
 
-/// What the hub brought back after an update, in the owner's language: how the lead came back (a
-/// fresh lead says why, one not running says why when the hub knows) and the lanes running
-/// again by name; empty when nothing is known or there is nothing to say. A hub before 0.1.2 says
-/// only whether the lead runs and how many lanes do.
+/// The CLI's summary of the hub's resumed sessions, empty when none are known.
 pub(crate) fn resumed_text(language: Language, resumed: Option<Resumed>) -> String {
-    let Some(resumed) = resumed else {
-        return String::new();
-    };
-    let settled = resumed.settled();
+    resumed.map_or_else(String::new, |r| sessions_text(language, Some(&r), false))
+}
+
+/// What the hub brought back, in the owner's language: how the lead came back (a fresh lead
+/// says why, one not running says why when the hub knows) and the lanes running again by name.
+/// A hub before 0.1.2 says only whether the lead runs and how many lanes do.
+fn resumed_summary(language: Language, resumed: &Resumed) -> String {
     let korean = language == Language::Korean;
     let lead = match resumed.lead_start {
         None if resumed.lead && korean => Some("Cataly가 실행 중입니다.".to_string()),
@@ -428,7 +442,7 @@ pub(crate) fn resumed_text(language: Language, resumed: Option<Resumed>) -> Stri
                     "이전 세션이 이어갈 수 없는 상태로 끝남",
                     "the earlier session ended in a state that is not resumed",
                 ),
-                (LeadStart::NotRunning, _) => not_running(korean, &resumed),
+                (LeadStart::NotRunning, _) => not_running(korean, resumed),
             })
         }
     };
@@ -466,18 +480,10 @@ pub(crate) fn resumed_text(language: Language, resumed: Option<Resumed>) -> Stri
             list(&resumed.lanes_held)
         )),
     };
-    let follows = (!settled).then(|| {
-        if korean {
-            "최종 결과는 확정되면 따로 알려드립니다.".to_string()
-        } else {
-            "The final result follows when it is known.".to_string()
-        }
-    });
     lead.into_iter()
         .chain(lanes)
         .chain(recovering)
         .chain(held)
-        .chain(follows)
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -1007,7 +1013,7 @@ mod tests {
             .unwrap_or_else(|| panic!("no final result: {events:?}"));
         assert!(done.id < last.id);
         for part in [
-            "최종 결과",
+            "세션 복구 결과",
             "보류",
             "Cataly를 시작했지만 준비되기 전에 멈췄어요.",
             "보존",
@@ -1017,12 +1023,108 @@ mod tests {
             assert!(last.text.contains(part), "{part}: {}", last.text);
         }
         assert!(!last.text.contains("확정되면 따로"), "{}", last.text);
+        assert!(!last.text.contains("대기 시간 안에"), "{}", last.text);
         assert!(
             !last.text.contains("Rejected"),
             "no raw reason: {}",
             last.text
         );
         assert!(polls.load(Ordering::SeqCst) > 200);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rollback_recovery_timeout_reports_status_without_promising_another_result() {
+        for (language, promise, timeout, heading, recovering, unknown) in [
+            (
+                "en",
+                "The final result follows when it is known.",
+                "Recovery could not be confirmed within the wait.",
+                format!("Session recovery after switching to {}:", release::VERSION),
+                "Cataly is still recovering",
+                "The sessions are still coming back",
+            ),
+            (
+                "ko",
+                "최종 결과는 확정되면 따로 알려드립니다.",
+                "대기 시간 안에 복구 완료를 확인하지 못했습니다.",
+                format!("{} 버전으로 전환한 후 세션 복구 결과:", release::VERSION),
+                "Cataly는 이전 대화를 복구하는 중입니다",
+                "세션을 아직 되살리는 중입니다",
+            ),
+        ] {
+            for known in [false, true] {
+                let (ctx, _stop, _dir) = crate::jobs::tests::ctx_with(
+                    &format!(
+                        "{DISCORD}[hub]\nlanguage = \"{language}\"\n[update]\ncheck = false\n"
+                    ),
+                    "rollback-recovery-timeout",
+                );
+                ctx.store
+                    .apply(Apply {
+                        memory: vec![crate::store::MemoryWrite {
+                            job: JOB.into(),
+                            subject: HUB.into(),
+                            condition: "version".into(),
+                            dry: false,
+                            value: Some("999.0.0".into()),
+                        }],
+                        ..Apply::default()
+                    })
+                    .await
+                    .unwrap();
+
+                let view: ResumedView = Arc::new(move || {
+                    known.then(|| Resumed {
+                        lead_start: Some(LeadStart::NotRunning),
+                        lead_recovering: true,
+                        ..Resumed::default()
+                    })
+                });
+                let (stop_tx, stop_rx) = watch::channel(false);
+                let task = tokio::spawn(run(
+                    Jobs {
+                        ctx: Arc::clone(&ctx),
+                    },
+                    None,
+                    view,
+                    stop_rx,
+                ));
+                // The paused clock jumps ahead while the job waits on the store's real I/O, so a
+                // count of virtual sleeps can run out before a slow disk finishes one write. Bound
+                // the wait in real time instead.
+                let give_up = std::time::Instant::now() + Duration::from_secs(30);
+                let events = loop {
+                    let events = ctx.store.read(|r| r.events_after(0, 100)).await.unwrap();
+                    if events.iter().any(|e| e.kind == "update.sessions")
+                        || std::time::Instant::now() >= give_up
+                    {
+                        break events;
+                    }
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                };
+                stop_tx.send(true).unwrap();
+                task.await.unwrap().unwrap();
+
+                let first = events
+                    .iter()
+                    .find(|e| e.kind == "update.rolled_back")
+                    .unwrap();
+                let last = events
+                    .iter()
+                    .find(|e| e.kind == "update.sessions")
+                    .unwrap_or_else(|| panic!("no terminal result: {events:?}"));
+                let detail = if known { recovering } else { unknown };
+                assert!(first.id < last.id);
+                assert!(first.text.contains(promise), "{}", first.text);
+                assert!(first.text.contains(detail), "{}", first.text);
+                assert!(last.text.starts_with(&heading), "{}", last.text);
+                assert!(last.text.contains(detail), "{}", last.text);
+                assert!(last.text.contains(timeout), "{}", last.text);
+                assert!(!last.text.contains(promise), "{}", last.text);
+                assert!(last.text.contains("`cataly status chat`"), "{}", last.text);
+                assert!(last.text.contains("`cataly status work`"), "{}", last.text);
+            }
+        }
     }
 
     #[test]

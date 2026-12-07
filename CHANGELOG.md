@@ -245,6 +245,23 @@
 - The ops panel now shows when cached usage was last read if refreshing it fails.
 - `cataly setup` now says when a health or pressure job cannot be added because another job
   already uses its name, and keeps that job unchanged.
+- `cataly setup` now rejects `--approvals` and `--profile` for Telegram- or Slack-only setups
+  instead of silently ignoring these Discord-only flags.
+- Forms whose choices or text limits cannot be shown in Discord now stay local, with the command
+  to answer them on the machine, instead of presenting unusable controls.
+- Discord proof cards overtaken by a newer submission or work run now say they were superseded,
+  rather than showing ongoing work or implying that the earlier proof passed.
+- `cataly config check` now rejects event templates with a missing closing `}`, such as `{job`,
+  and explains how to write a literal brace.
+- Discord files whose attachment names would collide now get distinct names, also in captions and
+  notices about files that could not be attached.
+- Opening a work session on a worker now warns when the hub checkout's local edits cannot be
+  inspected. The worker still starts from the pushed commit.
+- The follow-up session recovery notice after a rollback no longer calls it an update; if
+  recovery is still unresolved after the last wait, the notice shows how to check its status
+  instead of promising another result.
+- `cataly worker update --json` now exits with status 1 when any worker's update fails, just
+  like the text output.
 - A rate-limit delay too long for a `Duration` (for example `retry_after: 1e20` from a server or
   proxy) no longer panics the task that made the call: a Discord, Telegram or Slack relay, or a
   release check against GitHub. Such a delay now counts like any other wait over 60 s: the call

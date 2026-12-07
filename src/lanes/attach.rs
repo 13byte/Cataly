@@ -18,6 +18,7 @@ use crate::host::Runtime;
 pub(crate) const COUNT_MAX: usize = 10;
 /// All files of one message together: Discord takes 25 MiB per request, the text included.
 const TOTAL_MAX: u64 = 24 * 1024 * 1024;
+const NAME_MAX: usize = 60;
 const DEPENDENCY_DIRS: [&str; 6] = [
     "node_modules",
     "vendor",
@@ -73,7 +74,7 @@ fn mime(path: &Path) -> Option<&'static str> {
 /// The name a file posts under: its own, with anything but ASCII letters, digits, `.`, `-` and `_`
 /// replaced, so it is safe in a form header and in `attachment://`; a long one keeps its last 60.
 fn post_name(real: &Path) -> String {
-    let name: Vec<char> = real
+    let mut name: String = real
         .file_name()
         .map_or_default(|n| n.to_string_lossy())
         .chars()
@@ -85,8 +86,51 @@ fn post_name(real: &Path) -> String {
             }
         })
         .collect();
-    let skip = name.len().saturating_sub(60);
-    name.into_iter().skip(skip).collect()
+    if name.len() > NAME_MAX {
+        name = name.split_off(name.len() - NAME_MAX);
+    }
+    name
+}
+
+/// Make room for a number before the extension, which always fits for an allowed kind.
+/// An old or unrecognised name whose extension would consume the number keeps it at the front
+/// instead, so every number gives a distinct candidate.
+fn numbered_name(base: &str, number: usize) -> String {
+    let number = number.to_string();
+    let room = NAME_MAX - number.len() - 1;
+    let start = base.len().saturating_sub(room);
+    if let Some(dot) = base.rfind('.')
+        && base.len() - dot <= room
+    {
+        format!("{}-{number}{}", &base[start..dot], &base[dot..])
+    } else {
+        format!("{number}-{}", &base[start..])
+    }
+}
+
+/// Assign unique posted names in message order, reserving all original posted names first
+/// so a suffix cannot displace another file's name. Name even files that may fail to load.
+fn post_names(paths: &[String]) -> Vec<String> {
+    let bases: Vec<String> = paths.iter().map(|p| post_name(Path::new(p))).collect();
+    let mut names = Vec::with_capacity(paths.len());
+    for base in &bases {
+        if !names.contains(base) {
+            names.push(base.clone());
+            continue;
+        }
+        let mut number = 2;
+        // Each retry has its own name; only the finitely many reserved or assigned names can
+        // collide with it.
+        loop {
+            let name = numbered_name(base, number);
+            if !bases.contains(&name) && !names.contains(&name) {
+                names.push(name);
+                break;
+            }
+            number += 1;
+        }
+    }
+    names
 }
 
 /// The first part below a root that refuses a file: hidden, secret-named or a dependency directory.
@@ -207,8 +251,7 @@ pub(crate) fn load(paths: &[String], language: Language) -> (Vec<File>, String) 
     let mut files = Vec::with_capacity(paths.len());
     let mut left_out = Vec::new();
     let mut left = TOTAL_MAX;
-    for path in paths.iter().map(Path::new) {
-        let name = post_name(path);
+    for (path, name) in paths.iter().map(Path::new).zip(post_names(paths)) {
         match read(path, left) {
             Ok((mime, bytes)) => {
                 left -= u64::try_from(bytes.len()).unwrap_or(u64::MAX);
@@ -231,7 +274,7 @@ pub(crate) fn load(paths: &[String], language: Language) -> (Vec<File>, String) 
 
 /// The line an answer's files post under: their names.
 pub(crate) fn caption(paths: &[String]) -> String {
-    let names: Vec<String> = paths.iter().map(|p| post_name(Path::new(p))).collect();
+    let names = post_names(paths);
     format!("-# {}", names.join(", "))
 }
 
@@ -424,6 +467,84 @@ mod tests {
         refused(&["h1.png", "h2.png"], "larger than 24 MiB together");
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&other);
+    }
+
+    #[test]
+    fn colliding_post_names_are_unique_and_keep_their_names_when_files_go_missing() {
+        let root = crate::sys::fs::tests::scratch("attach-names");
+        let tail = "x".repeat(56);
+        let given = [
+            "a b.png".to_string(),
+            "a한b.png".into(),
+            "a_b-2.png".into(),
+            "a_b.png".into(),
+            format!("first-{tail}.png"),
+            format!("second-{tail}.png"),
+            "notes.txt".into(),
+        ];
+        for name in &given {
+            std::fs::write(root.join(name), name.as_bytes()).unwrap();
+        }
+        let paths = check(&given, Some(&root), &[root.to_path_buf()]).unwrap();
+        let expected = [
+            "a_b.png".to_string(),
+            "a_b-3.png".into(),
+            "a_b-2.png".into(),
+            "a_b-4.png".into(),
+            format!("{tail}.png"),
+            format!("{}-2.png", "x".repeat(54)),
+            "notes.txt".into(),
+        ];
+        let expected_caption = format!("-# {}", expected.join(", "));
+        assert_eq!(caption(&paths), expected_caption);
+        let (files, note) = load(&paths, Language::English);
+        assert_eq!(note, "");
+        assert_eq!(files.len(), expected.len());
+        for ((file, name), input) in files.iter().zip(&expected).zip(&given) {
+            assert_eq!(&file.name, name);
+            assert_eq!(file.bytes.as_slice(), input.as_bytes());
+        }
+
+        // Neither a missing original name nor a missing reserved suffix frees that name up.
+        for i in [0, 2, 3] {
+            std::fs::remove_file(root.join(&given[i])).unwrap();
+        }
+        assert_eq!(caption(&paths), expected_caption);
+        let (files, note) = load(&paths, Language::English);
+        assert_eq!(
+            files.into_iter().map(|file| file.name).collect::<Vec<_>>(),
+            vec![
+                expected[1].clone(),
+                expected[4].clone(),
+                expected[5].clone(),
+                expected[6].clone(),
+            ]
+        );
+        for i in [0, 2, 3] {
+            assert!(note.contains(&format!("{} (", expected[i])), "{note}");
+        }
+    }
+
+    #[test]
+    fn colliding_post_names_with_long_unsupported_extensions_keep_distinct_numbers() {
+        let long = "x".repeat(65);
+        let near_limit = "y".repeat(58);
+        let paths = [
+            format!("/one/a.{long}"),
+            format!("/two/b.{long}"),
+            format!("/one/z.{near_limit}"),
+            format!("/two/z.{near_limit}"),
+            format!("/one/2-{}", "x".repeat(58)),
+        ];
+        assert_eq!(
+            caption(&paths),
+            format!(
+                "-# {}, 3-{}, z.{near_limit}, 2-{near_limit}, 2-{}",
+                "x".repeat(60),
+                "x".repeat(58),
+                "x".repeat(58)
+            )
+        );
     }
 
     #[test]

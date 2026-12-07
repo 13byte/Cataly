@@ -279,45 +279,7 @@ fn card_of(
         }
         DialogKind::Form => {
             let form = super::form::read(dialog.html.as_deref()?).ok()?;
-            let hidden: serde_json::Map<String, Value> = form
-                .fields
-                .iter()
-                .filter(|f| f.kind == FieldKind::Hidden)
-                .map(|f| (f.name.clone(), Value::String(f.value.clone())))
-                .collect();
-            let editable = form.editable();
-            let [field] = editable[..] else {
-                return fields_card(&form, hidden, language);
-            };
-            let selected: Vec<usize> = field
-                .choices
-                .iter()
-                .enumerate()
-                .filter(|(_, c)| c.selected)
-                .map(|(i, _)| i)
-                .collect();
-            let multi = field.kind == FieldKind::Many;
-            let mut text = format!("**{}**\n{}", words.ask_head, neutral(&form.text));
-            if !field.label.is_empty() && !form.text.contains(&field.label) {
-                text.push('\n');
-                text.push_str(&neutral(&field.label));
-            }
-            Some((
-                Kind::Form {
-                    field: field.name.clone(),
-                    values: field.choices.iter().map(|c| c.value.clone()).collect(),
-                    hidden,
-                    free: field.kind == FieldKind::Text,
-                    multi,
-                    limits: field.limits.clone(),
-                },
-                text,
-                field.choices.iter().map(|c| c.label.clone()).collect(),
-                match selected.as_slice() {
-                    [one] if !multi => Some(*one),
-                    _ => None,
-                },
-            ))
+            fields_card(&form, language)
         }
         DialogKind::Select => {
             let options = dialog.options.clone()?;
@@ -397,19 +359,32 @@ fn local_notice(dialog: &Dialog, remote_approvals: bool) -> String {
     text
 }
 
-/// A form with several editable fields (DISC-OUT req. 63): its text, then per field the name, label,
-/// kind, whether it is required, the choices with their exact values and the default.
+/// A form's editable fields (DISC-OUT req. 63): a single field gets a plain question, otherwise
+/// the form's text and each field's name, label, kind, requiredness, choices and default.
 fn fields_card(
     form: &Form,
-    hidden: serde_json::Map<String, Value>,
     language: Language,
 ) -> Option<(Kind, String, Vec<String>, Option<usize>)> {
-    let fields: Vec<Field> = form.editable().into_iter().cloned().collect();
-    if fields.is_empty() {
+    let hidden = form
+        .fields
+        .iter()
+        .filter(|f| f.kind == FieldKind::Hidden)
+        .map(|f| (f.name.clone(), Value::String(f.value.clone())))
+        .collect();
+    let editable = form.editable();
+    if editable.is_empty() {
         return None;
     }
     let head = typed::words(language).ask_head;
     let mut text = format!("**{head}**\n{}", neutral(&form.text));
+    if let [field] = editable[..] {
+        if !field.label.is_empty() && !form.text.contains(&field.label) {
+            text.push('\n');
+            text.push_str(&neutral(&field.label));
+        }
+        return field_card(field, hidden, text);
+    }
+    let fields: Vec<Field> = editable.into_iter().cloned().collect();
     for f in &fields {
         let kind = match f.kind {
             FieldKind::One => "one choice",
@@ -442,6 +417,54 @@ fn fields_card(
         }
     }
     Some((Kind::Fields { fields, hidden }, text, Vec::new(), None))
+}
+
+/// A single field uses buttons or a nonempty typed reply, not a panel/modal.
+fn field_card(
+    field: &Field,
+    hidden: serde_json::Map<String, Value>,
+    text: String,
+) -> Option<(Kind, String, Vec<String>, Option<usize>)> {
+    match field.kind {
+        FieldKind::One | FieldKind::Many if field.choices.is_empty() => return None,
+        FieldKind::Text
+            if field.limits.max_len == Some(0)
+                || field.limits.min_len.is_some_and(|min| {
+                    min > field
+                        .limits
+                        .max_len
+                        .unwrap_or(DISCORD_LIMIT)
+                        .min(DISCORD_LIMIT)
+                }) =>
+        {
+            return None;
+        }
+        _ => {}
+    }
+    let selected: Vec<usize> = field
+        .choices
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.selected)
+        .map(|(i, _)| i)
+        .collect();
+    let multi = field.kind == FieldKind::Many;
+    Some((
+        Kind::Form {
+            field: field.name.clone(),
+            values: field.choices.iter().map(|c| c.value.clone()).collect(),
+            hidden,
+            free: field.kind == FieldKind::Text,
+            multi,
+            limits: field.limits.clone(),
+        },
+        text,
+        field.choices.iter().map(|c| c.label.clone()).collect(),
+        match selected.as_slice() {
+            [one] if !multi => Some(*one),
+            _ => None,
+        },
+    ))
 }
 
 /// A field's default as OMP takes it: the selected value of a choice, the selected values of a list,
@@ -558,7 +581,7 @@ fn pick(choices: &[String], item: &str) -> Option<usize> {
 /// label, or for `ask` free text. A card with several parts takes [`typed::part_value`].
 fn typed_answer(card: &Card, text: &str, words: &typed::Words) -> Result<Value, String> {
     let text = text.trim();
-    if text.is_empty() || text.chars().count() > 2000 {
+    if text.is_empty() || text.chars().count() > DISCORD_LIMIT {
         return Err(words.length.into());
     }
     let pick = |item: &str| pick(&card.choices, item);
@@ -1716,6 +1739,28 @@ mod tests {
             json!({"data": {"color": "r", "k": "v"}})
         );
         assert!(typed_answer(&c, "green").is_err());
+    }
+
+    #[test]
+    fn single_field_forms_require_a_possible_remote_answer() {
+        for field in [
+            r#"<select name="color"><option disabled>Red</option></select>"#,
+            r#"<select name="color" multiple><option disabled selected>Red</option></select>"#,
+            r#"<input name="note" maxlength="0">"#,
+            r#"<textarea name="note" minlength="2" maxlength="1"></textarea>"#,
+            r#"<input name="note" minlength="2001">"#,
+        ] {
+            let html = format!("<form>{field}</form>");
+            let d = dialog_of(&json!({"id": "f", "method": "form", "html": html})).unwrap();
+            assert!(card_of(&d, Language::English, None).is_none(), "{field}");
+        }
+        let html = r#"<form><input name="note" minlength="1" maxlength="1"></form>"#;
+        let d = dialog_of(&json!({"id": "f", "method": "form", "html": html})).unwrap();
+        assert_eq!(
+            typed_answer(&card(&d), "x").unwrap(),
+            json!({"data": {"note": "x"}})
+        );
+        assert!(typed_answer(&card(&d), "xx").is_err());
     }
 
     /// DISC-OUT req. 63, 72: a form with several fields gets a select per choice field, a modal for

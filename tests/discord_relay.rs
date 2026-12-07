@@ -3402,6 +3402,72 @@ fn several_fields_use_a_select_a_modal_and_submit() {
     assert!(hub.stop().success());
 }
 
+/// Unsupported Discord controls never open a remote card; the form remains answerable locally.
+#[test]
+fn unrepresentable_form_controls_stay_local() {
+    let fake = FakeDiscord::start();
+    let mut hub = relay_hub(&fake, &["ask"], "");
+    hub.start();
+    ready(&hub);
+    for (n, (control, answer)) in [
+        (
+            r#"<select name="pick"><option disabled>Unavailable</option></select>"#,
+            r#"{"data":{"note":"hello"}}"#,
+        ),
+        (
+            r#"<select name="pick" multiple><option disabled selected>Unavailable</option></select>"#,
+            r#"{"data":{"pick":[],"note":"hello"}}"#,
+        ),
+        (
+            r#"<input name="empty" maxlength="0">"#,
+            r#"{"data":{"empty":"","note":"hello"}}"#,
+        ),
+        (
+            r#"<textarea name="details" minlength="3" maxlength="2"></textarea>"#,
+            r#"{"cancelled":true}"#,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = format!("local-form-{n}");
+        let html = format!(r#"<form><p>{id}</p>{control}<input name="note"></form>"#);
+        let dialog = json!({
+            "type": "extension_ui_request", "id": id, "method": "form", "html": html
+        });
+        hub.fixture("omp", "ask.json", Some(&dialog.to_string()));
+        let source = 800_000_000_000_000_071 + n as u64;
+        fake.say(FakeDiscord::message(CH, source, OWNER, "please ASK me"));
+        let notice = fake.wait(WAIT, |f| {
+            f.creates().into_iter().find(|c| {
+                c.body["content"].as_str().is_some_and(|s| {
+                    s.contains("Waiting on the machine") && s.contains(&id)
+                })
+            })
+        });
+        assert_eq!(reference(&notice), Some(source.to_string()));
+        assert!(notice.body["components"].is_null(), "{notice:?}");
+        assert_eq!(
+            hub.json(&["lead", "status", "--json"])["session"]["dialogs"][0]["id"],
+            id
+        );
+        let local = hub.cli(&["lead", "answer", &id, answer]);
+        assert!(local.status.success(), "{local:?}");
+        fake.wait(WAIT, |f| {
+            f.creates().into_iter().find(|c| {
+                reference(c) == Some(source.to_string()) && c.body["content"] == "picked cancelled"
+            })
+        });
+    }
+    assert!(
+        fake.seen()
+            .iter()
+            .all(|c| !c.body["components"].to_string().contains("\"cy:")),
+        "an unsupported form attempted to publish question controls"
+    );
+    assert!(hub.stop().success());
+}
+
 /// Acceptance check 10: the owner's first message after the away time brings a digest to the lead
 /// as one urgent event.
 #[test]
@@ -5377,6 +5443,170 @@ fn lane_in_thread(hub: &TestHub, fake: &FakeDiscord, id: u64, cwd: &std::path::P
     });
     hub.call("lane", params).unwrap();
     thread
+}
+
+#[test]
+fn a_new_submission_retires_an_unreconciled_review_card() {
+    let fake = FakeDiscord::start();
+    let (mut hub, work) = lane_hub(&fake, &[], "fake/primary");
+    let open = |key: &str| {
+        let source = now_id();
+        let thread = source.to_string();
+        fake.put(FakeDiscord::message(CH, source, OWNER, "start work"));
+        fake.start_thread(CH, &thread, BOT);
+        hub.call(
+            "lane",
+            json!({
+                "op": "open", "key": key, "title": key, "brief": "Do the work.",
+                "thread": format!("discord:{thread}"), "cwd": work,
+                "checks": [{ "kind": "owner", "text": "inspect the work" }],
+            }),
+        )
+        .unwrap();
+        thread
+    };
+    let submit = |key: &str, evidence: &str| {
+        hub.call(
+            "lane",
+            json!({ "op": "submit", "key": key, "evidence": evidence }),
+        )
+        .unwrap();
+    };
+    let shows = |m: &Value, text: &str| m["content"].as_str().is_some_and(|t| t.contains(text));
+    let thread = open("review");
+    let blocker = open("blocker");
+    submit("review", "first attempt");
+    let first = fake.wait(WAIT, |f| {
+        f.bot_messages(&thread)
+            .into_iter()
+            .find(|m| shows(m, "first attempt"))
+    });
+    let id = first["id"].as_str().unwrap();
+    let again = button(&first, 1);
+
+    // Keep the relay's proof reconciliation busy with another card while the worker submits
+    // again. The first receipt has been saved before the relay can reach that other card.
+    let held = fake.hold_create(&blocker);
+    // Use the attachment's longer HTTP deadline for this deliberately delayed response.
+    submit(
+        "blocker",
+        &format!("hold reconciliation {}", "note ".repeat(450)),
+    );
+    fake.wait(WAIT, |f| {
+        f.bot_messages(&blocker)
+            .into_iter()
+            .find(|m| shows(m, "hold reconciliation"))
+    });
+    fake.press(OWNER, &thread, id, &again);
+    assert_eq!(callback(&fake, 0).body["type"], 6);
+    let db = rusqlite::Connection::open_with_flags(
+        hub.state().join("cataly.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    hub.until(WAIT, || {
+        let state: String = db
+            .query_row("SELECT state FROM lanes WHERE key = 'review'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        (state == "rejected").then_some(())
+    });
+    submit("review", "second attempt");
+    drop(held);
+
+    let previous = fake.wait(WAIT, |f| {
+        f.bot_messages(&thread)
+            .into_iter()
+            .find(|m| m["id"] == id && m["components"] == json!([]))
+    });
+    assert!(shows(&previous, "대체됨"), "{previous}");
+    assert!(shows(&previous, "first attempt"), "{previous}");
+    let current = fake.wait(WAIT, |f| {
+        f.bot_messages(&thread)
+            .into_iter()
+            .find(|m| shows(m, "second attempt") && shows(m, "확인 필요"))
+    });
+    assert_ne!(current["id"], id);
+    assert_eq!(current["components"][0]["components"][1]["label"], "계속");
+    assert!(hub.stop().success());
+}
+
+#[test]
+fn a_reopened_run_retires_a_threadless_review_whose_receipt_was_lost() {
+    let fake = FakeDiscord::start();
+    let (mut hub, work) = lane_hub(&fake, &[], "fake/primary");
+    hub.call(
+        "lane",
+        json!({
+            "op": "open", "key": "local-review", "title": "Local review",
+            "brief": "Do the work.", "cwd": work,
+            "checks": [{ "kind": "owner", "text": "inspect the local work" }],
+        }),
+    )
+    .unwrap();
+    let held = fake.hold_create(CH);
+    hub.call(
+        "lane",
+        json!({
+            "op": "submit", "key": "local-review",
+            "evidence": format!("first run {}", "note ".repeat(450)),
+        }),
+    )
+    .unwrap();
+    let shows = |m: &Value, text: &str| m["content"].as_str().is_some_and(|t| t.contains(text));
+    let first = fake.wait(WAIT, |f| {
+        f.bot_messages(CH)
+            .into_iter()
+            .find(|m| shows(m, "first run") && shows(m, "확인 필요"))
+    });
+    let id = first["id"].as_str().unwrap();
+
+    // The message exists in the home room, but its creation response is still in flight.
+    hub.call("lane", json!({ "op": "stop", "key": "local-review" }))
+        .unwrap();
+    hub.call(
+        "lane",
+        json!({ "op": "reopen", "key": "local-review", "note": "new run" }),
+    )
+    .unwrap();
+    let db = rusqlite::Connection::open_with_flags(
+        hub.state().join("cataly.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let (room, receipt): (String, Option<String>) = db
+        .query_row(
+            "SELECT json_extract(record, '$.submissions[0].attempt_room'),
+                    json_extract(record, '$.submissions[0].receipt.message')
+             FROM lanes WHERE key = 'local-review'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(room, CH);
+    assert_eq!(receipt, None);
+    drop(db);
+    hub.crash();
+    drop(held);
+    hub.start();
+    ready(&hub);
+
+    let retired = fake.wait(WAIT, |f| {
+        f.bot_messages(CH)
+            .into_iter()
+            .find(|m| m["id"] == id && m["components"] == json!([]))
+    });
+    assert!(shows(&retired, "대체됨"), "{retired}");
+    assert!(shows(&retired, "first run"), "{retired}");
+    assert_eq!(
+        fake.bot_messages(CH)
+            .iter()
+            .filter(|m| shows(m, "제출 증명") && shows(m, "first run"))
+            .count(),
+        1
+    );
+    assert!(hub.stop().success());
 }
 
 /// A dialog triggered by a submitted proof belongs in the submitting lane's thread, even when

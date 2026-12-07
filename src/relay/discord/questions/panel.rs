@@ -56,7 +56,7 @@ fn cut(text: &str, max: usize) -> String {
     text.chars().take(max).collect()
 }
 
-/// The items of a form's editable fields; `None` when a choice has more than 25 options.
+/// The items of a form's editable fields; `None` if a field cannot use a Discord control.
 pub(super) fn of_fields(fields: &[Field]) -> Option<Vec<Item>> {
     fields
         .iter()
@@ -68,27 +68,44 @@ pub(super) fn of_fields(fields: &[Field]) -> Option<Vec<Item>> {
             };
             match f.kind {
                 FieldKind::One | FieldKind::Many => {
-                    (f.choices.len() <= OPTIONS_MAX).then(|| Item::Choice {
+                    let multi = f.kind == FieldKind::Many;
+                    let default: Vec<usize> = f
+                        .choices
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, c)| c.selected)
+                        .map(|(i, _)| i)
+                        .collect();
+                    if !(1..=OPTIONS_MAX).contains(&f.choices.len())
+                        || f.choices.iter().any(|c| c.label.is_empty())
+                        || !multi && default.len() > 1
+                    {
+                        return None;
+                    }
+                    Some(Item::Choice {
                         label,
                         options: f.choices.iter().map(|c| c.label.clone()).collect(),
-                        multi: f.kind == FieldKind::Many,
+                        multi,
                         required: f.required,
-                        default: f
-                            .choices
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, c)| c.selected)
-                            .map(|(i, _)| i)
-                            .collect(),
+                        default,
                         recommended: None,
                     })
                 }
-                FieldKind::Text | FieldKind::Hidden => Some(Item::Text {
-                    label,
-                    required: f.required,
-                    limits: f.limits.clone(),
-                    default: f.value.clone(),
-                }),
+                FieldKind::Text | FieldKind::Hidden => {
+                    let max = f.limits.max_len.unwrap_or(TEXT_MAX);
+                    if !(1..=TEXT_MAX).contains(&max)
+                        || f.limits.min_len.is_some_and(|min| min > max)
+                        || f.value.chars().count() > max
+                    {
+                        return None;
+                    }
+                    Some(Item::Text {
+                        label,
+                        required: f.required,
+                        limits: f.limits.clone(),
+                        default: f.value.clone(),
+                    })
+                }
             }
         })
         .collect()
@@ -260,16 +277,16 @@ fn modal(stamp: &str, items: &[Item], ids: &[usize], draft: &[Val], words: &Word
             input.insert("required".into(), json!(*required));
             input.insert(
                 "max_length".into(),
-                json!(limits.max_len.unwrap_or(TEXT_MAX).min(TEXT_MAX)),
+                json!(limits.max_len.unwrap_or(TEXT_MAX)),
             );
             if let Some(min) = limits.min_len {
-                input.insert("min_length".into(), json!(min.min(TEXT_MAX)));
+                input.insert("min_length".into(), json!(min));
             }
             if limits.number {
                 input.insert("placeholder".into(), json!(cut(&words.range(limits), 100)));
             }
             if let Some(Val::Text(t)) = draft.get(*n) {
-                input.insert("value".into(), json!(cut(t, TEXT_MAX)));
+                input.insert("value".into(), json!(t));
             }
             Some(json!({ "type": 1, "components": [input] }))
         })
@@ -508,6 +525,71 @@ mod tests {
     use super::*;
     use crate::config::Language;
     use crate::host::dialogs::{Dialog, DialogKind, answer_frame};
+
+    fn numbered_options(count: usize) -> String {
+        use std::fmt::Write as _;
+        let mut html = String::new();
+        for n in 1..=count {
+            write!(html, "<option>{n}</option>").unwrap();
+        }
+        html
+    }
+
+    #[test]
+    fn fields_without_valid_discord_controls_stay_local() {
+        let options = numbered_options(26);
+        for control in [
+            r#"<select name="pick"><option disabled>Unavailable</option></select>"#.into(),
+            r#"<select name="pick" multiple><option disabled selected>Unavailable</option></select>"#.into(),
+            format!(r#"<select name="pick">{options}</select>"#),
+            r#"<select name="pick"><option value="x"></option></select>"#.into(),
+            r#"<select name="pick"><option selected>A</option><option selected>B</option></select>"#.into(),
+            r#"<input name="note" maxlength="0">"#.into(),
+            r#"<textarea name="note" minlength="3" maxlength="2"></textarea>"#.into(),
+            r#"<input name="note" minlength="4001">"#.into(),
+            r#"<input name="note" maxlength="4001">"#.into(),
+            r#"<input name="note" maxlength="1" value="ab">"#.into(),
+            format!(r#"<textarea name="note">{}</textarea>"#, "a".repeat(TEXT_MAX + 1)),
+        ] {
+            let html = format!(r#"<form>{control}<input name="other"></form>"#);
+            let form = super::super::super::form::read(&html).unwrap();
+            assert!(of_fields(&form.fields).is_none(), "{control}");
+        }
+    }
+
+    #[test]
+    fn panel_control_boundaries_keep_choices_defaults_and_text_limits() {
+        let options = numbered_options(OPTIONS_MAX);
+        let html = format!(
+            r#"<form><select name="one"><option disabled>Unavailable</option><option selected>A</option></select><select name="many" multiple>{options}</select><input name="short" minlength="0" maxlength="1" value="x"><textarea name="long" minlength="4000" maxlength="4000">{}</textarea></form>"#,
+            "a".repeat(TEXT_MAX)
+        );
+        let form = super::super::super::form::read(&html).unwrap();
+        let items = of_fields(&form.fields).unwrap();
+        let pages = layout("s", &items, "").unwrap();
+        let rows = pages[0].as_array().unwrap();
+        let one = &rows[0]["components"][0];
+        assert_eq!(one["min_values"], 1);
+        assert_eq!(one["max_values"], 1);
+        assert_eq!(
+            one["options"],
+            json!([{"label": "A", "value": "0", "default": true}])
+        );
+        let many = &rows[1]["components"][0];
+        assert_eq!(many["min_values"], 0);
+        assert_eq!(many["max_values"], OPTIONS_MAX);
+        assert_eq!(many["options"].as_array().unwrap().len(), OPTIONS_MAX);
+        let words = typed::words(Language::English);
+        let modal = modal("s", &items, &[2, 3], &draft(&items), &words);
+        let short = &modal["data"]["components"][0]["components"][0];
+        assert_eq!(short["min_length"], 0);
+        assert_eq!(short["max_length"], 1);
+        assert_eq!(short["value"], "x");
+        let long = &modal["data"]["components"][1]["components"][0];
+        assert_eq!(long["min_length"], TEXT_MAX);
+        assert_eq!(long["max_length"], TEXT_MAX);
+        assert_eq!(long["value"], "a".repeat(TEXT_MAX));
+    }
 
     #[test]
     fn an_unselected_optional_choice_is_left_out_and_the_answer_is_accepted() {

@@ -18,6 +18,7 @@ pub(crate) enum ProofRender {
     Review,
     Waiting,
     Closing,
+    /// A terminal display, not necessarily a passing proof.
     Result,
 }
 
@@ -28,15 +29,23 @@ pub(crate) struct ProofReceipt {
     pub(crate) render: ProofRender,
 }
 
+/// The submission's current display state, independent of the recorded Discord render.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProofStatus {
+    Review,
+    Finished,
+    Closing,
+    Progress,
+    Superseded,
+}
+
 pub(crate) struct ProofCard {
     pub(crate) key: String,
     pub(crate) run: String,
     pub(crate) id: String,
     pub(crate) thread: Option<String>,
     pub(crate) body: String,
-    pub(crate) actionable: bool,
-    pub(crate) finished: bool,
-    pub(crate) closing: bool,
+    pub(crate) status: ProofStatus,
     pub(crate) created_at_ms: i64,
     pub(crate) attempt_room: Option<String>,
     pub(crate) receipt: Option<ProofReceipt>,
@@ -122,22 +131,26 @@ impl Submission {
 
 impl Record {
     fn needs_proof_card(&self) -> bool {
-        self.submissions.iter().any(|s| {
-            self.shows_card(s)
-                && !s
-                    .receipt
-                    .as_ref()
-                    .is_some_and(|r| r.render == ProofRender::Result)
-        })
+        self.submissions.iter().any(|s| self.shows_card(s))
+    }
+
+    fn current_submission(&self, s: &Submission) -> bool {
+        s.run == self.run_id && self.submissions.last().is_some_and(|last| last.id == s.id)
     }
 
     /// A work session without a thread posts no proof result in the owner's home room: Cataly
     /// hears it (`work.submitted`). Only a card the owner must answer goes there, and a card
-    /// already posted is kept up to date.
+    /// already posted (or whose create was attempted) is kept up to date.
     fn shows_card(&self, s: &Submission) -> bool {
-        self.thread.is_some()
-            || s.receipt.is_some()
-            || (s.phase == Phase::Owner && s.run == self.run_id)
+        !matches!(s.phase, Phase::Queued | Phase::Checking)
+            && !s
+                .receipt
+                .as_ref()
+                .is_some_and(|r| r.render == ProofRender::Result)
+            && (self.thread.is_some()
+                || s.receipt.is_some()
+                || s.attempt_room.is_some()
+                || (s.phase == Phase::Owner && self.current_submission(s)))
     }
 
     fn submission(&mut self) -> Result<&mut Submission, String> {
@@ -436,30 +449,30 @@ impl<R: Runtime> Lanes<R> {
                 continue;
             };
             for s in &rec.submissions {
-                if !rec.shows_card(s)
-                    || matches!(s.phase, Phase::Queued | Phase::Checking)
-                    || s.receipt
-                        .as_ref()
-                        .is_some_and(|r| r.render == ProofRender::Result)
-                {
+                if !rec.shows_card(s) {
                     continue;
                 }
-                let current = rec.run_id == s.run;
-                let actionable = current
-                    && rec.state == State::Claimed
+                let status = if !rec.current_submission(s) {
+                    ProofStatus::Superseded
+                } else if rec.state == State::Claimed
                     && rec.intent.is_none()
-                    && s.phase == Phase::Owner;
-                let finished = current && rec.state == State::Closed;
-                let closing = current && s.phase == Phase::Ready && rec.open();
+                    && s.phase == Phase::Owner
+                {
+                    ProofStatus::Review
+                } else if rec.state == State::Closed {
+                    ProofStatus::Finished
+                } else if s.phase == Phase::Ready {
+                    ProofStatus::Closing
+                } else {
+                    ProofStatus::Progress
+                };
                 cards.push(ProofCard {
                     key: rec.key.clone(),
                     run: s.run.clone(),
                     id: s.id.clone(),
                     thread: rec.thread.clone(),
                     body: s.body_in(language),
-                    actionable,
-                    finished,
-                    closing,
+                    status,
                     created_at_ms: s.created_at_ms,
                     attempt_room: s.attempt_room.clone(),
                     receipt: s.receipt.clone(),
