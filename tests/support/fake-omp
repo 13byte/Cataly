@@ -65,6 +65,9 @@
 #                               omp-data/fallback-thinking sets the fallback's effort.
 #                               Every prompt, follow-up and steer line is appended to omp-data/prompts.
 #                               Every dialog response is appended to omp-data/responses.
+#                               omp-data/close-output: on a turn containing CLOSE_OUTPUT, consume
+#                               the fixture, close stdout, wait for stdin EOF, then take 2 s to
+#                               persist a final answer before exiting.
 #                               omp-data/steer-result: refuse rejects steering; unknown emits a broken
 #                               frame after receiving it, leaving the outcome uncertain.
 #                               omp-data/no-boundary: a running turn takes no steer in until it ends.
@@ -216,6 +219,14 @@ turn() {
         [ -f "$dir/hold-busy" ] && touch "$dir/busy"
     fi
     printf '{"type":"message","message":{"role":"user","content":[{"type":"text","text":%s}]}}\n' "$msg" >> "$file"
+    if [ -f "$dir/close-output" ] && printf '%s' "$msg" | grep -q CLOSE_OUTPUT &&
+        mv "$dir/close-output" "$dir/close-output.used" 2>/dev/null; then
+        exec 1>&-
+        while IFS= read -r ignored; do :; done
+        sleep 2
+        printf '{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"saved after output closed"}],"stopReason":"stop"}}\n' >> "$file"
+        exit $?
+    fi
     echo '{"type":"agent_start"}'
     [ -f "$dir/fallback" ] && printf '%s' "$msg" | grep -q FALLBACK && fallen
     if [ -f "$dir/ask" ] && printf '%s' "$msg" | grep -q ASK; then
@@ -445,8 +456,9 @@ rpc() {
     # answer always takes a while) with the file's JSON string (else "background result read"),
     # with no prompt and no prompt_result. The poller ends with this process: a killed process
     # stays a zombie until the hub reaps it, and the hub reaps only after this poller lets go of
-    # stdout, so a zombie counts as gone.
-    if [ -n "$file" ]; then
+    # stdout, so a zombie counts as gone. The close-output fixture must not leave another
+    # process holding stdout open.
+    if [ -n "$file" ] && [ ! -f "$dir/close-output" ]; then
         (
             while s=$(ps -o stat= -p $$ 2>/dev/null) && case "$s" in *Z*) false ;; *) true ;; esac; do
                 if [ -f "$dir/background-$id" ]; then
