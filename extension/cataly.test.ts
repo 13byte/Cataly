@@ -73,6 +73,36 @@ test("a launched session is accepted, gets its tool and guidance, forwards calls
 	expect(end.params).toMatchObject({ role: "assistant", text: "done", truncated: false });
 });
 
+test("message_end previews keep a whole-character UTF-8 prefix of at most 2 KiB", async () => {
+	const pi = fakePi();
+	const sent: any[] = [];
+	bridge(pi, { env: { CATALY_LAUNCH: "tok" }, connect: fakeHub("lead", sent, { n: 0 }), uid: () => 1 });
+	const ctx = ctxOf(pi);
+	await pi.emit("session_start", {}, ctx);
+	const textBlock = (text: string) => ({ type: "text", text });
+	const exact = "a".repeat(2042) + "\n\n😀";
+	const exactBlocks = [
+		textBlock("a".repeat(2042)), { type: "thinking", thinking: "hidden" }, textBlock(""),
+		textBlock("😀"), { type: "toolCall", name: "hidden" },
+	];
+	for (const [content, text, truncated, answered] of [
+		["a".repeat(2047) + "😀x", "a".repeat(2047), true, true],
+		["한".repeat(1_000_000), "한".repeat(682), true, true],
+		[exactBlocks, exact, false, true],
+		[[...exactBlocks, textBlock("")], exact, true, true],
+		[[textBlock("a".repeat(2047)), textBlock("")], "a".repeat(2047) + "\n", false, true],
+		[[textBlock(""), textBlock("한")], "\n한", false, true],
+		["\uFEFF\uD800x\uDC00", "\uFEFF\uFFFDx\uFFFD", false, true],
+		[" ".repeat(2048) + "x", " ".repeat(2048), true, false],
+	] as const) {
+		await pi.emit("message_end", { message: { role: "assistant", content, stopReason: "stop" } }, ctx);
+		const end = sent.findLast(m => m.params?.kind === "message_end");
+		expect(end.params).toMatchObject({ role: "assistant", text, truncated });
+		expect(new TextEncoder().encode(end.params.text).byteLength).toBeLessThanOrEqual(2048);
+		expect(await pi.emit("session_stop", {}, ctx)).toEqual(answered ? undefined : { continue: true, additionalContext: "owed" });
+	}
+});
+
 test("role none leaves the session inert", async () => {
 	const pi = fakePi();
 	const connects = { n: 0 };

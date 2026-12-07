@@ -212,6 +212,8 @@
 - The OMP extension's offline event buffer now stays within 1 MiB even for messages with multibyte text.
 - Long Discord, Telegram and Slack posts no longer repeatedly scan the whole unsent text while
   splitting it into parts.
+- Message previews now stay within 2 KiB without splitting emoji or other Unicode characters,
+  so long messages in any language reach the hub as valid text.
 - A rate-limit delay too long for a `Duration` (for example `retry_after: 1e20` from a server or
   proxy) no longer panics the task that made the call: a Discord, Telegram or Slack relay, or a
   release check against GitHub. Such a delay now counts like any other wait over 60 s: the call

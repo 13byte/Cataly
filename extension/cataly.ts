@@ -630,10 +630,11 @@ export class Bridge {
 		const role = String(m.role ?? "");
 		if (role !== "user" && role !== "assistant" && !(role === "custom" && m.display)) return;
 		const content = m.content;
-		const blocks = Array.isArray(content) ? (content as Json[]) : [];
-		const all = typeof content === "string" ? content
-			: blocks.flatMap(b => (b?.type === "text" && typeof b.text === "string" ? [b.text] : [])).join("\n");
-		const visible = { text: all.slice(0, TEXT_CUT), truncated: all.length > TEXT_CUT };
+		const all = typeof content === "string" ? content : (Array.isArray(content) ? content as Json[] : [])
+			.flatMap(b => (b?.type === "text" && typeof b.text === "string" ? [b.text] : [])).join("\n");
+		// A UTF-16 unit needs at least one UTF-8 byte; encodeInto stops before splitting a scalar.
+		const { read } = new TextEncoder().encodeInto(all.slice(0, TEXT_CUT + 1), new Uint8Array(TEXT_CUT));
+		const visible = { text: all.slice(0, read).toWellFormed(), truncated: read < all.length };
 		const stop = m.stopReason as string | undefined;
 		if (role === "assistant") this.lastAnswer = visible.text.trim() !== "" && stop === "stop";
 		const delivery = (m.details as Json | undefined)?.delivery;
