@@ -262,6 +262,8 @@
   and explains how to write a literal brace.
 - Discord files whose attachment names would collide now get distinct names, also in captions and
   notices about files that could not be attached.
+- Worker registration reports read errors without overwriting existing `known_hosts` or
+  `authorized_keys` files.
 - Opening a work session on a worker now warns when the hub checkout's local edits cannot be
   inspected. The worker still starts from the pushed commit.
 - The follow-up session recovery notice after a rollback no longer calls it an update; if
