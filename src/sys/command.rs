@@ -218,7 +218,7 @@ pub(crate) fn attach(
         capture: false,
         hash: None,
         cap: stderr_cap,
-        counter: Arc::default(),
+        seen: Arc::default(),
         write_failed: false,
     };
     let (mut cmd, program) = command(argv, cwd, env)?;
@@ -325,7 +325,7 @@ impl Running {
             cancelled: was_cancelled,
             stdout: std::mem::take(&mut out.buffer),
             stderr: err.buffer,
-            stdout_bytes: out.counter.seen.load(Ordering::Relaxed),
+            stdout_bytes: out.seen.load(Ordering::Relaxed),
             stdout_sha256,
             truncated,
             pipes_held,
@@ -397,20 +397,14 @@ fn finish_hash(ctx: digest::Context) -> [u8; 32] {
     out
 }
 
-/// Shared byte accounting for one destination (two streams share it when merged).
-#[derive(Debug, Default)]
-struct Counter {
-    seen: AtomicU64,
-    kept: AtomicU64,
-}
-
 struct Sink {
     file: Option<File>,
     buffer: Vec<u8>,
     capture: bool,
     hash: Option<digest::Context>,
     cap: u64,
-    counter: Arc<Counter>,
+    /// Total bytes seen at this destination; merged streams reserve from the same cap.
+    seen: Arc<AtomicU64>,
     write_failed: bool,
 }
 
@@ -422,24 +416,20 @@ impl Sink {
             capture: false,
             hash: None,
             cap: 0,
-            counter: Arc::default(),
+            seen: Arc::default(),
             write_failed: false,
         }
     }
 
     fn over_cap(&self) -> bool {
-        self.write_failed || self.counter.seen.load(Ordering::Relaxed) > self.cap
+        self.write_failed || self.seen.load(Ordering::Relaxed) > self.cap
     }
 
     fn take(&mut self, chunk: &[u8]) {
         let len = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
-        self.counter.seen.fetch_add(len, Ordering::Relaxed);
-        let before = self.counter.kept.fetch_add(len, Ordering::Relaxed);
+        let before = self.seen.fetch_add(len, Ordering::Relaxed);
         let room = self.cap.saturating_sub(before);
         let keep = usize::try_from(room.min(len)).unwrap_or(0);
-        if keep < chunk.len() {
-            self.counter.kept.store(self.cap, Ordering::Relaxed);
-        }
         let Some(kept) = chunk.get(..keep) else {
             return;
         };
@@ -462,13 +452,13 @@ impl Sink {
 }
 
 fn sinks(spec: &Spec<'_>) -> Result<(Sink, Sink), CommandError> {
-    let make = |file: Option<File>, capture: bool, hash: bool, counter: Arc<Counter>| Sink {
+    let make = |file: Option<File>, capture: bool, hash: bool, seen: Arc<AtomicU64>| Sink {
         file,
         buffer: Vec::new(),
         capture,
         hash: hash.then(|| digest::Context::new(&digest::SHA256)),
         cap: spec.output_cap,
-        counter,
+        seen,
         write_failed: false,
     };
     match spec.output {
@@ -487,7 +477,7 @@ fn sinks(spec: &Spec<'_>) -> Result<(Sink, Sink), CommandError> {
                     source,
                 })
             })?;
-            let counter = Arc::<Counter>::default();
+            let counter = Arc::<AtomicU64>::default();
             Ok((
                 make(Some(file), false, true, Arc::clone(&counter)),
                 make(Some(second), false, false, counter),
