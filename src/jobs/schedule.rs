@@ -185,8 +185,8 @@ impl Sched {
         }
     }
 
-    /// Registers every configured job; with `previous`, a job switched from disabled to enabled restarts
-    /// its schedule from now, and a job going live discards its dry-run state.
+    /// Registers every configured job; with `previous`, an unconsumed recurring job switched from
+    /// disabled to enabled restarts its schedule from now, and a job going live discards its dry-run state.
     async fn reconcile(
         &mut self,
         ctx: &Ctx,
@@ -208,7 +208,11 @@ impl Sched {
                 })
                 .await?;
             if let Some(old) = previous.and_then(|p| p.get(name)) {
-                if !old.enabled && job.enabled && !matches!(job.trigger, Trigger::Once { .. }) {
+                if !row.consumed
+                    && !old.enabled
+                    && job.enabled
+                    && !matches!(job.trigger, Trigger::Once { .. })
+                {
                     let patch = JobPatch {
                         next_due_ms: Some(fresh),
                         ..JobPatch::default()
@@ -654,6 +658,70 @@ mod tests {
         assert!(seen_running);
         stop.send(true).unwrap();
         task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn consumed_one_shot_stays_consumed_across_edits() {
+        let job = |name: &str, trigger: &str| {
+            format!("[jobs.{name}]\n{trigger}\nargv = [\"true\"]\ncwd = \"/\"\n")
+        };
+        let missed = "kind = \"once\"\nat = \"2020-01-01T00:00:00Z\"";
+        let pending = "kind = \"once\"\nat = \"2030-01-01T00:00:00Z\"";
+        let edited = "kind = \"once\"\nat = \"2031-01-01T00:00:00Z\"";
+        let cron = "kind = \"cron\"\ncron = \"0 0 * * *\"\nzone = \"UTC\"";
+        let cfg = job("o", missed) + &job("held", cron) + &job("waiting", pending);
+        let (ctx, _stop, _dir) = ctx_with(&cfg, "sched-once-edit");
+        let jobs = crate::jobs::tests::jobs_of(&ctx);
+        let mut sched = Sched::default();
+        sched.reconcile(&ctx, &ctx.config(), None).await.unwrap();
+        jobs.hold("held").await.unwrap();
+        sched.refresh(&ctx, "held").await.unwrap();
+        sched
+            .fire_due(&ctx, ms("2020-01-01T00:00:00Z") + LATE_MS)
+            .await
+            .unwrap();
+
+        for trigger in [
+            edited.to_string(),
+            format!("{cron}\nenabled = false"),
+            "kind = \"probe\"\nevery = \"1h\"".to_string(),
+            edited.to_string(),
+        ] {
+            let previous = sched
+                .slots
+                .iter()
+                .map(|(name, slot)| (name.clone(), Arc::clone(&slot.job)))
+                .collect();
+            let cfg = job("o", &trigger)
+                + &job("held", edited)
+                + &job("waiting", edited)
+                + &job("fresh", edited);
+            let config = Arc::new(crate::config::parse(&cfg).unwrap());
+            ctx.config_tx.send_replace(Arc::clone(&config));
+            sched
+                .reconcile(&ctx, &config, Some(&previous))
+                .await
+                .unwrap();
+            let row = ctx.store.read(|r| r.job("o")).await.unwrap().unwrap();
+            assert_eq!(row.kind, config.jobs["o"].kind());
+            assert_eq!(row.trigger, config.jobs["o"].trigger.canonical());
+            assert!(row.consumed && row.held);
+            assert_eq!(row.skipped, 1);
+            assert_eq!(row.next_due_ms, None);
+            assert!(!Sched::schedulable(&sched.slots["o"]));
+            assert!(matches!(
+                jobs.resume("o", true).await,
+                Err(JobsError::Refused(_))
+            ));
+
+            for name in ["held", "waiting", "fresh"] {
+                let slot = &sched.slots[name];
+                assert!(!slot.row.consumed);
+                assert_eq!(slot.row.held, name == "held");
+                assert_eq!(slot.row.next_due_ms, Some(ms("2031-01-01T00:00:00Z")));
+                assert_eq!(Sched::schedulable(slot), name != "held");
+            }
+        }
     }
 
     #[tokio::test]

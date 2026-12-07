@@ -152,7 +152,7 @@ pub(crate) struct JobPatch {
     pub(crate) add_skipped: i64,
 }
 
-/// Registers a configured job; a changed trigger replaces the next due time.
+/// Registers a configured job; a changed trigger replaces the next due time unless consumed.
 #[derive(Debug, Clone)]
 pub(crate) struct JobRegistration {
     pub(crate) name: String,

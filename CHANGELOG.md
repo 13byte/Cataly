@@ -305,6 +305,8 @@
 - A cron job whose hub was down long enough to miss 1,000 runs (about 17 hours for a job every
   minute) now still runs the occurrence due when the hub is back, as it does after a shorter stop.
   Before, the count of skipped runs stopped at 1,000 and the run due right then was lost too.
+- A consumed one-shot job stays on hold after edits, including changes to its time or kind. To
+  schedule another run, use a new job name.
 - The shell rule against spending a saved reset now also catches the command behind a leading
   redirection such as `2>/dev/null` or `2>&1`. It no longer refuses a command that only quotes the
   refused one in single quotes or escaped backquotes, such as a commit message describing it,
