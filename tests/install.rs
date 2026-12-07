@@ -168,6 +168,7 @@ fn install_reinstall_and_refusals() {
     let (out, s) = status_install(&hub);
     assert!(out.status.success(), "{}", text(&out));
     assert_eq!(s["current"]["version"], V1);
+    assert_eq!(s.get("previous"), Some(&Value::Null));
     assert_eq!(
         s["current"]["binary_sha256"],
         sha256(&std::fs::read(r1.join(format!("cataly-{V1}-{}", target()))).unwrap())
