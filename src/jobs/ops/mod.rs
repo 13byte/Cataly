@@ -134,18 +134,21 @@ impl Ops {
     }
 
     /// The images the panel and its alerts upload: the owner's files from `[ops]`, else the
-    /// embedded artwork. The files are read off the async runtime, up to two images of 8 MiB
+    /// embedded artwork. Configured files are read off the async runtime, up to two images of 8 MiB
     /// each on every pass. A file that cannot be used is told once, not on every pass.
     async fn media(&self, settings: &OpsSettings) -> Media {
-        let settings = settings.clone();
-        let (media, complaints) =
+        let (media, complaints) = if settings.banner.is_none() && settings.thumbnail.is_none() {
+            (Media::default(), Vec::new())
+        } else {
+            let settings = settings.clone();
             match tokio::task::spawn_blocking(move || Media::load(&settings)).await {
                 Ok(loaded) => loaded,
                 Err(e) => {
                     log::warn("ops images not read", &[("error", &e.to_string())]);
                     (Media::default(), Vec::new())
                 }
-            };
+            }
+        };
         let now = (!complaints.is_empty()).then(|| complaints.join("; "));
         let mut last = self.images.lock().unwrap_or_else(PoisonError::into_inner);
         if *last != now {
