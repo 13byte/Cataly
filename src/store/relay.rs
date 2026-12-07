@@ -33,6 +33,11 @@ pub(crate) fn done_mark(message: &str) -> String {
     format!("{message}{DONE_MARK}")
 }
 
+/// A durable, account-bound classification from an explicit Slack group-DM event.
+pub(crate) fn slack_mpim_flag(channel: &str) -> String {
+    format!("mpim:{channel}")
+}
+
 /// A room's read position.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PositionRow {
@@ -472,6 +477,22 @@ fn arrive(
     now: i64,
 ) -> rusqlite::Result<Arrived> {
     let (relay, room, message, seq, parent, raw) = w;
+    // Slack's admitted event carries positive classification for its conversation. Record it in
+    // the same transaction as admission, even for redeliveries of already handled messages.
+    // A G prefix or a parent thread alone does not distinguish group DMs from private channels.
+    let channel = parent.unwrap_or(room);
+    if relay == "slack"
+        && !channel.starts_with('D')
+        && serde_json::from_str::<serde_json::Value>(raw).is_ok_and(|m| {
+            m.get("channel_type").and_then(serde_json::Value::as_str) == Some("mpim")
+                && m.get("channel").and_then(serde_json::Value::as_str) == Some(channel)
+        })
+    {
+        tx.execute(
+            "INSERT OR IGNORE INTO relay_flags (relay, flag) VALUES (?1, ?2)",
+            params![relay, slack_mpim_flag(channel)],
+        )?;
+    }
     // A hand-off in doubt is finished without a resend, and a release gives up a failed one: both
     // leave the queue but keep their hand-offs, and those terminal records stop a redelivery from
     // handing the message on again. Without position dedupe, a hand-off in any state proves the

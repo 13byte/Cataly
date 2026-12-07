@@ -187,9 +187,31 @@ impl FakeSlack {
 
     /// A message from `user`, kept in history and pushed live as an event envelope; its timestamp.
     pub fn say(&self, channel: &str, user: &str, text: &str, thread: Option<&str>) -> String {
+        self.say_typed(
+            channel,
+            if channel.starts_with('D') {
+                "im"
+            } else {
+                "channel"
+            },
+            user,
+            text,
+            thread,
+        )
+    }
+
+    /// Sets the explicit live event channel type. History carries no channel classification.
+    pub fn say_typed(
+        &self,
+        channel: &str,
+        channel_type: &str,
+        user: &str,
+        text: &str,
+        thread: Option<&str>,
+    ) -> String {
         let ts = self.ts();
-        let mut m = json!({"type": "message", "channel": channel, "user": user, "text": text, "ts": ts,
-            "channel_type": if channel.starts_with('D') { "im" } else { "channel" }});
+        let mut m =
+            json!({"type": "message", "channel": channel, "user": user, "text": text, "ts": ts});
         if let Some(t) = thread {
             m["thread_ts"] = json!(t);
         }
@@ -200,6 +222,7 @@ impl FakeSlack {
             .entry(channel.to_string())
             .or_default()
             .push(m.clone());
+        m["channel_type"] = json!(channel_type);
         self.push(m);
         ts
     }
