@@ -363,7 +363,15 @@ fn events_since_and_follow() {
     let after = (newest - 1).to_string();
 
     let mut follower = hub
-        .command(&["events", "--follow", "--after", &after, "--json"])
+        .command(&[
+            "events",
+            "--follow",
+            "--after",
+            &after,
+            "--since",
+            "2099-01-01T00:00:00Z",
+            "--json",
+        ])
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
@@ -409,6 +417,89 @@ fn events_since_and_follow() {
     assert_eq!(std::fs::read_to_string(&log).unwrap(), "legacy log\n");
     assert_eq!(hub.cli(&["events", "--body", &id]).stdout, b"hello\n");
     hub.stop();
+}
+
+#[test]
+fn events_follow_since_empty_history_preserves_racing_live_events() {
+    use std::io::Write as _;
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+    use std::time::Instant;
+
+    let hub = TestHub::new("");
+    let dir = hub.root.join("run/cataly");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let listener = UnixListener::bind(hub.socket()).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let known = |id| {
+        serde_json::json!({
+            "id": id, "at_ms": 1, "job": "p", "subject": "p", "kind": "probe.fired",
+            "severity": "info", "text": "event", "urgent": false, "dry": false
+        })
+    };
+    // This is also the old hub's wire behaviour: it only honours an ID cursor for follow.
+    // A live event commits during the empty historical query, after the initial cursor read.
+    let server = std::thread::spawn(move || {
+        let timeout = support::patience(Duration::from_secs(5));
+        let deadline = Instant::now() + timeout;
+        let mut stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(Instant::now() < deadline, "follower did not connect");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => panic!("accept follower: {e}"),
+            }
+        };
+        stream.set_nonblocking(false).unwrap();
+        stream.set_read_timeout(Some(timeout)).unwrap();
+        stream.set_write_timeout(Some(timeout)).unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut newest = 2;
+        for _ in 0..3 {
+            let mut line = String::new();
+            assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+            let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+            let id = &request["id"];
+            if request["method"] == "events.since" {
+                let records = if request["params"]["since_ms"].is_number() {
+                    newest = 3;
+                    Vec::new()
+                } else {
+                    assert_eq!(request["params"]["limit"], 1);
+                    vec![known(newest)]
+                };
+                let response = serde_json::json!({"v": 1, "id": id, "ok": {"events": records}});
+                writeln!(stream, "{response}").unwrap();
+            } else {
+                assert_eq!(request["method"], "events.follow");
+                let after = request["params"]["after"].as_i64().unwrap_or(newest);
+                for n in (after + 1)..=newest {
+                    let response = serde_json::json!({"v": 1, "id": id, "item": known(n)});
+                    writeln!(stream, "{response}").unwrap();
+                }
+                return;
+            }
+        }
+        panic!("follower did not request the stream");
+    });
+    let output = hub.cli(&[
+        "events",
+        "--follow",
+        "--since",
+        "2099-01-01T00:00:00Z",
+        "--json",
+    ]);
+    server.join().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let shown: Vec<serde_json::Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(shown, [known(3)]);
 }
 
 #[test]
