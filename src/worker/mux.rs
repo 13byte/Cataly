@@ -217,7 +217,8 @@ impl Shared {
     /// Ends the stream: every channel sees its end, every waiter wakes, and no acknowledgement
     /// can arrive any more.
     fn shut(&self) {
-        let _ = self.closed.send(true);
+        // Keep the closed state even before the reader or writer subscribes.
+        self.closed.send_replace(true);
         for (_, chan) in self.table().drain() {
             chan.credit.close();
         }
@@ -747,6 +748,20 @@ mod tests {
         writer.await.unwrap();
         // The control channel is untouched.
         drop(hc.write_all(b"x").await);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn closing_before_reader_and_writer_start_is_remembered() {
+        let (a, _peer) = tokio::io::duplex(1024);
+        let (ar, aw) = tokio::io::split(a);
+        let (mux, _control, _) = Mux::start(ar, aw, Timing::STANDARD);
+        // Close and observe the state without yielding to the spawned tasks.
+        mux.close();
+        assert!(mux.is_closed());
+        let closed = mux.closed();
+        tokio::pin!(closed);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(closed.as_mut().poll(&mut cx).is_ready());
     }
 
     #[tokio::test]
