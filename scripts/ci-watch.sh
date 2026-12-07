@@ -43,12 +43,12 @@ act() {
 
 tab=$(printf '\t')
 gh pr list -R "$repo" --state open --limit 200 --json number,headRefOid >"$tmp/prs.json"
-prs=$(jq -r '.[] | [.number, .headRefOid] | @tsv' "$tmp/prs.json")
+prs=$(jq -r 'unique_by(.headRefOid)[] | [.number, .headRefOid] | @tsv' "$tmp/prs.json")
 
 while IFS=$tab read -r pr sha; do
 	[ -n "$pr" ] || continue
-	gh api "repos/$repo/actions/workflows/ci.yml/runs?head_sha=$sha&per_page=1" >"$tmp/runs.json"
-	run=$(jq -r '.workflow_runs[0] // empty | [.id, .status, (.conclusion // "-"), .run_attempt] | @tsv' \
+	gh api "repos/$repo/actions/workflows/ci.yml/runs?head_sha=$sha&event=pull_request&per_page=1" >"$tmp/runs.json"
+	run=$(jq -r '.workflow_runs[] | select(.event == "pull_request") | [.id, .status, (.conclusion // "-"), .run_attempt] | @tsv' \
 		"$tmp/runs.json")
 	[ -n "$run" ] || continue
 	IFS=$tab read -r id status conclusion attempt <<-RUN
