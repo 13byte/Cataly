@@ -1188,6 +1188,15 @@ impl Reads {
             .optional()
     }
 
+    /// The earlier-conversation space of one room: its listed parent, else the room itself.
+    pub(crate) fn recall_space(&self, relay: &str, room: &str) -> rusqlite::Result<String> {
+        self.0.query_row(
+            "SELECT COALESCE((SELECT parent FROM positions WHERE relay = ?1 AND room = ?2), ?2)",
+            params![relay, room],
+            |r| r.get(0),
+        )
+    }
+
     /// The newest `limit` earlier-conversation rows of a space since `since_ms`, newest first.
     pub(crate) fn recall(
         &self,
@@ -1482,6 +1491,43 @@ mod tests {
             seq,
             parent: None,
             raw: "{}".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn recall_space_is_keyed_by_relay_and_room() {
+        let (store, _w, _dir) = open_temp("recall-space");
+        for (relay, room, parent) in [
+            ("discord", "thread", Some("channel")),
+            ("discord", "other", Some("different")),
+            ("discord", "direct", None),
+            ("slack", "thread", Some("slack-channel")),
+            ("slack", "missing", Some("slack-only")),
+        ] {
+            store
+                .relay(RelayWrite::Baseline {
+                    relay: relay.into(),
+                    room: room.into(),
+                    position: 0,
+                    parent: parent.map(str::to_string),
+                })
+                .await
+                .unwrap();
+        }
+        for (relay, room, expected) in [
+            ("discord", "thread", "channel"),
+            ("discord", "other", "different"),
+            ("discord", "direct", "direct"),
+            ("discord", "missing", "missing"),
+            ("slack", "thread", "slack-channel"),
+        ] {
+            assert_eq!(
+                store
+                    .read(move |r| r.recall_space(relay, room))
+                    .await
+                    .unwrap(),
+                expected
+            );
         }
     }
 
