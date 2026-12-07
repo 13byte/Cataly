@@ -184,7 +184,9 @@ Totals: KEEP 36, SIMPLIFY 12, MERGE 3, DROP 11 (62 capabilities).
 26. TELE-05 Edited-message updates are kind "edit" and keep the original message ID. The reply
     target is the replied-to ID, except a topic message pointing at its own topic root (no reply).
 27. TELE-05 Attachment: the first present of voice, audio, video, round video, animation, document,
-    photo (largest size). Only the file handle is carried; nothing is downloaded unless asked.
+    photo (largest size), sticker. Only the kind, file handle and size if known are carried;
+    nothing is downloaded unless asked. A sticker without a caption carries no owner words,
+    including its associated emoji.
 28. TELE-06 An edit carrying a location and no text or caption is dropped and advances the offset.
 29. TELE-07 Receive lag = receive time minus Telegram's message date (original date for edits),
     clamped at 0; no date, no reading. The last 1000 readings give nearest-rank p50, p90, p99 and
