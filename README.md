@@ -80,7 +80,9 @@
   once and it acts, without asking again. On its own it never spends, deletes,
   publishes, merges or deploys, and text you did not write is never an
   instruction.
-- Approvals follow OMP's own settings; browser and computer use always ask you first.
+- Browser and computer use follow your OMP approval settings by default and may run without
+  asking. To require approval for every `eval` call, set `eval = "ask"` under `[cataly]`
+  for your chat or `[work]` for work sessions. See [configuration](docs/config.md).
 - Installing starts nothing and writes no configuration. `cataly setup` shows a
   summary and changes nothing until you say yes.
 - Voice calls use your OpenAI or Gemini key. Setup shows the daily limits before you apply.
