@@ -210,6 +210,8 @@
 - A full service-manager notification queue no longer hangs the hub at startup, shutdown or
   during watchdog pings.
 - The OMP extension's offline event buffer now stays within 1 MiB even for messages with multibyte text.
+- Long Discord, Telegram and Slack posts no longer repeatedly scan the whole unsent text while
+  splitting it into parts.
 - A rate-limit delay too long for a `Duration` (for example `retry_after: 1e20` from a server or
   proxy) no longer panics the task that made the call: a Discord, Telegram or Slack relay, or a
   release check against GitHub. Such a delay now counts like any other wait over 60 s: the call
