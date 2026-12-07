@@ -2,7 +2,7 @@
 //! A tick loads its job's memory, asks [`Memory::transition`] for each condition, and commits the
 //! collected writes only after its events are in the stream.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::store::MemoryWrite;
 
@@ -11,13 +11,16 @@ use crate::store::MemoryWrite;
 pub(crate) struct Memory {
     job: String,
     dry: bool,
-    entries: HashMap<(String, String), String>,
+    entries: HashMap<String, BTreeMap<String, String>>,
     writes: Vec<MemoryWrite>,
 }
 
 impl Memory {
     pub(crate) fn new(job: &str, dry: bool, rows: Vec<(String, String, String)>) -> Self {
-        let entries = rows.into_iter().map(|(s, c, v)| ((s, c), v)).collect();
+        let mut entries = HashMap::<String, BTreeMap<String, String>>::new();
+        for (subject, condition, value) in rows {
+            entries.entry(condition).or_default().insert(subject, value);
+        }
         Self {
             job: job.to_string(),
             dry,
@@ -28,39 +31,38 @@ impl Memory {
 
     pub(crate) fn get(&self, subject: &str, condition: &str) -> Option<&str> {
         self.entries
-            .get(&(subject.to_string(), condition.to_string()))
+            .get(condition)?
+            .get(subject)
             .map(String::as_str)
     }
 
     /// Stores `value`; returns `true` when it differs from what was stored (a transition, including the
     /// first value), `false` when it is the same.
     pub(crate) fn transition(&mut self, subject: &str, condition: &str, value: &str) -> bool {
-        let key = (subject.to_string(), condition.to_string());
-        if self.entries.get(&key).is_some_and(|v| v == value) {
+        if self.get(subject, condition) == Some(value) {
             return false;
         }
-        self.entries.insert(key, value.to_string());
+        self.entries
+            .entry(condition.to_string())
+            .or_default()
+            .insert(subject.to_string(), value.to_string());
         self.record(subject, condition, Some(value.to_string()));
         true
     }
 
     /// Every stored `(subject, value)` with this condition, sorted by subject.
     pub(crate) fn with_condition(&self, condition: &str) -> Vec<(String, String)> {
-        let mut out: Vec<(String, String)> = self
-            .entries
-            .iter()
-            .filter(|((_, c), _)| c == condition)
-            .map(|((s, _), v)| (s.clone(), v.clone()))
-            .collect();
-        out.sort();
-        out
+        self.entries
+            .get(condition)
+            .into_iter()
+            .flatten()
+            .map(|(s, v)| (s.clone(), v.clone()))
+            .collect()
     }
 
     /// Forgets a condition; returns what was stored.
     pub(crate) fn clear(&mut self, subject: &str, condition: &str) -> Option<String> {
-        let previous = self
-            .entries
-            .remove(&(subject.to_string(), condition.to_string()));
+        let previous = self.entries.get_mut(condition)?.remove(subject);
         if previous.is_some() {
             self.record(subject, condition, None);
         }
@@ -104,5 +106,60 @@ mod tests {
         assert_eq!(writes.len(), 2);
         assert_eq!(writes[0].value.as_deref(), Some("worse"));
         assert_eq!(writes[1].value, None);
+    }
+
+    #[test]
+    fn conditions_are_independent_and_writes_keep_last_change_order() {
+        let rows = [
+            ("z", "c", "old"),
+            ("a", "c", "original"),
+            ("a", "other", "isolated"),
+            ("z", "c", "later"),
+        ]
+        .into_iter()
+        .map(|(s, c, v)| (s.to_string(), c.to_string(), v.to_string()))
+        .collect();
+        let mut m = Memory::new("j", true, rows);
+        assert_eq!(
+            m.with_condition("c"),
+            vec![
+                ("a".to_string(), "original".to_string()),
+                ("z".to_string(), "later".to_string()),
+            ]
+        );
+        assert!(m.with_condition("missing").is_empty());
+        assert_eq!(m.get("a", "other"), Some("isolated"));
+        assert_eq!(m.get("a", "missing"), None);
+        assert!(m.transition("z", "c", "next"));
+        assert!(m.transition("a", "other", "changed"));
+        assert_eq!(m.clear("z", "c").as_deref(), Some("next"));
+        assert!(m.transition("b", "c", "new"));
+        assert_eq!(m.clear("missing", "c"), None);
+        assert_eq!(m.clear("a", "missing"), None);
+        assert!(!m.transition("a", "c", "original"));
+        assert!(m.transition("a", "c", "updated"));
+        assert_eq!(m.get("z", "c"), None);
+        assert_eq!(m.get("a", "other"), Some("changed"));
+        assert_eq!(
+            m.with_condition("c"),
+            vec![
+                ("a".to_string(), "updated".to_string()),
+                ("b".to_string(), "new".to_string()),
+            ]
+        );
+        let writes = m.into_writes();
+        assert!(writes.iter().all(|w| w.job == "j" && w.dry));
+        assert_eq!(
+            writes
+                .iter()
+                .map(|w| (w.subject.as_str(), w.condition.as_str(), w.value.as_deref()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("a", "other", Some("changed")),
+                ("z", "c", None),
+                ("b", "c", Some("new")),
+                ("a", "c", Some("updated")),
+            ]
+        );
     }
 }
