@@ -50,7 +50,7 @@ enum Target {
     Stderr,
     File {
         path: PathBuf,
-        file: File,
+        file: Option<File>,
         size: u64,
     },
 }
@@ -62,7 +62,11 @@ static TARGET: LazyLock<Mutex<Target>> = LazyLock::new(|| Mutex::new(Target::Std
 pub(crate) fn to_file(path: PathBuf) -> Result<(), fs::FsError> {
     let file = fs::open_append_private(&path)?;
     let size = file.metadata().map_or(0, |m| m.len());
-    *TARGET.lock().unwrap_or_else(PoisonError::into_inner) = Target::File { path, file, size };
+    *TARGET.lock().unwrap_or_else(PoisonError::into_inner) = Target::File {
+        path,
+        file: Some(file),
+        size,
+    };
     Ok(())
 }
 
@@ -92,23 +96,34 @@ fn write(level: Level, msg: &str, kv: &[Kv<'_>]) {
         return;
     }
     let line = format_line(&jiff::Timestamp::now().to_string(), level, msg, kv);
-    let mut target = TARGET.lock().unwrap_or_else(PoisonError::into_inner);
-    match &mut *target {
+    write_line(
+        &mut TARGET.lock().unwrap_or_else(PoisonError::into_inner),
+        line.as_bytes(),
+    );
+}
+
+fn write_line(target: &mut Target, line: &[u8]) {
+    match target {
         Target::Stderr => {
-            let _ = std::io::stderr().lock().write_all(line.as_bytes());
+            let _ = std::io::stderr().lock().write_all(line);
         }
         Target::File { path, file, size } => {
-            if *size >= ROTATE_BYTES {
+            if file.is_some() && *size >= ROTATE_BYTES {
                 let mut old = path.clone().into_os_string();
                 old.push(".1");
-                if std::fs::rename(&*path, &old).is_ok()
-                    && let Ok(fresh) = fs::open_append_private(path)
-                {
-                    *file = fresh;
-                    *size = 0;
+                if std::fs::rename(&*path, &old).is_ok() {
+                    *file = None;
                 }
             }
-            if file.write_all(line.as_bytes()).is_ok() {
+            if file.is_none() {
+                let Ok(fresh) = fs::open_append_private(path) else {
+                    let _ = std::io::stderr().lock().write_all(line);
+                    return;
+                };
+                *size = fresh.metadata().map_or(0, |m| m.len());
+                *file = Some(fresh);
+            }
+            if file.as_mut().is_some_and(|f| f.write_all(line).is_ok()) {
                 *size = size.saturating_add(u64::try_from(line.len()).unwrap_or(0));
             }
         }
@@ -177,6 +192,25 @@ mod tests {
         let mut s = String::new();
         push_json(&mut s, "a\u{1}b");
         assert_eq!(s, "\"a\\u0001b\"");
+    }
+
+    #[test]
+    fn a_failed_reopen_retries_without_rotating_the_archive_again() {
+        let root = fs::tests::scratch("log-reopen");
+        let path = root.join("hub.log");
+        let archive = root.join("hub.log.1");
+        std::fs::write(&archive, b"archived\n").unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let mut target = Target::File {
+            path: path.clone(),
+            file: None,
+            size: ROTATE_BYTES,
+        };
+        write_line(&mut target, b"log reopen test: fallback\n");
+        std::fs::remove_dir(&path).unwrap();
+        write_line(&mut target, b"recovered\n");
+        assert_eq!(std::fs::read(path).unwrap(), b"recovered\n");
+        assert_eq!(std::fs::read(archive).unwrap(), b"archived\n");
     }
 
     #[test]

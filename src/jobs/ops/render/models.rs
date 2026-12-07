@@ -136,15 +136,14 @@ pub(crate) fn targets(all: &[Target], page: usize, lang: Language) -> Map<String
 pub(crate) fn choices(target: &Target, suggestions: &[String], lang: Language) -> Value {
     let binding = target.binding();
     let mut seen = HashSet::new();
-    let options: Vec<Value> = suggestions
-        .iter()
-        .map(String::as_str)
-        .filter(|selector| {
-            selector.len() <= MODEL_INPUT_MAX
-                && utf16_len(selector) <= OPTION_MAX
-                && model_error(selector).is_none()
-                && seen.insert(*selector)
-        })
+    let mut eligible = suggestions.iter().map(String::as_str).filter(|selector| {
+        selector.len() <= MODEL_INPUT_MAX
+            && utf16_len(selector) <= OPTION_MAX
+            && model_error(selector).is_none()
+            && seen.insert(*selector)
+    });
+    let options: Vec<Value> = eligible
+        .by_ref()
         .take(PICKER_MAX)
         .map(|selector| json!({"label": selector, "value": selector}))
         .collect();
@@ -169,7 +168,15 @@ pub(crate) fn choices(target: &Target, suggestions: &[String], lang: Language) -
     } else {
         plain(&cut(&target.model, MODEL_DISPLAY_MAX))
     };
-    Value::Object(message(&format!("**{name}**\n{current} · {model}"), &rows))
+    let mut content = format!("**{name}**\n{current} · {model}");
+    if eligible.next().is_some() {
+        content.push_str(t(
+            lang,
+            "\n추천 모델은 처음 25개만 표시합니다. 다른 모델은 ‘직접 입력’으로 선택하세요.",
+            "\nOnly the first 25 suggestions are shown. Use Enter model for another model.",
+        ));
+    }
+    Value::Object(message(&content, &rows))
 }
 
 /// The modal response for entering a model directly for this session.
@@ -280,6 +287,24 @@ mod tests {
             .map(|o| o["value"].as_str().unwrap())
             .collect();
         assert_eq!(values, ["ollama/qwen:14b", fits.as_str(), "p/id:high"]);
+    }
+
+    #[test]
+    fn capped_suggestions_disclose_only_hidden_eligible_choices() {
+        let mut inputs: Vec<_> = (0..PICKER_MAX).map(|i| format!("p/model{i}")).collect();
+        inputs.extend(["p/model0".to_owned(), "p/*".to_owned()]);
+        for (lang, hint) in [
+            (Language::English, "Only the first 25"),
+            (Language::Korean, "처음 25개만"),
+        ] {
+            let exact = choices(&lead(), &inputs, lang);
+            assert!(!exact["content"].as_str().unwrap().contains(hint));
+            inputs.push("p/another".into());
+            let more = choices(&lead(), &inputs, lang);
+            assert!(more["content"].as_str().unwrap().contains(hint));
+            assert_eq!(more["components"][0], exact["components"][0]);
+            inputs.pop();
+        }
     }
 
     #[test]

@@ -482,7 +482,14 @@ config)
          [ ! -e "$XDG_CONFIG_HOME/cataly/config.toml" ]; then
         exec '{bin}' "$@"
     fi
-    printf '%s\n' '{{"valid":false,"errors":[{{"path":"unsupported-by-previous"}}]}}'
+    if [ -f "$4" ] && grep -q '^\[cataly\]' "$4"; then
+        setting=cataly.work_threads
+    elif [ -f "$4" ] && grep -q '^\[lead\]' "$4"; then
+        setting=lead.lane_threads
+    else
+        setting=unsupported-by-previous
+    fi
+    printf '{{"valid":false,"errors":[{{"path":"%s"}}]}}\n' "$setting"
     exit 1;;
 hub)
     if [ -f '{accepted}' ]; then
@@ -707,7 +714,18 @@ fn rollback_config_refusal_keeps_the_live_hub_and_install_untouched() {
     let out = hub.cli(&["rollback"]);
 
     assert_eq!(out.status.code(), Some(6), "{}", text(&out));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("unsupported-by-previous"));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(&format!(
+            "the candidate cannot read {} (rejected: \"cataly.work_threads\")",
+            hub.config_path().display()
+        )),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("the candidate also rejected the rewritten copy: \"lead.lane_threads\""),
+        "{stderr}"
+    );
     assert_eq!(snapshot(&hub), before);
     assert_eq!(rollback_hub_pid(&hub), Some(u64::from(hub.pid())));
     assert_eq!(std::fs::read(hub.config_path()).unwrap(), original);
@@ -718,6 +736,30 @@ fn rollback_config_refusal_keeps_the_live_hub_and_install_untouched() {
             .count(),
         0
     );
+}
+
+#[test]
+fn rollback_config_refusal_without_rewrite_names_original_settings() {
+    let hub = sandbox(ROLLBACK_LEGACY);
+    rollback_config_layout(
+        &hub,
+        &bump(V1, 1),
+        V1,
+        Some("# A config the previous binary accepts\n"),
+    );
+
+    let out = hub.cli(&["rollback", "--no-restart"]);
+
+    assert_eq!(out.status.code(), Some(6), "{}", text(&out));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(&format!(
+            "the candidate cannot read {} (rejected: \"lead.lane_threads\")",
+            hub.config_path().display()
+        )),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("rewritten copy"), "{stderr}");
 }
 
 #[test]

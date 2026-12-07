@@ -83,13 +83,36 @@ pub(super) fn decide(
         && planned.discord.channels.is_empty()
         && !in_file(&text, SECTION, "enabled");
     if flag.is_none() && first_discord {
-        if tuned.is_empty()
+        if p.value("--voice-key-file").is_none()
             && !in_file(&text, SECTION, "key_file")
             && matches!(default_key(paths).try_exists(), Ok(false))
         {
+            // Tuning is not a request to enable voice, but invalid tuning must still fail.
+            let gemini = provider(p, &text)?;
+            let _ = caps(p)?;
+            if p.value("--voice-channel").is_some()
+                && let Some(d) = discord
+            {
+                channel(p, &text, d, true)?;
+            }
+            let (whose, provider_arg) = if gemini {
+                ("Gemini", " --voice-provider gemini")
+            } else if p.value("--voice-provider").is_some() {
+                ("OpenAI", " --voice-provider openai")
+            } else {
+                ("OpenAI", "")
+            };
+            let other = if tuned.iter().any(|f| *f != "--voice-provider") {
+                " (repeat your other voice options)"
+            } else {
+                ""
+            };
             items.push(Item::new(
                 "voice",
-                "not enabled: save your OpenAI key in secrets/voice-key (chmod 600), then run `cataly setup --voice on`; text chat is ready without it",
+                format!(
+                    "not enabled: save your {whose} key in secrets/voice-key (chmod 600), \
+                     then run `cataly setup --voice on{provider_arg}`{other}; text chat is ready without it"
+                ),
                 false,
             ));
             return Ok((text, None));
@@ -224,20 +247,11 @@ fn turn_on(
         }
     }
     // The caps the flags name replace whatever the file says.
-    if let Some(v) = p.value("--voice-daily-minutes") {
-        let minutes = v
-            .parse::<u32>()
-            .ok()
-            .filter(|m| (1..=24 * 60).contains(m))
-            .ok_or_else(|| Failure::Usage("--voice-daily-minutes: expected 1-1440".into()))?;
+    let (minutes, usd) = caps(p)?;
+    if let Some(minutes) = minutes {
         text = set_rendered(&text, SECTION, "daily_minutes", &minutes.to_string());
     }
-    if let Some(v) = p.value("--voice-cap-usd") {
-        let usd = v
-            .parse::<f64>()
-            .ok()
-            .filter(|u| u.is_finite() && *u > 0.0)
-            .ok_or_else(|| Failure::Usage("--voice-cap-usd: expected USD above 0".into()))?;
+    if let Some(usd) = usd {
         text = set_rendered(&text, SECTION, "spending_cap_usd", &format!("{usd:?}"));
     }
     if let Some(path) = key {
@@ -348,6 +362,29 @@ fn provider(p: &Parsed, text: &str) -> Result<bool, Failure> {
             "--voice-provider: expected openai or gemini".into(),
         )),
     }
+}
+
+/// The caps named by the flags, validated even when a first setup has no default key.
+fn caps(p: &Parsed) -> Result<(Option<u32>, Option<f64>), Failure> {
+    let minutes = p
+        .value("--voice-daily-minutes")
+        .map(|v| {
+            v.parse::<u32>()
+                .ok()
+                .filter(|m| (1..=24 * 60).contains(m))
+                .ok_or_else(|| Failure::Usage("--voice-daily-minutes: expected 1-1440".into()))
+        })
+        .transpose()?;
+    let usd = p
+        .value("--voice-cap-usd")
+        .map(|v| {
+            v.parse::<f64>()
+                .ok()
+                .filter(|u| u.is_finite() && *u > 0.0)
+                .ok_or_else(|| Failure::Usage("--voice-cap-usd: expected USD above 0".into()))
+        })
+        .transpose()?;
+    Ok((minutes, usd))
 }
 
 /// Whether the file's voice runs on Gemini.
