@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.11 (2026-12-08)
 
 ### Upgrade notes
 
@@ -169,6 +169,10 @@
   finishes. One exception: the channel picker leaves `[discord] others` as it is, and 0.2.10
   refuses a file whose `others` names a channel missing from `channels`. If you stopped watching
   such a channel, delete the `others` line before you roll back.
+- The store moves to schema 18 with three additive migrations (delivery retries, restart
+  follow-ups and an index for the arrival-queue byte sum). The reader floor stays 11, so 0.2.10
+  and earlier still open the store after a rollback.
+- OMP 19.4.8 is now the newest tested release. 19.1.1 is still the minimum.
 
 ### Models
 
