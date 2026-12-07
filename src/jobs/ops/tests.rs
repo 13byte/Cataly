@@ -319,6 +319,80 @@ fn panel_with(load: f64) -> Panel {
     p
 }
 
+/// Failed refreshes keep the numbers and name their age without another edit on every pass.
+#[tokio::test]
+async fn stale_usage_is_dated_until_refreshed() {
+    let fetched_ms = START - 1000;
+    let at = format!("<t:{}:f>", fetched_ms / 1000);
+    for (lang, warning, no_data, no_limits) in [
+        (
+            Language::Korean,
+            "⚠️ 갱신 실패 · 사용량 캐시 기준:",
+            "사용량 정보 없음",
+            "보고된 한도 없음",
+        ),
+        (
+            Language::English,
+            "⚠️ Refresh failed · cached usage as of",
+            "no usage data",
+            "no limits reported",
+        ),
+    ] {
+        let room = Room::new("ops-stale-quota");
+        let panel = render::tests::sample();
+        room.at(START, panel.clone(), Vec::new(), &[], lang).await;
+        let calls = room.fake.calls();
+        let fresh = &calls
+            .iter()
+            .find(|(c, _)| c.starts_with("create"))
+            .unwrap()
+            .1;
+        assert!(!fresh.contains(warning) && !fresh.contains(&at), "{fresh}");
+        let mut stale = panel.clone();
+        stale.stale_usage_ms = Some(fetched_ms);
+        room.at(START + 6 * MIN, stale.clone(), Vec::new(), &[], lang)
+            .await;
+        assert_eq!(room.fake.count("edit"), 1);
+        let calls = room.fake.calls();
+        let body = &calls.iter().find(|(c, _)| c.starts_with("edit")).unwrap().1;
+        assert!(body.contains(&format!("{warning} {at}")), "{body}");
+        assert!(
+            body.contains("**anthropic**") && body.contains("64%"),
+            "{body}"
+        );
+
+        for minute in [7, 8, 21] {
+            room.at(START + minute * MIN, stale.clone(), Vec::new(), &[], lang)
+                .await;
+        }
+        assert_eq!(room.fake.count("create"), 1);
+        assert_eq!(room.fake.count("edit"), 1);
+        room.at(START + 22 * MIN, panel.clone(), Vec::new(), &[], lang)
+            .await;
+        assert_eq!(room.fake.count("edit"), 2);
+        let calls = room.fake.calls();
+        let body = &calls
+            .iter()
+            .rfind(|(c, _)| c.starts_with("edit"))
+            .unwrap()
+            .1;
+        assert!(!body.contains(warning) && !body.contains(&at), "{body}");
+
+        // A cached empty report is different from having no report at all.
+        stale.limits = Some(Vec::new());
+        let body = render::panel(&stale, lang, "x").to_string();
+        assert!(body.contains(no_limits) && body.contains(&at), "{body}");
+        let mut absent = panel;
+        absent.limits = None;
+        let body = render::panel(&absent, lang, "x").to_string();
+        assert!(body.contains(no_data), "{body}");
+        assert!(
+            !body.contains(no_limits) && !body.contains(warning),
+            "{body}"
+        );
+    }
+}
+
 /// The panel is created once with its banner and pinned, then edited in place on change and at
 /// most once a minute.
 #[tokio::test]

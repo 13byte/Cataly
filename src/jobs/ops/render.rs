@@ -303,6 +303,8 @@ pub(crate) struct Panel {
     pub(crate) host: Host,
     /// `None` when no usage data was read.
     pub(crate) limits: Option<Vec<Limit>>,
+    /// The time of a cached usage answer served stale, otherwise `None`.
+    pub(crate) stale_usage_ms: Option<i64>,
     pub(crate) people: People,
     /// `None` when the unanswered-message count could not be read.
     pub(crate) unanswered: Option<i64>,
@@ -638,18 +640,31 @@ fn limit_line(l: &Limit, lang: Language, label: bool) -> String {
     line
 }
 
-fn usage_value(limits: Option<&[Limit]>, lang: Language) -> String {
+fn usage_value(limits: Option<&[Limit]>, stale_ms: Option<i64>, lang: Language) -> String {
     let Some(limits) = limits else {
         return t(lang, "사용량 정보 없음", "no usage data").to_string();
     };
-    if limits.is_empty() {
-        return t(lang, "보고된 한도 없음", "no limits reported").to_string();
+    let mut lines = Vec::new();
+    if let Some(at) = stale_ms {
+        lines.push(format!(
+            "⚠️ {} {}",
+            t(
+                lang,
+                "갱신 실패 · 사용량 캐시 기준:",
+                "Refresh failed · cached usage as of"
+            ),
+            when(at, 'f')
+        ));
     }
-    let mut lines: Vec<String> = limits
-        .iter()
-        .take(PROVIDERS_SHOWN)
-        .map(|l| limit_line(l, lang, false))
-        .collect();
+    if limits.is_empty() {
+        lines.push(t(lang, "보고된 한도 없음", "no limits reported").to_string());
+    }
+    lines.extend(
+        limits
+            .iter()
+            .take(PROVIDERS_SHOWN)
+            .map(|l| limit_line(l, lang, false)),
+    );
     if limits.len() > PROVIDERS_SHOWN {
         lines.push(match lang {
             Language::Korean => format!("외 {}개", limits.len() - PROVIDERS_SHOWN),
@@ -772,7 +787,7 @@ pub(crate) fn panel(p: &Panel, lang: Language, version: &str) -> Value {
         people_value(&p.people, p.unanswered, lang),
     );
     let mut usage_title = format!("### {}", t(lang, "🔋 사용량", "🔋 Usage"));
-    let mut usage = usage_value(p.limits.as_deref(), lang);
+    let mut usage = usage_value(p.limits.as_deref(), p.stale_usage_ms, lang);
     let mut jobs = section(
         t(lang, "🛠️ 작업", "🛠️ Jobs"),
         jobs_value(p.jobs, &p.issues, lang),
@@ -1494,6 +1509,7 @@ pub(crate) mod tests {
                     reset_ms: None,
                 },
             ]),
+            stale_usage_ms: None,
             people: People {
                 lead: LeadState::Working,
                 model: Some("anthropic/claude-opus-5-5".into()),
