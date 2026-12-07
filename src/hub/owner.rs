@@ -466,8 +466,12 @@ fn not_done(language: Language) -> &'static str {
 /// Why an op that waits for the reply to the owner's message did not run, in his language.
 pub(crate) fn no_reply(language: Language) -> &'static str {
     match language {
-        Language::Korean => "10분 안에 답이 올라가지 않았거나 허브가 멈췄습니다",
-        Language::English => "the reply was not posted within 10 minutes, or the hub stopped",
+        Language::Korean => {
+            "답변 처리와 세션 유휴 상태를 기다리다가 10분이 지났거나 허브가 멈췄습니다"
+        }
+        Language::English => {
+            "the 10-minute wait for reply handling and an idle session expired, or the hub stopped"
+        }
     }
 }
 
