@@ -460,6 +460,43 @@ test("events are buffered while disconnected, oldest dropped first", () => {
 	expect(b.dropped).toBe(5);
 });
 
+test("the offline event budget counts UTF-8 bytes and replays the newest suffix", async () => {
+	const pi = fakePi(), sent: any[] = [];
+	const b = bridge(pi, { env: { CATALY_LAUNCH: "tok" }, connect: fakeHub("lead", sent, { n: 0 }), uid: () => 1 });
+	const ctx = { ...ctxOf(pi), setTimeout: () => 0 };
+	await pi.emit("session_start", {}, ctx);
+	b.closed();
+	sent.length = 0;
+	const text = "한글".repeat(1_000); // Within the message text cap, but 6,000 bytes in UTF-8.
+	const fields = { role: "assistant", text, truncated: false, stop: "stop" };
+	const total = 200, limit = 1 << 20;
+	for (let i = 0; i < total; i++)
+		await pi.emit("message_end", { message: { role: "assistant", content: [{ type: "text", text }], stopReason: "stop" } }, ctx);
+
+	// Compute the largest suffix that fits using the encoded size of each complete line.
+	const encoder = new TextEncoder();
+	const expected: string[] = [];
+	let bytes = 0;
+	for (let seq = total; seq > 0; seq--) {
+		const line = b.line("bridge.event", { seq, session: b.session, kind: "message_end", ...fields });
+		const size = encoder.encode(line).byteLength;
+		if (bytes + size > limit) break;
+		expected.unshift(line);
+		bytes += size;
+	}
+	expect(b.queue.reduce((sum, line) => sum + encoder.encode(line).byteLength, 0)).toBeLessThanOrEqual(limit);
+	expect(b.queue).toEqual(expected);
+	expect(b.queued).toBe(bytes);
+	expect(b.dropped).toBe(total - expected.length);
+
+	await b.connect();
+	const replay = sent.filter(m => m.method === "bridge.event");
+	expect(replay[0].params).toMatchObject({ kind: "snapshot", last_seq: total });
+	expect(replay.slice(1, -1)).toEqual(expected.map(line => JSON.parse(line)));
+	expect(replay.at(-1)?.params).toMatchObject({ kind: "dropped", count: total - expected.length });
+	expect([b.queue.length, b.queued, b.dropped]).toEqual([0, 0, 0]);
+});
+
 test("the socket path follows the hub's rule", () => {
 	expect(socketPath({ env: { XDG_RUNTIME_DIR: "/run/user/1" }, connect: fakeHub("x", [], { n: 0 }), uid: () => 7 })).toBe(
 		"/run/user/1/cataly/hub.sock",
