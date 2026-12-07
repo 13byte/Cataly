@@ -439,15 +439,6 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn parses_load_averages() {
-        assert_eq!(
-            parse_loadavg("0.50 1.25 2.00 1/300 4242\n").unwrap(),
-            (0.5, 1.25, 2.0)
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
     fn cgroup_headroom_checks_each_limit_and_level() {
         use std::fs;
 
@@ -506,6 +497,15 @@ mod tests {
             fs::write(root.join("memory.stat"), format!("{cache} 0\n")).unwrap();
             assert_eq!(headroom().unwrap(), Some(0.0));
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn parses_load_averages() {
+        assert_eq!(
+            parse_loadavg("0.50 1.25 2.00 1/300 4242\n").unwrap(),
+            (0.5, 1.25, 2.0)
+        );
     }
 
     #[test]
