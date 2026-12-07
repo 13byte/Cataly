@@ -157,13 +157,18 @@ async fn attempt(
 /// Discord message, else the command to read the stored body (WS req. 64).
 fn post_text(event: &EventRecord) -> String {
     let mut text = event.text.clone();
-    if let Some(body) = event.body.as_deref().filter(|b| !b.trim().is_empty()) {
-        let with_body = format!(
-            "{text}\n```\n{}\n```",
-            body.trim_end().replace("```", "'''")
-        );
-        if utf16_len(&with_body) <= DISCORD_LIMIT {
-            return with_body;
+    if let Some(body) = event
+        .body
+        .as_deref()
+        .map(str::trim_end)
+        .filter(|b| !b.is_empty())
+    {
+        // One UTF-16 unit takes at most three UTF-8 bytes. Replacing backticks preserves length.
+        if body.len() <= 3 * DISCORD_LIMIT
+            && utf16_len(&text) + 9 + utf16_len(body) <= DISCORD_LIMIT
+        {
+            let _ = write!(text, "\n```\n{}\n```", body.replace("```", "'''"));
+            return text;
         }
         let _ = write!(text, "\n(output: `cataly events --body {}`)", event.id);
     } else if let Some(path) = &event.body_path {
@@ -474,6 +479,18 @@ mod tests {
         assert!(posted.contains(&format!("`cataly events --body {}`", record.id)));
         assert!(!posted.contains("full job output"));
         assert!(utf16_len(&posted) <= DISCORD_LIMIT);
+
+        let mut boundary = record.clone();
+        boundary.text = "x".into();
+        let body = "漢".repeat(DISCORD_LIMIT - 13) + "```";
+        boundary.body = Some(format!("{body}  \n"));
+        let posted = post_text(&boundary);
+        assert_eq!(utf16_len(&posted), DISCORD_LIMIT);
+        assert!(posted.ends_with("'''\n```"), "{posted}");
+        boundary.body = Some(format!("{body}😀"));
+        assert!(post_text(&boundary).contains("cataly events --body"));
+        boundary.body = Some("\n ".repeat(DISCORD_LIMIT));
+        assert_eq!(post_text(&boundary), "x");
     }
 
     #[tokio::test]
