@@ -252,11 +252,13 @@ fn job_row(tx: &Transaction<'_>, name: &str) -> rusqlite::Result<Option<JobRow>>
 fn register_job(tx: &Transaction<'_>, reg: &JobRegistration) -> rusqlite::Result<JobRow> {
     match job_row(tx, &reg.name)? {
         Some(row) if row.trigger == reg.trigger && row.kind == reg.kind => Ok(row),
-        Some(_) => {
-            // A changed trigger starts the schedule afresh; one-shot consumption and holds stay.
+        Some(row) => {
+            // A changed trigger starts the schedule afresh unless this name was already consumed.
+            // Consumption and holds stay even when the kind changes.
+            let next = if row.consumed { None } else { reg.next_due_ms };
             tx.execute(
-                "UPDATE jobs SET kind = ?2, trigger = ?3, next_due_ms = ?4, consumed = 0 WHERE name = ?1",
-                params![reg.name, reg.kind, reg.trigger, reg.next_due_ms],
+                "UPDATE jobs SET kind = ?2, trigger = ?3, next_due_ms = ?4 WHERE name = ?1",
+                params![reg.name, reg.kind, reg.trigger, next],
             )?;
             job_row(tx, &reg.name)?.ok_or(rusqlite::Error::QueryReturnedNoRows)
         }
