@@ -436,26 +436,37 @@ pub(super) async fn serve(mut rx: mpsc::UnboundedReceiver<Notice>, env: Env) {
 async fn one(env: &Env, notice: Notice) -> Result<(), String> {
     let config = std::sync::Arc::clone(&env.config.borrow());
     let language = config.hub.language;
-    let pin = config.lead.as_ref().and_then(|l| l.session_id.clone());
+    let (condition, needs_selection, needs_episode) = match &notice {
+        Notice::Bound => (HELD, false, false),
+        Notice::Slow { .. } => (SLOW, false, true),
+        Notice::Held(_) => (HELD, true, true),
+        Notice::Unverified { .. } => (UNVERIFIED, true, false),
+    };
     let (selected, episode, said) = env
         .store
         .read(move |r| {
-            Ok((
-                r.lead_target(pin.as_deref())?,
-                r.startup_episode(LEAD)?,
-                r.memory(JOB, false)?,
-            ))
+            let selected = if needs_selection {
+                let pin = config.lead.as_ref().and_then(|l| l.session_id.as_deref());
+                Some(r.lead_target(pin)?)
+            } else {
+                None
+            };
+            let episode = if needs_episode {
+                r.startup_episode(LEAD)?
+            } else {
+                None
+            };
+            Ok((selected, episode, r.memory(JOB, false)?))
         })
         .await
         .map_err(|e| e.to_string())?;
-    let told = |condition: &str| {
-        said.iter()
-            .find(|(s, c, _)| s == SUBJECT && c == condition)
-            .map(|(_, _, v)| v.clone())
-    };
+    let said = said
+        .iter()
+        .find(|(s, c, _)| s == SUBJECT && c == condition)
+        .map(|(_, _, v)| v.as_str());
     match notice {
         Notice::Bound => {
-            if told(HELD).is_some() {
+            if said.is_some() {
                 remember(env, HELD, None).await?;
             }
         }
@@ -467,7 +478,7 @@ async fn one(env: &Env, notice: Notice) -> Result<(), String> {
                 || format!("attempt:{handle}"),
                 |e| format!("episode:{}:{}", e.session_id, e.started_ms),
             );
-            if told(SLOW).as_deref() == Some(key.as_str()) {
+            if said == Some(key.as_str()) {
                 return Ok(());
             }
             remember(env, SLOW, Some(key)).await?;
@@ -482,11 +493,11 @@ async fn one(env: &Env, notice: Notice) -> Result<(), String> {
         }
         Notice::Held(reason) => {
             let (key, reason) = hold(episode.as_ref(), &reason);
-            if told(HELD).as_deref() == Some(key.as_str()) {
+            if said == Some(key.as_str()) {
                 return Ok(());
             }
             remember(env, HELD, Some(key)).await?;
-            let anchor = super::anchor_view(selected);
+            let anchor = selected.and_then(super::anchor_view);
             let text = held_text(language, &reason, anchor.as_ref());
             (env.events)(
                 Emit::new(EventKind::LeadHeld, Severity::Warning, true, LEAD)
@@ -497,11 +508,11 @@ async fn one(env: &Env, notice: Notice) -> Result<(), String> {
             );
         }
         Notice::Unverified { reason, held } => {
-            if told(UNVERIFIED).as_deref() == Some(reason.as_str()) {
+            if said == Some(reason.as_str()) {
                 return Ok(());
             }
             remember(env, UNVERIFIED, Some(reason.clone())).await?;
-            let anchor = super::anchor_view(selected);
+            let anchor = selected.and_then(super::anchor_view);
             let kind = if held {
                 EventKind::LeadHeld
             } else {
