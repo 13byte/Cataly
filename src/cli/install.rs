@@ -94,7 +94,7 @@ pub(crate) fn run(p: &Parsed, paths: &Paths) -> Option<Result<(), Failure>> {
             return Some(Ok(()));
         }
         ["extension"] => {
-            out::text(&crate::omp::extension::file());
+            out::text(crate::omp::extension::file());
             return Some(Ok(()));
         }
         ["status"] if p.flag("--install") => return Some(status(p)),
