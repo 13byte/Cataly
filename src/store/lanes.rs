@@ -435,6 +435,14 @@ impl Reads {
         stmt.query_map([], lane_row)?.collect()
     }
 
+    /// Keys of the open lanes in this thread, in key order.
+    pub(crate) fn open_keys_in_thread(&self, thread: &str) -> rusqlite::Result<Vec<String>> {
+        let mut stmt = self.0.prepare(
+            "SELECT key FROM lanes WHERE thread = ?1 AND state != 'closed' ORDER BY key",
+        )?;
+        stmt.query_map([thread], |r| r.get(0))?.collect()
+    }
+
     /// Records of the lanes whose run holds this session handle, in [`Self::lanes`] order. Served
     /// by the `lanes_handle` index, so it reads only those lanes.
     pub(crate) fn records_with_handle(&self, handle: &str) -> rusqlite::Result<Vec<String>> {
