@@ -215,6 +215,15 @@ fn config_dir(paths: &Paths) -> Result<PathBuf, Failure> {
         .ok_or_else(|| Failure::Refused("the config file has no folder".into()))
 }
 
+/// Read before editing: only a missing file may be treated as empty.
+fn read_existing_text(path: &Path) -> Result<String, Failure> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(Failure::Refused(format!("{}: {e}", path.display()))),
+    }
+}
+
 /// What `worker add` enrols.
 struct Enrolment {
     name: String,
@@ -351,7 +360,7 @@ async fn pin_and_write(
         )));
     }
     let pins = enrol::known_hosts(&dir);
-    let text = std::fs::read_to_string(&pins).unwrap_or_default();
+    let text = read_existing_text(&pins)?;
     crate::sys::fs::write_atomic(
         &pins,
         enrol::set_pin(&text, &dest.pin_name(), &blob).as_bytes(),
@@ -482,7 +491,7 @@ async fn init(p: &Parsed, paths: &Paths) -> Result<(), Failure> {
     })?)
     .map_err(|e| Failure::Usage(format!("--hub-key: {e}")))?;
     let file = crate::worker::serve::authorized_keys().map_err(Failure::Refused)?;
-    let text = std::fs::read_to_string(&file).unwrap_or_default();
+    let text = read_existing_text(&file)?;
     if p.flag("--remove") {
         let kept = enrol::replace_line(&text, &key.hub, None);
         if kept != text {

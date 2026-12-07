@@ -222,6 +222,42 @@ fn list(hub: &TestHub) -> Vec<Value> {
         .clone()
 }
 
+#[test]
+fn enrol_preserves_unreadable_ssh_files() {
+    let hub = hub();
+    let w = WorkerBox::new(&hub, "box", 22);
+    let key = first_add(&hub, "dev@box", &[]);
+    let auth = w.authorized_keys();
+    let absent = w
+        .cmd(&["worker", "init", "--hub-key", &key, "--remove"])
+        .output()
+        .unwrap();
+    assert!(absent.status.success(), "{absent:?}");
+    assert!(stdout(&absent).contains("not in"));
+    assert!(!auth.exists());
+    let fingerprint = w.init(&key, &[]);
+
+    let bytes = b"# existing comment \xff\n";
+    let pins = hub.root.join("config/cataly/known_hosts");
+    std::fs::write(&pins, bytes).unwrap();
+    let add = hub.cli(&["worker", "add", "dev@box", "--host-key", &fingerprint]);
+    assert!(!add.status.success(), "{add:?}");
+    assert!(stderr(&add).contains(pins.to_str().unwrap()), "{add:?}");
+    assert!(stderr(&add).contains("UTF-8"), "{add:?}");
+    assert_eq!(std::fs::read(&pins).unwrap(), bytes);
+
+    std::fs::write(&auth, bytes).unwrap();
+    for extra in [None, Some("--remove")] {
+        let mut args = vec!["worker", "init", "--hub-key", key.as_str()];
+        args.extend(extra);
+        let init = w.cmd(&args).output().unwrap();
+        assert!(!init.status.success(), "{init:?}");
+        assert!(stderr(&init).contains(auth.to_str().unwrap()), "{init:?}");
+        assert!(stderr(&init).contains("UTF-8"), "{init:?}");
+        assert_eq!(std::fs::read(&auth).unwrap(), bytes);
+    }
+}
+
 /// Enrolment in two steps, the pin, the forced command, list and doctor over the real stream, a
 /// changed host key refused, a missing forced command refused, and removal.
 #[test]
