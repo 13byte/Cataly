@@ -2068,20 +2068,15 @@ impl<R: Runtime> Lanes<R> {
         room: &str,
     ) -> Result<Option<Result<String, String>>, String> {
         let thread = format!("{relay}:{room}");
-        let rows = self
+        let mut owners = self
             .env
             .store
-            .read(|r| r.lanes(true))
+            .read(move |r| r.open_keys_in_thread(&thread))
             .await
             .map_err(|e| e.to_string())?;
-        let owners: Vec<String> = rows
-            .into_iter()
-            .filter(|r| r.thread.as_deref() == Some(thread.as_str()))
-            .map(|r| r.key)
-            .collect();
-        Ok(match owners.as_slice() {
-            [] => None,
-            [one] => Some(Ok(one.clone())),
+        Ok(match owners.len() {
+            0 => None,
+            1 => owners.pop().map(Ok),
             _ => Some(Err(format!(
                 "work sessions {} all claim this thread",
                 owners.join(", ")
@@ -2448,6 +2443,55 @@ mod tests {
             counts.work_error.as_deref(),
             Some("work session broken has an unreadable record")
         );
+    }
+
+    #[tokio::test]
+    async fn thread_owner_matches_only_open_lanes_and_orders_conflicts() {
+        let (store, _writer, dir) = crate::store::tests::open_temp("thread-owner");
+        let (lanes, _) = registration_lane(store, &dir).await;
+        let db = rusqlite::Connection::open(dir.join("cataly.db")).unwrap();
+        db.execute_batch(
+            "INSERT INTO lanes (key, state, thread, opened_ms, revision, record) VALUES
+             ('another-room', 'running', 'discord:100', 1, 0, '{}'),
+             ('another-relay', 'running', 'slack:10', 1, 0, '{}'),
+             ('finished', 'closed', 'discord:10', 1, 0, '{}');",
+        )
+        .unwrap();
+        assert_eq!(lanes.owner("discord", "10").await.unwrap(), None);
+
+        db.execute(
+            "INSERT INTO lanes (key, state, thread, opened_ms, revision, record)
+             VALUES ('zeta', 'running', 'discord:10', 1, 0, '{}')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            lanes.owner("discord", "10").await.unwrap(),
+            Some(Ok("zeta".into()))
+        );
+
+        db.execute_batch(
+            "INSERT INTO lanes (key, state, thread, opened_ms, revision, record) VALUES
+             ('epsilon', 'closing', 'discord:10', 1, 0, '{}'),
+             ('delta', 'rejected', 'discord:10', 1, 0, '{}'),
+             ('charlie', 'claimed', 'discord:10', 1, 0, '{}'),
+             ('bravo', 'held', 'discord:10', 1, 0, '{}'),
+             ('alpha', 'starting', 'discord:10', 1, 0, '{}');",
+        )
+        .unwrap();
+        assert_eq!(
+            lanes.owner("discord", "10").await.unwrap(),
+            Some(Err(
+                "work sessions alpha, bravo, charlie, delta, epsilon, zeta all claim this thread"
+                    .into()
+            ))
+        );
+        db.execute(
+            "UPDATE lanes SET state = 'closed' WHERE thread = 'discord:10'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(lanes.owner("discord", "10").await.unwrap(), None);
     }
 
     #[tokio::test]
