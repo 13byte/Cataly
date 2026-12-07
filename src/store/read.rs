@@ -224,6 +224,34 @@ impl Reads {
             .collect()
     }
 
+    /// A single transition-memory value, addressed by its primary key.
+    pub(crate) fn memory_value(
+        &self,
+        job: &str,
+        subject: &str,
+        condition: &str,
+        dry: bool,
+    ) -> rusqlite::Result<Option<String>> {
+        self.0
+            .prepare_cached(
+                "SELECT value FROM job_memory WHERE job = ?1 AND subject = ?2 AND condition = ?3 AND dry = ?4",
+            )?
+            .query_row(params![job, subject, condition, dry], |r| r.get(0))
+            .optional()
+    }
+
+    /// The end of the newest completed live run without an execution error.
+    /// A nonzero exit is still a good tick for health: the command ran.
+    pub(crate) fn last_good_run(&self, job: &str) -> rusqlite::Result<Option<i64>> {
+        self.0
+            .prepare_cached(
+                "SELECT ended_ms FROM job_runs WHERE job = ?1 AND dry = 0 \
+                 AND ended_ms IS NOT NULL AND outcome NOT GLOB 'error*' ORDER BY id DESC LIMIT 1",
+            )?
+            .query_row([job], |r| r.get(0))
+            .optional()
+    }
+
     /// The newest run of every job.
     pub(crate) fn last_runs(&self) -> rusqlite::Result<Vec<RunRecord>> {
         let mut stmt = self.0.prepare_cached(&format!(
