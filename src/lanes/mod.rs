@@ -2446,6 +2446,101 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn voice_reports_follow_the_current_run_after_reopen() {
+        let (store, _writer, dir) = crate::store::tests::open_temp("voice-reports");
+        let (lanes, mut rec) = registration_lane(store.clone(), &dir).await;
+        let base = rec.opened_ms;
+        for (key, thread, state) in [
+            ("alpha", "t2", State::Running),
+            ("omega", "t1", State::Running),
+            ("closed", "t3", State::Closed),
+        ] {
+            let mut other = rec.clone();
+            other.key = key.into();
+            other.thread = Some(thread.into());
+            other.state = state;
+            other.closed_ms = (state == State::Closed).then_some(base + 350);
+            lanes
+                .save(&other, None, Some("opened".into()))
+                .await
+                .unwrap();
+        }
+        let db = rusqlite::Connection::open(dir.join("cataly.db")).unwrap();
+        let report = |key, number, run, at_ms, kind, text| {
+            db.execute(
+                "INSERT INTO reports (key, number, run_id, at_ms, kind, text, evidence, new_items, relay) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, '[]', 0, 'posted')",
+                rusqlite::params![key, number, run, at_ms, kind, text],
+            )
+            .unwrap();
+        };
+        report("registration", 1, "run", base + 100, "stopped", "old run");
+        report("alpha", 1, "run", base + 300, "progress", "older number");
+        report("alpha", 2, "run", base + 200, "progress", "alpha");
+        report("omega", 1, "run", base + 200, "progress", "omega");
+        report("closed", 1, "run", base + 350, "finished", "closed");
+
+        let line = |key, kind, at_ms, text| {
+            format!(
+                "{key} ({kind}, {}): {text}",
+                crate::jobs::instant_text(at_ms)
+            )
+        };
+        let alpha = line("alpha", "progress", base + 200, "alpha");
+        let omega = line("omega", "progress", base + 200, "omega");
+        let old = line("registration", "stopped", base + 100, "old run");
+        assert_eq!(
+            lanes.newest_reports(8, 350).await.unwrap(),
+            [omega.as_str(), alpha.as_str(), old.as_str()].join("\n")
+        );
+
+        let (_, rev) = lanes.load(&rec.key).await.unwrap();
+        rec.run_id = "reopened".into();
+        rec.opened_ms = base + 150;
+        assert!(matches!(
+            store
+                .lanes(LaneWrite::Save {
+                    key: rec.key.clone(),
+                    state: rec.state.name().into(),
+                    outcome: None,
+                    thread: rec.thread.clone(),
+                    opened_ms: rec.opened_ms,
+                    closed_ms: None,
+                    record: serde_json::to_string(&rec).unwrap(),
+                    expect: Some(rev),
+                    note: Some("reopened".into()),
+                    reopen: true,
+                    owner: None,
+                })
+                .await
+                .unwrap(),
+            LaneDone::Saved(_)
+        ));
+        assert_eq!(
+            lanes.newest_reports(8, 350).await.unwrap(),
+            [omega.as_str(), alpha.as_str()].join("\n")
+        );
+
+        report(
+            "registration",
+            2,
+            "reopened",
+            base + 200,
+            "progress",
+            "new run",
+        );
+        let new = line("registration", "progress", base + 200, "new run");
+        assert_eq!(
+            lanes.newest_reports(8, 350).await.unwrap(),
+            [new.as_str(), omega.as_str(), alpha.as_str()].join("\n")
+        );
+        assert_eq!(
+            lanes.newest_reports(2, 350).await.unwrap(),
+            [new.as_str(), omega.as_str()].join("\n")
+        );
+    }
+
+    #[tokio::test]
     async fn thread_owner_matches_only_open_lanes_and_orders_conflicts() {
         let (store, _writer, dir) = crate::store::tests::open_temp("thread-owner");
         let (lanes, _) = registration_lane(store, &dir).await;
