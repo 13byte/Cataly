@@ -42,11 +42,10 @@ fn migrate(state: &Path, config_file: &Path, config: &mut Config) -> Result<(), 
     match progress {
         Some(Progress::Done) => return Ok(()),
         Some(Progress::Pending { target, configure }) => {
-            let committed = file::snapshot(&target)?.bytes.is_some_and(|bytes| {
-                bytes
-                    .split(|&b| b == b'\n')
-                    .any(|line| line == IMPORT_MARKER)
-            });
+            let committed = file::snapshot(&target)?
+                .bytes
+                .as_deref()
+                .is_some_and(imported);
             if committed {
                 if configure && lead.instructions.is_none() {
                     *config = configure_instructions(config_file, &target)?;
@@ -81,6 +80,12 @@ fn migrate(state: &Path, config_file: &Path, config: &mut Config) -> Result<(), 
     }
 
     let mut before = file::snapshot(&target)?;
+    if before.bytes.as_deref().is_some_and(imported) {
+        if configure {
+            *config = configure_instructions(config_file, &target)?;
+        }
+        return record(&receipt, &Progress::Done);
+    }
     if before.bytes.is_none() {
         // Reserve a missing path without overwriting an owner file that appeared meanwhile.
         // Publishing over this empty private file then needs only one atomic rename.
@@ -111,6 +116,12 @@ fn migrate(state: &Path, config_file: &Path, config: &mut Config) -> Result<(), 
     record(&receipt, &Progress::Done)
 }
 
+fn imported(bytes: &[u8]) -> bool {
+    bytes
+        .split(|&b| b == b'\n')
+        .any(|line| line == IMPORT_MARKER)
+}
+
 fn canonical(path: &Path) -> Result<PathBuf, String> {
     fs::canonical_file(path).map_err(|e| format!("{}: {e}", path.display()))
 }
@@ -137,6 +148,32 @@ fn configure_instructions(config_file: &Path, target: &Path) -> Result<Config, S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restored_instructions_are_not_imported_twice_without_the_journal() {
+        let state = fs::tests::scratch("restored-profile");
+        std::fs::create_dir_all(state.join("files/profile")).unwrap();
+        let config_file = state.join("config.toml");
+        let original = b"[cataly]\nmodel = 'fake/chat'\n";
+        fs::create_atomic(&config_file, original).unwrap();
+        fs::create_atomic(&state.join("profile.md"), b"Legacy note.").unwrap();
+        let target = load(&state, &config_file)
+            .unwrap()
+            .lead
+            .unwrap()
+            .instructions
+            .unwrap();
+        let first = std::fs::read(&target).unwrap();
+        for restore_config in [false, true] {
+            std::fs::remove_file(state.join("profile-migration.json")).unwrap();
+            if restore_config {
+                fs::write_atomic(&config_file, original).unwrap();
+            }
+            let lead = load(&state, &config_file).unwrap().lead.unwrap();
+            assert_eq!(lead.instructions.as_ref(), Some(&target));
+            assert_eq!(std::fs::read(&target).unwrap(), first);
+        }
+    }
 
     #[test]
     fn profile_migration_saves_instructions_in_the_effective_chat_section() {
