@@ -180,9 +180,8 @@ async fn switched(hub: &Hub, params: &Value, worker: Option<&str>) -> Option<(St
                 }
                 moves.push((known, previous));
             }
-            for row in r.lanes(true)? {
-                let Ok(rec) = serde_json::from_str::<crate::lanes::record::Record>(&row.record)
-                else {
+            for record in r.open_records_with_session(&session)? {
+                let Ok(rec) = serde_json::from_str::<crate::lanes::record::Record>(&record) else {
                     continue;
                 };
                 if rec.worker.as_deref() == from.as_deref()
