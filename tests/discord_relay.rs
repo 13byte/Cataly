@@ -3455,6 +3455,73 @@ fn owner_return_brings_one_digest_to_the_lead() {
     assert!(hub.stop().success());
 }
 
+/// OJ req. 51: the requested digest groups current and archived session statuses together,
+/// without listing session warnings again as general warnings or including ordinary work reports.
+#[test]
+fn requested_digest_groups_current_and_legacy_session_events() {
+    let fake = FakeDiscord::start();
+    let mut hub = relay_hub(&fake, &[], "");
+    hub.start();
+    ready(&hub);
+    assert!(hub.stop().success());
+
+    let session_events = [
+        ("chat.started", "info"),
+        ("chat.refused", "error"),
+        ("chat.slow", "warning"),
+        ("chat.held", "warning"),
+        ("lead.started", "info"),
+        ("lead.refused", "error"),
+        ("lead.slow", "warning"),
+        ("lead.held", "warning"),
+        ("session.stopped", "warning"),
+    ];
+    let other_events = [
+        ("pr.check_failed", "warning"),
+        ("job.failed", "error"),
+        ("work.message", "info"),
+        ("work.submitted", "info"),
+    ];
+    // Write fixtures while the hub is stopped; the old names are already durable on upgraded hubs.
+    {
+        let db = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
+        for (kind, severity) in session_events.into_iter().chain(other_events) {
+            db.execute(
+                "INSERT INTO events (at_ms, job, subject, kind, severity, text, urgent, dry) \
+                 VALUES (946684800000, 'fixture', 'fixture', ?1, ?2, ?3, 0, 0)",
+                rusqlite::params![kind, severity, format!("digest fixture {kind}")],
+            )
+            .unwrap();
+        }
+    }
+
+    hub.start();
+    ready(&hub);
+    let mut lead = ToolBridge::connect(&hub);
+    let (digest, error) = lead.tool(&json!({
+        "op": "digest", "since": "2000-01-01T00:00:00Z"
+    }));
+    assert!(!error, "{digest}");
+    let (github, rest) = digest.split_once("\nSessions: ").unwrap();
+    let (sessions, warnings) = rest.split_once("\nWarnings and errors: ").unwrap();
+    for (kind, _) in session_events {
+        let note = format!("digest fixture {kind}");
+        assert!(sessions.contains(note.as_str()), "{digest}");
+        assert_eq!(digest.matches(note.as_str()).count(), 1, "{digest}");
+    }
+    assert!(
+        github.contains("digest fixture pr.check_failed"),
+        "{digest}"
+    );
+    assert!(warnings.contains("digest fixture job.failed"), "{digest}");
+    assert!(!digest.contains("digest fixture work.message"), "{digest}");
+    assert!(
+        !digest.contains("digest fixture work.submitted"),
+        "{digest}"
+    );
+    assert!(hub.stop().success());
+}
+
 /// A message from someone else is data: with the removed `others` keys still in the config, it is
 /// neither handed to the lead nor reported, and no event names it.
 #[test]

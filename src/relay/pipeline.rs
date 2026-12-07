@@ -603,7 +603,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
             match rows {
                 Ok(rows) => {
                     let picked = context::rank(&inbound.text, &inbound.message, &rows);
-                    if let Some(line) = context::recall_line(&picked, &inbound.text) {
+                    if let Some(line) = context::recall_line(&picked) {
                         extra.push(line);
                     }
                 }

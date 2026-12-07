@@ -243,8 +243,7 @@ pub(crate) fn tokens(text: &str) -> HashSet<String> {
 }
 
 /// The rows to show for `query`: rows sharing rare words, best first, ties to the newer; the
-/// message itself excluded; at most four, then in time order (DISC-IN req. 57-58). `rows` are newest
-/// first.
+/// message itself excluded; at most four (DISC-IN req. 57-58). `rows` are newest first.
 pub(crate) fn rank<'a>(query: &str, exclude: &str, rows: &'a [RecallRow]) -> Vec<&'a RecallRow> {
     let wanted = tokens(query);
     if wanted.is_empty() {
@@ -274,24 +273,21 @@ pub(crate) fn rank<'a>(query: &str, exclude: &str, rows: &'a [RecallRow]) -> Vec
         .collect();
     // Newest rows come first in `rows`, so the lower index wins a tie.
     scored.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-    let mut picked: Vec<&RecallRow> = scored
+    scored
         .into_iter()
         .take(SHOWN_ROWS)
         .filter_map(|(_, i)| rows.get(i))
-        .collect();
-    picked.sort_by_key(|r| r.at_ms);
-    picked
+        .collect()
 }
 
-/// The lookup line (DISC-IN req. 58): at most 3 KiB; the lowest-ranked rows go first when it is
-/// longer. `picked` is in time order.
-pub(crate) fn recall_line(picked: &[&RecallRow], query: &str) -> Option<String> {
-    let order = rank_order(picked, query);
-    let mut keep: Vec<usize> = (0..picked.len()).collect();
-    loop {
+/// The lookup line (DISC-IN req. 58): at most 3 KiB, in time order. `picked` is in relevance
+/// order; the lowest-ranked rows go first when the line is too long.
+pub(crate) fn recall_line(mut picked: &[&RecallRow]) -> Option<String> {
+    while let Some((_, rest)) = picked.split_last() {
+        let mut ordered = picked.to_vec();
+        ordered.sort_by_key(|r| r.at_ms);
         let mut line = "[earlier]".to_string();
-        for i in &keep {
-            let Some(r) = picked.get(*i) else { continue };
+        for r in ordered {
             let when = jiff::Timestamp::from_millisecond(r.at_ms)
                 .map_or_default(|t| t.strftime("%Y-%m-%dT%H:%MZ").to_string());
             let text: String = r
@@ -306,28 +302,12 @@ pub(crate) fn recall_line(picked: &[&RecallRow], query: &str) -> Option<String> 
                 .collect();
             let _ = write!(line, " | {when} {} in {}: {text}", r.who, r.conversation);
         }
-        if keep.is_empty() {
-            return None;
-        }
         if line.len() <= LINE_MAX {
             return Some(line);
         }
-        // Drop the lowest-ranked row still kept.
-        let worst = order.iter().rev().find(|i| keep.contains(i)).copied();
-        keep.retain(|i| Some(*i) != worst);
+        picked = rest;
     }
-}
-
-/// Indices of `picked` from best to worst by the same score as [`rank`].
-fn rank_order(picked: &[&RecallRow], query: &str) -> Vec<usize> {
-    let wanted = tokens(query);
-    let mut scored: Vec<(usize, usize)> = picked
-        .iter()
-        .enumerate()
-        .map(|(i, r)| (tokens(&r.text).intersection(&wanted).count(), i))
-        .collect();
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
-    scored.into_iter().map(|(_, i)| i).collect()
+    None
 }
 
 #[cfg(test)]
@@ -372,17 +352,40 @@ mod tests {
         assert_eq!(ids, vec!["m2"], "the message itself is excluded");
         let picked = rank("staging deploy earlier", "x", &rows);
         let ids: Vec<_> = picked.iter().map(|r| r.message.as_str()).collect();
-        assert_eq!(ids, vec!["m1", "m2", "m4", "m5"]);
-        let line = recall_line(&picked, "staging deploy").unwrap();
-        assert!(
-            line.starts_with("[earlier] | 1970-01-01T00:00Z owner in c1:"),
-            "{line}"
+        assert_eq!(ids, vec!["m5", "m4", "m2", "m1"]);
+        let line = recall_line(&picked).unwrap();
+        assert_eq!(
+            line,
+            concat!(
+                "[earlier] | 1970-01-01T00:00Z owner in c1: you said the canary deploy rolled back",
+                " | 1970-01-01T00:00Z lead in c1: the canary deploy rolled back",
+                " | 1970-01-01T00:00Z lead in c1: staging is fine",
+                " | 1970-01-01T00:00Z owner in c1: the staging deploy failed again",
+            )
         );
         let long: Vec<RecallRow> = (0..4)
             .map(|i| row(i, "lead", "m", &format!("deploy {}", "w ".repeat(400))))
             .collect();
         let refs: Vec<&RecallRow> = long.iter().collect();
-        let line = recall_line(&refs, "deploy").unwrap();
+        let line = recall_line(&refs).unwrap();
         assert!(line.len() <= LINE_MAX, "{}", line.len());
+    }
+
+    #[test]
+    fn recall_line_keeps_rare_words_when_rows_exceed_byte_budget() {
+        let padding = "가나다라마바사".repeat(100);
+        let common = format!("deploy staging {padding}");
+        let rare = format!("canary {padding}");
+        let rows = vec![
+            row(4, "lead", "m4", &common),
+            row(3, "lead", "m3", &common),
+            row(2, "owner", "m2", &common),
+            row(1, "owner", "m1", &rare),
+        ];
+
+        let picked = rank("지난번 canary deploy staging", "x", &rows);
+        let line = recall_line(&picked).unwrap();
+        assert!(line.len() <= LINE_MAX, "{}", line.len());
+        assert!(line.contains("canary") && !line.contains("deploy staging"));
     }
 }

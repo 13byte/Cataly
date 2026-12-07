@@ -229,6 +229,22 @@
 - The README on npm now links to the right documentation sections, including the 0.2.11 upgrade notes.
 - A PR follower with no watched pull requests no longer fails when it cannot read the `gh` login.
 - Closing a worker connection immediately after it starts no longer loses the close notification.
+- Worker connections now queue at most 16 channels waiting to be accepted, rather than up to 33.
+- The away digest lists Cataly's chat status changes under Sessions again, with older session
+  records still shown and no duplicate chat warnings.
+- Jobs with many remembered items do less work when looking up and listing their saved conditions.
+- Worker bridge connections now recover from temporary socket accept errors; a permanent error
+  ends the worker connection so the hub can reconnect.
+- Proof commands that exit unexpectedly or time out now show complete stderr diagnostics ahead of
+  stdout progress messages.
+- Earlier-conversation recall now keeps the most relevant messages when the context line exceeds
+  3 KiB, rather than dropping a distinctive match in favour of more common words.
+- The ops panel reports unreadable work-session records as errors, without counting them as waiting for you.
+- The ops panel and alerts use their embedded artwork without scheduling a blocking task on every
+  refresh when no image files are configured.
+- The ops panel now shows when cached usage was last read if refreshing it fails.
+- `cataly setup` now says when a health or pressure job cannot be added because another job
+  already uses its name, and keeps that job unchanged.
 - A rate-limit delay too long for a `Duration` (for example `retry_after: 1e20` from a server or
   proxy) no longer panics the task that made the call: a Discord, Telegram or Slack relay, or a
   release check against GitHub. Such a delay now counts like any other wait over 60 s: the call
