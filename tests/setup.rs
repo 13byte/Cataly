@@ -1138,6 +1138,12 @@ fn voice_provider_gemini_and_back() {
     }
     assert_eq!(config_warnings(&hub), json!([]), "Gemini voice would start");
 
+    // Switch from a hand-edited, but equivalent, config with quoted TOML keys.
+    let text = text
+        .replace("[voice]", "[\"voice\"] # custom voice section")
+        .replace("live_prices =", "'live_prices' =")
+        .replace("spending_cap_usd = 5.0", "'spending_cap_usd' = 5.0 # cap");
+    hub.write_config(&text);
     let (ok, _, stderr) = run_with(&hub, &base, &["--voice-provider", "openai", "--yes"]);
     assert!(ok, "{stderr}");
     let text = read(&hub.config_path());
@@ -1147,11 +1153,15 @@ fn voice_provider_gemini_and_back() {
         "backend_model = \"gpt-5.6-luna\"",
         "voice = \"marin\"",
         "speech_price_per_minute = 0.06",
-        "spending_cap_usd = 5.0",
+        "'spending_cap_usd' = 5.0 # cap",
     ] {
         assert!(text.contains(line), "{line} missing:\n{text}");
     }
     assert!(!text.contains("live_prices"), "{text}");
+    assert!(
+        text.contains("[\"voice\"] # custom voice section"),
+        "{text}"
+    );
     assert_eq!(config_warnings(&hub), json!([]), "OpenAI voice would start");
 }
 

@@ -317,6 +317,8 @@
   when Cataly tells you about a hold or slow start.
 - Rollback refusals now name the rejected settings in both your original config and the
   rewritten compatibility copy if the previous version rejects both.
+- Setup now switches voice providers in configs with quoted TOML keys without rewriting
+  unrelated settings.
 - First Discord setup still sets up text chat when voice tuning flags are given but the default
   key is missing, unless `--voice on` explicitly enables voice.
 - Cataly now recognizes `rc.10` as newer than `rc.2` when checking or installing a prerelease.
