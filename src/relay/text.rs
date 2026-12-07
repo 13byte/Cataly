@@ -636,10 +636,14 @@ pub(crate) fn render_tables(text: &str) -> String {
     let mut i = 0;
     let mut changed = false;
     while let Some(line) = lines.get(i) {
-        let runs = (0..line.len()).filter(|at| {
-            backtick_run(line, *at) >= 3 && (*at == 0 || line.as_bytes().get(at - 1) != Some(&b'`'))
-        });
-        let toggles = runs.count();
+        let bytes = line.as_bytes();
+        let toggles = bytes
+            .windows(3)
+            .enumerate()
+            .filter(|(at, window)| {
+                *window == b"```" && (*at == 0 || bytes.get(*at - 1) != Some(&b'`'))
+            })
+            .count();
         if in_block || toggles > 0 {
             in_block ^= toggles % 2 == 1;
             out.push((*line).to_string());
@@ -873,6 +877,20 @@ mod tests {
         let wide = "| 名前 | x |\n|---|---|\n| 漢字漢字 | y |";
         assert!(render_tables(wide).contains("漢字漢字 | y"));
         assert!(render_tables(wide).contains("名前     | x"));
+    }
+
+    #[test]
+    fn tables_render_after_long_paired_fences() {
+        let open = "`".repeat(8192);
+        let close = "`".repeat(8193);
+        let prefix = format!("```한글````\n{open}\n| a | b |\n|---|---|\n| 1 | 2 |\n{close}\n");
+        let text = format!("{prefix}| `a` | ``b`` |\n|---|---|\n| x | y |");
+        let out = render_tables(&text);
+        assert_eq!(
+            out,
+            format!("{prefix}```\n`a` | ``b``\n--- | -----\nx   | y\n```")
+        );
+        assert_eq!(render_tables(&out), out);
     }
 
     #[test]
