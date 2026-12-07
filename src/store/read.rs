@@ -107,9 +107,13 @@ impl Reads {
     /// The newest `limit` events, oldest first.
     pub(crate) fn events_latest(&self, limit: u32) -> rusqlite::Result<Vec<EventRecord>> {
         let mut stmt = self.0.prepare_cached(&format!(
-            "SELECT * FROM (SELECT {EVENT_COLUMNS} FROM events ORDER BY id DESC LIMIT ?1) ORDER BY id"
+            "SELECT {EVENT_COLUMNS} FROM events ORDER BY id DESC LIMIT ?1"
         ))?;
-        stmt.query_map([limit], event_from_row)?.collect()
+        let mut events = stmt
+            .query_map([limit], event_from_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        events.reverse();
+        Ok(events)
     }
 
     /// Whether a `timer.fired` event of timer `name`, set at `set_ms`, named the answer ID `id` for
