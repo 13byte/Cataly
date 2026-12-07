@@ -115,15 +115,6 @@ impl Provider {
         }
     }
 
-    /// The provider's API, used when the config names none.
-    #[must_use]
-    pub fn default_api_base(&self) -> &'static str {
-        match self {
-            Self::OpenAi { .. } => defaults::API_BASE,
-            Self::Gemini { .. } => defaults::GEMINI_API_BASE,
-        }
-    }
-
     /// The HTTP header that carries the provider key, with its value.
     #[must_use]
     pub fn auth(&self, key: &str) -> (&'static str, String) {
