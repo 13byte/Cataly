@@ -750,6 +750,16 @@ impl Reads {
         )
     }
 
+    /// Count in-doubt rows without reading message bodies. Include the partial index predicate.
+    pub(crate) fn inbox_in_doubt_count(&self, target: &str) -> rusqlite::Result<i64> {
+        self.0.query_row(
+            "SELECT count(*) FROM inbox WHERE target = ?1 AND state = 'in_doubt' \
+             AND state IN ('pending', 'sent', 'in_doubt')",
+            [target],
+            |r| r.get(0),
+        )
+    }
+
     /// One inbox row.
     pub(crate) fn inbox_row(&self, id: i64) -> rusqlite::Result<Option<InboxRow>> {
         self.0

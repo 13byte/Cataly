@@ -335,3 +335,68 @@ fn in_doubt_deliveries_allow_lifecycle_settlement_but_keep_worktrees() {
     }
     hub.stop();
 }
+
+#[test]
+fn delivery_doubt_status_counts_only_target_in_doubt_and_keeps_retained_reason() {
+    let (mut hub, _) = lane_hub("");
+    start(&mut hub);
+    // Park the sessions so the mailbox rows remain unchanged while status reads them.
+    for key in ["mixed", "retained", "clear"] {
+        open(&hub, key, &json!({}));
+        lane(&hub, "stop", &json!({"key":key,"reason":"later"})).unwrap();
+    }
+    let conn = db(&hub);
+    for key in ["mixed", "retained", "clear"] {
+        for state in ["pending", "sent", "delivered", "failed"] {
+            conn.execute(
+                "INSERT INTO inbox(target,sender,text,urgent,owner,state,created_ms,updated_ms) \
+                 VALUES (?1,'owner','instruction',0,0,?2,unixepoch()*1000,unixepoch()*1000)",
+                [key, state],
+            )
+            .unwrap();
+        }
+    }
+    for (key, identity) in [
+        ("mixed", None),
+        ("mixed", Some("in-doubt:notice")),
+        ("lane:clear", None),
+    ] {
+        conn.execute(
+            "INSERT INTO inbox(target,sender,text,urgent,owner,identity,state,created_ms,updated_ms) \
+             VALUES (?1,'owner','uncertain instruction',1,1,?2,'in_doubt',unixepoch()*1000,unixepoch()*1000)",
+            rusqlite::params![key, identity],
+        )
+        .unwrap();
+    }
+    conn.execute(
+        "UPDATE lanes SET record=json_set(record, '$.doubt', 'retained steering uncertainty') \
+         WHERE key='retained'",
+        [],
+    )
+    .unwrap();
+
+    let expected = [
+        (
+            "mixed",
+            json!("2 delivery(s) in doubt; worktrees kept; delivery outcome is unknown"),
+        ),
+        (
+            "retained",
+            json!("0 delivery(s) in doubt; worktrees kept; retained steering uncertainty"),
+        ),
+        ("clear", Value::Null),
+    ];
+    let all = hub.json(&["status", "work", "--all", "--json"]);
+    for (key, doubt) in expected {
+        let status = hub.json(&["status", "work", key, "--json"]);
+        assert_eq!(status[0]["delivery_doubt"], doubt, "{status}");
+        let row = all
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["key"] == key)
+            .unwrap();
+        assert_eq!(row["delivery_doubt"], doubt, "{row}");
+    }
+    hub.stop();
+}
