@@ -205,6 +205,8 @@
 
 ### Fixes
 
+- New unanswered messages and unfinished restart follow-ups are reminded even when older ones have
+  used all three reminders; Cataly no longer sleeps while a reply reminder is still due.
 - A rate-limit delay too long for a `Duration` (for example `retry_after: 1e20` from a server or
   proxy) no longer panics the task that made the call: a Discord, Telegram or Slack relay, or a
   release check against GitHub. Such a delay now counts like any other wait over 60 s: the call

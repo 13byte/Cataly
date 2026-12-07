@@ -28,7 +28,7 @@ use crate::omp::tools::{LANE_BRIDGE, LANE_BRIDGE_LEGACY, LEAD_BRIDGE, LEAD_BRIDG
 use crate::params as p;
 use crate::proto::{Response, code};
 use crate::store::Store;
-use crate::store::lead::{LeadDone, LeadWrite, OwedOpen, REMINDERS_MAX};
+use crate::store::lead::{LeadDone, LeadWrite, OwedOpen};
 use crate::store::relay::OWED_WINDOW_MS;
 use crate::sys::now_ms;
 
@@ -886,15 +886,11 @@ pub(crate) async fn stop_gate(hub: &Hub, answered: bool) -> Option<String> {
 async fn restart_notice(store: &Store, now: i64) -> Option<String> {
     let since = now - OWED_WINDOW_MS;
     let owed = store
-        .read(move |r| r.restart_results_owed(since))
+        .read(move |r| r.restart_results_to_remind(since))
         .await
         .ok()?;
     let mut lines = Vec::new();
-    for o in owed
-        .iter()
-        .filter(|o| o.reminders < REMINDERS_MAX)
-        .take(STOP_LIST)
-    {
+    for o in owed.iter().take(STOP_LIST) {
         let took = store
             .lead(LeadWrite::RemindRestart {
                 relay: o.relay.clone(),
@@ -921,11 +917,7 @@ async fn restart_notice(store: &Store, now: i64) -> Option<String> {
 /// `tool_answers`: only Cataly's `answer` calls post (`[cataly] answers = "tool"`).
 async fn owed_notice(store: &Store, now: i64, tool_answers: bool) -> Option<String> {
     let since = now - OWED_WINDOW_MS;
-    let open = store.read(move |r| r.owed_open(since)).await.ok()?;
-    let open: Vec<_> = open
-        .into_iter()
-        .filter(|o| o.reminders < REMINDERS_MAX)
-        .collect();
+    let open = store.read(move |r| r.owed_to_remind(since)).await.ok()?;
     let mut lines = Vec::new();
     for o in open.iter().take(STOP_LIST) {
         let took = store
@@ -976,6 +968,7 @@ pub(crate) fn owed_line(o: &OwedOpen) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::lead::REMINDERS_MAX;
 
     /// An owed Telegram request keeps the lead from stopping, carries its own tag and takes its
     /// reminder on the Telegram record (OPC req. 8-9 are relay-neutral).
@@ -1012,8 +1005,18 @@ mod tests {
             .await
             .unwrap();
         assert!(notice.contains("- [telegram c/12] at "), "{notice}");
-        let open = store.read(|r| r.owed_open(0)).await.unwrap();
-        assert_eq!((open[0].relay.as_str(), open[0].reminders), ("telegram", 1));
+        let reminders = store
+            .read(|r| {
+                r.0.query_row(
+                    "SELECT reminders FROM owed_replies WHERE relay = 'telegram' AND room = 'c' \
+                     AND message = '12'",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+            })
+            .await
+            .unwrap();
+        assert_eq!(reminders, 1);
     }
 
     /// Writes every open lead inbox entry to the lead, as one sent delivery.
@@ -1115,17 +1118,130 @@ mod tests {
         assert_eq!(restart_notice(&store, now).await, None, "three reminders");
         assert_eq!(store.read(Reads::owed_reply_count).await.unwrap(), 1);
         relay(out("12~restart")).await.unwrap();
-        assert!(
-            store
-                .read(move |r| r.restart_results_owed(now - OWED_WINDOW_MS))
-                .await
-                .unwrap()
-                .is_empty(),
-            "a stored result is no longer reminded"
-        );
         assert_eq!(store.read(Reads::owed_reply_count).await.unwrap(), 1);
         relay(done("12~restart")).await.unwrap();
         assert_eq!(store.read(Reads::owed_reply_count).await.unwrap(), 0);
+    }
+
+    /// Seed both kinds of obligations with 200 exhausted reminders ahead of one fresh reminder.
+    fn seed_reminder_window(db: &mut rusqlite::Connection, now: i64) {
+        use rusqlite::params;
+
+        let tx = db.transaction().unwrap();
+        for i in 1..=201 {
+            let message = i.to_string();
+            let at = now - 201 + i;
+            let reminders = if i <= 200 { REMINDERS_MAX } else { 0 };
+            for (room, answer) in [("ordinary", "waiting"), ("restart", "posted")] {
+                tx.execute(
+                    "INSERT INTO handoffs (relay, room, message, seq, target, request_id, \
+                         digest, state, answer, created_ms, updated_ms) \
+                         VALUES ('discord', ?1, ?2, ?3, 'lead', ?4, 'd', 'handed', ?5, ?6, ?6)",
+                    params![
+                        room,
+                        message,
+                        i,
+                        format!("discord:{room}:{message}"),
+                        answer,
+                        at
+                    ],
+                )
+                .unwrap();
+            }
+            tx.execute(
+                "INSERT INTO owed_replies (relay, room, message, admitted_ms, text, reminders) \
+                 VALUES ('discord', 'ordinary', ?1, ?2, 'request', ?3)",
+                params![message, at, reminders],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO inbox (id, target, sender, text, urgent, owner, state, created_ms, updated_ms) \
+                 VALUES (?1, 'lead', 'hub', 'check', 1, 0, 'delivered', ?2, ?2)",
+                params![i, at],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO restart_follow_ups (relay, room, message, prompt, armed_ms, inbox_id, reminders) \
+                 VALUES ('discord', 'restart', ?1, 'check', ?2, ?3, ?4)",
+                params![message, at, i, reminders],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+
+    /// The 200 oldest open obligations may all have exhausted their reminders. They still belong
+    /// in a rollover handoff, but must not hide a newer reminder from the stop or idle gates.
+    #[tokio::test]
+    async fn exhausted_replies_do_not_hide_new_reminders() {
+        use crate::store::relay::RelayWrite;
+
+        let (store, _writer, dir) = crate::store::tests::open_temp("reminder-window");
+        let now = now_ms();
+        seed_reminder_window(
+            &mut rusqlite::Connection::open(dir.join("cataly.db")).unwrap(),
+            now,
+        );
+        let since = now - OWED_WINDOW_MS;
+        let open = store.read(|r| r.owed_open(0)).await.unwrap();
+        assert_eq!(open.len(), 200);
+        assert_eq!(open.first().unwrap().message, "1");
+        assert_eq!(open.last().unwrap().message, "200");
+        let due = store.read(move |r| r.owed_to_remind(since)).await.unwrap();
+        assert_eq!(
+            due.into_iter().map(|o| o.message).collect::<Vec<_>>(),
+            ["201"]
+        );
+
+        for _ in 0..REMINDERS_MAX {
+            let notice = owed_notice(&store, now, false).await.unwrap();
+            assert!(notice.contains("- [discord ordinary/201] at "), "{notice}");
+            assert_eq!(
+                notice.lines().filter(|line| line.starts_with("- ")).count(),
+                1
+            );
+        }
+        assert_eq!(owed_notice(&store, now, false).await, None);
+        assert_eq!(
+            store
+                .read(move |r| r.owed_to_remind(since))
+                .await
+                .unwrap()
+                .into_iter()
+                .next(),
+            None
+        );
+
+        let due = store
+            .read(move |r| r.restart_results_to_remind(since))
+            .await
+            .unwrap();
+        assert_eq!(
+            due.into_iter().map(|o| o.message).collect::<Vec<_>>(),
+            ["201"]
+        );
+        let notice = restart_notice(&store, now).await.unwrap();
+        assert!(notice.contains("- discord:restart/201"), "{notice}");
+        assert_eq!(
+            notice.lines().filter(|line| line.starts_with("- ")).count(),
+            1
+        );
+        store
+            .relay(RelayWrite::Outbox {
+                relay: "discord".into(),
+                room: "restart".into(),
+                source: "201~restart".into(),
+                parts: vec![("n".into(), "text".into())],
+                to: None,
+                files: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            restart_notice(&store, now).await,
+            None,
+            "a stored restart result is no longer reminded even with reminders left"
+        );
     }
 
     /// The lead and lanes address the owner as "주인님" in Korean and "Master" in English.
