@@ -36,6 +36,10 @@ impl<T: Runtime> Intake<T> {
                 self.jobs.wake_ops_panel();
                 self.lanes.approvals.notify_one();
                 let text = match result {
+                    Ok(outcome) if outcome == "already stopped" => match lang {
+                        Language::Korean => "이미 끝난 작업 세션입니다.".into(),
+                        Language::English => "This work session has already ended.".into(),
+                    },
                     Ok(_) => match lang {
                         Language::Korean => "작업을 중지했습니다. 대화와 파일은 보관했으며, reopen으로 이어갈 수 있습니다.".into(),
                         Language::English => "Work stopped. The conversation and files are kept for reopen.".into(),
