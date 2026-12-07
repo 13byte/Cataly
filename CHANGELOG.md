@@ -292,6 +292,8 @@
 - Short event and log previews are produced without scanning the full text of long messages.
 - Routing incoming messages to work sessions no longer loads unrelated work-session records.
 - `cataly events --follow` now exits cleanly when its output pipe closes, including with `--json`.
+- On macOS, `cataly events --follow` now ends cleanly when the hub closes the stream, instead of
+  reporting that the hub closed the connection.
 - A saved timer that no longer parses after a restart can now be cancelled, freeing its name for reuse.
 - The worker-disconnect test for an unconfirmed delivery now waits for the fake OMP to skip the
   session entry before dropping the connection, avoiding spurious CI failures.
