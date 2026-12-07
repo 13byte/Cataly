@@ -295,6 +295,8 @@
   leaving its next step blank.
 - Work-session status counts uncertain deliveries without loading queued message bodies.
 - Voice shows only reports from the current run of a work session, not stale reports after reopen.
+- Work-session status no longer shows a startup model mismatch after a live model change is
+  confirmed.
 - A rate-limit delay too long for a `Duration` (for example `retry_after: 1e20` from a server or
   proxy) no longer panics the task that made the call: a Discord, Telegram or Slack relay, or a
   release check against GitHub. Such a delay now counts like any other wait over 60 s: the call

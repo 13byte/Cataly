@@ -518,7 +518,7 @@ struct State {
     latest: Option<ReadState>,
     fresh: bool,
     fault: Option<String>,
-    /// What the model check at binding found, for status only (O11).
+    /// What the model check at binding found, until a model change is confirmed (O11).
     model_check: Option<String>,
     stopping: bool,
     stop: Option<StopRecord>,
@@ -1454,6 +1454,8 @@ impl Inner {
         r.launch_mode = st.resolution.as_ref().and_then(|r| r.launch_mode);
         st.fallback_report = None;
         st.resolution = Some(r.clone());
+        // A confirmed pin supersedes the binding's finding; the lane's barrier owns its own.
+        st.model_check = None;
         // Only the confirmed readback moves the pin the lane barrier holds turns to.
         self.settings.links.resolved(&self.handle, r.clone());
         Ok(())
