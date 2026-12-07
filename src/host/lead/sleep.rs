@@ -18,7 +18,6 @@ use super::{Asleep, LEAD, Lead, Phase};
 use crate::host::{Control, Runtime};
 use crate::log;
 use crate::store::host::SessionUpdate;
-use crate::store::lead::REMINDERS_MAX;
 use crate::store::relay::OWED_WINDOW_MS;
 
 /// The stop the session record keeps for a sleeping lead; its detail is how the close went.
@@ -156,9 +155,7 @@ impl<R: Runtime> Lead<R> {
                         .all(|row| row.state == "in_doubt"
                             || (row.state == "pending" && !row.urgent && !row.owner))
                         && r.lanes(true)?.is_empty()
-                        && r.owed_open(since)?
-                            .iter()
-                            .all(|o| o.reminders >= REMINDERS_MAX)))
+                        && r.owed_to_remind(since)?.is_empty()))
                     .await,
                 Ok(true)
             );
