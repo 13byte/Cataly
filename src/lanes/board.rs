@@ -308,34 +308,30 @@ impl<R: Runtime> Lanes<R> {
             }
         };
         let mut counts = OpsCounts::default();
-        for row in &rows {
-            let rec = serde_json::from_str::<Record>(&row.record).ok();
-            if let Some(rec) = &rec {
-                counts.work.push(crate::jobs::ops::render::work::Line {
-                    key: rec.key.clone(),
-                    run: rec.run_id.clone(),
-                    title: rec.title.clone(),
-                    status: ThreadStatus::of(rec.state),
-                });
-            } else {
+        for row in rows {
+            let Ok(rec) = serde_json::from_str::<Record>(&row.record) else {
                 counts.work_error =
                     Some(format!("work session {} has an unreadable record", row.key));
-            }
-            if rec
-                .as_ref()
-                .is_some_and(|r| ThreadStatus::of(r.state) == ThreadStatus::Working)
-            {
+                continue;
+            };
+            let status = ThreadStatus::of(rec.state);
+            counts.work.push(crate::jobs::ops::render::work::Line {
+                key: rec.key,
+                run: rec.run_id,
+                title: rec.title,
+                status,
+            });
+            if status == ThreadStatus::Working {
                 counts.running += 1;
+            } else {
+                counts.waiting += 1;
             }
-            if let Some(rec) = rec
-                && let Some(worker) = rec.worker
-            {
+            if let Some(worker) = rec.worker {
                 let on = counts.workers.entry(worker).or_default();
                 on.0 += 1;
                 on.1 += usize::from(rec.lost.is_some());
             }
         }
-        counts.waiting = rows.len() - counts.running;
         counts.models = self
             .live_map()
             .values()

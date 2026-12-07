@@ -2400,6 +2400,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ops_counts_exclude_unreadable_records() {
+        use crate::jobs::ops::render::work::Line;
+
+        let (store, _writer, dir) = crate::store::tests::open_temp("ops-counts");
+        let (lanes, running) = registration_lane(store, &dir).await;
+        let mut waiting = running.clone();
+        waiting.key = "waiting".into();
+        waiting.title = "Waiting for worker".into();
+        waiting.run_id = "waiting-run".into();
+        waiting.state = State::Held;
+        waiting.worker = Some("remote".into());
+        waiting.lost = Some("disconnected".into());
+        lanes
+            .save(&waiting, None, Some("opened".into()))
+            .await
+            .unwrap();
+
+        let db = rusqlite::Connection::open(dir.join("cataly.db")).unwrap();
+        db.execute(
+            "INSERT INTO lanes (key, state, opened_ms, revision, record)
+             VALUES ('broken', 'held', 1, 1, '{}')",
+            [],
+        )
+        .unwrap();
+
+        let counts = lanes.ops_counts().await;
+        assert_eq!((counts.running, counts.waiting), (1, 1));
+        assert_eq!(counts.workers, HashMap::from([("remote".into(), (1, 1))]));
+        assert_eq!(
+            counts.work,
+            [
+                Line {
+                    key: running.key,
+                    run: running.run_id,
+                    title: running.title,
+                    status: ThreadStatus::Working,
+                },
+                Line {
+                    key: waiting.key,
+                    run: waiting.run_id,
+                    title: waiting.title,
+                    status: ThreadStatus::NeedsYou,
+                },
+            ]
+        );
+        assert_eq!(
+            counts.work_error.as_deref(),
+            Some("work session broken has an unreadable record")
+        );
+    }
+
+    #[tokio::test]
     async fn shell_veto_does_not_need_the_busy_lane_turn() {
         let (store, _writer, dir) = crate::store::tests::open_temp("shell-no-turn");
         let (lanes, rec) = registration_lane(store, &dir).await;

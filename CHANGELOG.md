@@ -239,6 +239,7 @@
   stdout progress messages.
 - Earlier-conversation recall now keeps the most relevant messages when the context line exceeds
   3 KiB, rather than dropping a distinctive match in favour of more common words.
+- The ops panel reports unreadable work-session records as errors, without counting them as waiting for you.
 - A rate-limit delay too long for a `Duration` (for example `retry_after: 1e20` from a server or
   proxy) no longer panics the task that made the call: a Discord, Telegram or Slack relay, or a
   release check against GitHub. Such a delay now counts like any other wait over 60 s: the call
