@@ -170,9 +170,11 @@ against the fake `gh`.
 
 ## Hosted-tool safety
 
-Cataly's hosted-tool policy table controls availability and denial together. `eval` is hidden and
-denied, including its unavailable helper guidance; debug and LSP remain offered when enabled by the
-owner, with the owner's approvals intact. Owner-installed MCP servers and extensions are trusted
+Cataly's hosted-tool policy table controls availability and denial together. In chat and work
+sessions, `eval = "on"` (the default) offers `eval` with the owner's OMP approvals; `"ask"`
+requires approval for each call and `"deny"` hides the tool and its helper guidance. Look-only work
+sessions always deny it. Debug and LSP remain offered when enabled by the owner, with the owner's
+approvals intact. Owner-installed MCP servers and extensions are trusted
 code, not sandboxed plugins; the startup report identifies their live non-stock tools.
 
 The shell veto is an accidental-command guard, not a sandbox. It examines submitted commands, not
