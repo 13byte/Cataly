@@ -143,8 +143,17 @@ impl RollbackConfig {
         else {
             return Err(refuses(&rejected));
         };
-        if let Some(rejected) = probe.refusal(binary, Some(compatible.as_bytes())).await? {
-            return Err(refuses(&rejected));
+        if let Some(rewritten_rejected) = probe.refusal(binary, Some(compatible.as_bytes())).await?
+        {
+            let names = if rewritten_rejected.is_empty() {
+                "(file)"
+            } else {
+                &rewritten_rejected
+            };
+            return Err(format!(
+                "{}; the candidate also rejected the rewritten copy: {names}",
+                refuses(&rejected)
+            ));
         }
         Ok(Self {
             original,
