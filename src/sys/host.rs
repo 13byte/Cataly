@@ -155,10 +155,7 @@ pub(crate) fn headroom_percent(limit: u64, usage: u64, stat: &str, v2: bool) -> 
         .saturating_sub(dirty)
         .saturating_sub(writeback)
         .min(usage);
-    let free = limit
-        .saturating_sub(usage)
-        .saturating_add(reclaimable)
-        .min(limit);
+    let free = limit.saturating_sub(usage - reclaimable);
     if limit == 0 {
         return 0.0;
     }
@@ -506,6 +503,15 @@ mod tests {
             parse_loadavg("0.50 1.25 2.00 1/300 4242\n").unwrap(),
             (0.5, 1.25, 2.0)
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reclaimable_cache_must_first_cover_usage_above_the_limit() {
+        for (v2, stat) in [(true, "file 250\n"), (false, "cache 250\n")] {
+            assert_eq!(headroom_percent(1000, 1200, stat, v2), 5.0);
+            assert_eq!(headroom_percent(500, 1200, stat, v2), 0.0);
+        }
     }
 
     #[test]
