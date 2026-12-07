@@ -906,6 +906,11 @@ async fn gather(
         sessions: people.models.len(),
     };
     let read = ctx.omp.usage.read(ctx.omp.path().as_deref(), false).await;
+    let stale_usage_ms = read
+        .snapshot
+        .as_ref()
+        .filter(|_| read.stale)
+        .map(|s| s.fetched_ms);
     let limits = read.snapshot.map(|s| worst_per_provider(&s.usage.limits));
     let unanswered = match ctx.store.read(Reads::owed_reply_count).await {
         Ok(count) => Some(count),
@@ -930,6 +935,7 @@ async fn gather(
         banner: media.banner.name.clone(),
         host,
         limits,
+        stale_usage_ms,
         people,
         unanswered,
         voice,
