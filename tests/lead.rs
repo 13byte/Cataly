@@ -1558,7 +1558,7 @@ fn as_0_2_7_held(hub: &TestHub, file: &str) {
     db.execute_batch(
         "UPDATE lead_anchor SET hold = 'ambiguous lead binding history'; \
          ALTER TABLE outbox_parts DROP COLUMN files; DROP INDEX lanes_handle; \
-         DROP INDEX lanes_session; DROP INDEX event_deliveries_retry; \
+         DROP INDEX lanes_session; DROP INDEX event_deliveries_retry; DROP INDEX arrival_queue_relay_bytes; \
          ALTER TABLE outbox_parts DROP COLUMN retry_done; \
          ALTER TABLE outbox_parts DROP COLUMN attempted_ms; \
          ALTER TABLE event_deliveries DROP COLUMN retry_done; \
