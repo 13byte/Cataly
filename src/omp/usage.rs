@@ -61,9 +61,6 @@ impl Limit {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub(crate) struct Usage {
     pub(crate) limits: Vec<Limit>,
-    /// Accounts OMP lists without usage data (count only; names are never kept).
-    pub(crate) accounts_without_data: usize,
-    pub(crate) disabled_credentials: usize,
 }
 
 impl Usage {
@@ -116,12 +113,7 @@ pub(crate) fn parse_usage(bytes: &[u8]) -> Result<Usage, String> {
         .get("reports")
         .and_then(Value::as_array)
         .ok_or("usage output has no reports list")?;
-    let count = |key: &str| root.get(key).and_then(Value::as_array).map_or(0, Vec::len);
-    let mut usage = Usage {
-        limits: Vec::new(),
-        accounts_without_data: count("accountsWithoutUsage"),
-        disabled_credentials: count("disabledCredentials"),
-    };
+    let mut usage = Usage::default();
     let mut ordinals: Vec<(String, usize)> = Vec::new();
     for report in reports {
         let provider = report
