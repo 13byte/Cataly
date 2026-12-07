@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use super::args::Parsed;
 use super::client::Client;
 use super::install::block_on;
-use super::{Failure, decode, out};
+use super::{Failure, out};
 use crate::config::Language;
 use crate::proto::method;
 use crate::sys::paths::Paths;
@@ -53,6 +53,9 @@ pub(super) fn remote(p: &Parsed, hub: &mut Client, as_json: bool) -> Option<Resu
         Ok(r) => r,
         Err(e) => return Some(Err(e.into())),
     };
+    if m == method::WORKER_UPDATE {
+        return Some(print_update(&reply, as_json));
+    }
     if as_json {
         out::json(&reply);
         if m == method::WORKER_DOCTOR && !all_ok(&reply) {
@@ -63,17 +66,14 @@ pub(super) fn remote(p: &Parsed, hub: &mut Client, as_json: bool) -> Option<Resu
         }
         return Some(Ok(()));
     }
-    Some(match m {
-        method::WORKER_DOCTOR => print_doctor(&reply),
-        method::WORKER_UPDATE => print_update(&reply),
-        _ => {
-            out::line(&format!("{} removed", name.unwrap_or_default()));
-            if let Some(todo) = reply.get("todo").and_then(Value::as_str) {
-                out::line(todo);
-            }
-            Ok(())
-        }
-    })
+    if m == method::WORKER_DOCTOR {
+        return Some(print_doctor(&reply));
+    }
+    out::line(&format!("{} removed", name.unwrap_or_default()));
+    if let Some(todo) = reply.get("todo").and_then(Value::as_str) {
+        out::line(todo);
+    }
+    Some(Ok(()))
 }
 
 fn all_ok(reply: &Value) -> bool {
@@ -88,17 +88,21 @@ fn all_ok(reply: &Value) -> bool {
         })
 }
 
-/// One line per worker, then a note while some still run; a failed update fails the command.
-fn print_update(reply: &Value) -> Result<(), Failure> {
-    for line in update_lines(reply, Language::English) {
-        out::line(&line);
+/// Report the updates in the requested format; a failed update fails the command in either.
+fn print_update(reply: &Value, as_json: bool) -> Result<(), Failure> {
+    let pass: Pass = serde_json::from_value(reply.clone()).unwrap_or_default();
+    if as_json {
+        out::json(reply);
+    } else {
+        for line in update_pass_lines(reply, &pass, Language::English) {
+            out::line(&line);
+        }
     }
-    let failed = decode::<Pass>(reply.clone()).is_ok_and(|pass| {
-        pass.results
-            .iter()
-            .any(|(_, u)| matches!(u.outcome, crate::worker::link::Outcome::Failed { .. }))
-    });
-    if failed {
+    if pass
+        .results
+        .iter()
+        .any(|(_, u)| matches!(u.outcome, crate::worker::link::Outcome::Failed { .. }))
+    {
         return Err(Failure::Status(
             super::exit::FAILED,
             "an update failed".into(),
@@ -110,10 +114,14 @@ fn print_update(reply: &Value) -> Result<(), Failure> {
 /// What a `worker.update` answer says, in `lang`: one line per worker that ended, then a note while
 /// some still run, or why nothing was updated.
 pub(super) fn update_lines(reply: &Value, lang: Language) -> Vec<String> {
+    let pass: Pass = serde_json::from_value(reply.clone()).unwrap_or_default();
+    update_pass_lines(reply, &pass, lang)
+}
+
+fn update_pass_lines(reply: &Value, pass: &Pass, lang: Language) -> Vec<String> {
     if let Some(note) = reply.get("skipped").and_then(Value::as_str) {
         return vec![note.to_string()];
     }
-    let pass: Pass = serde_json::from_value(reply.clone()).unwrap_or_default();
     let mut lines: Vec<String> = pass
         .results
         .iter()
