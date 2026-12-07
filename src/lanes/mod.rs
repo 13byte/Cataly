@@ -2509,7 +2509,6 @@ mod tests {
                     record: serde_json::to_string(&rec).unwrap(),
                     expect: Some(rev),
                     note: Some("reopened".into()),
-                    reopen: true,
                     owner: None,
                 })
                 .await
