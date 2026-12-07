@@ -298,12 +298,6 @@ impl Reads {
         .collect()
     }
 
-    /// Owed replies still open on every relay, including those with no reminders left.
-    /// Admitted since `since_ms`, oldest first.
-    pub(crate) fn owed_open(&self, since_ms: i64) -> rusqlite::Result<Vec<OwedOpen>> {
-        self.owed_replies(since_ms, None, "o.admitted_ms", 200)
-    }
-
     /// Open owed replies with reminders left, oldest first.
     pub(crate) fn owed_to_remind(&self, since_ms: i64) -> rusqlite::Result<Vec<OwedOpen>> {
         self.owed_replies(since_ms, Some(REMINDERS_MAX), "o.admitted_ms", 200)
