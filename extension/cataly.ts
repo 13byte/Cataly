@@ -4,6 +4,7 @@
 // accepted session forwards events, offers the hub's tools, appends its guidance and asks it at stop.
 // A Tern session also takes commands, fences switches and offers forms. The hub decides.
 
+import { Buffer } from "node:buffer";
 import { lstatSync } from "node:fs";
 import { dirname } from "node:path";
 import type {
@@ -362,9 +363,9 @@ export class Bridge {
 		const line = this.line("bridge.event", { seq: this.seq, session: this.session, kind, ...fields });
 		if (this.wire) return this.wire.write(line);
 		this.queue.push(line);
-		this.queued += line.length;
+		this.queued += Buffer.byteLength(line);
 		while (this.queue.length > BUFFER_EVENTS || this.queued > BUFFER_BYTES) {
-			this.queued -= this.queue.shift()?.length ?? 0;
+			this.queued -= Buffer.byteLength(this.queue.shift() ?? "");
 			this.dropped += 1;
 		}
 	}
