@@ -220,6 +220,7 @@
 - The OMP extension's offline event buffer now stays within 1 MiB even for messages with multibyte text.
 - Long Discord, Telegram and Slack posts no longer repeatedly scan the whole unsent text while
   splitting it into parts.
+- Long runs of backticks no longer slow table rendering in Discord, Telegram and Slack posts.
 - Message previews now stay within 2 KiB without splitting emoji or other Unicode characters,
   so long messages in any language reach the hub as valid text.
 - When an OMP probe fails, session refusals show the time left until the next probe, not the
