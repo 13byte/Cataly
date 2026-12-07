@@ -302,6 +302,8 @@
 - Stopping a stream job prevents its buffered output from producing events under a replacement job
   with the same name.
 - Checking the OMP bridge no longer reads an oversized extension file in full.
+- Work-session status now identifies a failed report read instead of saying there is no report, while
+  still showing the other work sessions.
 - A rate-limit delay too long for a `Duration` (for example `retry_after: 1e20` from a server or
   proxy) no longer panics the task that made the call: a Discord, Telegram or Slack relay, or a
   release check against GitHub. Such a delay now counts like any other wait over 60 s: the call
