@@ -435,7 +435,7 @@ const ROLLBACK_LEGACY: &str = "[lead] # keep this comment\n\
     [lanes]\nmodel = 'fake/work'\n";
 
 /// Use the real CLI/hub but give the installed previous version a narrower config grammar.
-fn rollback_config_layout(hub: &TestHub, current: &str, previous: &str, accepted: &str) {
+fn rollback_config_layout(hub: &TestHub, current: &str, previous: &str, accepted: Option<&str>) {
     use std::fs;
     use std::os::unix::fs::symlink;
 
@@ -462,7 +462,9 @@ fn rollback_config_layout(hub: &TestHub, current: &str, previous: &str, accepted
     fs::set_permissions(runtime.join("cataly"), fs::Permissions::from_mode(0o555)).unwrap();
     symlink(Path::new("versions").join(current), program.join("current")).unwrap();
     let accepted_file = hub.root.join("accepted.toml");
-    fs::write(&accepted_file, format!("{accepted}{ADMISSION}")).unwrap();
+    if let Some(accepted) = accepted {
+        fs::write(&accepted_file, format!("{accepted}{ADMISSION}")).unwrap();
+    }
     let candidate = versions.join(previous).join("cataly");
     let version = serde_json::json!({
         "version": previous, "target": target(), "commit": "test",
@@ -473,17 +475,28 @@ fn rollback_config_layout(hub: &TestHub, current: &str, previous: &str, accepted
 case "$1" in
 version) printf '%s\n' '{version}';;
 config)
-    if cmp -s "$4" '{accepted}'; then exec '{bin}' "$@"; fi
+    if [ -f '{accepted}' ]; then
+        if cmp -s "$4" '{accepted}'; then exec '{bin}' "$@"; fi
+    elif [ "$3" = --json ] && [ "$#" = 3 ] && [ "$XDG_CONFIG_HOME" = "$HOME" ] &&
+         [ "$XDG_CONFIG_HOME" != '{config_home}' ] &&
+         [ ! -e "$XDG_CONFIG_HOME/cataly/config.toml" ]; then
+        exec '{bin}' "$@"
+    fi
     printf '%s\n' '{{"valid":false,"errors":[{{"path":"unsupported-by-previous"}}]}}'
     exit 1;;
 hub)
-    cmp -s '{active}' '{accepted}' || exit 1
+    if [ -f '{accepted}' ]; then
+        cmp -s '{active}' '{accepted}' || exit 1
+    else
+        [ ! -e '{active}' ] || exit 1
+    fi
     exec '{bin}' "$@";;
 esac
 "#,
         accepted = accepted_file.display(),
         bin = BIN,
         active = hub.config_path().display(),
+        config_home = hub.root.join("config").display(),
     );
     fs::write(&candidate, &script).unwrap();
     fs::set_permissions(&candidate, fs::Permissions::from_mode(0o700)).unwrap();
@@ -541,7 +554,7 @@ fn rollback_hub_pid(hub: &TestHub) -> Option<u64> {
 #[test]
 fn rollback_config_no_restart_publishes_compatible_bytes_and_private_backup() {
     let mut hub = sandbox(ROLLBACK_CANONICAL);
-    rollback_config_layout(&hub, &bump(V1, 1), V1, ROLLBACK_LEGACY);
+    rollback_config_layout(&hub, &bump(V1, 1), V1, Some(ROLLBACK_LEGACY));
     let original = std::fs::read(hub.config_path()).unwrap();
     hub.start();
     let pid = hub.pid();
@@ -560,7 +573,7 @@ fn rollback_config_no_restart_publishes_compatible_bytes_and_private_backup() {
 #[test]
 fn rollback_config_restart_starts_the_previous_hub_on_compatible_bytes() {
     let mut hub = sandbox(ROLLBACK_CANONICAL);
-    rollback_config_layout(&hub, &bump(V1, 1), V1, ROLLBACK_LEGACY);
+    rollback_config_layout(&hub, &bump(V1, 1), V1, Some(ROLLBACK_LEGACY));
     let original = std::fs::read(hub.config_path()).unwrap();
     hub.start();
     let old_pid = u64::from(hub.pid());
@@ -585,7 +598,7 @@ fn rollback_config_restart_starts_the_previous_hub_on_compatible_bytes() {
 #[test]
 fn rollback_config_keeps_already_compatible_config_without_replacing_it() {
     let hub = sandbox(ROLLBACK_LEGACY);
-    rollback_config_layout(&hub, &bump(V1, 1), V1, ROLLBACK_LEGACY);
+    rollback_config_layout(&hub, &bump(V1, 1), V1, Some(ROLLBACK_LEGACY));
     let original = std::fs::metadata(hub.config_path()).unwrap().ino();
 
     let out = hub.cli(&["rollback", "--no-restart"]);
@@ -596,6 +609,33 @@ fn rollback_config_keeps_already_compatible_config_without_replacing_it() {
         original
     );
     assert_eq!(rollback_backups(&hub), Vec::<PathBuf>::new());
+}
+
+#[test]
+fn rollback_config_keeps_absent_config_absent() {
+    let hub = sandbox("");
+    let config = hub.config_path();
+    std::fs::remove_file(&config).unwrap();
+    rollback_config_layout(&hub, &bump(V1, 1), V1, None);
+
+    let out = hub.cli(&["rollback", "--no-restart"]);
+
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(
+        std::fs::read_link(root(&hub).join("current")).unwrap(),
+        Path::new("versions").join(V1)
+    );
+    assert_eq!(
+        std::fs::symlink_metadata(&config).unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+    );
+    assert!(rollback_backups(&hub).is_empty());
+    assert_eq!(
+        std::fs::read_dir(root(&hub).join("staging"))
+            .unwrap()
+            .count(),
+        0
+    );
 }
 
 /// A file the previous version accepts stays accepted when its warnings outgrow the captured report.
@@ -613,7 +653,7 @@ fn rollback_config_accepts_a_valid_config_with_more_warnings_than_the_report_kee
         .unwrap();
     }
     let hub = sandbox(&config);
-    rollback_config_layout(&hub, &bump(V1, 1), V1, &config);
+    rollback_config_layout(&hub, &bump(V1, 1), V1, Some(&config));
     let check = hub.cli(&["config", "check", "--json"]);
     assert!(check.status.success(), "{}", text(&check));
     assert!(check.stdout.len() > 64 * 1024, "{}", check.stdout.len());
@@ -634,7 +674,7 @@ fn rollback_config_accepts_a_valid_config_with_more_warnings_than_the_report_kee
 fn rollback_config_restores_original_when_switch_preparation_fails() {
     let hub = sandbox(ROLLBACK_CANONICAL);
     let current = bump(V1, 1);
-    rollback_config_layout(&hub, &current, V1, ROLLBACK_LEGACY);
+    rollback_config_layout(&hub, &current, V1, Some(ROLLBACK_LEGACY));
     let original = std::fs::read(hub.config_path()).unwrap();
     std::fs::create_dir(root(&hub).join("silenced")).unwrap();
 
@@ -658,7 +698,7 @@ fn rollback_config_refusal_keeps_the_live_hub_and_install_untouched() {
         &hub,
         V1,
         "0.0.0",
-        "# A config the previous binary accepts\n",
+        Some("# A config the previous binary accepts\n"),
     );
     let original = std::fs::read(hub.config_path()).unwrap();
     hub.start();
@@ -685,7 +725,7 @@ fn rollback_config_concurrent_edit_during_stop_is_kept_and_current_hub_restarted
     use std::fs;
 
     let hub = sandbox(ROLLBACK_CANONICAL);
-    rollback_config_layout(&hub, V1, "0.0.0", ROLLBACK_LEGACY);
+    rollback_config_layout(&hub, V1, "0.0.0", Some(ROLLBACK_LEGACY));
     let socket = hub.socket();
     let dir = socket.parent().unwrap();
     fs::create_dir(dir).unwrap();
