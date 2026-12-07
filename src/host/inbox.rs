@@ -450,7 +450,7 @@ impl Mailbox {
             Some(_) => self
                 .store
                 .read(move |r| {
-                    if !r.sent_deliveries(&target)?.is_empty() {
+                    if r.has_sent_deliveries(&target)? {
                         return Ok(None);
                     }
                     let rows = r.inbox_open(&target)?;
@@ -743,21 +743,18 @@ impl Mailbox {
     pub(crate) async fn unconfirmed(&self) -> bool {
         let target = self.target.clone();
         self.store
-            .read(move |r| r.sent_deliveries(&target))
+            .read(move |r| r.has_sent_deliveries(&target))
             .await
-            .is_ok_and(|d| !d.is_empty())
+            .unwrap_or(false)
     }
 
     /// Whether a message that wakes the target (urgent or the owner's) still waits to be written.
     pub(crate) async fn waking_pending(&self) -> bool {
         let target = self.target.clone();
         self.store
-            .read(move |r| r.inbox_open(&target))
+            .read(move |r| r.inbox_waking_pending(&target))
             .await
-            .is_ok_and(|rows| {
-                rows.iter()
-                    .any(|r| r.state == "pending" && (r.urgent || r.owner))
-            })
+            .unwrap_or(false)
     }
 
     /// Resolves written batches, then sends what may go now (PATCH-01 rules 4, 8-11, 16).
@@ -1570,6 +1567,91 @@ mod tests {
             .unwrap();
         assert_eq!((again.state, stored), (ReceiptState::Sent, None));
         assert_eq!(fake.seen("prompt").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn mailbox_readiness_is_target_and_state_specific() {
+        let (store, _writer, _dir) = open_temp("inbox-readiness");
+        let mailbox = Mailbox {
+            target: LEAD.into(),
+            store: store.clone(),
+        };
+        let other = Mailbox {
+            target: "other".into(),
+            store: store.clone(),
+        };
+        let quiet = Message {
+            sender: HUB_SENDER.into(),
+            text: "fyi".into(),
+            urgent: false,
+            owner: false,
+            identity: None,
+            request_id: None,
+        };
+        let urgent = Message {
+            urgent: true,
+            ..quiet.clone()
+        };
+        let owner = Message {
+            urgent: false,
+            ..owner("hello", None)
+        };
+        let send = |target: &str, id: &str, inbox| HostWrite::Send {
+            delivery: DeliveryRow {
+                id: id.into(),
+                target: target.into(),
+                handle: "h".into(),
+                session_id: "s".into(),
+                session_file: "/f".into(),
+                kind: "wake".into(),
+                text: marker(id),
+                state: "sent".into(),
+                resent: false,
+                created_ms: 1,
+                sent_ms: 1,
+                detail: None,
+            },
+            inbox: vec![inbox],
+        };
+        assert!(!mailbox.waking_pending().await);
+        assert!(!mailbox.unconfirmed().await);
+        mailbox.admit(&quiet).await.unwrap();
+        let (_, id) = other.admit(&urgent).await.unwrap();
+        store
+            .host(send(&other.target, "other-batch", id.unwrap()))
+            .await
+            .unwrap();
+        other.admit(&urgent).await.unwrap();
+        assert!(other.waking_pending().await && other.unconfirmed().await);
+        assert!(!mailbox.waking_pending().await);
+        assert!(!mailbox.unconfirmed().await);
+
+        // Urgent non-owner and non-urgent owner messages both wake, but only while pending.
+        // Settled and in-doubt batches stop blocking subsequent input; a superseded batch
+        // returns its messages to pending.
+        for (message, state) in [
+            (&urgent, "in_doubt"),
+            (&owner, "delivered"),
+            (&urgent, "failed"),
+            (&owner, "superseded"),
+        ] {
+            let (_, id) = mailbox.admit(message).await.unwrap();
+            assert!(mailbox.waking_pending().await, "{state}");
+            assert!(!mailbox.unconfirmed().await, "{state}");
+            store.host(send(LEAD, state, id.unwrap())).await.unwrap();
+            assert!(!mailbox.waking_pending().await, "{state}");
+            assert!(mailbox.unconfirmed().await, "{state}");
+            store
+                .host(HostWrite::Resolve {
+                    id: state.into(),
+                    state: state.into(),
+                    detail: None,
+                })
+                .await
+                .unwrap();
+            assert_eq!(mailbox.waking_pending().await, state == "superseded");
+            assert!(!mailbox.unconfirmed().await, "{state}");
+        }
     }
 
     #[tokio::test]

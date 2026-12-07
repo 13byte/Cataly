@@ -738,6 +738,18 @@ impl Reads {
         stmt.query_map([target], inbox_from_row)?.collect()
     }
 
+    /// Whether a pending urgent or owner message waits for the target.
+    pub(crate) fn inbox_waking_pending(&self, target: &str) -> rusqlite::Result<bool> {
+        // Match the open-state predicate so SQLite can use the partial inbox_open index.
+        self.0.query_row(
+            "SELECT EXISTS (SELECT 1 FROM inbox WHERE target = ?1 \
+             AND state IN ('pending', 'sent', 'in_doubt') AND state = 'pending' \
+             AND (urgent <> 0 OR owner <> 0))",
+            [target],
+            |r| r.get(0),
+        )
+    }
+
     /// One inbox row.
     pub(crate) fn inbox_row(&self, id: i64) -> rusqlite::Result<Option<InboxRow>> {
         self.0
@@ -885,6 +897,17 @@ pub(crate) struct NoticeState {
 type DoubtedEntry = (InboxRow, Option<String>);
 
 impl Reads {
+    /// Whether a target has a written delivery that still waits for confirmation.
+    pub(crate) fn has_sent_deliveries(&self, target: &str) -> rusqlite::Result<bool> {
+        // Match the open-state predicate so SQLite can use the partial deliveries_open index.
+        self.0.query_row(
+            "SELECT EXISTS (SELECT 1 FROM deliveries WHERE target = ?1 \
+             AND state IN ('sent', 'in_doubt') AND state = 'sent')",
+            [target],
+            |r| r.get(0),
+        )
+    }
+
     /// Deliveries of a target still `sent` (written, not yet confirmed), oldest first.
     pub(crate) fn sent_deliveries(&self, target: &str) -> rusqlite::Result<Vec<DeliveryRow>> {
         let mut stmt = self.0.prepare(&format!(
