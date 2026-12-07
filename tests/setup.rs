@@ -898,6 +898,93 @@ fn first_discord_setup_enables_voice_only_when_the_key_is_ready() {
 
 #[cfg(feature = "voice")]
 #[test]
+fn first_discord_setup_with_tuning_and_no_default_key_finishes_text_setup() {
+    let (hub, fake) = sandbox(false);
+    let token = hub.private_file("discord-token", TOKEN);
+    fake.join(GUILD, "home");
+    fake.named(LEAD, "cataly", 0, GUILD);
+    let base = script(&token);
+    let missing = config_dir(&hub).join("missing-key");
+
+    // Invalid tuning and explicitly requested keys or enablement remain errors.
+    for (flags, expected) in [
+        (
+            &["--voice-provider", "bard"][..],
+            "expected openai or gemini",
+        ),
+        (&["--voice-daily-minutes", "0"][..], "expected 1-1440"),
+        (&["--voice-cap-usd", "NaN"][..], "expected USD above 0"),
+        (
+            &["--voice-channel", "500000000000000099"][..],
+            "has no voice channel",
+        ),
+        (
+            &["--voice-key-file", missing.to_str().unwrap()][..],
+            "missing-key",
+        ),
+        (
+            &["--voice", "on", "--voice-provider", "gemini"][..],
+            "Gemini API key",
+        ),
+    ] {
+        let mut flags = flags.to_vec();
+        flags.push("--yes");
+        let (ok, _, stderr) = run_with(&hub, &base, &flags);
+        assert!(!ok, "{flags:?}: {stderr}");
+        assert!(stderr.contains(expected), "{flags:?}: {stderr}");
+        assert!(!read(&hub.config_path()).contains("[voice]"));
+        assert_eq!(creates(&fake), Vec::<String>::new());
+    }
+
+    // A key path already named in the file is not the missing default, either.
+    let original = read(&hub.config_path());
+    hub.write_config(&format!(
+        "{original}\n[voice]\nkey_file = \"{}\"\n",
+        missing.display()
+    ));
+    let (ok, _, stderr) = run_with(&hub, &base, &["--voice-provider", "gemini", "--yes"]);
+    assert!(!ok);
+    assert!(stderr.contains("missing-key"), "{stderr}");
+    assert_eq!(creates(&fake), Vec::<String>::new());
+    hub.write_config(&original);
+
+    let (ok, done, stderr) = run_with(
+        &hub,
+        &base,
+        &[
+            "--voice-provider",
+            "gemini",
+            "--voice-daily-minutes",
+            "15",
+            "--yes",
+        ],
+    );
+    assert!(ok, "{stderr}");
+    assert_eq!(done["applied"], true);
+    let voice = item(&done, "voice")["value"].as_str().unwrap();
+    assert!(
+        voice.starts_with("not enabled")
+            && voice.contains("Gemini key in secrets/voice-key")
+            && voice.contains("chmod 600")
+            && voice.contains("cataly setup --voice on --voice-provider gemini")
+            && voice.contains("repeat your other voice options")
+            && voice.contains("text chat is ready"),
+        "{voice}"
+    );
+    let text = read(&hub.config_path());
+    let file: toml::Table = toml::from_str(&text).unwrap();
+    assert_eq!(file["discord"]["home"].as_str(), Some(LEAD));
+    assert!(!file.contains_key("voice"), "{text}");
+    assert_eq!(creates(&fake), ["cataly-ops", "cataly-work"]);
+
+    // Once Discord is established and voice is off, tuning alone still requires --voice on.
+    let (ok, _, stderr) = run_with(&hub, &base, &["--voice-provider", "gemini"]);
+    assert!(!ok);
+    assert!(stderr.contains("voice is off; add --voice on"), "{stderr}");
+}
+
+#[cfg(feature = "voice")]
+#[test]
 fn first_discord_setup_keeps_an_explicit_voice_opt_out() {
     let (hub, fake) = sandbox(false);
     fake.join(GUILD, "home");
