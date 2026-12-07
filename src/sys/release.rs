@@ -2,6 +2,7 @@
 //! report, asset names, the checksum list, its ed25519 signature, the executable format, and the
 //! GitHub release metadata the update check and `cataly update` read.
 
+use std::cmp::Ordering;
 use std::fmt;
 use std::io::Read;
 use std::path::Path;
@@ -211,22 +212,55 @@ impl fmt::Display for Version {
 }
 
 impl PartialOrd for Version {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
 
 impl Ord for Version {
-    /// Numeric by major, minor, patch; a pre-release sorts before its release.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+    /// Numeric by major, minor, patch; a pre-release sorts before its release, by identifier.
+    fn cmp(&self, other: &Self) -> Ordering {
         self.core
             .cmp(&other.core)
             .then_with(|| match (&self.pre, &other.pre) {
-                (None, None) => std::cmp::Ordering::Equal,
-                (None, Some(_)) => std::cmp::Ordering::Greater,
-                (Some(_), None) => std::cmp::Ordering::Less,
-                (Some(a), Some(b)) => a.cmp(b),
+                (None, None) => Ordering::Equal,
+                (None, Some(_)) => Ordering::Greater,
+                (Some(_), None) => Ordering::Less,
+                (Some(a), Some(b)) => cmp_pre(a, b),
             })
+    }
+}
+
+fn cmp_pre(a: &str, b: &str) -> Ordering {
+    let mut left = a.split('.');
+    let mut right = b.split('.');
+    loop {
+        let order = match (left.next(), right.next()) {
+            (Some(l), Some(r)) => cmp_identifier(l, r),
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            // The parser also accepts leading zeros. Break ties by the original spelling only
+            // after comparing all identifiers, so Ord still agrees with the derived Eq.
+            (None, None) => return a.cmp(b),
+        };
+        if order != Ordering::Equal {
+            return order;
+        }
+    }
+}
+
+fn cmp_identifier(a: &str, b: &str) -> Ordering {
+    let numeric = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
+    match (numeric(a), numeric(b)) {
+        (true, true) => {
+            // Identifiers can exceed any integer type used for the version's core.
+            let a = a.trim_start_matches('0');
+            let b = b.trim_start_matches('0');
+            a.len().cmp(&b.len()).then_with(|| a.cmp(b))
+        }
+        (true, false) => Ordering::Less,
+        (false, true) => Ordering::Greater,
+        (false, false) => a.cmp(b),
     }
 }
 
@@ -619,6 +653,54 @@ mod tests {
             assert!(Version::parse(bad).is_none(), "{bad}");
         }
         assert_eq!(v("2.0.1-rc.2").to_string(), "2.0.1-rc.2");
+    }
+
+    #[test]
+    fn prereleases_compare_by_identifier() {
+        assert_version_order(&[
+            "1.0.0-1",
+            "1.0.0-9999999999999999999999999999999",
+            "1.0.0-10000000000000000000000000000000",
+            "1.0.0-alpha",
+            "1.0.0-alpha.1",
+            "1.0.0-alpha.beta",
+            "1.0.0-rc",
+            "1.0.0-rc.2",
+            "1.0.0-rc.10",
+            "1.0.0-rc.1a",
+            "1.0.0",
+        ]);
+    }
+
+    #[test]
+    fn prereleases_keep_legacy_spellings_distinct() {
+        assert_version_order(&[
+            "1.0.0-rc",
+            "1.0.0-rc.0",
+            "1.0.0-rc.00",
+            "1.0.0-rc.01",
+            "1.0.0-rc.1",
+            "1.0.0-rc.1.2",
+            "1.0.0-rc.01.10",
+            "1.0.0-rc.1.",
+            "1.0.0-rc.",
+            "1.0.0-rc..",
+        ]);
+        assert_version_order(&["1.0.0-.1", "1.0.0-.", "1.0.0-.."]);
+        let canonical = Version::parse("1.2.3-rc.1").unwrap();
+        let padded = Version::parse("v01.002.3-rc.1").unwrap();
+        assert_eq!(canonical, padded);
+        assert_eq!(canonical.cmp(&padded), Ordering::Equal);
+    }
+
+    fn assert_version_order(ordered: &[&str]) {
+        let versions: Vec<_> = ordered.iter().map(|s| Version::parse(s).unwrap()).collect();
+        for (i, a) in versions.iter().enumerate() {
+            for (j, b) in versions.iter().enumerate() {
+                assert_eq!(a.cmp(b), i.cmp(&j), "{a} vs {b}");
+                assert_eq!(a.cmp(b) == Ordering::Equal, a == b, "{a} vs {b}");
+            }
+        }
     }
 
     #[test]

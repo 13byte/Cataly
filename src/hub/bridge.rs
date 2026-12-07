@@ -1182,10 +1182,11 @@ mod tests {
             now,
         );
         let since = now - OWED_WINDOW_MS;
-        let open = store.read(|r| r.owed_open(0)).await.unwrap();
-        assert_eq!(open.len(), 200);
-        assert_eq!(open.first().unwrap().message, "1");
-        assert_eq!(open.last().unwrap().message, "200");
+        // The rollover read (#628) keeps exhausted replies, newest first.
+        let open = store.read(|r| r.owed_open_recent(201)).await.unwrap();
+        assert_eq!(open.len(), 201);
+        assert_eq!(open.first().unwrap().message, "201");
+        assert_eq!(open.last().unwrap().message, "1");
         let due = store.read(move |r| r.owed_to_remind(since)).await.unwrap();
         assert_eq!(
             due.into_iter().map(|o| o.message).collect::<Vec<_>>(),

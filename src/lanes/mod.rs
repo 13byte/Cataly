@@ -1844,9 +1844,7 @@ impl<R: Runtime> Lanes<R> {
         if revision.is_some_and(|r| r != revision_text(rev)) {
             return Err(crate::store::lanes::MOVED_ON.into());
         }
-        let session = self
-            .session(key)
-            .ok_or("the work session is not confirmed live")?;
+        // Looking up an earlier request writes nothing to OMP, even if its process has exited.
         let mailbox = self.mailbox(key);
         if let Some(id) = id
             && let Ok(Some(found)) = {
@@ -1863,6 +1861,9 @@ impl<R: Runtime> Lanes<R> {
             };
             return Ok(format!("message {id} earlier: {state:?}"));
         }
+        let session = self
+            .session(key)
+            .ok_or("the work session is not confirmed live")?;
         if steer {
             return self.steer(&rec, session.as_ref(), text, id).await;
         }

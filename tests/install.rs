@@ -168,6 +168,7 @@ fn install_reinstall_and_refusals() {
     let (out, s) = status_install(&hub);
     assert!(out.status.success(), "{}", text(&out));
     assert_eq!(s["current"]["version"], V1);
+    assert_eq!(s.get("previous"), Some(&Value::Null));
     assert_eq!(
         s["current"]["binary_sha256"],
         sha256(&std::fs::read(r1.join(format!("cataly-{V1}-{}", target()))).unwrap())
@@ -1240,6 +1241,43 @@ fn update_notice_check_and_download() {
     assert_eq!(github.seen().len(), seen, "no request while off");
     assert_eq!(notices(&off), 0);
     off.stop();
+}
+
+/// An explicit prerelease check compares the installed version to the exact tag, not the stable
+/// release list. Checking needs only metadata, so no release binaries need to be built here.
+#[test]
+fn check_orders_numbered_prereleases() {
+    let github = FakeGithub::start();
+    let config = format!("[update]\napi_base = \"{}\"\n", github.base());
+    for (installed, available, verdict) in [
+        ("1.2.3-rc.2", "1.2.3-rc.10", "newer"),
+        ("1.2.3-rc.10", "1.2.3-rc.2", "older"),
+    ] {
+        let hub = TestHub::new(&config);
+        let program = root(&hub);
+        let active = Path::new("versions").join(installed);
+        std::fs::create_dir_all(program.join(&active)).unwrap();
+        std::os::unix::fs::symlink(&active, program.join("current")).unwrap();
+
+        let folder = hub.root.join("release");
+        std::fs::create_dir(&folder).unwrap();
+        for name in [
+            "SHA256SUMS".to_string(),
+            "SHA256SUMS.sig".to_string(),
+            format!("cataly-{available}-{}", target()),
+            format!("cataly-{available}.ts"),
+        ] {
+            std::fs::write(folder.join(name), []).unwrap();
+        }
+        let tag = format!("v{available}");
+        github.publish(&tag, folder);
+        let out = run(&hub, BIN.as_ref(), &["check", "--json", "--tag", &tag]);
+        assert!(out.status.success(), "{}", text(&out));
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(v["installed"], installed);
+        assert_eq!(v["release"], available);
+        assert_eq!(v["verdict"], verdict, "{}", text(&out));
+    }
 }
 
 /// `install.sh` with no tag reads the release list, as GitHub prints it, through a fake `curl`, and

@@ -298,31 +298,32 @@ impl Reads {
         .collect()
     }
 
-    /// Owed replies still open on every relay, including those with no reminders left.
-    /// Admitted since `since_ms`, oldest first.
-    pub(crate) fn owed_open(&self, since_ms: i64) -> rusqlite::Result<Vec<OwedOpen>> {
-        self.owed_replies(since_ms, None)
-    }
-
     /// Open owed replies with reminders left, oldest first.
     pub(crate) fn owed_to_remind(&self, since_ms: i64) -> rusqlite::Result<Vec<OwedOpen>> {
-        self.owed_replies(since_ms, Some(REMINDERS_MAX))
+        self.owed_replies(since_ms, Some(REMINDERS_MAX), "o.admitted_ms", 200)
+    }
+
+    /// Most recent open owed replies across relays, breaking admission-time ties by insertion order.
+    pub(crate) fn owed_open_recent(&self, limit: i64) -> rusqlite::Result<Vec<OwedOpen>> {
+        self.owed_replies(0, None, "o.admitted_ms DESC, o.rowid DESC", limit)
     }
 
     fn owed_replies(
         &self,
         since_ms: i64,
         reminders_max: Option<i64>,
+        order_by: &str,
+        limit: i64,
     ) -> rusqlite::Result<Vec<OwedOpen>> {
-        let mut stmt = self.0.prepare(
+        let mut stmt = self.0.prepare(&format!(
             "SELECT o.relay, o.room, o.message, o.admitted_ms, o.text FROM owed_replies o \
              WHERE o.settled_ms IS NULL AND o.admitted_ms >= ?1 \
              AND (?2 IS NULL OR o.reminders < ?2) AND EXISTS (SELECT 1 FROM handoffs h \
              WHERE h.relay = o.relay AND h.room = o.room AND h.message = o.message \
              AND h.state IN ('handed', 'delivered') AND h.answer = 'waiting') \
-             ORDER BY o.admitted_ms LIMIT 200",
-        )?;
-        stmt.query_map(params![since_ms, reminders_max], |r| {
+             ORDER BY {order_by} LIMIT ?3"
+        ))?;
+        stmt.query_map(params![since_ms, reminders_max, limit], |r| {
             Ok(OwedOpen {
                 relay: r.get(0)?,
                 room: r.get(1)?,

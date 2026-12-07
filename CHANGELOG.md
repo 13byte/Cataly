@@ -205,6 +205,13 @@
 
 ### Fixes
 
+- `cataly status --install` now reads the install records only once to report the current
+  and previous versions.
+- Ops panel recovery no longer looks up the bot's ID again for every page of Discord history.
+- Retrying an uncertain steering request now returns its saved receipt even after the work
+  session's process exits, without sending the instruction again.
+- When Cataly starts a new conversation after rollover, its handoff includes the newest 12
+  unanswered owner messages even when more than 200 replies are owed.
 - The OMP extension now selects the same hub socket as the CLI for relative environment paths
   and runtime paths containing multibyte characters near the Unix socket length limit.
 - A full service-manager notification queue no longer hangs the hub at startup, shutdown or
@@ -312,6 +319,7 @@
   rewritten compatibility copy if the previous version rejects both.
 - First Discord setup still sets up text chat when voice tuning flags are given but the default
   key is missing, unless `--voice on` explicitly enables voice.
+- Cataly now recognizes `rc.10` as newer than `rc.2` when checking or installing a prerelease.
 - A rate-limit delay too long for a `Duration` (for example `retry_after: 1e20` from a server or
   proxy) no longer panics the task that made the call: a Discord, Telegram or Slack relay, or a
   release check against GitHub. Such a delay now counts like any other wait over 60 s: the call

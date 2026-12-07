@@ -12,7 +12,7 @@ use crate::omp::transcript::LEAD_ROLLOVER_BYTES;
 use crate::store::host::HANDOFF_PREFIX;
 
 /// Owed replies the handoff names, newest first.
-const HANDOFF_OWED: usize = 12;
+const HANDOFF_OWED: i64 = 12;
 
 impl<R: Runtime> Lead<R> {
     /// Stop feeding a large transcript even while the last turn is draining. A single metadata
@@ -108,7 +108,7 @@ impl<R: Runtime> Lead<R> {
         let owed = self
             .env
             .store
-            .read(|r| r.owed_open(0))
+            .read(|r| r.owed_open_recent(HANDOFF_OWED))
             .await
             .map_err(|error| format!("lead handoff could not read owed replies: {error}"))?;
         let mut text = format!(
@@ -121,7 +121,7 @@ impl<R: Runtime> Lead<R> {
         if owed.is_empty() {
             text.push_str("\n- none");
         }
-        for o in owed.iter().rev().take(HANDOFF_OWED) {
+        for o in &owed {
             let _ = write!(
                 text,
                 "\n- {}:{}/{}: {}",
