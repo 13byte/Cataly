@@ -409,7 +409,7 @@ async fn a_changed_panel_image_is_uploaded_to_the_existing_panel() {
 }
 
 /// An image the hub cannot use falls back to the embedded one, and the reason is kept so it is
-/// logged once rather than on every pass; a file that works again clears it.
+/// logged once rather than on every pass; reverting to defaults or a working file clears it.
 #[tokio::test]
 async fn a_bad_panel_image_is_told_once() {
     let ops = Ops::default();
@@ -426,6 +426,10 @@ async fn a_bad_panel_image_is_told_once() {
     assert!(told.contains("not a PNG or JPEG image"), "{told}");
     assert!(told.contains("banner.png"), "{told}");
     ops.media(&settings).await;
+    assert_eq!(ops.images.lock().unwrap().as_deref(), Some(told.as_str()));
+    assert_eq!(ops.media(&OpsSettings::default()).await, Media::default());
+    assert_eq!(*ops.images.lock().unwrap(), None, "image unset");
+    assert_eq!(ops.media(&settings).await, Media::default());
     assert_eq!(ops.images.lock().unwrap().as_deref(), Some(told.as_str()));
     std::fs::write(&file, b"\x89PNG\r\n\x1a\n\x00").unwrap();
     assert_ne!(ops.media(&settings).await.banner.digest(), "");
