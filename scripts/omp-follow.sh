@@ -178,14 +178,18 @@ decide() {
 	version=${tag#v}
 	above "$version" "$tested" || none "OMP $version is not above TESTED $tested"
 
-	passed="" failed="" other="" minimum_failed=""
+	passed="" failed="" other="" minimum_failed="" minimum_unconfirmed=""
 	for t in $targets; do
 		case $(job "contract against latest OMP ($t)" conclusion) in
 		success) passed="$passed $t" ;;
 		failure) failed="$failed $t" ;;
 		*) other="$other $t" ;;
 		esac
-		[ "$(job "contract against OMP ($t)" conclusion)" != failure ] || minimum_failed="$minimum_failed $t"
+		case $(job "contract against OMP ($t)" conclusion) in
+		success) ;;
+		failure) minimum_failed="$minimum_failed $t" ;;
+		*) minimum_unconfirmed="$minimum_unconfirmed $t" ;;
+		esac
 	done
 	if [ -n "$failed" ]; then
 		action=report
@@ -196,8 +200,11 @@ decide() {
 			echo
 			if [ -n "$minimum_failed" ]; then
 				echo "Against the minimum OMP the same run also failed on:$minimum_failed, so main may be broken by itself."
-			else
+			elif [ -z "$minimum_unconfirmed" ]; then
 				echo "Against the minimum OMP the same run did not fail, so the failures below are new in $tag."
+			fi
+			if [ -n "$minimum_unconfirmed" ]; then
+				echo "No completed minimum OMP comparison on:$minimum_unconfirmed."
 			fi
 			echo "The newest tested OMP is $tested (\`TESTED\` in \`src/omp/mod.rs\`)."
 			for t in $failed; do failed_section "$t"; done
