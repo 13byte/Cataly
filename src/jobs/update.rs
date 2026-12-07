@@ -1089,14 +1089,19 @@ mod tests {
                     view,
                     stop_rx,
                 ));
-                let mut events = Vec::new();
-                for _ in 0..200 {
-                    events = ctx.store.read(|r| r.events_after(0, 100)).await.unwrap();
-                    if events.iter().any(|e| e.kind == "update.sessions") {
-                        break;
+                // The paused clock jumps ahead while the job waits on the store's real I/O, so a
+                // count of virtual sleeps can run out before a slow disk finishes one write. Bound
+                // the wait in real time instead.
+                let give_up = std::time::Instant::now() + Duration::from_secs(30);
+                let events = loop {
+                    let events = ctx.store.read(|r| r.events_after(0, 100)).await.unwrap();
+                    if events.iter().any(|e| e.kind == "update.sessions")
+                        || std::time::Instant::now() >= give_up
+                    {
+                        break events;
                     }
                     tokio::time::sleep(Duration::from_secs(5)).await;
-                }
+                };
                 stop_tx.send(true).unwrap();
                 task.await.unwrap().unwrap();
 
