@@ -232,6 +232,7 @@
 - Worker connections now queue at most 16 channels waiting to be accepted, rather than up to 33.
 - The away digest lists Cataly's chat status changes under Sessions again, with older session
   records still shown and no duplicate chat warnings.
+- Jobs with many remembered items do less work when looking up and listing their saved conditions.
 - A rate-limit delay too long for a `Duration` (for example `retry_after: 1e20` from a server or
   proxy) no longer panics the task that made the call: a Discord, Telegram or Slack relay, or a
   release check against GitHub. Such a delay now counts like any other wait over 60 s: the call
