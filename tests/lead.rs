@@ -148,6 +148,35 @@ fn lead_restarts_on_its_session_after_omp_exits() {
     assert_eq!(pids.lines().count(), 4, "{pids}");
 }
 
+/// Closing stdout does not prove OMP is done persisting its transcript. After stdin closes it
+/// still gets the normal graceful exit window before the lead resumes the conversation.
+#[test]
+fn lead_waits_for_omp_to_persist_after_stdout_closes() {
+    let mut hub = sleepy_hub(&["close-output"], "1s", "idle_sleep = \"0s\"\n", "");
+    hub.start();
+    let first = taking_input(&hub, &Value::Null);
+    assert!(hub.cli(&["lead", "send", "CLOSE_OUTPUT"]).status.success());
+
+    let stopped = hub.until(Duration::from_secs(20), || {
+        told(&hub, "session.stopped").into_iter().next()
+    });
+    assert!(
+        stopped["text"].as_str().unwrap().contains("Code(0)"),
+        "{stopped}"
+    );
+    let file = &first["session"]["session_file"];
+    let transcript = std::fs::read_to_string(file.as_str().unwrap()).unwrap();
+    assert_eq!(transcript.matches("saved after output closed").count(), 1);
+
+    let resumed = taking_input(&hub, &first["session"]["pid"]);
+    assert_eq!(
+        resumed["session"]["session_id"],
+        first["session"]["session_id"]
+    );
+    assert_eq!(&resumed["session"]["session_file"], file);
+    assert!(hub.stop().success());
+}
+
 /// HOST req. 105: six child exits exhaust the restart budget. Both an orderly hub restart and a
 /// hub crash keep the hold and its reason, even with autostart and a waiting owner message. Only
 /// an explicit start clears it; subsequent hub starts may resume the same conversation again.
@@ -295,9 +324,14 @@ fn a_failed_probe_is_retried_and_the_lead_starts() {
     assert_eq!(report["retry"]["attempt"], 2, "{status}");
     assert_eq!(report["retry"]["after_s"], 5, "{status}");
     let refused = status["sessions_refused"].as_str().unwrap();
+    let prefix = format!("OMP probe failed: {}; ", report["error"].as_str().unwrap());
+    let retry = refused
+        .strip_prefix(prefix.as_str())
+        .unwrap_or_else(|| panic!("{refused}"));
+    // The scheduled wait stays 5 s, but the status may be read later in that wait.
     assert!(
-        refused.starts_with("OMP probe failed: ")
-            && refused.ends_with("; probing again in 5 s (attempt 2)"),
+        retry == "probing again now (attempt 2)"
+            || (1..=5).any(|secs| retry == format!("probing again in {secs} s (attempt 2)")),
         "{refused}"
     );
     let health = String::from_utf8(hub.cli(&["health"]).stdout).unwrap();

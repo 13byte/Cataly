@@ -86,18 +86,15 @@ pub(crate) struct Retry {
 }
 
 impl Retry {
-    fn text(self, in_s: u64) -> String {
+    fn text(self, now: i64) -> String {
+        // Round the seconds until the next probe up, not the originally planned wait.
+        let ms = self.at_ms.saturating_sub(now).max(0);
+        let in_s = u64::try_from(ms).unwrap_or(0).div_ceil(1000);
         if in_s == 0 {
             format!("probing again now (attempt {})", self.attempt)
         } else {
             format!("probing again in {in_s} s (attempt {})", self.attempt)
         }
-    }
-
-    /// Seconds until the next probe, rounded up.
-    fn remaining_s(self) -> u64 {
-        let ms = self.at_ms.saturating_sub(now_ms()).max(0);
-        u64::try_from(ms).unwrap_or(0).div_ceil(1000)
     }
 }
 
@@ -129,7 +126,7 @@ impl Report {
                 self.minimum
             )),
             (_, Some(e)) => Err(match self.retry {
-                Some(r) => format!("OMP probe failed: {e}; {}", r.text(r.after_s)),
+                Some(r) => format!("OMP probe failed: {e}; {}", r.text(now_ms())),
                 None => format!("OMP probe failed: {e}"),
             }),
             (None, None) => Err("OMP has not been probed yet".into()),
@@ -142,7 +139,7 @@ impl Report {
         let path = self.path.as_deref().unwrap_or("(not found)");
         let retry = self
             .retry
-            .map_or_default(|r| format!("; {}", r.text(r.remaining_s())));
+            .map_or_default(|r| format!("; {}", r.text(now_ms())));
         let Some(version) = &self.version else {
             let error = self.error.as_deref().unwrap_or("not probed");
             return format!("{path}: {error}{retry}");
@@ -399,24 +396,38 @@ mod tests {
         r.retry = Some(Retry {
             attempt: 2,
             after_s: 5,
-            at_ms: now_ms() + 4_500,
+            at_ms: 0,
         });
         assert_eq!(
             r.sessions().unwrap_err(),
-            "OMP probe failed: x; probing again in 5 s (attempt 2)"
+            "OMP probe failed: x; probing again now (attempt 2)"
         );
         assert!(
             r.summary()
-                .ends_with("; probe failed: x; probing again in 5 s (attempt 2)"),
+                .ends_with("; probe failed: x; probing again now (attempt 2)"),
             "{}",
             r.summary()
         );
         r.version = None;
-        r.retry = r.retry.map(|t| Retry {
-            at_ms: now_ms() - 1,
-            ..t
-        });
         assert_eq!(r.summary(), "/x/omp: x; probing again now (attempt 2)");
+        assert_eq!(
+            r.sessions().unwrap_err(),
+            "OMP probe failed: x; probing again now (attempt 2)"
+        );
+    }
+
+    #[test]
+    fn retry_text_counts_down_to_the_deadline() {
+        let retry = Retry {
+            attempt: 2,
+            after_s: 5,
+            at_ms: 5_500,
+        };
+        assert_eq!(retry.text(1_000), "probing again in 5 s (attempt 2)");
+        assert_eq!(retry.text(3_000), "probing again in 3 s (attempt 2)");
+        assert_eq!(retry.text(5_499), "probing again in 1 s (attempt 2)");
+        assert_eq!(retry.text(5_500), "probing again now (attempt 2)");
+        assert_eq!(retry.text(5_501), "probing again now (attempt 2)");
     }
 
     #[tokio::test]

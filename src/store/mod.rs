@@ -605,6 +605,13 @@ pub(crate) mod tests {
         }
         let all = store.read(|r| r.events_after(0, 100)).await.unwrap();
         assert_eq!(all.len(), 20);
+        let latest = store.read(|r| r.events_latest(3)).await.unwrap();
+        assert!(
+            latest
+                .iter()
+                .map(|e| e.id)
+                .eq(all[17..].iter().map(|e| e.id))
+        );
         let pending = store.read(|r| r.waiting_deliveries(100)).await.unwrap();
         assert_eq!(pending.len(), 20);
         assert!(store.commit_latency().summary().is_some());

@@ -73,6 +73,36 @@ test("a launched session is accepted, gets its tool and guidance, forwards calls
 	expect(end.params).toMatchObject({ role: "assistant", text: "done", truncated: false });
 });
 
+test("message_end previews keep a whole-character UTF-8 prefix of at most 2 KiB", async () => {
+	const pi = fakePi();
+	const sent: any[] = [];
+	bridge(pi, { env: { CATALY_LAUNCH: "tok" }, connect: fakeHub("lead", sent, { n: 0 }), uid: () => 1 });
+	const ctx = ctxOf(pi);
+	await pi.emit("session_start", {}, ctx);
+	const textBlock = (text: string) => ({ type: "text", text });
+	const exact = "a".repeat(2042) + "\n\n😀";
+	const exactBlocks = [
+		textBlock("a".repeat(2042)), { type: "thinking", thinking: "hidden" }, textBlock(""),
+		textBlock("😀"), { type: "toolCall", name: "hidden" },
+	];
+	for (const [content, text, truncated, answered] of [
+		["a".repeat(2047) + "😀x", "a".repeat(2047), true, true],
+		["한".repeat(1_000_000), "한".repeat(682), true, true],
+		[exactBlocks, exact, false, true],
+		[[...exactBlocks, textBlock("")], exact, true, true],
+		[[textBlock("a".repeat(2047)), textBlock("")], "a".repeat(2047) + "\n", false, true],
+		[[textBlock(""), textBlock("한")], "\n한", false, true],
+		["\uFEFF\uD800x\uDC00", "\uFEFF\uFFFDx\uFFFD", false, true],
+		[" ".repeat(2048) + "x", " ".repeat(2048), true, false],
+	] as const) {
+		await pi.emit("message_end", { message: { role: "assistant", content, stopReason: "stop" } }, ctx);
+		const end = sent.findLast(m => m.params?.kind === "message_end");
+		expect(end.params).toMatchObject({ role: "assistant", text, truncated });
+		expect(new TextEncoder().encode(end.params.text).byteLength).toBeLessThanOrEqual(2048);
+		expect(await pi.emit("session_stop", {}, ctx)).toEqual(answered ? undefined : { continue: true, additionalContext: "owed" });
+	}
+});
+
 test("role none leaves the session inert", async () => {
 	const pi = fakePi();
 	const connects = { n: 0 };
@@ -460,11 +490,55 @@ test("events are buffered while disconnected, oldest dropped first", () => {
 	expect(b.dropped).toBe(5);
 });
 
+test("the offline event budget counts UTF-8 bytes and replays the newest suffix", async () => {
+	const pi = fakePi(), sent: any[] = [];
+	const b = bridge(pi, { env: { CATALY_LAUNCH: "tok" }, connect: fakeHub("lead", sent, { n: 0 }), uid: () => 1 });
+	const ctx = { ...ctxOf(pi), setTimeout: () => 0 };
+	await pi.emit("session_start", {}, ctx);
+	b.closed();
+	sent.length = 0;
+	const text = "한글".repeat(300); // 1,800 UTF-8 bytes, within the 2 KiB message preview cap.
+	const fields = { role: "assistant", text, truncated: false, stop: "stop" };
+	const total = 600, limit = 1 << 20;
+	for (let i = 0; i < total; i++)
+		await pi.emit("message_end", { message: { role: "assistant", content: [{ type: "text", text }], stopReason: "stop" } }, ctx);
+
+	// Compute the largest suffix that fits using the encoded size of each complete line.
+	const encoder = new TextEncoder();
+	const expected: string[] = [];
+	let bytes = 0;
+	for (let seq = total; seq > 0; seq--) {
+		const line = b.line("bridge.event", { seq, session: b.session, kind: "message_end", ...fields });
+		const size = encoder.encode(line).byteLength;
+		if (bytes + size > limit) break;
+		expected.unshift(line);
+		bytes += size;
+	}
+	expect(b.queue.reduce((sum, line) => sum + encoder.encode(line).byteLength, 0)).toBeLessThanOrEqual(limit);
+	expect(b.queue).toEqual(expected);
+	expect(b.queued).toBe(bytes);
+	expect(b.dropped).toBe(total - expected.length);
+
+	await b.connect();
+	const replay = sent.filter(m => m.method === "bridge.event");
+	expect(replay[0].params).toMatchObject({ kind: "snapshot", last_seq: total });
+	expect(replay.slice(1, -1)).toEqual(expected.map(line => JSON.parse(line)));
+	expect(replay.at(-1)?.params).toMatchObject({ kind: "dropped", count: total - expected.length });
+	expect([b.queue.length, b.queued, b.dropped]).toEqual([0, 0, 0]);
+});
+
 test("the socket path follows the hub's rule", () => {
-	expect(socketPath({ env: { XDG_RUNTIME_DIR: "/run/user/1" }, connect: fakeHub("x", [], { n: 0 }), uid: () => 7 })).toBe(
-		"/run/user/1/cataly/hub.sock",
-	);
-	expect(socketPath({ env: {}, connect: fakeHub("x", [], { n: 0 }), uid: () => 7 })).toBe("/tmp/cataly-7/hub.sock");
+	const path = (env: Deps["env"]) => socketPath({ env, connect: fakeHub("x", [], { n: 0 }), uid: () => 7 });
+	const fallback = "/tmp/cataly-7/hub.sock";
+	expect(path({})).toBe(fallback);
+	expect(path({ XDG_RUNTIME_DIR: "relative" })).toBe(fallback);
+	expect(path({ CATALY_SOCKET: "relative", XDG_RUNTIME_DIR: "/run/user/1/" })).toBe("/run/user/1/cataly/hub.sock");
+	expect(path({ CATALY_SOCKET: "/explicit.sock", XDG_RUNTIME_DIR: "/run" })).toBe("/explicit.sock");
+	const max = process.platform === "darwin" ? 103 : 107;
+	const prefix = "/한";
+	const dir = prefix + "a".repeat(max - Buffer.byteLength(`${prefix}/cataly/hub.sock`));
+	expect(path({ XDG_RUNTIME_DIR: dir })).toBe(`${dir}/cataly/hub.sock`);
+	expect(path({ XDG_RUNTIME_DIR: dir + "a" })).toBe(fallback);
 });
 
 test("a lane gets its tool, its shell veto fails closed, and the model barrier allows only the pin or the announced fallback", async () => {

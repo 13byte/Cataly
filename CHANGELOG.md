@@ -205,6 +205,19 @@
 
 ### Fixes
 
+- The OMP extension now selects the same hub socket as the CLI for relative environment paths
+  and runtime paths containing multibyte characters near the Unix socket length limit.
+- A full service-manager notification queue no longer hangs the hub at startup, shutdown or
+  during watchdog pings.
+- The OMP extension's offline event buffer now stays within 1 MiB even for messages with multibyte text.
+- Long Discord, Telegram and Slack posts no longer repeatedly scan the whole unsent text while
+  splitting it into parts.
+- Message previews now stay within 2 KiB without splitting emoji or other Unicode characters,
+  so long messages in any language reach the hub as valid text.
+- When an OMP probe fails, session refusals show the time left until the next probe, not the
+  original retry delay.
+- A local OMP that closes its output early now gets the full 15 s to finish saving its
+  conversation after its input closes, instead of being sent TERM after 1 s.
 - A rate-limit delay too long for a `Duration` (for example `retry_after: 1e20` from a server or
   proxy) no longer panics the task that made the call: a Discord, Telegram or Slack relay, or a
   release check against GitHub. Such a delay now counts like any other wait over 60 s: the call

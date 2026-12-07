@@ -4,6 +4,7 @@
 // accepted session forwards events, offers the hub's tools, appends its guidance and asks it at stop.
 // A Tern session also takes commands, fences switches and offers forms. The hub decides.
 
+import { Buffer } from "node:buffer";
 import { lstatSync } from "node:fs";
 import { dirname } from "node:path";
 import type {
@@ -73,9 +74,11 @@ export function privateDir(dir: string, uid: number): boolean {
 /** The hub socket: the launch's `CATALY_SOCKET`, else the per-user default (EXT-33). */
 export function socketPath(deps: Deps): string {
 	const { CATALY_SOCKET: given, XDG_RUNTIME_DIR: run } = deps.env;
-	if (given) return given;
-	const candidate = run ? `${run}/cataly/hub.sock` : "";
-	if (candidate && candidate.length < (process.platform === "darwin" ? 104 : 108)) return candidate;
+	if (given?.startsWith("/") && /[^/]/.test(given)) return given;
+	if (run?.startsWith("/")) {
+		const candidate = `${run}${run.endsWith("/") ? "" : "/"}cataly/hub.sock`;
+		if (Buffer.byteLength(candidate) <= (process.platform === "darwin" ? 103 : 107)) return candidate;
+	}
 	return `/tmp/cataly-${deps.uid()}/hub.sock`;
 }
 
@@ -360,9 +363,9 @@ export class Bridge {
 		const line = this.line("bridge.event", { seq: this.seq, session: this.session, kind, ...fields });
 		if (this.wire) return this.wire.write(line);
 		this.queue.push(line);
-		this.queued += line.length;
+		this.queued += Buffer.byteLength(line);
 		while (this.queue.length > BUFFER_EVENTS || this.queued > BUFFER_BYTES) {
-			this.queued -= this.queue.shift()?.length ?? 0;
+			this.queued -= Buffer.byteLength(this.queue.shift() ?? "");
 			this.dropped += 1;
 		}
 	}
@@ -627,10 +630,11 @@ export class Bridge {
 		const role = String(m.role ?? "");
 		if (role !== "user" && role !== "assistant" && !(role === "custom" && m.display)) return;
 		const content = m.content;
-		const blocks = Array.isArray(content) ? (content as Json[]) : [];
-		const all = typeof content === "string" ? content
-			: blocks.flatMap(b => (b?.type === "text" && typeof b.text === "string" ? [b.text] : [])).join("\n");
-		const visible = { text: all.slice(0, TEXT_CUT), truncated: all.length > TEXT_CUT };
+		const all = typeof content === "string" ? content : (Array.isArray(content) ? content as Json[] : [])
+			.flatMap(b => (b?.type === "text" && typeof b.text === "string" ? [b.text] : [])).join("\n");
+		// A UTF-16 unit needs at least one UTF-8 byte; encodeInto stops before splitting a scalar.
+		const { read } = new TextEncoder().encodeInto(all.slice(0, TEXT_CUT + 1), new Uint8Array(TEXT_CUT));
+		const visible = { text: all.slice(0, read).toWellFormed(), truncated: read < all.length };
 		const stop = m.stopReason as string | undefined;
 		if (role === "assistant") this.lastAnswer = visible.text.trim() !== "" && stop === "stop";
 		const delivery = (m.details as Json | undefined)?.delivery;
