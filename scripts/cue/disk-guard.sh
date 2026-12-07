@@ -43,6 +43,7 @@ busy=$(
 	for r in "$RUNNER_HOME"/actions-runner*; do
 		name=$(jq -r .agentName "$r/.runner" 2>/dev/null) || continue
 		pgrep -f "^$r/bin/Runner.Worker" >/dev/null || continue
+		name=$(printf '%s' "$name" | tr -c 'A-Za-z0-9._-' '_')
 		find "$ROOT/$name" -mindepth 1 -maxdepth 1 -type d -printf '%T@ %p\n' 2>/dev/null |
 			sort -rn | head -n 1 | cut -d ' ' -f 2-
 	done

@@ -385,19 +385,22 @@ impl Reader {
 
     /// Returns a fresh cached answer unless `force`, otherwise fetches.
     pub(crate) async fn read(&self, omp: Option<&Path>, force: bool) -> Read {
-        let now = now_ms();
-        let cached = self
-            .last
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        let fresh = |s: &Snapshot| s.fetched_ms <= now && now - s.fetched_ms < CACHE_MS;
-        if !force && let Some(s) = cached.as_ref().filter(|s| fresh(s)) {
-            return Read {
-                snapshot: Some(s.clone()),
-                error: None,
-                stale: false,
-            };
+        if !force {
+            let now = now_ms();
+            let cached = self
+                .last
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_ref()
+                .filter(|s| s.fetched_ms <= now && now - s.fetched_ms < CACHE_MS)
+                .cloned();
+            if let Some(snapshot) = cached {
+                return Read {
+                    snapshot: Some(snapshot),
+                    error: None,
+                    stale: false,
+                };
+            }
         }
         let fetched = match omp {
             Some(omp) => read_command(omp, &["usage", "--json"], USAGE_TIMEOUT)
@@ -420,7 +423,7 @@ impl Reader {
             }
             Err(error) => Read {
                 stale: true,
-                snapshot: cached,
+                snapshot: self.last(),
                 error: Some(error),
             },
         }
@@ -440,6 +443,65 @@ pub(crate) mod tests {
       "accountsWithoutUsage": [], "disabledCredentials": [],
       "capacity": {"cyfake": [{"window": "5h", "accounts": 1, "usedAccounts": 0.86, "remainingAccounts": 0.14}]}
     }"#;
+
+    #[tokio::test]
+    async fn failed_refresh_uses_newest_last_good_answer() {
+        use std::future::{Future, poll_fn};
+        use std::task::Poll;
+
+        use crate::sys::fs::tests::{make_executable, scratch};
+
+        let dir = scratch("usage-refresh");
+        let good = dir.join("good");
+        std::fs::write(&good, format!("#!/bin/sh\nprintf '%s' '{VERIFIED}'\n")).unwrap();
+        make_executable(&good);
+
+        let bad = dir.join("bad");
+        let release = dir.join("bad.release");
+        std::fs::write(
+            &bad,
+            b"#!/bin/sh\nwhile [ ! -e \"$0.release\" ]; do sleep 0.01; done\nexit 1\n",
+        )
+        .unwrap();
+        make_executable(&bad);
+
+        for force in [false, true] {
+            let fetched_ms = now_ms();
+            let reader = Reader {
+                last: Mutex::new(Some(Snapshot {
+                    usage: Usage::default(),
+                    fetched_ms,
+                })),
+            };
+            let cached = reader.read(None, false).await;
+            assert!(!cached.stale && cached.error.is_none());
+            assert_eq!(cached.snapshot.unwrap().fetched_ms, fetched_ms);
+            if !force {
+                reader.last.lock().unwrap().as_mut().unwrap().fetched_ms -= CACHE_MS;
+            }
+
+            // Start the failing refresh before a second caller publishes its good result.
+            let failed = reader.read(Some(&bad), force);
+            tokio::pin!(failed);
+            assert!(
+                poll_fn(|cx| Poll::Ready(failed.as_mut().poll(cx)))
+                    .await
+                    .is_pending()
+            );
+            let refreshed = reader.read(Some(&good), true).await;
+            assert!(!refreshed.stale && refreshed.error.is_none());
+            let refreshed = refreshed.snapshot.unwrap();
+            std::fs::write(&release, "").unwrap();
+
+            let result = failed.await;
+            assert!(result.stale);
+            assert!(result.error.unwrap().starts_with("omp usage --json failed"));
+            let snapshot = result.snapshot.unwrap();
+            assert_eq!(snapshot.usage, refreshed.usage);
+            assert_eq!(snapshot.fetched_ms, refreshed.fetched_ms);
+            std::fs::remove_file(&release).unwrap();
+        }
+    }
 
     #[test]
     fn parses_the_verified_shape() {
