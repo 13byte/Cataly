@@ -670,11 +670,15 @@ fn print_lanes(rows: &[Value]) {
             out::line(&format!("{key}  unknown (record damaged)"));
             continue;
         }
-        let report = &row["last_report"];
-        let report = report["at_ms"].as_i64().map_or_else(
-            || "no report".into(),
-            |at| format!("{}: {}", instant_text(at), lead::text(report, "text")),
-        );
+        let report = if let Some(error) = row["report_error"].as_str() {
+            format!("report read failed: {error}")
+        } else {
+            let report = &row["last_report"];
+            report["at_ms"].as_i64().map_or_else(
+                || "no report".into(),
+                |at| format!("{}: {}", instant_text(at), lead::text(report, "text")),
+            )
+        };
         let minutes = row["opened_ms"]
             .as_i64()
             .map_or(0, |at| (now - at) / 60_000);

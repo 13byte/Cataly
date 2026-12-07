@@ -48,20 +48,7 @@ impl<R: Runtime> Lanes<R> {
                     })
                 })
                 .collect();
-            let (k, run) = (rec.key.clone(), rec.run_id.clone());
-            let last = self
-                .env
-                .store
-                .read(move |r| r.reports(&k, Some(&run), 1))
-                .await
-                .ok()
-                .and_then(|v| v.into_iter().next());
-            let report = last.map(|r| {
-                json!({
-                    "at_ms": r.at_ms,
-                    "text": evidence::cut(&evidence::display(&r.text), 120),
-                })
-            });
+            let (report, report_error) = self.latest_report(&rec).await;
             let delivery = self.delivery_doubt(&rec).await;
             let (next, queue_error) = self.next_step(&rec).await;
             let mut entry = json!({
@@ -101,9 +88,34 @@ impl<R: Runtime> Lanes<R> {
                 "delivery_doubt": delivery,
             });
             mark_empty(&mut entry, &rec, queue_error);
+            if let (Some(error), Some(object)) = (report_error, entry.as_object_mut()) {
+                object.insert("report_error".into(), json!(error));
+            }
             out.push(entry);
         }
         Ok(Value::Array(out))
+    }
+
+    /// The latest report of this run, or the reason it could not be read.
+    async fn latest_report(&self, rec: &Record) -> (Option<Value>, Option<String>) {
+        let (k, run) = (rec.key.clone(), rec.run_id.clone());
+        match self
+            .env
+            .store
+            .read(move |r| r.reports(&k, Some(&run), 1))
+            .await
+        {
+            Ok(reports) => (
+                reports.into_iter().next().map(|r| {
+                    json!({
+                        "at_ms": r.at_ms,
+                        "text": evidence::cut(&evidence::display(&r.text), 120),
+                    })
+                }),
+                None,
+            ),
+            Err(error) => (None, Some(error.to_string())),
+        }
     }
 
     /// How the owner continues a work session, and why its queued retry is unreadable if it is.

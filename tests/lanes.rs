@@ -4951,3 +4951,88 @@ fn status_lanes_selects_the_positional_key() {
     assert_eq!(json_status[0]["key"], "cli-two", "{json_status}");
     hub.stop();
 }
+
+#[test]
+fn status_distinguishes_an_unreadable_report_from_no_report() {
+    let (mut hub, _) = lane_hub("");
+    start(&mut hub);
+    open(&hub, "healthy-report", &json!({}));
+    open(&hub, "damaged-report", &json!({}));
+    let healthy = record(&hub, "healthy-report");
+    let damaged = record(&hub, "damaged-report");
+    for row in [&healthy, &damaged] {
+        assert_eq!(row["state"], "running", "{row}");
+        assert!(row["last_report"].is_null(), "{row}");
+        assert!(row.get("report_error").is_none(), "{row}");
+    }
+    let empty = hub.cli(&["status", "work", "damaged-report"]);
+    assert!(empty.status.success(), "{empty:?}");
+    let text = String::from_utf8(empty.stdout).unwrap();
+    assert!(text.contains("no report"), "{text}");
+
+    let db = recovery::db(&hub);
+    db.execute(
+        "INSERT INTO reports (key, number, run_id, at_ms, kind, text, summary, evidence, \
+         new_items, relay) VALUES \
+         ('healthy-report', 1, ?1, 1, 'progress', 'current report', NULL, '{}', 0, 'posted'), \
+         ('healthy-report', 2, 'earlier-run', 2, 'progress', 'old report', NULL, '{}', 0, 'posted'), \
+         ('damaged-report', 1, ?2, 1, 'progress', 'readable report', NULL, '{}', 0, 'posted')",
+        [
+            healthy["run_id"].as_str().unwrap(),
+            damaged["run_id"].as_str().unwrap(),
+        ],
+    )
+    .unwrap();
+    // SQLite's STRICT TEXT column still accepts invalid UTF-8, which the report decoder rejects.
+    assert_eq!(
+        db.execute(
+            "UPDATE reports SET text = CAST(X'80' AS TEXT) WHERE key = 'damaged-report'",
+            [],
+        )
+        .unwrap(),
+        1
+    );
+    drop(db);
+
+    let status = lane(&hub, "status", &json!({ "all": true })).unwrap();
+    let rows = status.as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{status}");
+    let damaged = rows
+        .iter()
+        .find(|row| row["key"] == "damaged-report")
+        .unwrap();
+    assert_eq!(damaged["state"], "running", "{damaged}");
+    assert!(damaged["last_report"].is_null(), "{damaged}");
+    assert!(
+        damaged["report_error"]
+            .as_str()
+            .is_some_and(|error| !error.is_empty()),
+        "{damaged}"
+    );
+    let healthy = rows
+        .iter()
+        .find(|row| row["key"] == "healthy-report")
+        .unwrap();
+    assert_eq!(healthy["state"], "running", "{healthy}");
+    assert_eq!(
+        healthy["last_report"],
+        json!({ "at_ms": 1, "text": "current report" })
+    );
+    assert!(healthy.get("report_error").is_none(), "{healthy}");
+
+    let status = hub.cli(&["status", "work"]);
+    assert!(status.status.success(), "{status:?}");
+    let text = String::from_utf8(status.stdout).unwrap();
+    assert!(
+        text.lines().any(|line| line.starts_with("damaged-report ")
+            && line.contains("report read failed:")
+            && !line.contains("no report")),
+        "{text}"
+    );
+    assert!(
+        text.lines()
+            .any(|line| line.starts_with("healthy-report ") && line.contains("current report")),
+        "{text}"
+    );
+    hub.stop();
+}
