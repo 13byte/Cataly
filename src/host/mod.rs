@@ -513,8 +513,9 @@ pub(crate) trait Control: Send + Sync + 'static {
     /// Accepts the observed model after a mismatch hold (HOST req. 27).
     fn accept_model(&self) -> Result<(), String>;
     /// What the model check at binding found when the model OMP runs is not the one asked for
-    /// or could not be checked, while the session keeps working (O11). A session that holds for
-    /// its model instead reports the hold as its reason and nothing here.
+    /// or could not be checked, until a model change is confirmed, while the session keeps
+    /// working (O11). A session that holds for its model instead reports the hold as its reason
+    /// and nothing here.
     fn model_check(&self) -> Option<String> {
         None
     }
