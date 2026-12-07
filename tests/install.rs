@@ -745,7 +745,7 @@ fn rollback_config_refusal_without_rewrite_names_original_settings() {
         &hub,
         &bump(V1, 1),
         V1,
-        "# A config the previous binary accepts\n",
+        Some("# A config the previous binary accepts\n"),
     );
 
     let out = hub.cli(&["rollback", "--no-restart"]);
