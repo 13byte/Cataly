@@ -253,6 +253,7 @@
 - The ops panel now shows when cached usage was last read if refreshing it fails.
 - `cataly setup` now says when a health or pressure job cannot be added because another job
   already uses its name, and keeps that job unchanged.
+- Captionless Telegram stickers now reach Cataly as file attachments instead of blank messages.
 - `cataly setup` now rejects `--approvals` and `--profile` for Telegram- or Slack-only setups
   instead of silently ignoring these Discord-only flags.
 - Forms whose choices or text limits cannot be shown in Discord now stay local, with the command

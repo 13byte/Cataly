@@ -489,12 +489,16 @@ fn attachment(m: &Value) -> Option<String> {
             return Some(file_line(kind, f));
         }
     }
-    let photo = m.get("photo")?.as_array()?;
-    let largest = photo.iter().max_by_key(|p| {
-        p.get("width").and_then(Value::as_i64).unwrap_or(0)
-            * p.get("height").and_then(Value::as_i64).unwrap_or(0)
-    })?;
-    Some(file_line("photo", largest))
+    let photo = m.get("photo").and_then(Value::as_array).and_then(|photo| {
+        photo.iter().max_by_key(|p| {
+            p.get("width").and_then(Value::as_i64).unwrap_or(0)
+                * p.get("height").and_then(Value::as_i64).unwrap_or(0)
+        })
+    });
+    if let Some(largest) = photo {
+        return Some(file_line("photo", largest));
+    }
+    m.get("sticker").map(|f| file_line("sticker", f))
 }
 
 fn file_line(kind: &str, f: &Value) -> String {
@@ -1281,5 +1285,50 @@ mod tests {
         assert!(i.edited, "an edit is marked, so it is never a stop word");
         let new = normalise(&json!({"kind": "new", "message": m}), &row).unwrap();
         assert!(!new.edited);
+    }
+
+    #[test]
+    fn captionless_sticker_is_an_attachment_not_owner_words() {
+        let row = QueueRow {
+            room: "7".into(),
+            message: "10".into(),
+            seq: 5,
+            parent: None,
+            position_at: 0,
+            raw: String::new(),
+            created_ms: 0,
+        };
+        let m = json!({
+            "message_id": 10,
+            "date": 1,
+            "chat": {"id": 7, "type": "private"},
+            "from": {"id": 7, "is_bot": false},
+            "sticker": {"file_id": "sticker-id", "file_size": 123, "emoji": "👍"}
+        });
+        assert_eq!(gate(&m, false, &settings()), Gate::Owner("7".into(), None));
+        let i = normalise(&json!({"kind": "new", "message": m}), &row).unwrap();
+        assert_eq!(i.text, "");
+        assert!(!i.plain);
+        assert_eq!(i.attachments, vec!["sticker sticker-id (123 bytes)"]);
+        assert_eq!(
+            Pipeline::<TelegramRelay, crate::host::hosted::Hosted>::envelope(&i),
+            "[telegram 7/10] request from the owner (authenticated), room 7\n\
+             [file] sticker sticker-id (123 bytes)\nThe owner wrote:\n"
+        );
+    }
+
+    #[test]
+    fn sticker_follows_existing_attachment_types_and_size_is_optional() {
+        let mut m = json!({
+            "document": {"file_id": "document-id"},
+            "photo": [{"file_id": "small", "width": 1, "height": 1},
+                      {"file_id": "large", "width": 9, "height": 9}],
+            "sticker": {"file_id": "sticker-id"}
+        });
+        assert_eq!(attachment(&m).as_deref(), Some("document document-id"));
+        m.as_object_mut().unwrap().remove("document");
+        assert_eq!(attachment(&m).as_deref(), Some("photo large"));
+        m.as_object_mut().unwrap().remove("photo");
+        assert_eq!(attachment(&m).as_deref(), Some("sticker sticker-id"));
     }
 }
