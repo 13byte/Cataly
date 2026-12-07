@@ -387,7 +387,6 @@ pub(super) fn run(p: &Parsed, paths: &Paths, as_json: bool) -> Result<(), Failur
     {
         return Err(Failure::Usage("--backup-repo: expected owner/name".into()));
     }
-    let tightened = own_folders(paths)?;
     let (before, text) = load(paths)?;
     if let Some(expect) = p.value("--expect")
         && expect != before.digest()
@@ -405,6 +404,9 @@ pub(super) fn run(p: &Parsed, paths: &Paths, as_json: bool) -> Result<(), Failur
             config::describe(&e)
         ))
     })?;
+    // Check messenger-specific flags before setup even creates or tightens its folders.
+    let use_discord = uses_discord(p, &current)?;
+    let tightened = own_folders(paths)?;
     let creating = before.bytes.is_none();
     let original = text;
     let text = managed(p, original.clone(), creating)?;
@@ -427,7 +429,7 @@ pub(super) fn run(p: &Parsed, paths: &Paths, as_json: bool) -> Result<(), Failur
         ))
     })?;
     let term = Terminal::open(as_json);
-    let discord = if uses_discord(p, &current) {
+    let discord = if use_discord {
         match block_on(discord::discover(
             paths,
             &planned,
@@ -498,8 +500,9 @@ fn own_folders(paths: &Paths) -> Result<Vec<PathBuf>, Failure> {
     Ok(tightened)
 }
 
-/// Discord is set up unless the owner uses only Telegram or Slack.
-fn uses_discord(p: &Parsed, config: &Config) -> bool {
+/// Discord is set up unless the owner uses only Telegram or Slack, where Discord-only flags
+/// are refused rather than implicitly setting up Discord.
+fn uses_discord(p: &Parsed, config: &Config) -> Result<bool, Failure> {
     let d = &config.discord;
     let discord = d.owner.is_some()
         || d.guild.is_some()
@@ -511,7 +514,20 @@ fn uses_discord(p: &Parsed, config: &Config) -> bool {
         || config.slack.owner.is_some()
         || p.value("--telegram-owner").is_some()
         || p.value("--slack-owner").is_some();
-    discord || !other
+    if discord || !other {
+        return Ok(true);
+    }
+    for (flag, given) in [
+        ("--approvals", p.value("--approvals").is_some()),
+        ("--profile", p.flag("--profile")),
+    ] {
+        if given {
+            return Err(Failure::Usage(format!(
+                "{flag} requires Discord; omit it or set up Discord as well with --discord-token-file"
+            )));
+        }
+    }
+    Ok(false)
 }
 
 /// Every default and flag applied to the config text, and the steps beyond it.
