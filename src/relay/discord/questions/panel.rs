@@ -526,11 +526,18 @@ mod tests {
     use crate::config::Language;
     use crate::host::dialogs::{Dialog, DialogKind, answer_frame};
 
+    fn numbered_options(count: usize) -> String {
+        use std::fmt::Write as _;
+        let mut html = String::new();
+        for n in 1..=count {
+            write!(html, "<option>{n}</option>").unwrap();
+        }
+        html
+    }
+
     #[test]
     fn fields_without_valid_discord_controls_stay_local() {
-        let options = (1..=26)
-            .map(|n| format!("<option>{n}</option>"))
-            .collect::<String>();
+        let options = numbered_options(26);
         for control in [
             r#"<select name="pick"><option disabled>Unavailable</option></select>"#.into(),
             r#"<select name="pick" multiple><option disabled selected>Unavailable</option></select>"#.into(),
@@ -552,9 +559,7 @@ mod tests {
 
     #[test]
     fn panel_control_boundaries_keep_choices_defaults_and_text_limits() {
-        let options = (1..=OPTIONS_MAX)
-            .map(|n| format!("<option>{n}</option>"))
-            .collect::<String>();
+        let options = numbered_options(OPTIONS_MAX);
         let html = format!(
             r#"<form><select name="one"><option disabled>Unavailable</option><option selected>A</option></select><select name="many" multiple>{options}</select><input name="short" minlength="0" maxlength="1" value="x"><textarea name="long" minlength="4000" maxlength="4000">{}</textarea></form>"#,
             "a".repeat(TEXT_MAX)
