@@ -63,7 +63,6 @@ pub(crate) fn launch_token() -> Option<String> {
 
 pub(crate) struct Client {
     reader: BufReader<UnixStream>,
-    writer: UnixStream,
     next_id: u64,
     launch: Option<String>,
 }
@@ -78,10 +77,8 @@ impl Client {
         stream
             .set_write_timeout(Some(CONNECT_TIMEOUT))
             .map_err(closed_or_io)?;
-        let writer = stream.try_clone().map_err(ClientError::Io)?;
         Ok(Self {
             reader: BufReader::new(stream),
-            writer,
             next_id: 1,
             launch: launch_token(),
         })
@@ -100,7 +97,8 @@ impl Client {
         let mut line =
             serde_json::to_string(&request).map_err(|e| ClientError::Protocol(e.to_string()))?;
         line.push('\n');
-        self.writer
+        self.reader
+            .get_mut()
             .write_all(line.as_bytes())
             .map_err(closed_or_io)?;
         Ok(id)
