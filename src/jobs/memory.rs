@@ -127,7 +127,7 @@ mod tests {
                 ("z".to_string(), "later".to_string()),
             ]
         );
-        assert!(m.with_condition("missing").is_empty());
+        assert_eq!(m.with_condition("missing"), Vec::<(String, String)>::new());
         assert_eq!(m.get("a", "other"), Some("isolated"));
         assert_eq!(m.get("a", "missing"), None);
         assert!(m.transition("z", "c", "next"));
