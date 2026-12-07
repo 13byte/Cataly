@@ -31,6 +31,8 @@ impl Notifier {
         let target = socket.and_then(|path| {
             let addr = address(path)?;
             let sock = UnixDatagram::unbound().ok()?;
+            // A service manager that stops reading must not stall the hub.
+            sock.set_nonblocking(true).ok()?;
             Some((sock, addr))
         });
         let watchdog = watchdog_usec
@@ -86,6 +88,18 @@ fn abstract_address(_name: &str) -> Option<SocketAddr> {
 mod tests {
     use super::*;
     use crate::sys::fs::tests::scratch;
+
+    #[test]
+    fn notification_socket_is_nonblocking() {
+        use rustix::fs::{OFlags, fcntl_getfl};
+
+        let dir = scratch("notify-flags");
+        let path = dir.join("n.sock");
+        let _server = UnixDatagram::bind(&path).unwrap();
+        let n = Notifier::new(path.to_str(), None);
+        let (sock, _) = n.target.as_ref().unwrap();
+        assert!(fcntl_getfl(sock).unwrap().contains(OFlags::NONBLOCK));
+    }
 
     #[test]
     fn sends_state_lines_and_derives_watchdog() {
