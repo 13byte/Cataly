@@ -292,6 +292,9 @@ fn events(p: &Parsed, hub: &mut Client, as_json: bool) -> Result<(), Failure> {
                 .map_err(|_| Failure::Usage(format!("--limit: '{limit}' is not a number")))?,
         );
     }
+    if p.flag("--follow") {
+        return follow_events(hub, params, as_json, &mut std::io::stdout().lock());
+    }
     let print = |value: Value| {
         if as_json {
             out::json(&value);
@@ -299,9 +302,6 @@ fn events(p: &Parsed, hub: &mut Client, as_json: bool) -> Result<(), Failure> {
             print_event(&e);
         }
     };
-    if p.flag("--follow") {
-        return follow_events(hub, params, print);
-    }
     let reply = hub.call(
         method::EVENTS_SINCE,
         serde_json::to_value(&params).unwrap_or_default(),
@@ -324,8 +324,23 @@ fn events(p: &Parsed, hub: &mut Client, as_json: bool) -> Result<(), Failure> {
 fn follow_events(
     hub: &mut Client,
     mut params: proto::EventsParams,
-    mut print: impl FnMut(Value),
+    as_json: bool,
+    output: &mut impl std::io::Write,
 ) -> Result<(), Failure> {
+    let mut print = |value: Value| {
+        let written = if as_json {
+            out::write_json(output, &value)
+        } else if let Ok(e) = serde_json::from_value::<EventRecord>(value) {
+            write_event(output, &e)
+        } else {
+            Ok(())
+        };
+        match written {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(false),
+            Err(e) => Err(Failure::Refused(format!("stdout: {e}"))),
+        }
+    };
     let history = if params.after.is_none()
         && let Some(since) = params.since_ms
     {
@@ -384,12 +399,11 @@ fn follow_events(
                     .and_then(Value::as_i64)
                     .is_some_and(|at| at < since)
             {
-                return;
+                return Ok(true);
             }
-            print(value);
+            print(value)
         },
-    )?;
-    Ok(())
+    )
 }
 
 fn event_body(p: &Parsed, hub: &mut Client, id: &str) -> Result<(), Failure> {
@@ -1059,6 +1073,10 @@ fn print_jobs(list: &JobList) {
 }
 
 fn print_event(e: &EventRecord) {
+    let _ = write_event(&mut std::io::stdout().lock(), e);
+}
+
+fn write_event(output: &mut impl std::io::Write, e: &EventRecord) -> std::io::Result<()> {
     let mut marks = String::new();
     if e.urgent {
         marks.push_str(" urgent");
@@ -1066,16 +1084,20 @@ fn print_event(e: &EventRecord) {
     if e.dry {
         marks.push_str(" dry");
     }
-    out::line(&format!(
-        "#{} {} {:<9}{marks} {}",
-        e.id,
-        instant_text(e.at_ms),
-        e.severity,
-        e.text
-    ));
+    out::write_line(
+        output,
+        &format!(
+            "#{} {} {:<9}{marks} {}",
+            e.id,
+            instant_text(e.at_ms),
+            e.severity,
+            e.text
+        ),
+    )?;
     if e.body.is_some() || crate::jobs::event::submitted_proof(e).is_some() {
-        out::line(&format!("    body: cataly events --body {}", e.id));
+        out::write_line(output, &format!("    body: cataly events --body {}", e.id))?;
     } else if let Some(path) = &e.body_path {
-        out::line(&format!("    body: {path}"));
+        out::write_line(output, &format!("    body: {path}"))?;
     }
+    Ok(())
 }
