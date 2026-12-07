@@ -842,16 +842,12 @@ pub(crate) fn one_line(text: &str, max: usize) -> String {
             c
         }
     };
-    let count = text.chars().count();
-    if count <= max {
-        return text.chars().map(clean).collect();
+    let mut chars = text.chars();
+    let mut out: String = chars.by_ref().take(max).map(clean).collect();
+    if chars.next().is_some() {
+        out.pop();
+        out.push('…');
     }
-    let mut out: String = text
-        .chars()
-        .take(max.saturating_sub(1))
-        .map(clean)
-        .collect();
-    out.push('…');
     out
 }
 
@@ -914,6 +910,32 @@ mod tests {
         assert_eq!(long.chars().count(), TEXT_MAX);
         assert!(long.ends_with('…'));
         assert_eq!(one_line("a\u{202e}b", 10), "a b");
+    }
+
+    #[test]
+    fn one_line_cuts_at_unicode_character_boundaries() {
+        assert_eq!(one_line("한🙂é", 4), "한🙂é");
+        assert_eq!(one_line("한🙂é", 3), "한🙂é");
+        assert_eq!(one_line("한🙂é", 2), "한…");
+        assert_eq!(one_line("한🙂é", 1), "…");
+        assert_eq!(one_line("한", 1), "한");
+        assert_eq!(one_line("한", 0), "…");
+        assert_eq!(one_line("", 0), "");
+        assert_eq!(one_line("e\u{301}한", 2), "e…");
+    }
+
+    #[test]
+    fn one_line_flattens_controls_without_collapsing_spaces() {
+        for c in [
+            '\0', '\t', '\n', '\r', '\u{007f}', '\u{0085}', '\u{2028}', '\u{2029}', '\u{200e}',
+            '\u{200f}', '\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}', '\u{202e}', '\u{2066}',
+            '\u{2067}', '\u{2068}', '\u{2069}',
+        ] {
+            assert_eq!(one_line(&format!("a{c}b"), 3), "a b", "{c:?}");
+        }
+        assert_eq!(one_line("한\t\u{202e}🙂", 4), "한  🙂");
+        assert_eq!(one_line("한\t\u{202e}🙂", 3), "한 …");
+        assert_eq!(one_line("a  \u{a0}b", 5), "a  \u{a0}b");
     }
 
     #[test]
