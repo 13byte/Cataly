@@ -180,11 +180,20 @@ struct ValueLines<'a> {
 
 /// Adds a table already known to be missing from the parsed document.
 fn append_setting(text: &str, section: &str, key: &str, rendered: &str) -> String {
-    let mut out = text.trim_end().to_string();
-    if !out.is_empty() {
-        out.push_str("\n\n");
+    let newline = source::newline(text);
+    let mut out = text.to_owned();
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push_str(newline);
     }
-    let _ = writeln!(out, "[{section}]\n{key} = {rendered}");
+    // Keep existing blank lines, adding a separator only after a non-blank line.
+    if out
+        .lines()
+        .next_back()
+        .is_some_and(|line| !line.trim().is_empty())
+    {
+        out.push_str(newline);
+    }
+    let _ = write!(out, "[{section}]{newline}{key} = {rendered}{newline}");
     out
 }
 
@@ -494,6 +503,47 @@ mod tests {
         );
         let out = set_key("[omp]\n# keep\n\n[hub]\n", "omp", "path", "omp");
         assert_eq!(out, "[omp]\n# keep\npath = \"omp\"\n\n[hub]\n");
+    }
+
+    #[test]
+    fn appending_a_missing_table_preserves_whitespace_and_line_endings() {
+        let dir = crate::sys::fs::tests::scratch("append-config");
+        for (i, (before, separator, newline)) in [
+            ("[hub]\r\nlog_level = 'warn'  \r\n", "\r\n", "\r\n"),
+            ("[hub]\r\nlog_level = 'warn'\r\n\r\n \t\r\n\r\n", "", "\r\n"),
+            (" \t\r\n\t", "\r\n", "\r\n"),
+            (" \t", "\n", "\n"),
+            ("[hub]\r\nlog_level = 'warn'  ", "\r\n\r\n", "\r\n"),
+            ("[hub]\nlog_level = 'warn'  ", "\n\n", "\n"),
+            ("# mine", "\n\n", "\n"),
+            ("[hub]\nlog_level = 'warn'\n", "\n", "\n"),
+            ("[hub]\nlog_level = 'warn'\n\n", "", "\n"),
+            ("", "", "\n"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let path = dir.join(format!("config-{i}.toml"));
+            create_atomic(&path, before.as_bytes()).unwrap();
+            edit(&path, "", |current| {
+                set_lead_model(current, "fake/a", Thinking::Keep)
+            })
+            .unwrap();
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                format!("{before}{separator}[cataly]{newline}model = \"fake/a\"{newline}")
+            );
+            assert_eq!(
+                set_cataly_cwd(before, "/work").unwrap(),
+                format!("{before}{separator}[cataly]{newline}cwd = \"/work\"{newline}")
+            );
+            assert_eq!(
+                set_worker_setting(before, "box", "destination", "'dev@box'").unwrap(),
+                format!(
+                    "{before}{separator}[workers.box]{newline}destination = 'dev@box'{newline}"
+                )
+            );
+        }
     }
 
     /// A value written over several lines is replaced whole, and everything around it is kept.

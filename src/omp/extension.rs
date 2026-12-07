@@ -5,7 +5,9 @@
 //! never passes `-e`. Health fails, and session starts are refused, when the link is missing or does
 //! not hold this binary's bridge.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 /// The bridge source as written in the repository.
 const SOURCE: &str = include_str!("../../extension/cataly.ts");
@@ -15,12 +17,15 @@ const VERSION_LINE: &str = "const VERSION = \"0.0.0-source\";";
 pub(crate) const LINK_NAME: &str = "cataly.ts";
 
 /// The extension file this binary installs: the source with the product version filled in.
-pub(crate) fn file() -> String {
-    SOURCE.replacen(
-        VERSION_LINE,
-        &format!("const VERSION = \"{}\";", crate::sys::release::VERSION),
-        1,
-    )
+pub(crate) fn file() -> &'static str {
+    static FILE: LazyLock<String> = LazyLock::new(|| {
+        SOURCE.replacen(
+            VERSION_LINE,
+            &format!("const VERSION = \"{}\";", crate::sys::release::VERSION),
+            1,
+        )
+    });
+    &FILE
 }
 
 /// OMP's agent directory: `PI_CODING_AGENT_DIR` when set, else `~/.omp/agent` (OMP's default profile).
@@ -49,9 +54,13 @@ fn check_at(link: &Path) -> Result<(), String> {
     if !meta.file_type().is_symlink() {
         return Err(format!("{} is not the bridge link; {hint}", link.display()));
     }
-    let text = std::fs::read(link)
+    let expected = file().as_bytes();
+    let mut text = Vec::with_capacity(expected.len() + 1);
+    // One byte beyond the expected end also detects trailing data without reading a large file.
+    std::fs::File::open(link)
+        .and_then(|file| file.take(expected.len() as u64 + 1).read_to_end(&mut text))
         .map_err(|e| format!("the bridge link {} is broken ({e}); {hint}", link.display()))?;
-    if text != file().as_bytes() {
+    if text != expected {
         return Err(format!(
             "the bridge at {} is not this version's; {hint}",
             link.display()
@@ -92,11 +101,33 @@ mod tests {
         let target = dir.join("cataly.ts");
         assert!(check_at(&link).unwrap_err().contains("missing"));
         std::fs::create_dir_all(link.parent().unwrap()).unwrap();
-        std::fs::write(&target, file()).unwrap();
         std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(check_at(&link).unwrap_err().contains("broken"));
+        std::fs::write(&target, file()).unwrap();
         check_at(&link).unwrap();
         std::fs::write(&target, SOURCE).unwrap();
         assert!(check_at(&link).unwrap_err().contains("not this version"));
+
+        let expected = file().as_bytes();
+        let mut changed = expected.to_vec();
+        changed[0] = b'X';
+        std::fs::write(&target, &changed).unwrap();
+        assert!(check_at(&link).unwrap_err().contains("not this version"));
+        std::fs::write(&target, &expected[..expected.len() - 1]).unwrap();
+        assert!(check_at(&link).unwrap_err().contains("not this version"));
+        let mut trailing = expected.to_vec();
+        trailing.push(b'\n');
+        std::fs::write(&target, &trailing).unwrap();
+        assert!(check_at(&link).unwrap_err().contains("not this version"));
+        trailing.resize(expected.len() * 4, b' ');
+        std::fs::write(&target, &trailing).unwrap();
+        assert!(check_at(&link).unwrap_err().contains("not this version"));
+        std::fs::write(&target, expected).unwrap();
+        check_at(&link).unwrap();
+
+        std::fs::remove_file(&link).unwrap();
+        std::fs::write(&link, expected).unwrap();
+        assert!(check_at(&link).unwrap_err().contains("not the bridge link"));
         assert!(code_lines(SOURCE) <= 600);
         assert!(file().contains(&format!(
             "const VERSION = \"{}\";",

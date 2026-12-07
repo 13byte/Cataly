@@ -152,7 +152,7 @@ pub(super) fn remove_header_table(
     Ok(output)
 }
 
-fn newline(text: &str) -> &'static str {
+pub(super) fn newline(text: &str) -> &'static str {
     if text.contains("\r\n") { "\r\n" } else { "\n" }
 }
 

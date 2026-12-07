@@ -288,8 +288,17 @@ fn with_block(old: &str, name: Option<&str>, text: Option<&str>, tag: &str) -> S
             old.get(..r.start).unwrap_or_default(),
             old.get(r.end..).unwrap_or_default()
         ),
-        None if old.trim().is_empty() => block,
-        None => format!("{}\n\n{block}", old.trim_end()),
+        None if old.is_empty() => block,
+        None => {
+            let separator = if old.ends_with("\n\n") {
+                ""
+            } else if old.ends_with('\n') {
+                "\n"
+            } else {
+                "\n\n"
+            };
+            format!("{old}{separator}{block}")
+        }
     }
 }
 
@@ -304,6 +313,21 @@ mod tests {
             message: "2".into(),
             text: text.into(),
             admitted_ms: 0,
+        }
+    }
+
+    #[test]
+    fn appending_a_persona_preserves_the_entire_instructions_prefix() {
+        for (old, suffix) in [
+            ("", ""),
+            ("a", "\n\n"),
+            ("a\n", "\n"),
+            ("a\n\n\n", ""),
+            ("a  ", "\n\n"),
+            (" \t\n", "\n"),
+        ] {
+            let saved = with_block(old, Some("Mi"), None, "discord:1/2");
+            assert_eq!(saved.split_once(OPEN).unwrap().0, format!("{old}{suffix}"));
         }
     }
 

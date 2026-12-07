@@ -82,7 +82,8 @@ pub(crate) struct Streams {
     /// Held by every start, stop and resume across its check, its store write and its change of
     /// `running`: a name and a slot are taken or given back together with the job's row, so
     /// concurrent starts never pass `JOBS_MAX` and a stop's removal never lands after a new start.
-    registry: tokio::sync::Mutex<()>,
+    /// Event writes take a read guard through their commit, so none can outlive a successful stop.
+    registry: tokio::sync::RwLock<()>,
     shutdown: watch::Receiver<bool>,
 }
 
@@ -143,7 +144,7 @@ impl Streams {
             cwd,
             files,
             running: Mutex::new(HashMap::new()),
-            registry: tokio::sync::Mutex::new(()),
+            registry: tokio::sync::RwLock::new(()),
             shutdown,
         })
     }
@@ -155,7 +156,7 @@ impl Streams {
     /// Starts the stream jobs kept in the store (WS-04: the hub restores its own jobs). An ended job
     /// is listed again but not started; a running one continues its restart count.
     pub(crate) async fn resume(self: &Arc<Self>) {
-        let _registry = self.registry.lock().await;
+        let _registry = self.registry.write().await;
         let kept = self
             .store
             .read(crate::store::Reads::stream_jobs)
@@ -184,7 +185,7 @@ impl Streams {
 
     pub(crate) async fn start(self: &Arc<Self>, input: &Value) -> Result<String, String> {
         let spec = spec_of(input)?;
-        let _registry = self.registry.lock().await;
+        let _registry = self.registry.write().await;
         {
             let running = self.lock();
             if running.contains_key(&spec.name) {
@@ -224,7 +225,7 @@ impl Streams {
     /// Removes the job's row, then frees its name and slot and ends its child. If the row cannot be
     /// removed the job keeps running and keeps its slot, so the hub never starts it again unasked.
     pub(crate) async fn stop(&self, name: &str) -> Result<String, String> {
-        let _registry = self.registry.lock().await;
+        let _registry = self.registry.write().await;
         if !self.lock().contains_key(name) {
             return Err(format!("no stream job named {name}"));
         }
@@ -268,6 +269,12 @@ impl Streams {
     }
 
     fn spawn(self: &Arc<Self>, spec: Spec) {
+        let stopped = self.register(&spec);
+        let me = Arc::clone(self);
+        tokio::spawn(async move { me.run(spec, stopped).await });
+    }
+
+    fn register(&self, spec: &Spec) -> watch::Receiver<bool> {
         let (stop, stopped) = watch::channel(false);
         self.lock().insert(
             spec.name.clone(),
@@ -280,8 +287,7 @@ impl Streams {
                 run: spec.run.clone(),
             },
         );
-        let me = Arc::clone(self);
-        tokio::spawn(async move { me.run(spec, stopped).await });
+        stopped
     }
 
     /// Changes the job's state if it still belongs to this start; false when it does not.
@@ -312,6 +318,19 @@ impl Streams {
     }
 
     async fn record(&self, spec: &Spec, emit: Emit) {
+        // A read of stdout can already contain several lines when stop takes the name away.
+        // Check the run under the registry guard and keep it through the durable append.
+        let _registry = self.registry.read().await;
+        if self
+            .lock()
+            .get(&spec.name)
+            .is_none_or(|s| s.run != spec.run)
+        {
+            if let Some(path) = emit.body_path {
+                let _ = std::fs::remove_file(path);
+            }
+            return;
+        }
         if let Err(e) = self.jobs.hub_event(emit).await {
             log::warn(
                 "stream event not recorded",
@@ -452,14 +471,7 @@ impl Streams {
             };
             quiet_since = Instant::now();
             alerted = false;
-            let mut parts = output.split(|&b| b == b'\n');
-            if let Some(first) = parts.next() {
-                line.push(first);
-            }
-            for part in parts {
-                self.line_ended(spec, filter, line.finish()).await;
-                line.push(part);
-            }
+            self.read_chunk(spec, filter, &mut line, output).await;
         }
         if !line.is_empty() {
             // Only LF makes a pending CR part of a line ending; at EOF it is data.
@@ -472,6 +484,17 @@ impl Streams {
             Exit::Signal(s) => format!("signal {s}"),
             Exit::Unknown => "unknown status".into(),
         })
+    }
+
+    async fn read_chunk(&self, spec: &Spec, filter: &regex::Regex, line: &mut Line, output: &[u8]) {
+        let mut parts = output.split(|&b| b == b'\n');
+        if let Some(first) = parts.next() {
+            line.push(first);
+        }
+        for part in parts {
+            self.line_ended(spec, filter, line.finish()).await;
+            line.push(part);
+        }
     }
 
     async fn line_ended(&self, spec: &Spec, filter: &regex::Regex, ended: Ended) {
@@ -755,7 +778,7 @@ mod tests {
         .unwrap();
         let filter = regex::Regex::new(&spec.filter).unwrap();
         let child = command::attach(&spec.argv, Some(&dir), &[], None, 0).unwrap();
-        let (_stop_tx, mut stop_rx) = watch::channel(false);
+        let mut stop_rx = streams.register(&spec);
         assert_eq!(
             streams
                 .watch_output(&spec, &filter, child, &mut stop_rx)
@@ -822,7 +845,7 @@ mod tests {
         .unwrap();
         let filter = regex::Regex::new(&spec.filter).unwrap();
         let child = command::attach(&spec.argv, Some(&dir), &[], None, 0).unwrap();
-        let (_stop_tx, mut stop_rx) = watch::channel(false);
+        let mut stop_rx = streams.register(&spec);
         let reader = Arc::clone(&streams);
         let watching = tokio::spawn(async move {
             reader
@@ -1039,6 +1062,65 @@ mod tests {
         );
         let events = ctx.store.read(|r| r.events_after(0, 10)).await.unwrap();
         assert!(events.is_empty(), "{events:?}");
+        streams.stop("same").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn buffered_lines_from_a_stopped_start_do_not_reach_its_replacement() {
+        let (ctx, _stop, dir) = crate::jobs::tests::ctx_with("", "streams-stale-lines");
+        let files = dir.join("files");
+        let streams = Streams::new(
+            crate::jobs::tests::jobs_of(&ctx),
+            ctx.store.clone(),
+            dir.to_path_buf(),
+            files.clone(),
+            watch::channel(false).1,
+        );
+        let spill_dir = files.join("streams");
+        crate::sys::fs::ensure_private_dir(&spill_dir).unwrap();
+        let old = spec_of(&sleeper("same")).unwrap();
+        save(&ctx, &old).await;
+        let stopped = streams.register(&old);
+        let filter = regex::Regex::new(&old.filter).unwrap();
+        let mut line = Line::new(spill_dir.clone(), "same");
+        streams
+            .read_chunk(&old, &filter, &mut line, b"before stop\n")
+            .await;
+        for _ in 0..=LINE_MAX / CHUNK {
+            line.push(&[b'x'; CHUNK]);
+        }
+        let spilled = line
+            .spill
+            .as_ref()
+            .unwrap()
+            .file
+            .as_ref()
+            .unwrap()
+            .1
+            .clone();
+        let buffered = b"\nold buffered line\n";
+
+        // Pause the old reader after stdout has supplied a chunk, but before it emits any
+        // of those lines. A successful stop frees the name even while that reader unwinds.
+        streams.stop("same").await.unwrap();
+        assert!(*stopped.borrow());
+        streams.start(&sleeper("same")).await.unwrap();
+        let new = kept_specs(&ctx).await.pop().unwrap();
+        assert_ne!(old.run, new.run);
+        streams.read_chunk(&old, &filter, &mut line, buffered).await;
+        let mut line = Line::new(spill_dir, "same");
+        streams
+            .read_chunk(&new, &filter, &mut line, b"replacement line\n")
+            .await;
+
+        let events = ctx.store.read(|r| r.events_after(0, 10)).await.unwrap();
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert!(events[0].text.contains("before stop"), "{events:?}");
+        assert!(events[1].text.contains("replacement line"), "{events:?}");
+        assert!(
+            !spilled.exists(),
+            "the rejected oversized line must not leave a file"
+        );
         streams.stop("same").await.unwrap();
     }
 
