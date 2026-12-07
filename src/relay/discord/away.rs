@@ -20,6 +20,11 @@ const DISCORD_EPOCH_MS: i64 = 1_420_070_400_000;
 /// One digest section: its title and the events it takes.
 type Section = (&'static str, fn(&EventRecord) -> bool);
 
+fn session_status(e: &EventRecord) -> bool {
+    // Archived chat events still use the lead namespace.
+    e.kind.starts_with("chat.") || e.kind.starts_with("lead.") || e.kind.starts_with("session.")
+}
+
 fn snowflake_ms(id: &str) -> Option<i64> {
     Snowflake::parse(id).map(|s| (s.seq() >> 22) + DISCORD_EPOCH_MS)
 }
@@ -155,15 +160,12 @@ pub(crate) async fn build(
         ("GitHub", |e| {
             e.kind.starts_with("github.") || e.kind.starts_with("pr.")
         }),
-        ("Sessions", |e| {
-            e.kind.starts_with("lead.") || e.kind.starts_with("session.")
-        }),
+        ("Sessions", session_status),
         ("Warnings and errors", |e| {
             matches!(e.severity.as_str(), "warning" | "error")
                 && !e.kind.starts_with("github.")
                 && !e.kind.starts_with("pr.")
-                && !e.kind.starts_with("lead.")
-                && !e.kind.starts_with("session.")
+                && !session_status(e)
         }),
     ];
     for (title, pick) in sections {
