@@ -128,6 +128,25 @@ fn pull_request_failure_on_first_attempt_runs_again() {
 }
 
 #[test]
+fn a_shared_head_is_retried_once_and_dispatch_is_not_a_pr_run() {
+    let fake = Fake::new();
+    fake.write(
+        "pr-list.json",
+        &json!([{"number":5,"headRefOid":SHA},{"number":6,"headRefOid":SHA}]),
+    );
+    fake.run("pull_request", "feature", "completed", Some("failure"), 1);
+    assert_eq!(fake.commands(), [RERUN]);
+    fake.run(
+        "workflow_dispatch",
+        "feature",
+        "completed",
+        Some("failure"),
+        1,
+    );
+    assert_eq!(fake.commands(), Vec::<String>::new());
+}
+
+#[test]
 fn main_failure_on_first_and_second_attempt_runs_again() {
     for (attempt, conclusion) in [(1, "failure"), (2, "timed_out")] {
         let fake = Fake::new();
