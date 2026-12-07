@@ -26,6 +26,7 @@ use super::{
 };
 use crate::host::lead::Lease;
 use crate::proto::{self, Line, Response, code};
+use crate::sys::backoff::Backoff;
 use crate::sys::command::{self, KILL_GRACE, Output, Spec};
 use crate::sys::paths::Paths;
 
@@ -314,7 +315,10 @@ where
             None
         }
     };
-    let bridge = listener.map(|l| tokio::spawn(bridges(l, mux.clone())));
+    let bridge = listener.map(|listener| {
+        let mux = mux.clone();
+        tokio::spawn(async move { bridges(mux, || listener.accept()).await })
+    });
     let (read, mut write) = tokio::io::split(control);
     let (tx, mut rx) = mpsc::channel::<Response>(64);
     let replies = tokio::spawn(async move {
@@ -412,12 +416,47 @@ async fn take_lock(path: &Path) -> Result<crate::sys::lock::HubLock, String> {
 }
 
 /// Carries each connection to the bridge socket as a channel to the hub. The hub decides what each
-/// may do; this side only checks that the peer is this user.
-async fn bridges(listener: tokio::net::UnixListener, mux: Mux) {
+/// may do; this side only checks that the peer is this user. A permanent accept failure closes
+/// the mux so the hub can reconnect.
+async fn bridges<F>(mux: Mux, mut accept: impl FnMut() -> F)
+where
+    F: Future<Output = std::io::Result<(tokio::net::UnixStream, tokio::net::unix::SocketAddr)>>,
+{
+    use rustix::io::Errno;
+    use std::io::ErrorKind;
+
     let own = crate::sys::own_uid();
+    let mut backoff = Backoff::new(Duration::from_secs(1), Duration::from_secs(60));
     loop {
-        let Ok((mut stream, _)) = listener.accept().await else {
-            return;
+        let (mut stream, _) = match accept().await {
+            Ok(accepted) => {
+                backoff.reset();
+                accepted
+            }
+            Err(e) => {
+                let transient = matches!(
+                    e.kind(),
+                    ErrorKind::Interrupted
+                        | ErrorKind::WouldBlock
+                        | ErrorKind::ConnectionAborted
+                        | ErrorKind::ConnectionReset
+                ) || matches!(
+                    Errno::from_io_error(&e),
+                    Some(Errno::MFILE | Errno::NFILE | Errno::NOBUFS | Errno::NOMEM)
+                );
+                if !transient {
+                    crate::log::warn("worker bridge accept failed", &[("error", &e)]);
+                    mux.close();
+                    return;
+                }
+                let wait = backoff.next_delay();
+                crate::log::warn(
+                    "worker bridge accept delayed",
+                    &[("error", &e), ("retry_s", &wait.as_secs())],
+                );
+                tokio::time::sleep(wait).await;
+                continue;
+            }
         };
         if crate::sys::peer::check_peer(&stream, own).is_err() {
             continue;
@@ -1172,4 +1211,80 @@ fn transcript(worker: &Worker, name: &str, params: &Value) -> Result<Value, Stri
         Value::Null,
         |t| json!({ "model": t.model, "cwd": t.cwd.display().to_string() }),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustix::io::Errno;
+    use tokio::io::AsyncReadExt as _;
+    use tokio::net::UnixStream;
+
+    #[tokio::test]
+    async fn bridge_accept_recovers_after_temporary_errors() {
+        let root = crate::sys::fs::tests::scratch("worker-bridge");
+        let path = root.join("w.sock");
+        let listener = crate::hub::socket::bind(&path).unwrap();
+        let mut client = UnixStream::connect(&path).await.unwrap();
+        let (worker_end, hub_end) = tokio::io::duplex(256 * 1024);
+        let (wr, ww) = tokio::io::split(worker_end);
+        let (hr, hw) = tokio::io::split(hub_end);
+        let (mux, _control, _accepted) = Mux::start(wr, ww, Timing::STANDARD);
+        let (hub, _hub_control, mut accepted) = Mux::start(hr, hw, Timing::STANDARD);
+        let serving = tokio::spawn(async move {
+            let mut errors = [Errno::CONNABORTED, Errno::MFILE].into_iter();
+            bridges(mux, || {
+                let error = errors.next();
+                let listener = &listener;
+                async move {
+                    match error {
+                        Some(e) => Err(std::io::Error::from_raw_os_error(e.raw_os_error())),
+                        None => listener.accept().await,
+                    }
+                }
+            })
+            .await;
+        });
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut channel = accepted.recv().await.unwrap();
+            assert_eq!(channel.header, json!({"kind": "bridge"}));
+            client.write_all(b"query").await.unwrap();
+            let mut query = [0; 5];
+            channel.stream.read_exact(&mut query).await.unwrap();
+            assert_eq!(&query, b"query");
+            channel.stream.write_all(b"answer").await.unwrap();
+            let mut answer = [0; 6];
+            client.read_exact(&mut answer).await.unwrap();
+            assert_eq!(&answer, b"answer");
+        })
+        .await
+        .unwrap();
+        hub.close();
+        serving.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bridge_accept_permanent_error_closes_mux() {
+        let (worker_end, _hub_end) = tokio::io::duplex(256 * 1024);
+        let (wr, ww) = tokio::io::split(worker_end);
+        let (mux, _control, _accepted) = Mux::start(wr, ww, Timing::STANDARD);
+        let mut attempts = 0;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(
+                biased;
+                mux.closed(),
+                bridges(mux.clone(), || {
+                    attempts += 1;
+                    std::future::ready(Err(std::io::Error::from_raw_os_error(
+                        Errno::BADF.raw_os_error(),
+                    )))
+                }),
+            );
+        })
+        .await
+        .unwrap();
+        assert_eq!(attempts, 1);
+        assert!(mux.is_closed());
+    }
 }
