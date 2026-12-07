@@ -724,6 +724,14 @@ impl Mailbox {
             .collect())
     }
 
+    /// The number of open entries whose delivery is uncertain.
+    pub(crate) async fn in_doubt_count(&self) -> Result<i64, StoreError> {
+        let target = self.target.clone();
+        self.store
+            .read(move |r| r.inbox_in_doubt_count(&target))
+            .await
+    }
+
     /// Ends every row not yet written; they belonged to a run that is over. Returns their count.
     pub(crate) async fn retire(&self) -> Result<usize, String> {
         let done = self
