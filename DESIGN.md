@@ -790,20 +790,19 @@ checked on crates.io on 2026-11-25.
 
 | Crate (core) | Licence | What it saves |
 | --- | --- | --- |
-| tokio (rt-multi-thread, net, process, time, signal, sync, io-util, fs) | MIT | An async runtime, child-process pipes, Unix sockets, signal handling and peer credentials (`UnixStream::peer_cred`, `getpeereid` on macOS) |
+| tokio | MIT | An async runtime, child-process pipes, Unix sockets, signal handling and worker standard I/O |
 | serde, serde_json | MIT OR Apache-2.0 | Correct JSON for every wire format and the store's JSON columns |
 | rusqlite (bundled) | MIT; SQLite public domain | A crash-safe transactional store (section 7) |
-| reqwest (`rustls-no-provider`, `json`, no defaults) | MIT OR Apache-2.0 | Connection pooling, TLS wiring, redirect and timeout policy. Kept on measurement terms: if replacing it with `hyper-util` directly saves over 1 MiB of binary or resident memory in milestone 1, `relay::http` is rewritten on hyper. |
+| hyper, hyper-util, http-body-util, tokio-rustls, webpki-roots | [Per-crate licences](docs/third-party.md) | HTTP/1.1 and TLS for `relay::http`. The [measured comparison](docs/measurements.md) justified using hyper directly instead of reqwest. |
 | ring (as the rustls crypto provider, also used directly) | Apache-2.0 AND ISC | Already in the tree for TLS, so it also supplies SHA-256, secure random tokens and nonces, ed25519 release-signature verification and AES-GCM for Discord voice transport. Replaces sha2, getrandom and ed25519-dalek. |
-| tokio-tungstenite (rustls) | MIT | WebSocket framing for the Discord Gateway, Slack Socket Mode and the realtime model |
+| tokio-tungstenite (`handshake`) | MIT | WebSocket framing for the Discord Gateway, Slack Socket Mode and the realtime model; TLS uses the existing connector |
 | futures-util (`sink`, no defaults) | MIT OR Apache-2.0 | The stream and sink traits of the WebSocket stream; adds no weight because tokio-tungstenite already depends on it |
 | toml | MIT OR Apache-2.0 | A full TOML parser for the owner-edited config |
 | jiff | Unlicense OR MIT | IANA time zones, DST gaps and repeats (WS req. 52), ISO instants |
 | regex | MIT OR Apache-2.0 | A linear-time engine for owner-supplied patterns: shell rules, stream filters, secret patterns, spend phrases |
-| unicode-width, unicode-segmentation | MIT OR Apache-2.0 | Unicode tables for display width and grapheme-safe cuts (DISC-OUT req. 43, COORD req. 64) |
+| unicode-width | MIT OR Apache-2.0 | Unicode tables for display width |
 | rustix (fs, process) | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | Safe `statvfs`, `getrusage` and `kill(SIGTERM)` to own children without `unsafe` |
 | sysctl (macOS only) | MIT | Safe in-process reads of host memory, memory level and load average; brings byteorder, enum-as-inner and heck |
-| base64 | MIT OR Apache-2.0 | Strict decoding for rpc v2 chunks and avatar data URIs; adds no weight because reqwest already depends on it. If reqwest goes, a 60-line in-house decoder replaces it. |
 
 | Crate (`cataly-voice` only) | Licence | What it saves |
 | --- | --- | --- |
@@ -821,8 +820,7 @@ compile only into voice builds.
 
 | Crate (dev only) | Licence | What it saves |
 | --- | --- | --- |
-| proptest | MIT OR Apache-2.0 | Property tests with shrinking for the splitter, tables, cron and owner gate |
-| hyper (server feature) | MIT | Fake relay and model servers; already in the tree as reqwest's client |
+| hyper (server feature) | MIT | Fake HTTP servers in tests; the client is already a core dependency |
 
 Removed from the first draft and written in-house instead: **lexopt** (the CLI grammar is "verb, then flags
 whose value is the next word verbatim", COORD-53, about 150 lines), **tracing / tracing-subscriber** (a `log`
@@ -832,7 +830,8 @@ them), **thiserror** (hand-written `Display` for a few error enums), **sha2 / ge
 (too large; the Discord voice protocol pieces are written in
 `cataly-voice` on tokio, ring, davey and audiopus). The hub lock uses `std::fs::File::try_lock` (stable since
 Rust 1.89.0). Cron parsing, the HTML form reader (DISC-OUT req. 60) and sd_notify (`std` Unix datagram) are
-in-house because the specs define them exactly.
+in-house because the specs define them exactly. The core and voice crates share the strict padded base64 codec in
+[`src/sys/base64.rs`](src/sys/base64.rs).
 
 ### 10.3 Lints and style
 
