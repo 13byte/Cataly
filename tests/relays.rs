@@ -98,12 +98,12 @@ fn requests(hub: &TestHub, tag: &str) -> Vec<String> {
 
 /// Each Slack DM request reaches the lead exactly once, in the given order. Requests that arrive
 /// while a turn runs (the restart turn among them) can share one batched prompt.
-fn delivered_once_in_order(hub: &TestHub, ts: &[&String]) {
-    let delivered = requests(hub, &format!("[slack {DM}/")).join("\n");
+fn delivered_once_in_order(hub: &TestHub, channel: &str, ts: &[&String]) {
+    let delivered = requests(hub, &format!("[slack {channel}/")).join("\n");
     let at: Vec<_> = ts
         .iter()
         .map(|ts| {
-            let tag = format!("[slack {DM}/{ts}]");
+            let tag = format!("[slack {channel}/{ts}]");
             assert_eq!(delivered.matches(&tag).count(), 1, "{delivered}");
             delivered.find(&tag).unwrap()
         })
@@ -754,7 +754,94 @@ fn slack_acks_during_catch_up_without_overtaking_history() {
     hub.until(WAIT, || {
         (requests(&hub, &format!("[slack {DM}/{live}]")).len() == 1).then_some(())
     });
-    delivered_once_in_order(&hub, &[&seed, &missed, &live]);
+    delivered_once_in_order(&hub, DM, &[&seed, &missed, &live]);
+    assert!(hub.stop().success());
+}
+
+/// A group DM and a private channel can both have G IDs. Recover only the positively classified
+/// group DM, even after restarting when neither its cursor nor messages carry the live event type.
+#[test]
+fn slack_recovers_known_group_dms_but_not_private_channel_history() {
+    const MPIM: &str = "G0MPIM";
+    const PRIVATE: &str = "G0PRIVATE";
+    let slack = FakeSlack::start();
+    let mut hub = relay_hub(None, Some(&slack), "");
+    hub.start();
+    ready(&hub, &["slack"]);
+    let seed = slack.say_typed(MPIM, "mpim", fake_slack::OWNER, "group DM seed", None);
+    slack.wait(WAIT, |f| slack_posts_in(f, MPIM, &seed).pop());
+    // Give the private channel a top-level position as well, by an otherwise admissible mention.
+    let mention = slack.say_typed(
+        PRIVATE,
+        "group",
+        fake_slack::OWNER,
+        &format!("<@{}> private channel seed", fake_slack::ACCOUNT),
+        None,
+    );
+    slack.wait(WAIT, |f| slack_posts_in(f, PRIVATE, &mention).pop());
+    slack_done(&slack, &[&seed, &mention]);
+    lead_idle(&hub);
+    hub.until(WAIT, || {
+        (status(&hub, "slack")["counts"]["queued"] == 0).then_some(())
+    });
+    assert!(hub.stop().success());
+
+    let missed = slack.say_typed(MPIM, "mpim", fake_slack::OWNER, "group DM missed", None);
+    let stranger = slack.say_typed(MPIM, "mpim", "U0OTHER", "not allowlisted", None);
+    let private_missed =
+        slack.say_typed(PRIVATE, "group", fake_slack::OWNER, "private missed", None);
+    let release_history = slack.hold_history();
+    hub.start();
+    slack.wait(WAIT, |f| {
+        f.calls("conversations.history")
+            .iter()
+            .any(|s| s.query.contains(&format!("channel={MPIM}")))
+            .then_some(())
+    });
+    let acks = slack.acks().len();
+    // The live copy is also in the history response, and must not overtake the missed request.
+    let live = slack.say_typed(MPIM, "mpim", fake_slack::OWNER, "group DM live", None);
+    let stranger_live = slack.say_typed(MPIM, "mpim", "U0OTHER", "still not allowed", None);
+    let private_live = slack.say_typed(PRIVATE, "group", fake_slack::OWNER, "private live", None);
+    slack.wait(WAIT, |f| (f.acks().len() >= acks + 3).then_some(()));
+    hub.until(WAIT, || {
+        (hub.json(&["lead", "status", "--json"])["phase"] == "live").then_some(())
+    });
+    assert_eq!(
+        requests(&hub, &format!("[slack {MPIM}/{live}]")),
+        Vec::<String>::new()
+    );
+    assert_eq!(status(&hub, "slack")["counts"]["queued"], 1);
+
+    release_history.send(true).unwrap();
+    slack_done(&slack, &[&missed, &live]);
+    hub.until(WAIT, || {
+        let s = status(&hub, "slack");
+        (s["health"]["caught_up"] == true && s["counts"]["queued"] == 0).then_some(())
+    });
+    lead_idle(&hub);
+    delivered_once_in_order(&hub, MPIM, &[&seed, &missed, &live]);
+    assert!(
+        slack
+            .calls("conversations.history")
+            .iter()
+            .all(|s| s.query.contains(&format!("channel={MPIM}"))),
+        "an MPIM flag must not classify other G conversations"
+    );
+    for dropped in [&stranger, &stranger_live, &private_missed, &private_live] {
+        assert_eq!(
+            requests(&hub, dropped),
+            Vec::<String>::new(),
+            "{dropped} reached the lead"
+        );
+        assert!(
+            !slack
+                .calls("reactions.add")
+                .iter()
+                .any(|s| s.body["timestamp"] == dropped.as_str()),
+            "no seen mark for a dropped message"
+        );
+    }
     assert!(hub.stop().success());
 }
 
@@ -892,7 +979,7 @@ fn slack_catch_up_reconnects_after_a_transient_failure() {
     hub.until(WAIT, || {
         (requests(&hub, &format!("[slack {DM}/{live}]")).len() == 1).then_some(())
     });
-    delivered_once_in_order(&hub, &[&seed, &missed, &live]);
+    delivered_once_in_order(&hub, DM, &[&seed, &missed, &live]);
     assert_eq!(status(&hub, "slack")["counts"]["held"], 0);
     assert!(hub.stop().success());
 }

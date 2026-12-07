@@ -11,7 +11,7 @@
 //!   position is the seen timestamp). Envelopes are acknowledged within 3 s only after durable
 //!   admission or a deliberate drop; failed or timed-out admissions remain unacknowledged for Slack
 //!   to redeliver. Dedupe uses the message's queue or hand-off record, not a newer room position.
-//!   After start and every reconnect, remembered threads and DMs are read from
+//!   After start and every reconnect, remembered threads, DMs and known group DMs are read from
 //!   their positions (200 at most, oldest first), alongside socket reads and durable admission.
 //!   Each recovering room waits for its history before hand-off; other rooms keep running.
 //!   Transient read failures reconnect; permanent read failures hold only the unreadable room.
@@ -46,7 +46,7 @@ use crate::config::relays::slack_channel;
 use crate::host::Runtime;
 use crate::log;
 use crate::store::Store;
-use crate::store::relay::{Arrived, PositionRow, QueueRow, RelayWrite};
+use crate::store::relay::{Arrived, PositionRow, QueueRow, RelayWrite, slack_mpim_flag};
 use crate::sys::backoff::Backoff;
 use crate::sys::now_ms;
 
@@ -1210,30 +1210,35 @@ impl<T: Runtime> Socket<T> {
         }
     }
 
-    /// Reads remembered threads and DMs from their positions (SLACK req. 39, 43).
+    /// Reads remembered threads and known direct conversations from their positions (SLACK req.
+    /// 39, 43). Use the same selected rooms for both the recovery fence and the reads.
     async fn catch_up(&self) -> Result<(), String> {
-        let positions = self
+        let (threads, positions) = self
             .store
-            .read(|r| r.positions(NAME))
+            .read(|r| {
+                let positions = r.positions(NAME)?;
+                let threads = positions.iter().filter(|p| p.room.contains(':')).count();
+                let mut recovering = Vec::new();
+                for p in positions.into_iter().filter(|p| p.held.is_none()) {
+                    let Some((channel, root)) = room_of(&p.room) else {
+                        continue;
+                    };
+                    if root.is_some()
+                        || channel.starts_with('D')
+                        || r.flag(NAME, &slack_mpim_flag(channel))?
+                    {
+                        recovering.push(p);
+                    }
+                }
+                Ok((threads, recovering))
+            })
             .await
             .map_err(|e| e.to_string())?;
-        let threads = positions.iter().filter(|p| p.room.contains(':')).count();
         self.shared.set(|h| h.followed_threads = threads);
         self.round
-            .recovering(Some(
-                positions
-                    .iter()
-                    .filter(|p| {
-                        p.held.is_none()
-                            && room_of(&p.room).is_some_and(|(channel, root)| {
-                                root.is_some() || channel.starts_with('D')
-                            })
-                    })
-                    .map(|p| p.room.clone())
-                    .collect(),
-            ))
+            .recovering(Some(positions.iter().map(|p| p.room.clone()).collect()))
             .await;
-        for p in positions.iter().filter(|p| p.held.is_none()) {
+        for p in &positions {
             self.catch_up_room(p).await?;
             self.round.recovered(&p.room).await;
         }
@@ -1251,11 +1256,11 @@ impl<T: Runtime> Socket<T> {
                 "conversations.replies",
                 json!({"channel": channel, "ts": root, "oldest": oldest, "limit": CATCH_UP_MAX}),
             ),
-            None if channel.starts_with('D') => (
+            // Only positively classified direct rooms were selected in catch_up.
+            None => (
                 "conversations.history",
                 json!({"channel": channel, "oldest": oldest, "limit": CATCH_UP_MAX}),
             ),
-            None => return Ok(()),
         };
         let v = match self.api.call(method, &args, Kind::Read, false).await {
             Ok(v) => v,
@@ -1292,14 +1297,22 @@ impl<T: Runtime> Socket<T> {
         messages.sort_by_key(|m| m.get("ts").and_then(Value::as_str).and_then(ts_seq));
         messages.truncate(CATCH_UP_MAX);
         // A reply whose stated channel or root disagrees stops this read (SLACK req. 43).
+        // Group-DM history normally has no channel_type; explicit contrary metadata must not
+        // turn a private channel's messages into direct messages.
         let consistent = messages.iter().all(|m| {
             let ch = m.get("channel").and_then(Value::as_str);
             let rt = m.get("thread_ts").and_then(Value::as_str);
-            ch.is_none_or(|c| c == channel) && root.is_none_or(|r| rt == Some(r))
+            ch.is_none_or(|c| c == channel)
+                && root.is_none_or(|r| rt == Some(r))
+                && (root.is_some()
+                    || channel.starts_with('D')
+                    || m.get("channel_type")
+                        .and_then(Value::as_str)
+                        .is_none_or(|t| t == "mpim"))
         });
         if !consistent {
             log::warn(
-                "Slack read stopped: inconsistent thread data",
+                "Slack read stopped: inconsistent message data",
                 &[("room", &p.room)],
             );
             return Ok(());
