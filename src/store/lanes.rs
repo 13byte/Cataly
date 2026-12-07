@@ -72,8 +72,6 @@ pub(crate) enum LaneWrite {
         record: String,
         expect: Option<Revision>,
         note: Option<String>,
-        /// A reopen: a new revision starts (history kept, `opened_ms` replaced).
-        reopen: bool,
         owner: Option<super::lead::OwnerAdmission>,
     },
     /// A start that failed before anything reached the agent (LANE req. 16).
@@ -201,7 +199,6 @@ pub(crate) fn write(tx: &Transaction<'_>, w: &LaneWrite, now: i64) -> rusqlite::
             record,
             expect,
             note,
-            reopen,
             owner,
         } => {
             let stored = revision(tx, key)?;
@@ -224,8 +221,6 @@ pub(crate) fn write(tx: &Transaction<'_>, w: &LaneWrite, now: i64) -> rusqlite::
                     params![key, length, now, state, note],
                 )?;
             }
-            // A reopen starts a new revision: the history continues, the open time is new.
-            let _ = reopen;
             tx.execute(
                 "INSERT INTO lanes (key, state, outcome, thread, opened_ms, closed_ms, revision, record) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
@@ -567,7 +562,6 @@ mod tests {
             record: "{}".into(),
             expect,
             note: note.map(str::to_string),
-            reopen: false,
             owner: None,
         }
     }
@@ -792,7 +786,6 @@ mod tests {
                 record: record.into(),
                 expect: None,
                 note: None,
-                reopen: false,
                 owner: None,
             };
             assert_eq!(store.lanes(write).await.unwrap(), LaneDone::Saved((10, 0)));

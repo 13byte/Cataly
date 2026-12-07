@@ -2,6 +2,7 @@
 
 use super::Lanes;
 use super::record::{Intent, Record, State};
+use super::replies::Reply;
 use super::startup::Ownership;
 use super::supervisor;
 use crate::host::{Runtime, StartError};
@@ -15,6 +16,7 @@ impl<R: Runtime> Lanes<R> {
         mut rev: Revision,
         ownership: &Ownership,
         failure: StartError,
+        reply: &mut Reply,
     ) -> String {
         if self
             .session(&rec.key)
@@ -106,7 +108,8 @@ impl<R: Runtime> Lanes<R> {
         };
         let detail =
             format!("{why}; conversation and work retained; correct the cause then {next}");
-        self.announce_hold(&rec, rev, &detail).await;
+        self.announce_hold_result(&rec, rev, &detail, cleanup.confirmed().then_some(reply))
+            .await;
         format!("failed: {detail}")
     }
 
@@ -141,6 +144,16 @@ impl<R: Runtime> Lanes<R> {
     }
 
     pub(super) async fn announce_hold(&self, rec: &Record, rev: Revision, detail: &str) {
+        self.announce_hold_result(rec, rev, detail, None).await;
+    }
+
+    pub(super) async fn announce_hold_result(
+        &self,
+        rec: &Record,
+        rev: Revision,
+        detail: &str,
+        reply: Option<&mut Reply>,
+    ) {
         if let Err(error) = self.save(rec, Some(rev), Some(detail.to_string())).await {
             self.alert(
                 &rec.key,
@@ -149,6 +162,8 @@ impl<R: Runtime> Lanes<R> {
                 true,
             )
             .await;
+        } else if reply.is_some_and(Reply::take_recovery_result) {
+            self.alert_reopen_held(&rec.key, detail).await;
         } else {
             self.alert(&rec.key, "start held", detail, true).await;
         }

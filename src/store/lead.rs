@@ -21,16 +21,14 @@ pub(crate) struct OwedOpen {
     pub(crate) message: String,
     pub(crate) admitted_ms: i64,
     pub(crate) text: String,
-    pub(crate) reminders: i64,
 }
 
-/// A dispatched restart follow-up whose result the lead has not given ([`Reads::restart_results_owed`]).
+/// A dispatched restart follow-up whose result the lead can still be reminded to give.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RestartOwed {
     pub(crate) relay: String,
     pub(crate) room: String,
     pub(crate) message: String,
-    pub(crate) reminders: i64,
 }
 
 /// Over `restart_follow_ups f`: the follow-up reached the lead (or may have), and no
@@ -300,43 +298,59 @@ impl Reads {
         .collect()
     }
 
-    /// Owed replies still open on every relay, admitted since `since_ms`, oldest first.
+    /// Owed replies still open on every relay, including those with no reminders left.
+    /// Admitted since `since_ms`, oldest first.
     pub(crate) fn owed_open(&self, since_ms: i64) -> rusqlite::Result<Vec<OwedOpen>> {
+        self.owed_replies(since_ms, None)
+    }
+
+    /// Open owed replies with reminders left, oldest first.
+    pub(crate) fn owed_to_remind(&self, since_ms: i64) -> rusqlite::Result<Vec<OwedOpen>> {
+        self.owed_replies(since_ms, Some(REMINDERS_MAX))
+    }
+
+    fn owed_replies(
+        &self,
+        since_ms: i64,
+        reminders_max: Option<i64>,
+    ) -> rusqlite::Result<Vec<OwedOpen>> {
         let mut stmt = self.0.prepare(
-            "SELECT o.relay, o.room, o.message, o.admitted_ms, o.text, o.reminders FROM owed_replies o \
-             WHERE o.settled_ms IS NULL AND o.admitted_ms >= ?1 AND EXISTS (SELECT 1 FROM handoffs h \
+            "SELECT o.relay, o.room, o.message, o.admitted_ms, o.text FROM owed_replies o \
+             WHERE o.settled_ms IS NULL AND o.admitted_ms >= ?1 \
+             AND (?2 IS NULL OR o.reminders < ?2) AND EXISTS (SELECT 1 FROM handoffs h \
              WHERE h.relay = o.relay AND h.room = o.room AND h.message = o.message \
              AND h.state IN ('handed', 'delivered') AND h.answer = 'waiting') \
              ORDER BY o.admitted_ms LIMIT 200",
         )?;
-        stmt.query_map(params![since_ms], |r| {
+        stmt.query_map(params![since_ms, reminders_max], |r| {
             Ok(OwedOpen {
                 relay: r.get(0)?,
                 room: r.get(1)?,
                 message: r.get(2)?,
                 admitted_ms: r.get(3)?,
                 text: r.get(4)?,
-                reminders: r.get(5)?,
             })
         })?
         .collect()
     }
 
     /// Dispatched restart follow-ups that reached the lead since `since_ms` with no result given
-    /// yet, oldest first.
-    pub(crate) fn restart_results_owed(&self, since_ms: i64) -> rusqlite::Result<Vec<RestartOwed>> {
+    /// yet and reminders left, oldest first.
+    pub(crate) fn restart_results_to_remind(
+        &self,
+        since_ms: i64,
+    ) -> rusqlite::Result<Vec<RestartOwed>> {
         let mut stmt = self.0.prepare(&format!(
-            "SELECT f.relay, f.room, f.message, f.reminders FROM restart_follow_ups f \
-             WHERE {} AND EXISTS (SELECT 1 FROM inbox i \
+            "SELECT f.relay, f.room, f.message FROM restart_follow_ups f \
+             WHERE f.reminders < ?2 AND {} AND EXISTS (SELECT 1 FROM inbox i \
              WHERE i.id = f.inbox_id AND i.updated_ms >= ?1) ORDER BY f.armed_ms LIMIT 200",
             restart_result_owed()
         ))?;
-        stmt.query_map(params![since_ms], |r| {
+        stmt.query_map(params![since_ms, REMINDERS_MAX], |r| {
             Ok(RestartOwed {
                 relay: r.get(0)?,
                 room: r.get(1)?,
                 message: r.get(2)?,
-                reminders: r.get(3)?,
             })
         })?
         .collect()

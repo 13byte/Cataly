@@ -262,6 +262,24 @@
   instead of promising another result.
 - `cataly worker update --json` now exits with status 1 when any worker's update fails, just
   like the text output.
+- New unanswered messages and unfinished restart follow-ups are reminded even when older ones have
+  used all three reminders; Cataly no longer sleeps while a reply reminder is still due.
+- Short context previews of channel details and earlier messages no longer build a full one-line
+  copy before truncating.
+- A reconnected Tern session no longer takes input based on its old idle or working status while
+  waiting for the bridge to report its current state.
+- Slack now catches up missed group-DM messages on reconnect once it has recorded an explicit
+  group-DM event, without reading unclassified private channel history.
+- A work-session report recovered after restart keeps its request for a reply from you or Cataly.
+- Health no longer marks an interval job stale just because a dry run or execution error
+  followed a recent good live run.
+- Message intake checks queue capacity without reading queued payloads, reducing delays when
+  many messages are waiting.
+- An acknowledged work-session reopen that retries and then fails posts one hold notice with
+  its reason, rather than two notices in the work session's thread.
+- Removed an unused internal work-session reopen flag; reopening still preserves the session history.
+- Reopening or switching to a known work session in the terminal no longer reads every open work
+  session's record to find it.
 - A rate-limit delay too long for a `Duration` (for example `retry_after: 1e20` from a server or
   proxy) no longer panics the task that made the call: a Discord, Telegram or Slack relay, or a
   release check against GitHub. Such a delay now counts like any other wait over 60 s: the call

@@ -77,26 +77,14 @@ impl<R: Runtime> Lanes<R> {
         };
         let id = format!("{}#{number}", rec.key);
         // In Cataly's thread the report is its only way to the owner, so it wakes Cataly.
-        let event = if cataly {
-            report_to_cataly(&rec.key, text, number, !uploads.is_empty())
-        } else {
-            let shown = evidence::cut(
-                &evidence::display(&crate::sys::secrets::mask(text)),
-                super::WAKE_TEXT,
-            );
-            Emit::new(
-                EventKind::WorkMessage,
-                Severity::Info,
-                needs.is_some(),
-                &rec.key,
-            )
-            .with("lane", &rec.key)
-            .with("text", shown)
-        };
-        self.emit(match needs {
-            Some(who) => event.with("needs", who),
-            None => event,
-        });
+        self.emit(report_event(
+            &rec.key,
+            text,
+            number,
+            !uploads.is_empty(),
+            cataly,
+            r.needs,
+        ));
         let row = ReportRow {
             key: rec.key.clone(),
             number,
@@ -134,7 +122,7 @@ impl<R: Runtime> Lanes<R> {
                     // A sender dropped without finishing (a panicked post) also lets the next go.
                     let _ = before.wait_for(|finished| *finished).await;
                 }
-                lanes.relay(&rec, &row, needs).await;
+                lanes.relay(&rec, &row, needs, &uploads).await;
                 let _ = done.send(true);
             });
         }
@@ -178,24 +166,41 @@ impl<R: Runtime> Lanes<R> {
             .into_iter()
             .find(|r| r.kind == "progress" && r.relay == "not posted")
         {
+            let mut stored = serde_json::from_str::<Value>(&row.evidence).unwrap_or_default();
+            let needs = stored
+                .get_mut("needs")
+                .and_then(|v| serde_json::from_value::<Needs>(v.take()).ok());
+            let uploads: Vec<String> = stored
+                .get_mut("attach")
+                .and_then(|v| serde_json::from_value(v.take()).ok())
+                .unwrap_or_default();
             if self.cataly_thread(&rec) {
-                self.hold_unposted_progress(&rec, &row).await;
+                self.hold_unposted_progress(&rec, &row, needs, !uploads.is_empty())
+                    .await;
             } else {
-                self.relay(&rec, &row, None).await;
+                self.relay(&rec, &row, needs, &uploads).await;
             }
         }
     }
 
     /// Retry the original report only; a later run or newer report makes it ineligible.
-    async fn hold_unposted_progress(&self, rec: &Record, row: &ReportRow) {
+    async fn hold_unposted_progress(
+        &self,
+        rec: &Record,
+        row: &ReportRow,
+        needs: Option<Needs>,
+        has_attachments: bool,
+    ) {
         let Some(thread) = &rec.thread else {
             return;
         };
-        let emit = report_to_cataly(
+        let emit = report_event(
             &rec.key,
             &row.text,
             row.number,
-            !attach::of_evidence(&row.evidence).is_empty(),
+            has_attachments,
+            true,
+            needs,
         );
         for delay in HOLD_RETRIES.iter().copied().map(Some).chain([None]) {
             // A reload stops the next attempt; an already queued write keeps its route.
@@ -234,7 +239,7 @@ impl<R: Runtime> Lanes<R> {
     }
 
     /// Posts a stored message to its thread at most once.
-    async fn relay(&self, rec: &Record, row: &ReportRow, needs: Option<Needs>) {
+    async fn relay(&self, rec: &Record, row: &ReportRow, needs: Option<Needs>, uploads: &[String]) {
         let set = |relay: String| LaneWrite::Relay {
             key: row.key.clone(),
             number: row.number,
@@ -257,7 +262,7 @@ impl<R: Runtime> Lanes<R> {
             (Language::English, Some(Needs::Owner)) => ("Work session update", "[needs: owner] "),
             (Language::English, Some(Needs::Lead)) => ("Work session update", "[needs: cataly] "),
         };
-        let (files, left_out) = attach::load(&attach::of_evidence(&row.evidence), language);
+        let (files, left_out) = attach::load(uploads, language);
         let text = format!(
             "{head}: {mark}{}{left_out}",
             evidence::thread_text(&row.text)
@@ -481,13 +486,34 @@ fn to_cataly(key: &str, text: &str) -> Emit {
     event
 }
 
-// Carry only the report identity. The lead reads its validated paths from the report row.
-fn report_to_cataly(key: &str, text: &str, number: i64, has_attachments: bool) -> Emit {
-    let event = to_cataly(key, text);
-    if has_attachments {
-        event.with("report_number", number)
+fn report_event(
+    key: &str,
+    text: &str,
+    number: i64,
+    has_attachments: bool,
+    cataly: bool,
+    needs: Option<Needs>,
+) -> Emit {
+    let event = if cataly {
+        let event = to_cataly(key, text);
+        // Carry only the report identity. The lead reads its validated paths from the report row.
+        if has_attachments {
+            event.with("report_number", number)
+        } else {
+            event
+        }
     } else {
-        event
+        let shown = evidence::cut(
+            &evidence::display(&crate::sys::secrets::mask(text)),
+            super::WAKE_TEXT,
+        );
+        Emit::new(EventKind::WorkMessage, Severity::Info, needs.is_some(), key)
+            .with("lane", key)
+            .with("text", shown)
+    };
+    match needs {
+        Some(who) => event.with("needs", who.as_str()),
+        None => event,
     }
 }
 

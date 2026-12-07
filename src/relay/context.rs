@@ -290,16 +290,7 @@ pub(crate) fn recall_line(mut picked: &[&RecallRow]) -> Option<String> {
         for r in ordered {
             let when = jiff::Timestamp::from_millisecond(r.at_ms)
                 .map_or_default(|t| t.strftime("%Y-%m-%dT%H:%MZ").to_string());
-            let text: String = r
-                .text
-                .replace("```", "")
-                .replace("~~~", "")
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .chars()
-                .take(ROW_TEXT_MAX)
-                .collect();
+            let text = one_line(&r.text.replace("```", "").replace("~~~", ""), ROW_TEXT_MAX);
             let _ = write!(line, " | {when} {} in {}: {text}", r.who, r.conversation);
         }
         if line.len() <= LINE_MAX {
@@ -387,5 +378,12 @@ mod tests {
         let line = recall_line(&picked).unwrap();
         assert!(line.len() <= LINE_MAX, "{}", line.len());
         assert!(line.contains("canary") && !line.contains("deploy staging"));
+    }
+
+    #[test]
+    fn recall_line_strips_fences_before_collapsing_whitespace() {
+        let earlier = row(1, "lead", "m1", " a```b``` \u{2003} ~~~c~~~ \n");
+        let line = recall_line(&[&earlier]).unwrap();
+        assert!(line.ends_with(": ab c"), "{line}");
     }
 }

@@ -438,7 +438,7 @@ fn upgrade(db: &mut Connection, name: &str) {
     migrate_history(db);
     db.execute_batch(
         "ALTER TABLE outbox_parts DROP COLUMN files; DROP INDEX lanes_handle; \
-         DROP INDEX lanes_session; DROP INDEX event_deliveries_retry; \
+         DROP INDEX lanes_session; DROP INDEX event_deliveries_retry; DROP INDEX arrival_queue_relay_bytes; \
          ALTER TABLE outbox_parts DROP COLUMN retry_done; \
          ALTER TABLE outbox_parts DROP COLUMN attempted_ms; \
          ALTER TABLE event_deliveries DROP COLUMN retry_done; \

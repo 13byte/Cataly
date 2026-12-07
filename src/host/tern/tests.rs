@@ -730,6 +730,54 @@ async fn a_silent_link_is_lost_after_45_s_and_the_same_process_restores_it() {
 }
 
 #[tokio::test]
+async fn a_reconnect_without_idle_waits_for_fresh_state() {
+    let (session, _) = bound(|_| json!({})).await;
+    let before = session.snapshot();
+    assert_eq!(before.status, Status::Idle);
+    assert!(before.fresh);
+    session.port.detach("k1");
+    assert!(!session.snapshot().fresh);
+
+    let (tx, _rx) = mpsc::channel(4);
+    let mut reconnect = hello("s1", 42);
+    reconnect.as_object_mut().unwrap().remove("idle");
+    session.port.attach(&reconnect, "k2", tx, false).unwrap();
+    let unknown = session.snapshot();
+    assert_eq!(unknown.status, Status::Unknown);
+    assert_eq!(unknown.role, before.role);
+    assert_eq!(unknown.session_id, before.session_id);
+    assert!(!unknown.fresh);
+    assert!(!unknown.takes_input());
+    assert!(matches!(
+        session.deliver(delivery("x", false)).await,
+        DeliverOutcome::NotReady(Status::Unknown, _)
+    ));
+
+    session
+        .port
+        .event(&json!({ "kind": "snapshot", "session": "s1", "idle": false }));
+    let working = session.snapshot();
+    assert_eq!(working.status, Status::Working);
+    assert!(working.fresh);
+    assert!(working.takes_input());
+
+    // Losing the link again also invalidates a working state; a state reply can restore it.
+    session.port.detach("k2");
+    let (_, tx) = fake_bridge(
+        &session.port,
+        |_| json!({ "session": "s1", "file": "/tmp/s1.jsonl", "idle": true }),
+    );
+    session.port.attach(&reconnect, "k3", tx, false).unwrap();
+    assert_eq!(session.snapshot().status, Status::Unknown);
+    assert!(!session.snapshot().fresh);
+    session.refresh().await.unwrap();
+    let idle = session.snapshot();
+    assert_eq!(idle.status, Status::Idle);
+    assert!(idle.fresh);
+    assert!(idle.takes_input());
+}
+
+#[tokio::test]
 async fn a_current_state_without_a_model_clears_the_previous_model() {
     let (session, _) =
         bound(|_| json!({ "session": "s1", "file": "/tmp/s1.jsonl", "idle": true })).await;

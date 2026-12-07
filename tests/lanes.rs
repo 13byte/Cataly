@@ -1565,13 +1565,13 @@ fn report_attachment_in_lead_inbox(
         .then_some(())
 }
 
-fn insert_unposted_report(hub: &TestHub, run: &str, path: &std::path::Path) {
+fn insert_unposted_report(hub: &TestHub, key: &str, number: i64, run: &str, evidence: &Value) {
     recovery::db(hub)
         .execute(
             "INSERT INTO reports (key, number, run_id, at_ms, kind, text, summary, evidence, \
-             new_items, relay) VALUES ('c-1', 2, ?1, 1, 'progress', 'held back', NULL, ?2, 0, \
+             new_items, relay) VALUES (?1, ?2, ?3, 1, 'progress', 'held back', NULL, ?4, 0, \
              'not posted')",
-            [run, &json!({"attach": [path]}).to_string()],
+            rusqlite::params![key, number, run, evidence.to_string()],
         )
         .unwrap();
 }
@@ -1579,7 +1579,13 @@ fn insert_unposted_report(hub: &TestHub, run: &str, path: &std::path::Path) {
 /// A report left over from before reaches Cataly on a retry without another hub restart.
 fn assert_recovers_unposted_report(hub: &mut TestHub, run: &str, local_path: &std::path::Path) {
     hub.stop();
-    insert_unposted_report(hub, run, local_path);
+    insert_unposted_report(
+        hub,
+        "c-1",
+        2,
+        run,
+        &json!({"attach": [local_path], "needs": "lead"}),
+    );
     let db = recovery::db(hub);
     db.execute_batch(
         "CREATE TRIGGER refuse_held_report BEFORE UPDATE OF relay ON reports
@@ -1622,6 +1628,7 @@ fn assert_recovers_unposted_report(hub: &mut TestHub, run: &str, local_path: &st
     });
     assert!(carried.1, "{carried:?}");
     assert_eq!(carried.2["thread"], "cataly");
+    assert_eq!(carried.2["needs"], "lead");
     assert_eq!(carried.2["report_number"], "2");
     assert_eq!(hub.pid(), pid, "the same hub retried the hold");
     assert_eq!(
@@ -1688,7 +1695,8 @@ fn in_catalys_thread_lane_text_goes_to_cataly_not_the_thread() {
     let reply = b.lane_tool(
         "c1",
         &rec["session_id"],
-        json!({ "op": "report", "text": "halfway", "attach": ["review notes.txt"] }),
+        json!({ "op": "report", "text": "halfway", "needs": "cataly",
+            "attach": ["review notes.txt"] }),
     );
     assert_eq!(reply["error"], false, "{reply}");
     assert!(
@@ -1707,6 +1715,7 @@ fn in_catalys_thread_lane_text_goes_to_cataly_not_the_thread() {
     });
     assert!(report.1, "a report in Cataly's thread wakes Cataly");
     assert_eq!(report.2["thread"], "cataly");
+    assert_eq!(report.2["needs"], "lead");
     assert_eq!(report.2.get("turn"), None);
     assert_eq!(report.3.as_deref(), Some("halfway"));
     assert_eq!(report.2["report_number"], "1");
@@ -2014,7 +2023,7 @@ fn a_turn_without_a_report_posts_its_last_words_once() {
 }
 
 /// A progress report 0.2.10 held back until the thread was quiet, still unposted at an update,
-/// posts once when the hub starts again; a later start does not post it again.
+/// posts once when the hub starts again. A newer report preserves its needs and is not reposted.
 #[test]
 fn a_progress_report_held_back_before_an_update_posts_once() {
     let fake = FakeDiscord::start();
@@ -2025,16 +2034,9 @@ fn a_progress_report_held_back_before_an_update_posts_once() {
         &json!({ "thread": format!("discord:{THREAD}"), "cwd": work }),
     );
     let rec = record(&hub, "t-4");
+    let run = rec["run_id"].as_str().unwrap();
     hub.stop();
-    let db = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
-    db.execute(
-        "INSERT INTO reports (key, number, run_id, at_ms, kind, text, summary, evidence, \
-         new_items, relay) VALUES ('t-4', 1, ?1, 1, 'progress', 'held back', NULL, '{}', 0, \
-         'not posted')",
-        [rec["run_id"].as_str().unwrap()],
-    )
-    .unwrap();
-    drop(db);
+    insert_unposted_report(&hub, "t-4", 1, run, &json!({}));
     let posted = |fake: &FakeDiscord| {
         thread_posts(fake)
             .iter()
@@ -2048,9 +2050,25 @@ fn a_progress_report_held_back_before_an_update_posts_once() {
     });
     assert_eq!(posted(&fake), 1);
     hub.stop();
+    insert_unposted_report(&hub, "t-4", 2, run, &json!({"needs": "owner"}));
+    let owner_posted = |fake: &FakeDiscord| {
+        thread_posts(fake)
+            .iter()
+            .filter(|p| *p == "작업 세션 소식: [주인님 답 필요] held back")
+            .count()
+    };
+    start(&mut hub);
+    hub.until(WAIT, || {
+        let reports = lane(&hub, "reports", &json!({ "key": "t-4" })).unwrap();
+        (reports[1]["relay"] == "posted").then_some(())
+    });
+    assert_eq!(posted(&fake), 1, "{:?}", thread_posts(&fake));
+    assert_eq!(owner_posted(&fake), 1, "{:?}", thread_posts(&fake));
+    hub.stop();
     start(&mut hub);
     hub.until(WAIT, || (record(&hub, "t-4")["live"] == true).then_some(()));
     assert_eq!(posted(&fake), 1, "{:?}", thread_posts(&fake));
+    assert_eq!(owner_posted(&fake), 1, "{:?}", thread_posts(&fake));
     hub.stop();
 }
 
