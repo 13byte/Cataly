@@ -498,7 +498,7 @@ mod tests {
         let expected_caption = format!("-# {}", expected.join(", "));
         assert_eq!(caption(&paths), expected_caption);
         let (files, note) = load(&paths, Language::English);
-        assert!(note.is_empty());
+        assert_eq!(note, "");
         assert_eq!(files.len(), expected.len());
         for ((file, name), input) in files.iter().zip(&expected).zip(&given) {
             assert_eq!(&file.name, name);
