@@ -83,9 +83,10 @@ cp "$repo/npm/cataly/bin/cataly.js" "$dir/bin/"
 chmod 755 "$dir/bin/cataly.js"
 raw=https://raw.githubusercontent.com/vntrevx/Cataly/main
 blob=https://github.com/vntrevx/Cataly/blob/main
-sed -E -e "s@(src|srcset)=\"([^\"#:]+)\"@\\1=\"$raw/\\2\"@g" \
-	-e "s@href=\"([^\"#:]+)\"@href=\"$blob/\\1\"@g" \
-	-e "s@\\]\\(([^)#:]+)\\)@]($blob/\\1)@g" "$repo/README.md" >"$dir/README.md" ||
+# Only prefix repository-relative paths; keep an optional fragment after the path.
+sed -E -e "s@(src|srcset)=\"([^\"#:/][^\"#:]*(#[^\"]*)?)\"@\\1=\"$raw/\\2\"@g" \
+	-e "s@href=\"([^\"#:/][^\"#:]*(#[^\"]*)?)\"@href=\"$blob/\\1\"@g" \
+	-e "s@\\]\\(([^)#:/][^)#:]*(#[^)]*)?)\\)@]($blob/\\1)@g" "$repo/README.md" >"$dir/README.md" ||
 	fail "README.md could not be copied"
 cp "$repo/LICENSE" "$dir/"
 npm pack --silent --pack-destination "$out" "$dir" >/dev/null || fail "npm pack of cataly failed"

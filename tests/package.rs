@@ -22,9 +22,79 @@ use std::time::{Duration, Instant};
 
 use support::github::FakeGithub;
 use support::release::{
-    V1, bump, hub_version, release, stop_hub, target, text, trust_test_key, variant, with_env,
+    V1, bump, copy_tree, hub_version, release, stop_hub, target, text, trust_test_key, variant,
+    with_env,
 };
 use support::{BIN, TestHub, path_without_omp};
+
+#[test]
+fn npm_readme_keeps_fragments_and_resolves_relative_paths() {
+    let root = support::TempRoot::new("cy-readme");
+    let source = Path::new(env!("CARGO_MANIFEST_DIR"));
+    std::fs::create_dir(root.join("scripts")).unwrap();
+    std::fs::copy(
+        source.join("scripts/npm-pack.sh"),
+        root.join("scripts/npm-pack.sh"),
+    )
+    .unwrap();
+    std::fs::copy(source.join("LICENSE"), root.join("LICENSE")).unwrap();
+    copy_tree(&source.join("npm"), &root.join("npm"));
+
+    let readme = r##"[upgrade](docs/config.md#names-in-0211)
+<a href="docs/config.md#names-in-0211">upgrade</a>
+<img src="docs/flow-light.svg" srcset="docs/flow-dark.svg#diagram">
+[license](LICENSE)
+[external](https://example.com/file#section)
+<a href="https://example.com/file#section"><img src="https://example.com/icon.svg"></a>
+[anchor](#get-started)
+<a href="#get-started">start</a>
+<img src="//example.com/image.svg">
+"##;
+    std::fs::write(root.join("README.md"), readme).unwrap();
+    let out = root.join("out");
+    std::fs::create_dir(&out).unwrap();
+    std::fs::write(out.join("cataly-9.9.9.ts"), "export {};").unwrap();
+    std::fs::write(out.join("THIRD-PARTY-NOTICES-linux-x64.txt"), "notices").unwrap();
+    std::fs::write(out.join("binary"), "binary").unwrap();
+    let packed = Command::new("sh")
+        .args(["scripts/npm-pack.sh", "9.9.9"])
+        .arg(&out)
+        .arg("linux-x64=out/binary")
+        .current_dir(&*root)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("HOME", &*root)
+        .env("TMPDIR", &*root)
+        .env("NPM_CONFIG_CACHE", root.join("npm-cache"))
+        .env("NPM_CONFIG_UPDATE_NOTIFIER", "false")
+        .output()
+        .unwrap();
+    assert!(packed.status.success(), "{}", text(&packed));
+
+    let archived = Command::new("tar")
+        .args(["-xOf", "cataly-9.9.9.tgz", "package/README.md"])
+        .current_dir(&out)
+        .output()
+        .unwrap();
+    assert!(archived.status.success(), "{}", text(&archived));
+    assert_eq!(
+        String::from_utf8(archived.stdout).unwrap(),
+        r##"[upgrade](https://github.com/vntrevx/Cataly/blob/main/docs/config.md#names-in-0211)
+<a href="https://github.com/vntrevx/Cataly/blob/main/docs/config.md#names-in-0211">upgrade</a>
+<img src="https://raw.githubusercontent.com/vntrevx/Cataly/main/docs/flow-light.svg" srcset="https://raw.githubusercontent.com/vntrevx/Cataly/main/docs/flow-dark.svg#diagram">
+[license](https://github.com/vntrevx/Cataly/blob/main/LICENSE)
+[external](https://example.com/file#section)
+<a href="https://example.com/file#section"><img src="https://example.com/icon.svg"></a>
+[anchor](#get-started)
+<a href="#get-started">start</a>
+<img src="//example.com/image.svg">
+"##
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("README.md")).unwrap(),
+        readme
+    );
+}
 
 fn executable(path: &Path, body: &str) {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
