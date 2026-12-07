@@ -273,6 +273,8 @@
 - A work-session report recovered after restart keeps its request for a reply from you or Cataly.
 - Health no longer marks an interval job stale just because a dry run or execution error
   followed a recent good live run.
+- Message intake checks queue capacity without reading queued payloads, reducing delays when
+  many messages are waiting.
 - A rate-limit delay too long for a `Duration` (for example `retry_after: 1e20` from a server or
   proxy) no longer panics the task that made the call: a Discord, Telegram or Slack relay, or a
   release check against GitHub. Such a delay now counts like any other wait over 60 s: the call

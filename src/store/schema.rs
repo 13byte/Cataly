@@ -14,7 +14,7 @@ struct Migration {
     additive: bool,
 }
 
-const MIGRATIONS: [Migration; 17] = [
+const MIGRATIONS: [Migration; 18] = [
     Migration {
         sql: include_str!("migrations/0001_init.sql"),
         additive: false,
@@ -87,6 +87,11 @@ const MIGRATIONS: [Migration; 17] = [
     },
     Migration {
         sql: include_str!("migrations/0017_restart_follow_ups.sql"),
+        additive: true,
+    },
+    Migration {
+        sql: include_str!("migrations/0018_arrival_queue_bytes.sql"),
+        // Index only; SQLite keeps it current for old writers too.
         additive: true,
     },
 ];
@@ -190,7 +195,56 @@ mod tests {
                 r.get(0)
             })
             .unwrap();
-        assert_eq!((latest(), floor.as_str()), (17, "11"));
+        assert_eq!((latest(), floor.as_str()), (18, "11"));
+    }
+
+    #[test]
+    fn arrival_queue_byte_sum_is_covered_after_upgrade() {
+        const SUM: &str = "SELECT COALESCE(SUM(bytes), 0) FROM arrival_queue WHERE relay = ?1";
+        let dir = scratch("schema-arrival-bytes");
+        let mut conn = Connection::open(dir.join("s.db")).unwrap();
+        for migration in MIGRATIONS.iter().take(17) {
+            conn.execute_batch(migration.sql).unwrap();
+        }
+        conn.execute_batch(
+            "PRAGMA user_version = 17;
+             INSERT INTO meta (key, value) VALUES ('min_reader', '11');
+             INSERT INTO arrival_queue (relay, room, message, seq, position_at, raw, bytes, created_ms)
+             VALUES ('discord', 'room', '1', 1, 0, '{}', 2, 0),
+                    ('discord', 'room', '2', 2, 0, 'raw', 3, 0),
+                    ('slack', 'room', '1', 1, 0, 'data', 4, 0);",
+        )
+        .unwrap();
+
+        let backup_dir = dir.join("backup");
+        migrate(&mut conn, &backup_dir).unwrap();
+        assert!(backup_dir.join("cataly-v17.db").exists());
+        check_reader(&conn, latest(), 17, &backup_dir).unwrap();
+
+        let plan: String = conn
+            .query_row(&format!("EXPLAIN QUERY PLAN {SUM}"), ["discord"], |r| {
+                r.get(3)
+            })
+            .unwrap();
+        assert!(
+            plan.contains("USING COVERING INDEX arrival_queue_relay_bytes"),
+            "{plan}"
+        );
+        let used = |relay: &str| -> i64 { conn.query_row(SUM, [relay], |r| r.get(0)).unwrap() };
+        assert_eq!(used("discord"), 5);
+        assert_eq!(used("slack"), 4);
+
+        // Unchanged insert and delete statements, including those in the previous binary,
+        // keep the covering index current.
+        conn.execute_batch(
+            "DELETE FROM arrival_queue WHERE relay = 'discord' AND room = 'room' AND message = '1';
+             INSERT INTO arrival_queue (relay, room, message, seq, position_at, raw, bytes, created_ms)
+             VALUES ('discord', 'room', '3', 3, 0, 'other', 5, 0);",
+        )
+        .unwrap();
+        assert_eq!(used("discord"), 8);
+        assert_eq!(used("slack"), 4);
+        assert_eq!(used("telegram"), 0);
     }
 
     #[test]
