@@ -50,7 +50,7 @@ pub(crate) fn rows(lines: &[Line], error: Option<&str>, lang: Language) -> Vec<(
                 "Could not read work sessions.",
             )
             .into(),
-            button(t(lang, "다시 읽기", "Reload"), "↻", &format!("{LIST}0"), 2),
+            button(t(lang, "다시 읽기", "Reload"), "🔄", &format!("{LIST}0"), 2),
         )];
     }
     let mut rows: Vec<_> = lines
@@ -66,7 +66,7 @@ pub(crate) fn rows(lines: &[Line], error: Option<&str>, lang: Language) -> Vec<(
             },
             button(
                 t(lang, "전체 목록", "All sessions"),
-                "≡",
+                "📋",
                 &format!("{LIST}0"),
                 2,
             ),
@@ -97,7 +97,7 @@ pub(crate) fn page(lines: &[Line], offset: usize, lang: Language) -> Value {
     if start > 0 {
         navigation.push(button(
             t(lang, "이전", "Previous"),
-            "←",
+            "⬅️",
             &format!("{LIST}{}", start - PAGE),
             2,
         ));
@@ -105,7 +105,7 @@ pub(crate) fn page(lines: &[Line], offset: usize, lang: Language) -> Value {
     if lines.len().saturating_sub(start) > PAGE {
         navigation.push(button(
             t(lang, "다음", "Next"),
-            "→",
+            "➡️",
             &format!("{LIST}{}", start + PAGE),
             2,
         ));
@@ -114,4 +114,63 @@ pub(crate) fn page(lines: &[Line], offset: usize, lang: Language) -> Value {
         parts.push(json!({"type": 1, "components": navigation}));
     }
     json!({"flags": super::COMPONENTS_V2 | 64, "components": [{"type": 17, "components": parts}]})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lines(n: usize) -> Vec<Line> {
+        (0..n)
+            .map(|i| Line {
+                key: format!("k{i}"),
+                run: format!("r{i}"),
+                title: format!("session {i}"),
+                status: ThreadStatus::Working,
+            })
+            .collect()
+    }
+
+    /// Every `emoji.name` in `v`, recursively.
+    fn emojis(v: &Value, out: &mut Vec<String>) {
+        match v {
+            Value::Object(map) => {
+                if let Some(name) = map
+                    .get("emoji")
+                    .and_then(|e| e.get("name"))
+                    .and_then(Value::as_str)
+                {
+                    out.push(name.to_string());
+                }
+                map.values().for_each(|x| emojis(x, out));
+            }
+            Value::Array(items) => items.iter().for_each(|x| emojis(x, out)),
+            _ => {}
+        }
+    }
+
+    /// Discord refuses a button whose `emoji.name` is not an emoji (`COMPONENT_INVALID_EMOJI`,
+    /// which fails the whole message with 50035): plain symbols such as `≡`, `↻`, `←` and `→` are
+    /// text. An emoji here is a pictograph from U+1F000 up, or a character with the emoji
+    /// presentation selector U+FE0F, or one of the few older emoji Discord takes bare.
+    fn is_emoji(name: &str) -> bool {
+        name.chars().any(|c| c as u32 >= 0x1F000 || c == '\u{FE0F}') || ["⏹"].contains(&name)
+    }
+
+    #[test]
+    fn every_work_button_uses_an_emoji_discord_accepts() {
+        let mut found = Vec::new();
+        for lang in [Language::Korean, Language::English] {
+            for (_, control) in rows(&lines(3), None, lang) {
+                emojis(&control, &mut found);
+            }
+            for (_, control) in rows(&[], Some("boom"), lang) {
+                emojis(&control, &mut found);
+            }
+            emojis(&page(&lines(12), 5, lang), &mut found);
+        }
+        assert!(found.len() >= 8, "buttons checked: {found:?}");
+        let bad: Vec<_> = found.iter().filter(|n| !is_emoji(n)).collect();
+        assert!(bad.is_empty(), "not emoji: {bad:?}");
+    }
 }
