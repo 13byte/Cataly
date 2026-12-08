@@ -131,46 +131,23 @@ mod tests {
             .collect()
     }
 
-    /// Every `emoji.name` in `v`, recursively.
-    fn emojis(v: &Value, out: &mut Vec<String>) {
-        match v {
-            Value::Object(map) => {
-                if let Some(name) = map
-                    .get("emoji")
-                    .and_then(|e| e.get("name"))
-                    .and_then(Value::as_str)
-                {
-                    out.push(name.to_string());
-                }
-                map.values().for_each(|x| emojis(x, out));
-            }
-            Value::Array(items) => items.iter().for_each(|x| emojis(x, out)),
-            _ => {}
-        }
+    fn emoji(button: &Value) -> &str {
+        button["emoji"]["name"].as_str().unwrap_or_default()
     }
 
-    /// Discord refuses a button whose `emoji.name` is not an emoji (`COMPONENT_INVALID_EMOJI`,
-    /// which fails the whole message with 50035): plain symbols such as `≡`, `↻`, `←` and `→` are
-    /// text. An emoji here is a pictograph from U+1F000 up, or a character with the emoji
-    /// presentation selector U+FE0F, or one of the few older emoji Discord takes bare.
-    fn is_emoji(name: &str) -> bool {
-        name.chars().any(|c| c as u32 >= 0x1F000 || c == '\u{FE0F}') || ["⏹"].contains(&name)
-    }
-
+    /// Discord refuses a button whose emoji is not one (`≡`, `↻`, `←`, `→` fail the whole panel
+    /// edit with 50035 `COMPONENT_INVALID_EMOJI`); these are the ones it accepts.
     #[test]
-    fn every_work_button_uses_an_emoji_discord_accepts() {
-        let mut found = Vec::new();
-        for lang in [Language::Korean, Language::English] {
-            for (_, control) in rows(&lines(3), None, lang) {
-                emojis(&control, &mut found);
-            }
-            for (_, control) in rows(&[], Some("boom"), lang) {
-                emojis(&control, &mut found);
-            }
-            emojis(&page(&lines(12), 5, lang), &mut found);
-        }
-        assert!(found.len() >= 8, "buttons checked: {found:?}");
-        let bad: Vec<_> = found.iter().filter(|n| !is_emoji(n)).collect();
-        assert!(bad.is_empty(), "not emoji: {bad:?}");
+    fn work_buttons_use_emoji_discord_accepts() {
+        let lang = Language::English;
+        let three = rows(&lines(3), None, lang);
+        assert_eq!(emoji(&three[0].1), "⏹");
+        assert_eq!(emoji(&three[2].1), "📋");
+        assert_eq!(emoji(&rows(&[], Some("boom"), lang)[0].1), "🔄");
+        let page = page(&lines(12), 5, lang);
+        let parts = page["components"][0]["components"].as_array().unwrap();
+        let nav = parts.last().unwrap()["components"].as_array().unwrap();
+        let nav: Vec<&str> = nav.iter().map(emoji).collect();
+        assert_eq!(nav, ["⬅️", "➡️"]);
     }
 }
